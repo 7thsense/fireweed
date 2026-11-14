@@ -16,6 +16,12 @@ ddx:
 
 # Build Plan: A Turso Queue Implementation, and Snorri on Turso Directly
 
+> **Engine status (2026-11-14).** The storage spike (§1.6) favours SQLite. The working assumption is
+> SQLite (`rusqlite`, WAL mode, one writer) with a Cayce-owned S3 shipper. **The owner has not
+> confirmed the engine** (§8, open item 10). The handle stays swappable, and the queue crate names no
+> engine. Where this plan says "Turso" about the tenant database, read "the tenant database engine".
+> The title and document id keep "Turso" until the owner decides.
+
 ## Scope
 
 Fireweed's surface is becoming a support library for queue semantics. Its boundary is the queue
@@ -35,7 +41,8 @@ This plan does not redefine that interface. It covers four things:
    acknowledgements are not queue semantics. Snorri keeps them in its own Turso tables, in the same
    database and transaction as its queue operations.
 4. **The Turso dependency.** Fireweed moves to the latest Turso release, and vendors only if it
-   still has to.
+   still has to. If the owner confirms SQLite, this matters only to the object-log implementation
+   (Part 7).
 
 Durability to S3 for a Turso database is Cayce's hosting concern, not part of Fireweed's queue
 surface (Part 5).
@@ -165,7 +172,7 @@ Declared guarantees:
 
 | Guarantee | Value | Reason |
 |---|---|---|
-| Durability | Declared by the handle | In production the host is Cayce: NVMe plus S3 replication for Turso or SQLite, and the platform's storage for a Durable Object (Part 5). |
+| Durability | Declared by the handle | In production the host is Cayce: NVMe plus S3 replication for Turso or SQLite, and the platform's storage for a Durable Object (Part 5). API-006's `Durable` covers a process kill and reopen, not machine loss; what an acknowledged commit survives beyond that is H5 (§8, open item 9). |
 | New-work visibility | `Immediate` | The next transaction reads committed rows; there is no apply stage |
 | Sharing | `SingleProcess` | Cayce opens each database for writing in one process; a Durable Object is single-instance |
 
@@ -276,10 +283,10 @@ offer. A Durable Object may offer no more than atomic statement batches.
 
 **Two capability levels:**
 
-| Level | What the handle offers | SQLite / Turso | Durable Object (to confirm in the spike) |
+| Level | What the handle offers | SQLite / Turso | Durable Object (spike result, §1.6) |
 |---|---|---|---|
-| **H1: atomic batch** | An ordered list of statements with bound parameters, applied atomically. Each statement sees the effects of earlier ones. The result is per-statement rows (including `RETURNING`) and change counts. | Yes | Probably: writes in one synchronous turn, or inside `transactionSync`, commit together |
-| **H2: interactive transaction** | Open a transaction, read, decide in caller code across `await` points, write, use savepoints, then commit or roll back | Yes | Not across `await`. As far as I know, `transactionSync` takes a synchronous callback, and SQL `BEGIN`/`SAVEPOINT` is not accepted through `sql.exec`. |
+| **H1: atomic batch** | An ordered list of statements with bound parameters, applied atomically. Each statement sees the effects of earlier ones. The result is per-statement rows (including `RETURNING`) and change counts. | Yes | Yes, but only when the batch runs as code inside the object. A batch sent statement by statement from outside is not atomic. |
+| **H2: interactive transaction** | Open a transaction, read, decide in caller code across `await` points, write, use savepoints, then commit or roll back | Yes | No. `BEGIN` and `SAVEPOINT` are rejected. `transactionSync` with an async callback is silently non-atomic after the first `await`. |
 
 **How each piece behaves with H1 only:**
 
@@ -294,8 +301,8 @@ offer. A Durable Object may offer no more than atomic statement batches.
 | The in-transaction extension (§1.3) | Yes, as specified | **Statement plans.** For example, `queues.plan_finalize(req, guard) -> StmtPlan`. A plan is the statement list, plus a decoder that turns the batch results into the API-006 response. `guard` is an embedder SQL predicate appended to every statement. Snorri concatenates its own statements and Fireweed plans into one batch, submits it, then calls `plan.decode(&results)`. |
 
 **What the plan does now:**
-- **Phase 1a** builds the provider's core operations as single statements or guarded batches (H1).
-  They then run unchanged on every candidate handle.
+- **Phase 1a** builds the provider's core operations as single statements or guarded batches (H1),
+  on SQLite (§1.6). They then run unchanged on every candidate handle.
 - **Phase 1b** builds the extension in the form the spike supports:
   - **H2 everywhere:** `in_tx` over the handle's transaction type.
   - **H1 only:** statement plans.
@@ -312,6 +319,49 @@ offer. A Durable Object may offer no more than atomic statement batches.
 - Guarded statements add one primary-key probe per statement.
 - Snorri's commit becomes read-then-write with retry on conflict. With one writer per database and
   claims leased to one worker, conflicts should be rare. The B2 gate measures it.
+
+### 1.6 Storage spike result (2026-11-14)
+
+Relayed by the Cayce orchestrator. The full report is on the Mac that ran it, and is not in this
+repository. **The owner has not confirmed the engine.**
+
+**Conditions:** 5M rows of 200 bytes, one machine (macOS, with other load running), one run each.
+
+| Gate (§3.8) | SQLite (`rusqlite`, WAL, one writer) | `tursodb` 0.8.3 | Durable Object over local HTTP |
+|---|---|---|---|
+| B1: enqueue 5M (≤ 60 s) | 52.8 s, pass | 60.25 s, 0.25 s over | 141 s, fail |
+| B2: claim, transition, finalize (≤ 5 min) | 251 s, pass: 17.9k rows/s through three stages on 4.5M rows | 344 s, fail | 485 s, fail |
+| B3: select and bulk-change 500k (≤ 30 s) | 2.3 s, pass | — | — |
+| B4: claim latency during B3 | One claim waited about 2.3 s behind the unchunked bulk `UPDATE` (single writer) | — | — |
+
+**Baseline.** The legacy Fireweed object-log path ran about **100 recipients/s end to end**. That is
+the number this implementation replaces. SQLite's B2 rate is about two orders of magnitude higher,
+but the two numbers do not measure the same path: the baseline is a whole workflow, and B2 is queue
+transitions only.
+
+**Engine findings**
+- **SQLite** passes B1–B3. B4 shows that a bulk change holds the single writer for its whole
+  duration, so bulk operations must be chunked (§3.5a).
+- **`tursodb` 0.8.3:**
+  - `wal_autocheckpoint` is ignored (reproduced; matches Part 7).
+  - The partial-index `UPDATE` bug and the unconditional-`ROLLBACK` bug did not reproduce, each in
+    one pattern. Part 7's code reading says neither fix is in 0.8.3, so this is not evidence they
+    are fixed.
+  - A WAL shipper does not work on its files. Turso needs a snapshot shipper, or no shipper.
+- **Durable Objects:**
+  - `BEGIN` and `SAVEPOINT` are rejected.
+  - A guarded batch is atomic only when it runs as code inside the object.
+  - `transactionSync` with an async callback is silently non-atomic after the first `await`.
+  - `UPDATE … RETURNING` with a `UNION ALL` subquery, partial indexes, CTEs, views, and JSON
+    functions all work.
+  - A statement takes at most 100 bound parameters.
+
+**What changes in this plan**
+- Phase 1a targets SQLite. The stand-in handle is `rusqlite` (§3.1).
+- B1–B4 use the numbers above as the baseline to beat or hold (§3.8).
+- Multi-item writes are chunked (§3.5a), and B4 gets a target.
+- Open item 6 is answered for Durable Objects: H1 only, executed inside the object (§8).
+- H5 is open item 9: an acknowledged commit is not yet in S3 when it is acknowledged.
 
 ---
 
@@ -444,9 +494,11 @@ guarded entries (§1.5). Graph-edge validation stays in Snorri code, before any 
 - `QueueProvider` core plus the `Upsert` family.
 - The `DynamicGates` feature, `Timestamp` and `Int64` priority kinds, and `Strict` ordering.
 - The in-transaction extension or statement plans (§1.3, §1.5): Phase 1b, after the handle spike.
-- A handle constructed by the caller. Until the spike's interface exists, the test harness uses a
-  local stand-in trait with an H1-only Turso implementation (local WAL files with `synchronous=FULL`,
-  and `:memory:` declaring `Durability::Process`). Running H1-only proves the portable path.
+- A handle constructed by the caller. Until the shared handle interface exists, the test harness
+  uses a local stand-in trait implemented on SQLite through `rusqlite`: WAL mode, one writer
+  connection, `synchronous=FULL` for files, and `:memory:` declaring `Durability::Process`. The
+  stand-in has an H1-only mode that refuses interactive transactions; running in it proves the
+  portable path. `rusqlite` is a dev-dependency of the queue crate, never a normal one.
 - The versioned read schema (§3.4a).
 - The time rule of ADR-025 §4. Expiry is evaluated lazily at claim and read time against the clock.
   There is no sweeper task and no tick.
@@ -613,17 +665,51 @@ as a `UNION ALL` of two index-backed selects (ready rows, and expired leases) in
 the claim stays a single statement on an H1 handle (§1.5). The gate clause is always present.
 `RETURNING` order is not guaranteed, so rows are sorted in Rust.
 
+**Validation.** The spike (§1.6) confirmed that `UPDATE … RETURNING` with a `UNION ALL` subquery runs
+on Durable Objects, and B2 passed on SQLite. Neither run used this exact statement with gates, lazy
+expiry, and exhausted-attempt handling. Phase 1a validates the full statement on SQLite before
+building on it:
+- `EXPLAIN QUERY PLAN` shows both `UNION ALL` branches using `fw_items_ready` and `fw_items_leased`,
+  with no full scan of `fw_items`. A test asserts this.
+- Conformance covers ordering, gates, lazy expiry, and attempt exhaustion through this statement.
+- P3 and B2 measure it at 1M and 5M items.
+- An exhausted expired lease moves to Failed in the same batch as the claim, not in a later pass.
+
+### 3.5a Chunked multi-item writes
+
+There is one writer per database, so a write transaction blocks every claim until it commits. In
+the spike, one claim waited about 2.3 s behind an unchunked 500,000-row `UPDATE` (§1.6). Every
+multi-item write is therefore bounded.
+
+- **Provider calls.** `SqlQueues` declares `max_push_batch_size` and `max_claim_batch_size` in
+  API-006's `ImplementationLimits` (proposed default: 5,000 each). It applies the same cap to the
+  item list of `update`, `set_gates`, and `purge`, and rejects a larger call with `BatchTooLarge`.
+  API-006 has no limit field for those three operations; that gap goes to the interface session.
+- **Bulk changes** (B3: select by SQL predicate, then reschedule or gate) are a sequence of bounded
+  calls. Each chunk is its own atomic unit with its own request id. A bulk change is not atomic as a
+  whole; a crash leaves a prefix applied, and re-running the selection finishes the rest.
+- **Embedder SQL.** Snorri and Cayce chunk their own bulk statements on shared databases by the same
+  budget. Fireweed cannot enforce this (§1.3, write budget). The contract note (§3.9) states it.
+- **Opportunistic cleanup** stays at 64 terminal rows per write transaction (§3.4).
+- **Chunk size.** At the spike's B3 rate (about 4.6 µs per row), 5,000 rows hold the writer for
+  about 23 ms. Phase 1a measures the size against B4 and records it in `SqlQueueOptions`.
+
 ### 3.6 SQL features this depends on
 
 Each one is a conformance case, run on every handle implementation:
 
-- `UPDATE … WHERE … IN (SELECT … UNION ALL … ORDER BY … LIMIT …) RETURNING`
+- `UPDATE … WHERE … IN (SELECT … UNION ALL … ORDER BY … LIMIT …) RETURNING` (works on Durable
+  Objects per the spike)
 - partial indexes whose predicate changes under `UPDATE`. Fireweed's vendored Turso patch fixes a
-  bug in exactly this path.
-- `INSERT … ON CONFLICT`, and `INSERT … SELECT … FROM json_each(?)`
+  bug in exactly this path. Partial indexes work on Durable Objects.
+- `INSERT … ON CONFLICT`, and `INSERT … SELECT … FROM json_each(?)` (JSON works on Durable Objects)
 - statements guarded by `EXISTS` and `NOT EXISTS` subqueries
 - an atomic multi-statement batch with per-statement results (H1)
-- `SAVEPOINT` and `RELEASE`, on H2 handles only
+- `SAVEPOINT` and `RELEASE`, on H2 handles only (rejected on Durable Objects)
+
+**At most 100 bound parameters per statement.** Durable Objects reject more. Multi-item inputs go
+in as one JSON parameter read with `json_each(?)`, never as an expanded parameter list, on every
+handle.
 
 ### 3.7 Conformance and checks
 
@@ -656,16 +742,19 @@ one machine. That means batched claim and transition on the main recipient table
 and bulk change of that table. The harness models the recipient table as an embedder table with one
 queue item per recipient, spread over the machine's shard databases (default: one database per core).
 
-| Gate | Target | Floor |
-|---|---|---|
-| B1: bulk enqueue 5M recipients on one machine, batches of 10,000 | ≤ 60 s | ≤ 3 min |
-| B2: one full pass of claim, transition, and finalize for all 5M | ≤ 5 min (≥ 16,700/s aggregate) | ≤ 10 min |
-| B3: select about 10% of a 5M-row recipient table with an indexed SQL predicate, then bulk-change those items (reschedule or gate) in batched transactions | ≤ 30 s for 500,000 items | ≤ 2 min |
-| B4: claim p99 for a concurrent worker during B3 | Recorded | — |
+| Gate | Target | Floor | Spike on SQLite (§1.6) |
+|---|---|---|---|
+| B1: bulk enqueue 5M recipients on one machine, in push batches at the §3.5a cap | ≤ 60 s | ≤ 3 min | 52.8 s |
+| B2: one full pass of claim, transition, and finalize for all 5M | ≤ 5 min (≥ 16,700/s aggregate) | ≤ 10 min | 251 s (4.5M rows) |
+| B3: select about 10% of a 5M-row recipient table with an indexed SQL predicate, then bulk-change those items (reschedule or gate) in chunks (§3.5a) | ≤ 30 s for 500,000 items | ≤ 2 min | 2.3 s, unchunked |
+| B4: claim p99 for a concurrent worker during B3 | ≤ 100 ms (proposed: the P3 floor), with the chunk size recorded | ≤ 250 ms | About 2.3 s for one claim, unchunked |
 
-**Baseline.** The Fireweed v0.32.0 object-log spike, measuring the current implementation on the
-same host. The Cayce orchestrator forwards its numbers. The Phase 1 report shows both, with the
-machine specification.
+**Baseline.** The legacy Fireweed object-log path ran about 100 recipients/s end to end (§1.6).
+Phase 1a must also hold the SQLite spike numbers above within its gates, with the full API-006
+semantics the spike did not implement (request records, gates, lazy expiry, read views). Chunking
+will make B3 slower than the spike's 2.3 s; the 30 s target leaves room for that. The Phase 1
+report shows the baseline, the spike, and Phase 1a side by side, with the machine specification.
+The spike ran on one macOS machine with other load; Phase 1a reruns on the Linux host Snorri used.
 
 These targets are estimates. Phase 1 replaces them with measurements.
 
@@ -674,7 +763,8 @@ These targets are estimates. Phase 1 replaces them with measurements.
 1. `fireweed-sql-queue` at a tagged version, consumed by Snorri as a git dependency.
 2. A short contract note (TD, §6) covering §1.1–§1.4, and the read schema in §3.4a.
 3. An example, `examples/snorri_transition.rs`, implementing §2.2 against the §2.1 tables.
-4. The benchmark report for P1–P4 and B1–B4, beside the v0.32.0 baseline.
+4. The benchmark report for P1–P4 and B1–B4, beside the object-log baseline and the §1.6 spike.
+   The contract note also states the chunking rule for embedder SQL (§3.5a).
 5. A migration note mapping each facade call in the Snorri report §2b to its replacement: a Turso
    statement, a core operation, or `Upsert`.
 
@@ -685,21 +775,26 @@ These targets are estimates. Phase 1 replaces them with measurements.
 ### Phase 0 — Prerequisites
 
 **Work**
+- **Engine.** The owner confirms or replaces the SQLite working assumption (§8, open item 10), and
+  decides the RPO for H5 (open item 9). Phase 1a can start on SQLite before either answer.
 - **Turso version** (Part 7). Move to the latest release and re-vendor only what upstream still lacks.
+  If the owner confirms SQLite, this is needed only while the object-log implementation uses Turso.
 - **Interface.** ADR-025 and API-006 are accepted on their branch, with the §1.4 time decision and the
   §6.1 profile change.
-- **ADR.** Write the next free ADR number: "The Turso queue implementation keeps queue state as the
+- **ADR.** Write the next free ADR number: "The SQL queue implementation keeps queue state as the
   system of record". It records:
   - the shared-handle dependency and the extension form chosen after the spike;
   - the table-ownership rule;
   - `SingleProcess`, relying on the host for single-writer placement;
   - the versioned read schema;
-  - the principle that non-queue state uses Turso directly.
+  - the chunking rule for multi-item writes (§3.5a);
+  - the principle that non-queue state uses the database directly.
 
   Under ADR-025, ADR-016 becomes internal to the object-log implementation. This new ADR applies only
   to the Turso queue implementation.
 
-**Exit:** the ADR is accepted, and the Turso version is fixed.
+**Exit:** the ADR is accepted, the engine is confirmed, and, if Turso stays in use, its version is
+fixed.
 
 ### Phase 1 — The handoff
 
@@ -707,13 +802,16 @@ These targets are estimates. Phase 1 replaces them with measurements.
 suite).
 
 **Work**
-- **1a.** Part 3 core on H1-only statements, against a stand-in handle.
+- **1a.** Part 3 core on H1-only statements, against the SQLite stand-in handle (§3.1). Includes
+  the claim statement validation (§3.5), chunked multi-item writes (§3.5a), and B1–B4 against the
+  §1.6 baseline.
 - **1b.** After the handle spike reports: the extension in the supported form (§1.5), and a move from
   the stand-in to the shared handle interface.
 
 **Exit**
 - Conformance is green: direct, H1-only, and through the 1b extension.
-- P1–P3 and B1–B3 meet the targets, or the floors with a recorded decision.
+- P1–P3 and B1–B4 meet the targets, or the floors with a recorded decision.
+- The claim statement's query-plan test passes (§3.5).
 - The `fw_read_v1` views ship, and their golden test is in place.
 - The handoff package is published.
 
@@ -734,7 +832,7 @@ suite).
 ### Phase 3 — Durability beyond one disk (Cayce)
 
 **Work:** Cayce's hosting work (Part 5). Fireweed's share is only the commit hook and the checkpoint
-compatibility check.
+compatibility check. Waits for the owner's RPO decision (H5, §8 open item 9).
 
 ### Phase 4 — Feature parity in the Turso implementation
 
@@ -769,11 +867,37 @@ A Turso database's durability does not depend on queue semantics, so it is not p
 queue surface. Cayce owns it: opening, NVMe placement, replication to S3, snapshots, truncation, and
 restore. The options below are input to Cayce's decision, recorded in Cayce's own ADR.
 
+**Working assumption (§1.6):** SQLite with a Cayce-owned S3 shipper. On Turso a WAL shipper does
+not work on its files, so Turso needs a snapshot shipper or none.
+
 | Option | Shape | Notes |
 |---|---|---|
 | Turso's own sync engine (`turso_sync_engine`, vendored) | Push and pull of WAL frames to a Turso server | ADR-016 excluded it; requires a Turso server or Turso Cloud |
-| A WAL shipper built on `object_log` | After each commit, read new frames (`wal_get_frame`) or CDC rows, and `produce` them to a partition per database. Acknowledge after `Durability::Sequenced`. Snapshot and truncate. Restore is snapshot plus tail. | Reuses the existing S3 work (fencing, create-only puts, group commit across databases). The acknowledgement point moves from Snorri's `tx.commit()` to commit-plus-ship, so it needs a wrapper around commit. |
-| Litestream-style sidecar | External process | Asynchronous: loses acknowledged writes |
+| A synchronous WAL shipper (SQLite), possibly built on `object_log` | After each commit, read the new WAL frames and `produce` them to a partition per database. Acknowledge after `Durability::Sequenced`. Snapshot and truncate. Restore is snapshot plus tail. | Reuses the existing S3 work (fencing, create-only puts, group commit across databases). The acknowledgement point moves from Snorri's `tx.commit()` to commit-plus-ship, so it needs a wrapper around commit. The spike found this does not work on Turso's WAL files. |
+| An asynchronous WAL shipper (SQLite; Litestream-style, in process or as a sidecar) | Ships frames after the commit is acknowledged | Acknowledged writes in the shipping lag are lost with the machine (H5) |
+| A snapshot shipper (Turso or SQLite) | Periodic consistent snapshots to S3 | Loses everything since the last snapshot with the machine (H5) |
+
+### H5: an acknowledged commit is not in S3 when it is acknowledged
+
+With an asynchronous or snapshot shipper, a commit that Fireweed or Snorri acknowledges is durable on
+the local NVMe disk only. If the machine or its disk is lost before the shipper catches up, that
+commit is lost, even though its caller saw success and may have acted on it (sent mail, told a
+user). The window between acknowledgement and arrival in S3 is the recovery point objective (RPO).
+
+- **API-006 is not violated.** `Durable` promises survival of a process kill and reopen of the same
+  storage. It says nothing about machine loss. The plan states this in §1.2 so no consumer reads
+  `Durable` as "in S3".
+- **The owner decides the RPO** (§8, open item 9). The choices:
+  - **RPO = 0:** a synchronous shipper. Every acknowledgement waits for S3. That adds S3 write latency
+    (typically tens of milliseconds) to every commit, amortized by group commit across the machine's
+    databases. B2 must be rerun with it, since the spike measured local commits only.
+  - **A bounded RPO** (for example, N seconds of shipping lag): an asynchronous shipper with a lag
+    alarm. Commits stay at local-disk speed.
+  - **A split:** a bounded RPO by default, with a synchronous "wait until shipped" barrier that a
+    caller requests before an irreversible external effect.
+- **Recovery behaviour.** After a restore that lost a tail, leases, request records, and item states
+  from that tail are gone. A worker may then repeat an effect it already performed. Consumers need
+  their effect idempotency to tolerate this, or the RPO must be 0.
 
 If Cayce chooses the `object_log` shipper, it lives with Cayce or next to `object_log`, with no
 dependency on `fireweed-interface`. Fireweed needs two things to be compatible with it:
@@ -782,7 +906,8 @@ dependency on `fireweed-interface`. Fireweed needs two things to be compatible w
   checkpoint only frames that have shipped.
 - **A commit hook.** `SqlQueueOptions` accepts the host's commit wrapper, so provider calls (those
   not made through `in_tx`) acknowledge only after the host says the commit is durable. Commits made
-  through `in_tx` are the caller's, and the caller's commit path is already Cayce's.
+  through `in_tx` are the caller's, and the caller's commit path is already Cayce's. With a bounded
+  RPO the hook returns at the local commit; with RPO = 0 it waits for the shipper.
 
 ---
 
@@ -800,7 +925,7 @@ rescoping.
 | API-006 | If option A: optional claim times. Planned implementations table gains the Turso queue implementation (`Durable`, `Immediate`, `SingleProcess`). | 0 (on its branch) |
 | TP-004 (Snorri acceptance) | Rewritten around the shared handle plus `SqlQueues` | 2 |
 | Read schema (`fw_read_v1`) contract | Part of the new TD, with its golden test | 1 |
-| S3 durability for tenant Turso databases | Cayce's ADR, in the Cayce repository | 3 |
+| S3 durability for tenant databases, including the H5 RPO | Cayce's ADR, in the Cayce repository | 3 |
 | Snorri CONTRACT-003, CONTRACT-005, architecture | Updated by Snorri | 2 |
 
 ### 6.1 Snorri's profile under ADR-025
@@ -886,6 +1011,15 @@ tested.**
   - `checkpoint_policy.rs`, `checkpoint_locality.rs`, `freelist_wal.rs`, and
     `partial_index_updates_skip_keys_outside_the_predicate`.
 
+**Spike check (2026-11-14, §1.6).** The storage spike reproduced the ignored `wal_autocheckpoint` in
+0.8.3. The partial-index `UPDATE` and unconditional-`ROLLBACK` bugs did not reproduce in the one
+pattern tried for each, which does not overturn the code reading above. `tursodb` 0.8.3 missed B1 by
+0.25 s and failed B2 (344 s), and a WAL shipper does not work on its files.
+
+**If the owner confirms SQLite** (§8, open item 10), the re-vendor serves only the object-log
+implementation for as long as it uses Turso, and is scheduled with Phase 5's retirement decision
+rather than ahead of Phase 1.
+
 **Scope note.** Under §1.5 the queue crate does not depend on Turso. The vendored Turso matters to the
 Turso handle implementation (Cayce's) and to the object-log implementation, not to
 `fireweed-sql-queue`.
@@ -901,8 +1035,10 @@ Turso handle implementation (Cayce's) and to the object-log implementation, not 
 | Snorri SQL holds the writer too long | Queue operations stall behind it | Snorri's responsibility; the hold time is recorded per transaction in the harness |
 | Snorri writes `fw_` tables | Broken queue invariants | Test-build checker; Turso has no authorizer hook for hard enforcement |
 | One writer per database caps a hot shard | The 100k/s target needs about 5–8 busy shards | Snorri hashes instances across shards; P2 measures scaling |
-| Turso maturity on the features in §3.6 | Correctness or speed surprises | Conformance and P1–P3 on every Turso upgrade |
+| A long write blocks claims on the single writer | One claim waited about 2.3 s behind an unchunked 500k-row `UPDATE` in the spike | Chunked multi-item writes (§3.5a); B4 target ≤ 100 ms |
+| Engine maturity on the features in §3.6 | Correctness or speed surprises | Conformance and P1–P3 on every engine upgrade; Turso failed B2 in the spike |
 | S3 durability is not in Phase 1 | Snorri on local disk only until Cayce's Phase 3 work lands | Same as Snorri today with the local backends |
+| H5: acknowledged commits not yet in S3 | Machine loss loses acknowledged work inside the RPO, and effects may repeat after restore | Owner sets the RPO (open item 9); Part 5 gives the options |
 | Read-schema drift breaks Cayce's UI | UI errors after a Fireweed upgrade | Versioned views, golden test, deprecation window (§3.4a) |
 | The recipient table is hot for writes and UI reads at once | UI queries slow the writer, or claims slow the UI | UI reads use reader connections on WAL snapshots; B4 measures it |
 | The handle spike finds Durable Objects offer only H1 | Snorri's commit becomes optimistic read-then-guarded-batch; the in-transaction extension becomes statement plans | Phase 1a is H1-only already; §1.5 gives the H1 shapes; B2 measures guard and retry cost |
@@ -928,6 +1064,12 @@ Turso handle implementation (Cayce's) and to the object-log implementation, not 
    answer decides the form of the Phase 1b extension (`in_tx` or statement plans), and whether Snorri's
    transition commit is interactive or optimistic with guarded entries (§1.5). Phase 1b and Phase 2
    wait for it. Phase 1a does not.
+
+   **Spike answer (§1.6).** SQLite and Turso offer H2. Durable Objects offer H1 only, and only when
+   the batch runs as code inside the object; an async `transactionSync` callback is silently
+   non-atomic. Durable Objects also failed B1 and B2. **Remaining question:** are Durable Objects
+   still a handle target? If yes, Phase 1b ships statement plans as the portable form, with `in_tx`
+   on H2 handles. If no, Phase 1b ships `in_tx` alone.
 7. **Neutral handle crate (owner's call).** Snorri's TD-012 R1/R2 forbid Fireweed types in Snorri's
    public API, so the shared handle type cannot be defined by Fireweed. Should it live in Cayce's
    hosting library, or in a small standalone handle crate that Snorri, Fireweed, and Cayce all depend
@@ -965,13 +1107,25 @@ Turso handle implementation (Cayce's) and to the object-log implementation, not 
 
    Phase 1a (core queue operations) is unaffected either way. Phase 1b and Phase 2 wait for this
    answer.
+9. **H5: RPO for acknowledged commits (owner's call).** With the working assumption (SQLite plus a
+   Cayce-owned shipper), an acknowledged commit is on local NVMe but not yet in S3. How much
+   acknowledged work may machine loss destroy? Options (Part 5): RPO = 0 with a synchronous shipper
+   (S3 latency on every commit; B2 must be rerun with it), a bounded RPO with an asynchronous shipper
+   and a lag alarm, or a bounded default plus a "wait until shipped" barrier before irreversible
+   effects. The answer sets the commit hook's behaviour and whether Snorri's effect idempotency must
+   survive a lost tail. Phase 1a does not wait for it. Phase 3 does.
+10. **Engine (owner's call).** The spike favours SQLite (`rusqlite`, WAL, one writer): it passed
+    B1–B3, while `tursodb` 0.8.3 and Durable Objects failed B2. The owner has not confirmed it.
+    Phase 1a proceeds on SQLite, and the queue crate stays engine-free either way. The answer
+    decides Part 7's priority, Cayce's shipper (Part 5), and whether this plan's title and document
+    id drop "Turso".
 
 ## Proposed beads (not filed)
 
 | Phase | Bead |
 |---|---|
-| 0 | Re-vendor Turso on 0.8.3 (Part 7 result). Write the queue implementation ADR. Raise the §1.4 time decision (options A or C) and open items 7 and 8 with the owner. |
-| 1a | Crate skeleton over a stand-in H1 handle. Schema and migration. Read-schema views and golden test. Push and upsert. Claim with lazy expiry. Lease operations. Update, gates, and purge. Reads and discovery. Conformance, including the H1-only run. P and B benchmark report against the v0.32.0 baseline. |
+| 0 | Write the queue implementation ADR. Raise the §1.4 time decision (options A or C) and open items 7–10 with the owner. Re-vendor Turso on 0.8.3 (Part 7) only if Turso stays the engine; otherwise with Phase 5. Send API-006's missing limit for `update`, `set_gates`, and `purge` (§3.5a) to the interface session. |
+| 1a | Crate skeleton over the SQLite stand-in handle, with an H1-only mode. Schema and migration. Read-schema views and golden test. Push and upsert. Claim with lazy expiry, and its query-plan test. Lease operations. Update, gates, and purge, capped per §3.5a. Reads and discovery. Conformance, including the H1-only run. P and B benchmark report against the object-log baseline and the §1.6 spike. |
 | 1b | After the handle spike: the extension (`in_tx` or statement plans); move to the shared handle interface; Snorri example; conformance through the extension. |
 | 3 | Fireweed commit hook for Cayce's S3 hosting. |
 | 4 | Each feature and family, as a consumer needs it. |
