@@ -929,6 +929,28 @@ Turso handle implementation (Cayce's) and to the object-log implementation, not 
      extension may be unnecessary.
    - **If the principle holds:** TD-011 changes, and Part 2 stands.
 
+   **Record so far.** TD-011 revision 2 (2026-11-10, Snorri main) records owner decisions that are
+   older than the principle, which does not name TD-011:
+   - **D1:** "Workflow instance heads are work items, and the body is the state. No state collection
+     holds instance state." This follows Cayce's approved "no separately persisted workflow head"
+     design.
+   - **D10:** durable history beyond a bounded audit trail waits for the Fireweed change feed, with no
+     second history store.
+   - **§2.17:** every current Snorri side record is mapped to a Fireweed replacement or deleted.
+
+   **Snorri's reading.** Most of Part 2's tables do benefit from the queue interface under TD-011:
+   - instances are the claimable work;
+   - inputs and the effect and await ledgers are consumed atomically with a transition (TD-011 §2.5,
+     §2.7, §2.8);
+   - replay is covered by Fireweed request ids.
+
+   The strongest candidate for direct database use is the audit and history trail (D10), which needs
+   neither a claim nor atomicity with a transition. That matches the "LOG" workload in Snorri's
+   storage-needs §B13.
+
+   **A middle option for the owner:** keep TD-011's D1 (state in item bodies, commit groups), and move
+   only audit and history to plain tables (amending D10).
+
    Phase 1a (core queue operations) is unaffected either way. Phase 1b and Phase 2 wait for this
    answer.
 
