@@ -253,8 +253,19 @@ That conflict has to be settled before Phase 2. Two options:
 | C. One `Clock` with two readings, `execution_time()` and `lease_time()` | Snorri TD-012 §8.2 (O2) recommends this. It keeps the logical-time and lease-time separation of Snorri's deterministic-time plan inside one injected clock. | API-006's `Clock` trait gains a second method; every implementation uses `execution_time()` for eligibility and `lease_time()` for leases |
 
 This plan previously recommended **A**. **C** meets the same need without per-call times, and stays
-inside ADR-025's one-injected-clock rule. Both remain owner decisions: ADR-025 §4 for Fireweed, and
-TD-012 O2 for Snorri. Neither is decided.
+inside ADR-025's one-injected-clock rule.
+
+The interface session recommends **A, narrowed**:
+- an optional `eligibility_time` on `claim` and `claim_by_item_ids`;
+- lease time always from the implementation's time authority.
+
+Today's `claim_by_query_at` already takes the two times separately. Under this option, Snorri would
+implement Fireweed's `Clock` with its existing `LeaseClock`, which Snorri uses only for leases, and
+pass `execution_time` on each claim. That appears to meet CONTRACT-005 without mutating a shared
+clock.
+
+All of these remain owner decisions: ADR-025 §4 for Fireweed, and TD-012 O2 for Snorri. Neither is
+decided.
 
 ### 1.5 The shared database handle (open item, depends on the handle spike)
 
@@ -895,6 +906,7 @@ Turso handle implementation (Cayce's) and to the object-log implementation, not 
 | Read-schema drift breaks Cayce's UI | UI errors after a Fireweed upgrade | Versioned views, golden test, deprecation window (§3.4a) |
 | The recipient table is hot for writes and UI reads at once | UI queries slow the writer, or claims slow the UI | UI reads use reader connections on WAL snapshots; B4 measures it |
 | The handle spike finds Durable Objects offer only H1 | Snorri's commit becomes optimistic read-then-guarded-batch; the in-transaction extension becomes statement plans | Phase 1a is H1-only already; §1.5 gives the H1 shapes; B2 measures guard and retry cost |
+| API-006 revision 2 still has blocking review findings: cohort-deadline semantics, lost-response state, the metrics observation rule, harness reopen and clock sharing, and missing change-table entries | The request and response types and the conformance harness this plan builds on will change | Phase 1a starts only on an accepted API-006; until then, spike work tracks the interface session's branch |
 | Two queue implementations over Turso coexist until Phase 5 | Confusion over which one is "the Turso implementation" | Distinct crate names; ADR-025's implementation table lists both |
 
 **Open questions**
