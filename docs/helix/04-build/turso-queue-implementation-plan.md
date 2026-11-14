@@ -124,6 +124,14 @@ let queues = fireweed_sql_queue::SqlQueues::open(
 
 `SqlHandle` is a placeholder name for whatever the spike defines.
 
+**Where the handle type lives.** Snorri's TD-012 rules R1 and R2 (§4.1) forbid any Fireweed type in
+Snorri's public API. If Fireweed defined the handle type (for example in `fireweed-sql-queue`), Cayce
+could not hand it to Snorri through Snorri's API. The handle type therefore belongs in a neutral
+crate, either Cayce's hosting library or a small standalone handle crate. Snorri and Fireweed both
+accept it, and Snorri's dependency guard allowlists that one crate. Which crate it is is the owner's
+call (§8, open item 7). TD-012 rev 2 currently takes one `turso::Database` per queue and marks the
+handle type "pending storage spike" (§8).
+
 Rules:
 
 - **Fireweed does no hosting.** Fireweed never opens a file, takes a lock, or configures
@@ -131,9 +139,14 @@ Rules:
 - **Table ownership.** Fireweed owns every table, index, and view whose name starts with `fw_`.
   Snorri and Cayce read queue state only through the versioned read schema (§3.4a), and must not
   write any `fw_` table. The Phase 1 conformance suite checks this in test builds (§3.7).
-- **Migrations.** Fireweed migrates only its own tables and views, at `open`. Snorri migrates its own
-  tables. Neither migrates the other's. If TD-012 gives Cayce control of migration ordering, Fireweed
-  still exposes only `open`.
+- **Migrations.** Each component migrates its own objects at open, and Snorri drives the order
+  (TD-012 §3.5). Cayce only supplies the handle. Inside `Snorri::open`:
+  1. Fireweed's `SqlQueues::open` creates its tables and `fw_read_v<N>` views.
+  2. Snorri then creates its own `snorri_v<N>_*` views on top of Fireweed's read views (TD-012 §5.1).
+
+  Neither component migrates the other's objects. TD-012 will adopt the `fw_` and `fw_read_v<N>_`
+  names. Snorri's asks are F2 (a stable, versioned read schema, §3.4a) and F3 (Fireweed creates
+  nothing outside its prefix).
 - **One writer.** Every candidate engine allows one writer at a time per database. A Durable Object
   is also single-threaded. Snorri's writes and the provider's own calls serialize on that one writer.
 - **One process.** Cayce opens each database for writing in exactly one process. The implementation
@@ -237,8 +250,11 @@ That conflict has to be settled before Phase 2. Two options:
 | A. API-006 keeps optional `eligibility_time` and `lease_time` on `ClaimRequest` | ADR-025 §4 allows explicit claim times beside the clock, as API-001 already does for `MutateItems.evaluated_at` | The interface carries two time sources |
 | B. Snorri changes CONTRACT-005 | Snorri lets eligibility and lease time come from one clock reading per claim | Snorri gives up replaying a claim at a past execution time with a current lease time |
 
-This plan recommends **A**, scoped to `claim` and `claim_by_item_ids`. It is an owner decision for
-ADR-025.
+| C. One `Clock` with two readings, `execution_time()` and `lease_time()` | Snorri TD-012 §8.2 (O2) recommends this. It keeps the logical-time and lease-time separation of Snorri's deterministic-time plan inside one injected clock. | API-006's `Clock` trait gains a second method; every implementation uses `execution_time()` for eligibility and `lease_time()` for leases |
+
+This plan previously recommended **A**. **C** meets the same need without per-call times, and stays
+inside ADR-025's one-injected-clock rule. Both remain owner decisions: ADR-025 §4 for Fireweed, and
+TD-012 O2 for Snorri. Neither is decided.
 
 ### 1.5 The shared database handle (open item, depends on the handle spike)
 
@@ -289,6 +305,14 @@ offer. A Durable Object may offer no more than atomic statement batches.
 ---
 
 ## Part 2 — Snorri on Turso
+
+> **Conflict to resolve (§8, open item 8).** This part follows the principle that non-queue state uses
+> the database directly, so it gives Snorri its own tables. Snorri's TD-011 says the opposite: Snorri
+> has no tables of its own and no side records. Its only database objects are views over Fireweed's
+> read schema, and every Snorri write is a Fireweed commit group. If TD-011 stands, this part, the
+> in-transaction extension's purpose (§1.3, §1.5), and the reduced profile in §6.1 do not apply.
+> Fireweed would then need an atomic multi-operation commit group carrying Snorri's state as item
+> data. That is close to API-006's `ClaimedWorkCommit` family. The owner decides which design holds.
 
 This part is guidance for Snorri's new adapter. Snorri owns the final design.
 
@@ -775,7 +799,8 @@ ADR-025 open question 2 proposes this Snorri profile:
 - families: `Upsert`, `ItemMutation`, `ClaimedWorkCommit`, `IndexQuery`, `ProjectionQuery`
 - features: `TypedPayloadSchema`, `SecondaryIndexes`, `DynamicGates`
 
-Under this plan, Snorri needs **core, `Upsert`, and `DynamicGates`** only. The rest exist because
+Under this plan, and only if open item 8 resolves in favour of Snorri-owned tables, Snorri needs
+**core, `Upsert`, and `DynamicGates`** only. The rest exist because
 Snorri had no database:
 
 - `ClaimedWorkCommit` and its side records are replaced by Snorri tables in the same transaction.
@@ -891,12 +916,27 @@ Turso handle implementation (Cayce's) and to the object-log implementation, not 
    answer decides the form of the Phase 1b extension (`in_tx` or statement plans), and whether Snorri's
    transition commit is interactive or optimistic with guarded entries (§1.5). Phase 1b and Phase 2
    wait for it. Phase 1a does not.
+7. **Neutral handle crate (owner's call).** Snorri's TD-012 R1/R2 forbid Fireweed types in Snorri's
+   public API, so the shared handle type cannot be defined by Fireweed. Should it live in Cayce's
+   hosting library, or in a small standalone handle crate that Snorri, Fireweed, and Cayce all depend
+   on (§1.1)?
+8. **Snorri-owned tables or Fireweed commit groups (owner's call).** The owner's principle ("anything
+   that does not need the queue interface uses the database directly") puts Snorri's instance state,
+   audit, and ledgers in Snorri tables (Part 2). Snorri's TD-011 gives Snorri no tables, only views
+   over Fireweed's read schema, with every Snorri write a Fireweed commit group.
+   - **If TD-011 holds:** Fireweed must provide an atomic multi-operation commit group with item data
+     rich enough for Snorri's state. The §6.1 profile reduction is void, and the in-transaction
+     extension may be unnecessary.
+   - **If the principle holds:** TD-011 changes, and Part 2 stands.
+
+   Phase 1a (core queue operations) is unaffected either way. Phase 1b and Phase 2 wait for this
+   answer.
 
 ## Proposed beads (not filed)
 
 | Phase | Bead |
 |---|---|
-| 0 | Check each vendored Turso patch against 0.8.3; re-vendor or drop; upstream the remaining patches. Write the Turso queue implementation ADR. Raise the §1.4 and §6.1 decisions on ADR-025. |
+| 0 | Re-vendor Turso on 0.8.3 (Part 7 result). Write the queue implementation ADR. Raise the §1.4 time decision (options A or C) and open items 7 and 8 with the owner. |
 | 1a | Crate skeleton over a stand-in H1 handle. Schema and migration. Read-schema views and golden test. Push and upsert. Claim with lazy expiry. Lease operations. Update, gates, and purge. Reads and discovery. Conformance, including the H1-only run. P and B benchmark report against the v0.32.0 baseline. |
 | 1b | After the handle spike: the extension (`in_tx` or statement plans); move to the shared handle interface; Snorri example; conformance through the extension. |
 | 3 | Fireweed commit hook for Cayce's S3 hosting. |
