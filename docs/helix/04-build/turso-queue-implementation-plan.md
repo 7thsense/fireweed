@@ -26,8 +26,9 @@ boundary") and the draft API-006 ("queue implementation interface"). Both live o
 
 This plan does not redefine that interface. It covers four things:
 
-1. **A Turso queue implementation of API-006.** Queue state lives in tables in a Turso database,
-   which is the system of record. There is no command log.
+1. **A queue implementation of API-006 over the shared SQLite database handle.** Turso, SQLite, and
+   Durable Object handles are swapped at construction (§1.5). Queue state lives in tables in the
+   tenant database, which is the system of record. There is no command log.
 2. **An in-transaction extension on that implementation's concrete type.** An embedder that owns the
    same Turso database can run queue operations inside its own transaction.
 3. **What Snorri moves to Turso directly.** Snorri's instance state, audit, outbox, awaits, and input
@@ -93,61 +94,67 @@ Each item is a database feature that Snorri gets by using Turso directly.
 
 Snorri sees two surfaces:
 
-- **Turso** (`turso::Database`, `Connection`, `Transaction`, SQL, `SAVEPOINT`) for its own state.
-- **The Fireweed queue interface**, reached through the Turso implementation's concrete type, so that
-  queue operations join Snorri's transaction.
+- **The shared SQLite database handle** (§1.5) for its own state. Turso, SQLite, and Cloudflare
+  Durable Object implementations of the handle are swapped where the database is constructed.
+- **The Fireweed queue interface**, implemented over the same handle. Queue operations can join
+  Snorri's writes in one atomic unit, in whatever form the handle allows (§1.3, §1.5).
+
+Nothing in the queue implementation names `turso::Database` or any other engine type.
 
 ### 1.1 Who opens the database
 
-Cayce hosts the tenant's Turso data plane. It opens each database, places it on local NVMe, keeps it
-durable in S3, and passes the handle down. This follows Snorri's TD-012 (from the Snorri
-API-encapsulation session), in which Cayce opens the Turso handle and passes it in. The exact handle
-type is not yet confirmed against TD-012 (§8, open question 4).
+Cayce hosts the tenant's queue data plane. It constructs each database handle (Turso, SQLite, or a
+Durable Object), places it, keeps it durable, and passes the handle down. This follows Snorri's
+TD-012 (from the Snorri API-encapsulation session), in which Cayce opens the handle and passes it in.
+The exact handle shape is not yet confirmed against TD-012 (§8, open question 4), and the handle
+spike (§1.5) is defining its interface.
 
 ```rust
-// Cayce
-let db: turso::Database = host.open_tenant_database(tenant, shard).await?;
+// Cayce: the engine is chosen here and nowhere else
+let db: Arc<dyn SqlHandle> = host.open_tenant_database(tenant, shard).await?;
 
 // Snorri, given `db` by Cayce
-snorri_schema::migrate(&db).await?;                     // plain Turso SQL
-let queues = fireweed_turso_queue::TursoQueues::open(
+snorri_schema::migrate(&*db).await?;
+let queues = fireweed_sql_queue::SqlQueues::open(
     db.clone(),
     clock,                                              // Arc<dyn fireweed_interface::Clock>
-    TursoQueueOptions { durability: Durability::Durable, ..Default::default() },
+    SqlQueueOptions::default(),
 ).await?;                                               // creates or migrates only fw_ tables and views
 ```
+
+`SqlHandle` is a placeholder name for whatever the spike defines.
 
 Rules:
 
 - **Fireweed does no hosting.** Fireweed never opens a file, takes a lock, or configures
-  replication. At `open` it reads back `journal_mode` and `synchronous`, and fails if they contradict
-  the durability the host declared.
+  replication. Durability is a property the handle declares, and the provider reports it unchanged.
 - **Table ownership.** Fireweed owns every table, index, and view whose name starts with `fw_`.
   Snorri and Cayce read queue state only through the versioned read schema (§3.4a), and must not
   write any `fw_` table. The Phase 1 conformance suite checks this in test builds (§3.7).
 - **Migrations.** Fireweed migrates only its own tables and views, at `open`. Snorri migrates its own
   tables. Neither migrates the other's. If TD-012 gives Cayce control of migration ordering, Fireweed
   still exposes only `open`.
-- **One writer.** Turso allows one write transaction at a time per database. Snorri's transactions
-  and the provider's own calls serialize on that one writer.
+- **One writer.** Every candidate engine allows one writer at a time per database. A Durable Object
+  is also single-threaded. Snorri's writes and the provider's own calls serialize on that one writer.
 - **One process.** Cayce opens each database for writing in exactly one process. The implementation
   declares `Sharing::SingleProcess` and relies on the host for it.
 - **One database at a time.** The machine is the sharding unit, and a machine hosts several
-  databases. A `TursoQueues` serves one database and has no operations that span databases.
+  databases. A `SqlQueues` serves one database and has no operations that span databases.
 
 ### 1.2 The provider
 
-`TursoQueues` implements `fireweed_interface::QueueProvider` (API-006). Each provider call runs in
-its own `BEGIN IMMEDIATE` transaction on a connection the provider owns. Snorri can therefore pass
-the provider to anything written against the interface, such as the facade, RESP, or conformance.
+`SqlQueues` implements `fireweed_interface::QueueProvider` (API-006). Each provider call is one
+atomic unit on the handle: a single statement or one atomic statement batch (§1.5). Snorri can
+therefore pass the provider to anything written against the interface, such as the facade, RESP, or
+conformance.
 
 Declared guarantees:
 
 | Guarantee | Value | Reason |
 |---|---|---|
-| Durability | Declared by the host in `TursoQueueOptions` | Checked against the pragmas at `open`. In production the host is Cayce: NVMe plus its S3 replication (Part 5). |
+| Durability | Declared by the handle | In production the host is Cayce: NVMe plus S3 replication for Turso or SQLite, and the platform's storage for a Durable Object (Part 5). |
 | New-work visibility | `Immediate` | The next transaction reads committed rows; there is no apply stage |
-| Sharing | `SingleProcess` | Cayce opens each database for writing in one process |
+| Sharing | `SingleProcess` | Cayce opens each database for writing in one process; a Durable Object is single-instance |
 
 Phase 1 capabilities:
 
@@ -160,20 +167,25 @@ Phase 1 capabilities:
 
 ### 1.3 The in-transaction extension
 
+> **Status: pending the handle spike (§1.5).** This extension is not built on `turso::Connection` or
+> any other concrete engine type. Its final form depends on whether the shared handle offers
+> interactive transactions. The shape below is the **interactive variant (H2)**. §1.5 gives the
+> **statement-plan variant (H1)** that works when the handle offers only atomic statement batches.
+
 This is the part API-006 deliberately leaves to implementations. ADR-025 §9 keeps
 implementation-specific methods on the concrete type, and this extension follows that rule. It is
 not part of `QueueProvider`.
 
 ```rust
-impl TursoQueues {
+impl SqlQueues {
     /// Queue operations bound to a transaction the caller opened on the same
-    /// database. Effects commit or roll back with the caller's transaction.
-    pub fn in_tx<'t>(&'t self, conn: &'t turso::Connection) -> Result<TxQueues<'t>, TxBindError>;
+    /// handle. Effects commit or roll back with the caller's transaction.
+    pub fn in_tx<'t>(&'t self, tx: &'t dyn SqlTransaction) -> Result<TxQueues<'t>, TxBindError>;
 }
 
 pub enum TxBindError {
-    NotInTransaction,   // conn.is_autocommit() is true
-    ForeignDatabase,    // conn was not opened from this provider's Database
+    NotInTransaction,
+    ForeignDatabase,    // tx was not opened on this provider's handle
 }
 
 /// The same request and response types as QueueProvider's core methods.
@@ -193,10 +205,9 @@ impl TxQueues<'_> {
 }
 ```
 
-`turso::Transaction` dereferences to `turso::Connection`, so Snorri writes
-`queues.in_tx(&tx)?.claim(…)` inside its own `let tx = conn.transaction().await?`.
+Snorri would write `queues.in_tx(&tx)?.claim(…)` inside a transaction it opened on the handle.
 
-Semantics inside a transaction:
+Semantics inside a transaction (H2):
 
 - **Same results.** Every operation returns the same result it would return as a provider call
   executed at the same point in the database's serial order. The conformance suite runs every core
@@ -228,6 +239,52 @@ That conflict has to be settled before Phase 2. Two options:
 
 This plan recommends **A**, scoped to `claim` and `claim_by_item_ids`. It is an owner decision for
 ADR-025.
+
+### 1.5 The shared database handle (open item, depends on the handle spike)
+
+**Owner design goal (relayed by the Cayce orchestrator).** The queue implementation runs on a shared
+SQLite database handle interface. SQLite, Turso, and Cloudflare Durable Object implementations are
+swapped where the database is constructed. A spike is testing what that interface can honestly
+offer. A Durable Object may offer no more than atomic statement batches.
+
+**Two capability levels:**
+
+| Level | What the handle offers | SQLite / Turso | Durable Object (to confirm in the spike) |
+|---|---|---|---|
+| **H1: atomic batch** | An ordered list of statements with bound parameters, applied atomically. Each statement sees the effects of earlier ones. The result is per-statement rows (including `RETURNING`) and change counts. | Yes | Probably: writes in one synchronous turn, or inside `transactionSync`, commit together |
+| **H2: interactive transaction** | Open a transaction, read, decide in caller code across `await` points, write, use savepoints, then commit or roll back | Yes | Not across `await`. As far as I know, `transactionSync` takes a synchronous callback, and SQL `BEGIN`/`SAVEPOINT` is not accepted through `sql.exec`. |
+
+**How each piece behaves with H1 only:**
+
+| Piece | Needs H2 as written? | H1-only shape |
+|---|---|---|
+| Claim (§3.5) | No, as one statement. Yes for the "two selects merged in Rust" optimization, and for adding the gate clause only after reading `fw_gate_state`. | One `UPDATE … RETURNING`. The ready and expired-lease candidates are a `UNION ALL` inside the subquery, and the gate `NOT EXISTS` is always present. B2 measures the cost. |
+| Claim request-id replay | Yes: read `fw_requests`, then decide | One batch. (1) Select any existing record, for the replay response. (2) Run the claim `UPDATE`, guarded by `NOT EXISTS` on that record. (3) Record the response with `INSERT INTO fw_requests … SELECT … FROM fw_items WHERE lease_token_hash = ?`. The call's fresh lease token identifies exactly the rows this call claimed. |
+| Renew, reassign, finalize | Lease check, then update | One guarded `UPDATE … RETURNING` per target state, then a classification `SELECT` in the same batch. Outcomes are decoded from what was returned. |
+| Push and upsert | Item-id allocation is a read-modify-write | `INSERT … SELECT` from `json_each(?)` with ids computed from the `fw_meta` counter in the same statement, then the counter `UPDATE`, using `ON CONFLICT DO NOTHING`. A classification `SELECT` follows. |
+| Lazy expiry, retry exhaustion | No | `CASE` expressions |
+| Snorri's transition commit (§2.2) with per-entry rollback | Yes: savepoints rolled back on a CAS failure, with decisions made in Rust between statements | **Optimistic, with guarded entries.** Snorri reads first (instances, claims, replay records) and computes every entry in code. It then submits one batch. Each entry's first statement is the `state_version` CAS, which also stamps `last_tx = ?entry_tag`. Every later statement of that entry, including the Fireweed statements, carries `AND EXISTS (SELECT 1 FROM snorri_instances WHERE instance_id = ? AND last_tx = ?entry_tag)`. A failed CAS turns the whole entry into no-ops, and outcomes are decoded from change counts. A conflict detected this way is retried from the read phase. |
+| The in-transaction extension (§1.3) | Yes, as specified | **Statement plans.** For example, `queues.plan_finalize(req, guard) -> StmtPlan`. A plan is the statement list, plus a decoder that turns the batch results into the API-006 response. `guard` is an embedder SQL predicate appended to every statement. Snorri concatenates its own statements and Fireweed plans into one batch, submits it, then calls `plan.decode(&results)`. |
+
+**What the plan does now:**
+- **Phase 1a** builds the provider's core operations as single statements or guarded batches (H1).
+  They then run unchanged on every candidate handle.
+- **Phase 1b** builds the extension in the form the spike supports:
+  - **H2 everywhere:** `in_tx` over the handle's transaction type.
+  - **H1 only:** statement plans.
+  - **Mixed:** statement plans as the portable form, with `in_tx` as an optional capability on
+    handles that have H2.
+- **No engine-specific APIs** in the queue implementation. That excludes pragma readback,
+  `is_autocommit`, `INDEXED BY` hints, and vendored Turso calls. Durability comes from the handle's
+  declaration.
+- **SQL dialect.** Fireweed's SQL stays inside what all three engines accept: partial indexes,
+  `RETURNING`, `ON CONFLICT`, `json_each`, `UNION ALL` in subqueries. The spike confirms this list for
+  Durable Objects.
+
+**Costs of H1:**
+- Guarded statements add one primary-key probe per statement.
+- Snorri's commit becomes read-then-write with retry on conflict. With one writer per database and
+  claims leased to one worker, conflicts should be rare. The B2 gate measures it.
 
 ---
 
@@ -295,8 +352,9 @@ INSERT snorri_requests ("batch", …, positional outcomes)
 tx.commit()
 ```
 
-All of this is one Turso transaction and one fsync. Graph-edge validation stays in Snorri code,
-before any SQL runs.
+All of this is one transaction and one fsync. This is the H2 (interactive) shape. If the handle
+offers only atomic batches (H1), the same commit becomes a read phase followed by one batch of
+guarded entries (§1.5). Graph-edge validation stays in Snorri code, before any SQL runs.
 
 ### 2.3 Port mapping
 
@@ -344,15 +402,16 @@ before any SQL runs.
 ### 3.1 Scope
 
 **In scope**
-- New crate `fireweed-turso-queue` (working name). It depends on `fireweed-interface` and `turso`
-  only. It does not depend on `fireweed-engine`, `fireweed-objectlog`, `fireweed-projection`,
-  `fireweed-relational`, or the existing `fireweed-turso` projection crate. SQL is ported from them,
-  not linked.
+- New crate `fireweed-sql-queue` (working name). It depends on `fireweed-interface` and the shared
+  handle interface only, not on `turso` or any other engine. It does not depend on
+  `fireweed-engine`, `fireweed-objectlog`, `fireweed-projection`, `fireweed-relational`, or the
+  existing `fireweed-turso` projection crate. SQL is ported from them, not linked.
 - `QueueProvider` core plus the `Upsert` family.
 - The `DynamicGates` feature, `Timestamp` and `Int64` priority kinds, and `Strict` ordering.
-- The in-transaction extension (§1.3).
-- A `turso::Database` opened by the caller. The test harness opens local files with `journal_mode=WAL`
-  and `synchronous=FULL`, and Turso `:memory:` (declaring `Durability::Process`).
+- The in-transaction extension or statement plans (§1.3, §1.5): Phase 1b, after the handle spike.
+- A handle constructed by the caller. Until the spike's interface exists, the test harness uses a
+  local stand-in trait with an H1-only Turso implementation (local WAL files with `synchronous=FULL`,
+  and `:memory:` declaring `Durability::Process`). Running H1-only proves the portable path.
 - The versioned read schema (§3.4a).
 - The time rule of ADR-025 §4. Expiry is evaluated lazily at claim and read time against the clock.
   There is no sweeper task and no tick.
@@ -365,11 +424,12 @@ durability is Cayce's (Part 5).
 ### 3.2 Crate layout
 
 ```text
-crates/fireweed-turso-queue/
-  src/lib.rs          TursoQueues, TursoQueueOptions, QueueProvider impl
-  src/open.rs         pragma readback checks, fw_ schema migration
+crates/fireweed-sql-queue/
+  src/lib.rs          SqlQueues, SqlQueueOptions, QueueProvider impl
+  src/open.rs         fw_ schema migration
   src/read_schema.rs  fw_read_v1 views, fw_read_schema version table
-  src/tx.rs           TxQueues, savepoint per operation, autocommit and foreign-database checks
+  src/plan.rs         statement plans and decoders (every operation is built as a plan)
+  src/tx.rs           in_tx over H2 handles, Phase 1b only
   src/ops/queue.rs    create_queue, get_queue (exact-ensure semantics from ADR-018)
   src/ops/push.rs     push, upsert
   src/ops/claim.rs    claim, claim_by_item_ids
@@ -385,11 +445,10 @@ Expected size is 3,000–4,000 lines, plus tests.
 
 ### 3.3 Hosting
 
-- **Pragmas.** The host sets them. Fireweed reads back `journal_mode` (must be `wal`) and
-  `synchronous` (must be `FULL` when the declared durability is `Durable`), one pragma at a time, as
-  ADR-016 requires for Turso.
-- **Connections.** One writer connection from the host's `Database` for provider calls, and a small
-  reader pool for `get_live_items`, `metrics`, and `discover_active_scopes`.
+- **Pragmas and engine settings.** The host sets them. Fireweed does not read them back, because that
+  is not portable to a Durable Object. The handle declares its durability.
+- **Connections.** Whatever the handle provides. Provider writes are batches; reads use the handle's
+  read path.
 - **Locking and placement.** None in Fireweed. They are the host's.
 - **Group commit.** Not needed. Snorri batches 512 transitions per transaction.
 
@@ -514,30 +573,31 @@ RETURNING item_id, client_item_key, priority, not_before, group_key, attempt_cou
           item_version, payload, metadata;
 ```
 
-The `OR` across two partial indexes is shown for clarity. The implementation runs two index-backed
-selects (ready rows, and expired leases) and merges them in Rust. The gate clause is added only when
-`fw_gate_state` has rows for the queue. `RETURNING` order is not guaranteed, so rows are sorted in
-Rust.
+The `OR` across two partial indexes is shown for clarity. The implementation writes the candidate set
+as a `UNION ALL` of two index-backed selects (ready rows, and expired leases) inside the subquery, so
+the claim stays a single statement on an H1 handle (§1.5). The gate clause is always present.
+`RETURNING` order is not guaranteed, so rows are sorted in Rust.
 
-### 3.6 Turso features this depends on
+### 3.6 SQL features this depends on
 
-The following must work on the release chosen in Phase 0. Each one is a conformance case:
+Each one is a conformance case, run on every handle implementation:
 
-- `SAVEPOINT` and `RELEASE`
-- `UPDATE … WHERE … IN (SELECT … ORDER BY … LIMIT …) RETURNING`
-- partial indexes whose predicate changes under `UPDATE`. Today's vendored patch fixes a bug in
-  exactly this path.
-- `INSERT … ON CONFLICT`
-- the `is_autocommit()` check
-- WAL with `synchronous=FULL`
+- `UPDATE … WHERE … IN (SELECT … UNION ALL … ORDER BY … LIMIT …) RETURNING`
+- partial indexes whose predicate changes under `UPDATE`. Fireweed's vendored Turso patch fixes a
+  bug in exactly this path.
+- `INSERT … ON CONFLICT`, and `INSERT … SELECT … FROM json_each(?)`
+- statements guarded by `EXISTS` and `NOT EXISTS` subqueries
+- an atomic multi-statement batch with per-statement results (H1)
+- `SAVEPOINT` and `RELEASE`, on H2 handles only
 
 ### 3.7 Conformance and checks
 
 - **The ADR-025 black-box suite** (`fireweed-conformance` `run_core` and `run_extensions`) against
   the provider.
-- **The same suite through `in_tx`.** A harness adapter wraps each call in a caller transaction that
-  commits, then runs the scenarios that also roll back, and checks that a rollback leaves no request
-  record.
+- **The same suite through the Phase 1b extension** (`in_tx` or statement plans). A harness adapter
+  submits each call inside a caller's atomic unit that commits. It also runs the scenarios that roll
+  back or are guarded off, and checks that they leave no request record.
+- **An H1-only run.** The whole core suite runs on a handle that refuses interactive transactions.
 - **The differential test** against the Postgres reference, once ADR-025 step 6 exists.
 - **Table ownership.** In test builds, a wrapper snapshots `fw_` row counts and checksums around each
   embedder statement and fails on any change.
@@ -576,7 +636,7 @@ These targets are estimates. Phase 1 replaces them with measurements.
 
 ### 3.9 Handoff package
 
-1. `fireweed-turso-queue` at a tagged version, consumed by Snorri as a git dependency.
+1. `fireweed-sql-queue` at a tagged version, consumed by Snorri as a git dependency.
 2. A short contract note (TD, §6) covering §1.1–§1.4, and the read schema in §3.4a.
 3. An example, `examples/snorri_transition.rs`, implementing §2.2 against the §2.1 tables.
 4. The benchmark report for P1–P4 and B1–B4, beside the v0.32.0 baseline.
@@ -595,7 +655,7 @@ These targets are estimates. Phase 1 replaces them with measurements.
   §6.1 profile change.
 - **ADR.** Write the next free ADR number: "The Turso queue implementation keeps queue state as the
   system of record". It records:
-  - the in-transaction extension;
+  - the shared-handle dependency and the extension form chosen after the spike;
   - the table-ownership rule;
   - `SingleProcess`, relying on the host for single-writer placement;
   - the versioned read schema;
@@ -611,10 +671,13 @@ These targets are estimates. Phase 1 replaces them with measurements.
 **Depends on** ADR-025 migration steps 1 (`fireweed-interface`) and 3 (the black-box conformance
 suite).
 
-**Work:** Part 3.
+**Work**
+- **1a.** Part 3 core on H1-only statements, against a stand-in handle.
+- **1b.** After the handle spike reports: the extension in the supported form (§1.5), and a move from
+  the stand-in to the shared handle interface.
 
 **Exit**
-- Conformance is green, both direct and in-transaction.
+- Conformance is green: direct, H1-only, and through the 1b extension.
 - P1–P3 and B1–B3 meet the targets, or the floors with a recorded decision.
 - The `fw_read_v1` views ship, and their golden test is in place.
 - The handoff package is published.
@@ -622,8 +685,8 @@ suite).
 ### Phase 2 — Snorri adoption (Snorri repository)
 
 **Work**
-- Snorri adds an adapter implementing `RuntimeStateStorePort` and `WorkflowStateStore` over Turso plus
-  `TursoQueues`.
+- Snorri adds an adapter implementing `RuntimeStateStorePort` and `WorkflowStateStore` over the shared
+  handle plus `SqlQueues`. It depends on Phase 1b.
 - It deletes the in-memory inventories, census, await-routing caches, adapter clock, and commit
   bookkeeping.
 - It updates CONTRACT-003 and CONTRACT-005 to name Turso as the state store.
@@ -682,7 +745,7 @@ dependency on `fireweed-interface`. Fireweed needs two things to be compatible w
 
 - **Checkpointing** belongs to the host. Fireweed never issues a checkpoint, so the host can
   checkpoint only frames that have shipped.
-- **A commit hook.** `TursoQueueOptions` accepts the host's commit wrapper, so provider calls (those
+- **A commit hook.** `SqlQueueOptions` accepts the host's commit wrapper, so provider calls (those
   not made through `in_tx`) acknowledge only after the host says the commit is durable. Commits made
   through `in_tx` are the caller's, and the caller's commit path is already Cayce's.
 
@@ -700,7 +763,7 @@ rescoping.
 | New TD: Turso queue implementation schema, lazy expiry, in-transaction extension | Create | 1 |
 | ADR-025 | Owner decisions: §1.4 time option; Snorri profile reduced (§6.1 below) | 0 (on its branch) |
 | API-006 | If option A: optional claim times. Planned implementations table gains the Turso queue implementation (`Durable`, `Immediate`, `SingleProcess`). | 0 (on its branch) |
-| TP-004 (Snorri acceptance) | Rewritten around Turso plus `TursoQueues` | 2 |
+| TP-004 (Snorri acceptance) | Rewritten around the shared handle plus `SqlQueues` | 2 |
 | Read schema (`fw_read_v1`) contract | Part of the new TD, with its golden test | 1 |
 | S3 durability for tenant Turso databases | Cayce's ADR, in the Cayce repository | 3 |
 | Snorri CONTRACT-003, CONTRACT-005, architecture | Updated by Snorri | 2 |
@@ -770,6 +833,7 @@ As of 2026-11-13, crates.io lists `turso` 0.8.3 (2026-10-12) as the latest stabl
 | S3 durability is not in Phase 1 | Snorri on local disk only until Cayce's Phase 3 work lands | Same as Snorri today with the local backends |
 | Read-schema drift breaks Cayce's UI | UI errors after a Fireweed upgrade | Versioned views, golden test, deprecation window (§3.4a) |
 | The recipient table is hot for writes and UI reads at once | UI queries slow the writer, or claims slow the UI | UI reads use reader connections on WAL snapshots; B4 measures it |
+| The handle spike finds Durable Objects offer only H1 | Snorri's commit becomes optimistic read-then-guarded-batch; the in-transaction extension becomes statement plans | Phase 1a is H1-only already; §1.5 gives the H1 shapes; B2 measures guard and retry cost |
 | Two queue implementations over Turso coexist until Phase 5 | Confusion over which one is "the Turso implementation" | Distinct crate names; ADR-025's implementation table lists both |
 
 **Open questions**
@@ -778,21 +842,27 @@ As of 2026-11-13, crates.io lists `turso` 0.8.3 (2026-10-12) as the latest stabl
    Snorri no longer needs them (§6.1)?
 3. Should Snorri's effects and timers be Fireweed queues (§2.1), or its own tables with plain due-time
    indexes?
-4. Snorri TD-012 handle story. Is the handle a `turso::Database`, or a connection or pool that
-   Cayce hands out? Who orders migrations across Snorri and Fireweed? Does TD-012 say anything about
+4. Snorri TD-012 handle story. Is the handle the shared SQLite handle (§1.5), or a connection or pool
+   that Cayce hands out? Who orders migrations across Snorri and Fireweed? Does TD-012 say anything about
    time sources? That session was not reachable from this host, so these are unconfirmed.
 5. The owner calls Fireweed "an optimized interface that treats a set of tables as a priority queue".
    This plan keeps queue state in Fireweed's own `fw_items`, with the recipient rows in an embedder
    table joined by `item_id`. Should Fireweed instead run its queue over an embedder-defined table,
    such as the recipient table itself? The B2 and B3 gates measure the join design; the alternative
    needs its own spike.
+6. **Handle capability (depends on the handle spike).** Does the shared handle offer interactive
+   transactions (H2) on every engine, or only atomic statement batches (H1) on Durable Objects? The
+   answer decides the form of the Phase 1b extension (`in_tx` or statement plans), and whether Snorri's
+   transition commit is interactive or optimistic with guarded entries (§1.5). Phase 1b and Phase 2
+   wait for it. Phase 1a does not.
 
 ## Proposed beads (not filed)
 
 | Phase | Bead |
 |---|---|
 | 0 | Check each vendored Turso patch against 0.8.3; re-vendor or drop; upstream the remaining patches. Write the Turso queue implementation ADR. Raise the §1.4 and §6.1 decisions on ADR-025. |
-| 1 | Crate skeleton and open checks. Schema and migration. Read-schema views and golden test. Push and upsert. Claim with lazy expiry. Lease operations. Update, gates, and purge. Reads and discovery. In-transaction extension. Conformance both ways. Snorri example. P and B benchmark report against the v0.32.0 baseline. |
+| 1a | Crate skeleton over a stand-in H1 handle. Schema and migration. Read-schema views and golden test. Push and upsert. Claim with lazy expiry. Lease operations. Update, gates, and purge. Reads and discovery. Conformance, including the H1-only run. P and B benchmark report against the v0.32.0 baseline. |
+| 1b | After the handle spike: the extension (`in_tx` or statement plans); move to the shared handle interface; Snorri example; conformance through the extension. |
 | 3 | Fireweed commit hook for Cayce's S3 hosting. |
 | 4 | Each feature and family, as a consumer needs it. |
 | 5 | Server default decision; object-log implementation retirement decision. |
