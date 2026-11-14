@@ -328,6 +328,7 @@ Relayed by the Cayce orchestrator. The full report is on the Mac that ran it, an
 repository. **The owner has not confirmed the engine.**
 
 **Conditions:** 5M rows of 200 bytes, one machine (macOS, with other load running), one run each.
+No run included a real drive flush (§1.7, findings).
 
 | Gate (§3.8) | SQLite (`rusqlite`, WAL, one writer) | `tursodb` 0.8.3 | Durable Object over local HTTP |
 |---|---|---|---|
@@ -440,8 +441,12 @@ is disk-bound):
   halved B2 throughput.
 - **Upload volume.** MVCC logs whole row versions: about 1.2 KB per item for B2 and 260 bytes per row
   for B1, so about 1.5 GB of PUTs per 1M recipients end to end.
-- **The Mac spike's SQLite numbers probably skipped a real flush.** SQLite on macOS uses `fsync`, not
-  `F_FULLFSYNC`, unless `PRAGMA fullfsync` is set; that spike's setting is unconfirmed.
+- **The Mac spike's numbers do not include a real drive flush** (confirmed by the Cayce orchestrator,
+  2026-11-14). SQLite ran WAL with `synchronous=NORMAL` and `wal_autocheckpoint=10000`, without
+  `PRAGMA fullfsync`, so macOS never flushed the drive cache. Turso ran its defaults (1,000-frame
+  checkpoint, no fullfsync control). Load during the runs was 4 to 12, and crash testing was
+  `kill -9` only, never power loss. Treat §1.6 as engine-speed figures, not durable-write figures.
+  The laptop-disk table above is the first measurement in this plan that includes a real flush.
 
 **Gaps to close in Turso (the owner's direction is to fix these upstream)**
 1. **Checkpoint shipping.** Before the S3 log can be trimmed, a checkpoint must ship the folded pages
