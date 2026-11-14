@@ -1,0 +1,20 @@
+[package]
+name = "turso-mvcc-s3-spike"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Standalone: not a member of the Fireweed workspace.
+[workspace]
+
+[dependencies]
+turso_core = "=0.8.3"
+rusqlite = { version = "0.32", features = ["bundled"] }
+aws-sdk-s3 = { version = "1.122", default-features = false, features = ["default-https-client", "http-1x", "rt-tokio", "behavior-version-latest"] }
+aws-config = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest"] }
+aws-credential-types = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
+anyhow = "1"
+
+[profile.release]
+debug = 1

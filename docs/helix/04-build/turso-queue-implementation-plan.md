@@ -16,11 +16,13 @@ ddx:
 
 # Build Plan: A Turso Queue Implementation, and Snorri on Turso Directly
 
-> **Engine status (2026-11-14).** The storage spike (§1.6) favours SQLite. The working assumption is
-> SQLite (`rusqlite`, WAL mode, one writer) with a Cayce-owned S3 shipper. **The owner has not
-> confirmed the engine** (§8, open item 10). The handle stays swappable, and the queue crate names no
-> engine. Where this plan says "Turso" about the tenant database, read "the tenant database engine".
-> The title and document id keep "Turso" until the owner decides.
+> **Engine status (2026-11-14, updated).** The Cayce storage spike (§1.6) favoured SQLite. The owner
+> has since directed investment in Turso: it is Rust and open source, so Fireweed closes gaps
+> upstream instead of mixing runtimes (no Go, no Litestream). The owner also set the durability
+> requirement for action execution: zero loss of acknowledged commits, or a separate idempotent
+> execution layer. The Turso MVCC spike (§1.7) shows Turso can hold each commit until it is in S3.
+> The working engine is therefore **Turso in MVCC mode with an S3-backed `DurableStorage`**, with the
+> gaps in §1.7 to close. The handle stays swappable, and the queue crate names no engine.
 
 ## Scope
 
@@ -41,8 +43,8 @@ This plan does not redefine that interface. It covers four things:
    acknowledgements are not queue semantics. Snorri keeps them in its own Turso tables, in the same
    database and transaction as its queue operations.
 4. **The Turso dependency.** Fireweed moves to the latest Turso release, and vendors only if it
-   still has to. If the owner confirms SQLite, this matters only to the object-log implementation
-   (Part 7).
+   still has to. With Turso as the working engine (§1.7), Fireweed also invests upstream in the MVCC
+   gaps the spike found (Part 7).
 
 Durability to S3 for a Turso database is Cayce's hosting concern, not part of Fireweed's queue
 surface (Part 5).
@@ -357,11 +359,106 @@ transitions only.
   - A statement takes at most 100 bound parameters.
 
 **What changes in this plan**
-- Phase 1a targets SQLite. The stand-in handle is `rusqlite` (§3.1).
+- Phase 1a targets SQLite. The stand-in handle is `rusqlite` (§3.1). *Superseded by §1.7: the
+  working engine is now Turso MVCC.*
 - B1–B4 use the numbers above as the baseline to beat or hold (§3.8).
 - Multi-item writes are chunked (§3.5a), and B4 gets a target.
 - Open item 6 is answered for Durable Objects: H1 only, executed inside the object (§8).
 - H5 is open item 9: an acknowledged commit is not yet in S3 when it is acknowledged.
+
+### 1.7 Turso MVCC spike: S3 inside the commit (2026-11-14)
+
+**Question.** Can Turso acknowledge a commit only after it is stored in S3, in process and in Rust,
+and what does that cost?
+
+**Mechanism.** `turso_core` 0.8.3 has a pluggable `DurableStorage` trait for MVCC mode. Its
+`on_log_write_complete` returns a completion that must finish before the commit is published; Turso's
+own server uses it to wait for S3. The spike wraps the stock storage: it captures each commit's
+logical-log frame in `log_tx`, uploads it in `on_log_write_complete` (or buffers it there and uploads
+in `sync`), and completes the commit only after the PUT succeeds. A failed PUT fails the commit, and
+every later commit fails, so `sync` can never acknowledge an unstored prefix (issue #9512).
+
+**Harness.** Standalone crate `spikes/turso-mvcc-s3/`: the §3.4 `fw_items` schema with its three
+partial indexes, 200-byte payloads, B1 (enqueue in 10,000-row transactions) and B2 (claim 1,000 with
+the §3.5 statement, transition, finalize). Two B2 shapes:
+- staged: three commits per batch;
+- pipelined: one commit per batch, finalizing batch k−2, transitioning k−1, and claiming k, the way
+  Snorri batches transitions.
+
+S3 is MinIO on the same machine (about 5 ms per PUT); `--extra-ms` adds delay before each PUT to model
+S3 Express (+10 ms) and S3 Standard (+40 ms). Machine: AMD Ryzen 7 4800H laptop, 16 threads. One run
+per arm, 1M rows. `synchronous=FULL` everywhere.
+
+**Correctness.**
+- With MVCC checkpoints disabled, the S3 copy of the log is byte-identical to the local log, and a
+  database rebuilt from S3 alone (a base snapshot plus the uploaded log) matches the live one on
+  row count, final states, and version and attempt sums.
+- **With Turso's default checkpointing, a rebuild from the uploaded log is silently wrong.** All
+  20,000 rows came back, but none of the later state changes. After each checkpoint the log restarts
+  with a new salt, and recovery stops quietly at the first checkpoint boundary.
+- A failed PUT (MinIO out of space) failed the commit with "Completion was aborted". Nothing was
+  acknowledged.
+
+**Results on tmpfs** (no fsync cost; the engine's own speed, closest to server NVMe with
+power-loss protection):
+
+| Arm | B1 1M | B2 1M | B2 rate | Commit p99 | Peak RSS |
+|---|---|---|---|---|---|
+| SQLite (`rusqlite`) | 5.1 s | 36.1 s | 27,700/s | 5 ms | 11 MB |
+| Turso WAL | 8.3 s | 42.4 s | 23,600/s | 10 ms | 42 MB |
+| Turso MVCC, local only | 27.2 s | 97.2 s | 10,300/s | 177 ms | 154 MB |
+| Turso MVCC + S3 (MinIO ~5 ms), staged | 29.1 s | 113.9 s | 8,800/s | 188 ms | 164 MB |
+| Turso MVCC + S3 +10 ms, pipelined | 30.0 s | 128.2 s | 7,800/s | 250 ms | 172 MB |
+| Turso MVCC + S3 +40 ms, pipelined | 33.3 s | 159.1 s | 6,300/s | 287 ms | 172 MB |
+| Turso MVCC, 256 MB checkpoint threshold | 18.5 s | 201.4 s | 5,000/s | 3 ms | 2.4 GB |
+
+**Results on the laptop disk** (btrfs on LUKS; one synced 4 KB write takes about 25 ms, so every arm
+is disk-bound):
+
+| Arm | B1 1M | B2 1M |
+|---|---|---|
+| SQLite | 16.9 s | 669 s |
+| Turso WAL | 29.5 s | 496 s |
+| Turso MVCC, local only | 41.7 s | 242 s |
+| Turso MVCC + S3 (MinIO), staged | 42.2 s | 258 s |
+| Turso MVCC + S3 +40 ms, pipelined | 46.3 s | 306 s |
+
+**Findings**
+- **S3 inside the commit is affordable.** Against local-only MVCC it adds 17% to B2 at MinIO latency
+  and 64% at +40 ms. One commit per batch keeps the PUT count at about one per 1,000 items (1,106 PUTs
+  for B2 at 1M).
+- **On slow fsync, MVCC wins.** Its commit is one sequential log append, so it beat SQLite by 2.8× on
+  this disk. On tmpfs, SQLite is 2.7× faster than MVCC: the MVCC engine itself is the bottleneck.
+- **Projected to 5M** (linear, which is optimistic for MVCC): Turso MVCC + S3 +10 ms pipelined does B2
+  in about 640 s. That misses the 5-minute target, and only just meets the 10-minute floor. B1 at
+  about 150 s misses its 60 s target and meets its 3-minute floor.
+- **Where MVCC spends its CPU** (perf, 300k rows): 21% in `SortableIndexKey::compare`, with about
+  another 10% in record decoding and value comparison under it. The in-memory index decodes stored
+  records on every comparison. This is the first upstream fix to try.
+- **Checkpoint stalls.** At the default threshold (about 4 MB of log), checkpoints run inside commits
+  and set the p99 (177–287 ms). A 256 MB threshold removed the stalls but used 2.4 GB of memory and
+  halved B2 throughput.
+- **Upload volume.** MVCC logs whole row versions: about 1.2 KB per item for B2 and 260 bytes per row
+  for B1, so about 1.5 GB of PUTs per 1M recipients end to end.
+- **The Mac spike's SQLite numbers probably skipped a real flush.** SQLite on macOS uses `fsync`, not
+  `F_FULLFSYNC`, unless `PRAGMA fullfsync` is set; that spike's setting is unconfirmed.
+
+**Gaps to close in Turso (the owner's direction is to fix these upstream)**
+1. **Checkpoint shipping.** Before the S3 log can be trimmed, a checkpoint must ship the folded pages
+   or a snapshot (`on_checkpoint_start`/`on_checkpoint_end`). Restore is then the latest snapshot
+   plus the log after it. Not built yet; this is the main piece.
+2. **Silent restore truncation.** Recovery that stops at a salt change must report it, so a restore
+   tool can refuse an incomplete log.
+3. **MVCC index comparison cost** (finding above).
+4. **Checkpoint stalls inside commits**: checkpoint in the background, or incrementally.
+5. **Group commit** (#9512): a once-per-group hook independent of `synchronous`, and documented `sync`
+   failure semantics. The spike used one writer, so it did not test concurrent group commit.
+6. **API exposure.** The `turso` crate does not expose `durable_storage`, so the spike drives
+   `turso_core` directly. `clear_database_registry` is behind the `simulator` feature, and
+   `EncryptionContext` is private.
+
+**Not tested:** concurrent writers with `BEGIN CONCURRENT`; claim latency during a bulk change (B4);
+a crash between PUT and publication; real S3; and 5M rows.
 
 ---
 
@@ -495,10 +592,12 @@ guarded entries (§1.5). Graph-edge validation stays in Snorri code, before any 
 - The `DynamicGates` feature, `Timestamp` and `Int64` priority kinds, and `Strict` ordering.
 - The in-transaction extension or statement plans (§1.3, §1.5): Phase 1b, after the handle spike.
 - A handle constructed by the caller. Until the shared handle interface exists, the test harness
-  uses a local stand-in trait implemented on SQLite through `rusqlite`: WAL mode, one writer
-  connection, `synchronous=FULL` for files, and `:memory:` declaring `Durability::Process`. The
-  stand-in has an H1-only mode that refuses interactive transactions; running in it proves the
-  portable path. `rusqlite` is a dev-dependency of the queue crate, never a normal one.
+  uses a local stand-in trait implemented on Turso (`turso_core`) in MVCC mode, with
+  `synchronous=FULL` for files and `:memory:` declaring `Durability::Process`. A second stand-in
+  implementation on SQLite (`rusqlite`, WAL mode) runs the same conformance and gates as the
+  comparison arm (§1.7). The stand-in has an H1-only mode that refuses interactive transactions;
+  running in it proves the portable path. Both engines are dev-dependencies of the queue crate,
+  never normal ones.
 - The versioned read schema (§3.4a).
 - The time rule of ADR-025 §4. Expiry is evaluated lazily at claim and read time against the clock.
   There is no sweeper task and no tick.
@@ -775,10 +874,10 @@ These targets are estimates. Phase 1 replaces them with measurements.
 ### Phase 0 — Prerequisites
 
 **Work**
-- **Engine.** The owner confirms or replaces the SQLite working assumption (§8, open item 10), and
-  decides the RPO for H5 (open item 9). Phase 1a can start on SQLite before either answer.
+- **Engine.** Turso MVCC with an S3-backed `DurableStorage` (§1.7, open item 10). Phase 1a can start
+  before the upstream gaps close.
 - **Turso version** (Part 7). Move to the latest release and re-vendor only what upstream still lacks.
-  If the owner confirms SQLite, this is needed only while the object-log implementation uses Turso.
+  The §1.7 gaps are added to the upstream work list.
 - **Interface.** ADR-025 and API-006 are accepted on their branch, with the §1.4 time decision and the
   §6.1 profile change.
 - **ADR.** Write the next free ADR number: "The SQL queue implementation keeps queue state as the
@@ -802,9 +901,9 @@ fixed.
 suite).
 
 **Work**
-- **1a.** Part 3 core on H1-only statements, against the SQLite stand-in handle (§3.1). Includes
-  the claim statement validation (§3.5), chunked multi-item writes (§3.5a), and B1–B4 against the
-  §1.6 baseline.
+- **1a.** Part 3 core on H1-only statements, against the Turso MVCC stand-in handle, with SQLite as
+  the comparison arm (§3.1). Includes the claim statement validation (§3.5), chunked multi-item
+  writes (§3.5a), and B1–B4 against the §1.6 and §1.7 baselines.
 - **1b.** After the handle spike reports: the extension in the supported form (§1.5), and a move from
   the stand-in to the shared handle interface.
 
@@ -867,14 +966,17 @@ A Turso database's durability does not depend on queue semantics, so it is not p
 queue surface. Cayce owns it: opening, NVMe placement, replication to S3, snapshots, truncation, and
 restore. The options below are input to Cayce's decision, recorded in Cayce's own ADR.
 
-**Working assumption (§1.6):** SQLite with a Cayce-owned S3 shipper. On Turso a WAL shipper does
-not work on its files, so Turso needs a snapshot shipper or none.
+**Working engine (§1.7):** Turso MVCC. Each commit's logical-log frame is stored in S3 by a
+`DurableStorage` before the commit is published, which gives RPO = 0 for acknowledged commits. A
+checkpoint must ship folded pages or a snapshot before the S3 log is trimmed (§1.7 gap 1). This needs
+no separate process and no Go. The spike found that a WAL-file shipper does not work on Turso's files.
 
 | Option | Shape | Notes |
 |---|---|---|
+| **Turso MVCC `DurableStorage` to S3 (working choice)** | Upload each commit's log frame in `on_log_write_complete` (or per group in `sync`); ship pages or a snapshot at each checkpoint; restore is snapshot plus log | In process, Rust. Spike: +17% to +64% on B2 against local-only MVCC (§1.7). Uploads could go through `object_log` for fencing and cross-database batching. |
 | Turso's own sync engine (`turso_sync_engine`, vendored) | Push and pull of WAL frames to a Turso server | ADR-016 excluded it; requires a Turso server or Turso Cloud |
 | A synchronous WAL shipper (SQLite), possibly built on `object_log` | After each commit, read the new WAL frames and `produce` them to a partition per database. Acknowledge after `Durability::Sequenced`. Snapshot and truncate. Restore is snapshot plus tail. | Reuses the existing S3 work (fencing, create-only puts, group commit across databases). The acknowledgement point moves from Snorri's `tx.commit()` to commit-plus-ship, so it needs a wrapper around commit. The spike found this does not work on Turso's WAL files. |
-| An asynchronous WAL shipper (SQLite; Litestream-style, in process or as a sidecar) | Ships frames after the commit is acknowledged | Acknowledged writes in the shipping lag are lost with the machine (H5) |
+| An asynchronous WAL shipper (SQLite; Litestream-style, in process or as a sidecar; fails the owner's zero-loss requirement for actions) | Ships frames after the commit is acknowledged | Acknowledged writes in the shipping lag are lost with the machine (H5) |
 | A snapshot shipper (Turso or SQLite) | Periodic consistent snapshots to S3 | Loses everything since the last snapshot with the machine (H5) |
 
 ### H5: an acknowledged commit is not in S3 when it is acknowledged
@@ -1016,9 +1118,11 @@ tested.**
 pattern tried for each, which does not overturn the code reading above. `tursodb` 0.8.3 missed B1 by
 0.25 s and failed B2 (344 s), and a WAL shipper does not work on its files.
 
-**If the owner confirms SQLite** (§8, open item 10), the re-vendor serves only the object-log
-implementation for as long as it uses Turso, and is scheduled with Phase 5's retirement decision
-rather than ahead of Phase 1.
+**Turso is the working engine (§1.7).** The re-vendor goes ahead in Phase 0, and the vendored base
+also carries the upstream work for the §1.7 gaps until each lands upstream: checkpoint shipping,
+reporting a restore that stops early, the MVCC index comparison cost, checkpoint stalls, the group
+commit hook (#9512), and exposing `durable_storage` in the `turso` crate. Each fix goes upstream as a
+PR, recorded in `FIREWEED.md`.
 
 **Scope note.** Under §1.5 the queue crate does not depend on Turso. The vendored Turso matters to the
 Turso handle implementation (Cayce's) and to the object-log implementation, not to
@@ -1107,25 +1211,26 @@ Turso handle implementation (Cayce's) and to the object-log implementation, not 
 
    Phase 1a (core queue operations) is unaffected either way. Phase 1b and Phase 2 wait for this
    answer.
-9. **H5: RPO for acknowledged commits (owner's call).** With the working assumption (SQLite plus a
-   Cayce-owned shipper), an acknowledged commit is on local NVMe but not yet in S3. How much
-   acknowledged work may machine loss destroy? Options (Part 5): RPO = 0 with a synchronous shipper
-   (S3 latency on every commit; B2 must be rerun with it), a bounded RPO with an asynchronous shipper
-   and a lag alarm, or a bounded default plus a "wait until shipped" barrier before irreversible
-   effects. The answer sets the commit hook's behaviour and whether Snorri's effect idempotency must
-   survive a lost tail. Phase 1a does not wait for it. Phase 3 does.
-10. **Engine (owner's call).** The spike favours SQLite (`rusqlite`, WAL, one writer): it passed
-    B1–B3, while `tursodb` 0.8.3 and Durable Objects failed B2. The owner has not confirmed it.
-    Phase 1a proceeds on SQLite, and the queue crate stays engine-free either way. The answer
-    decides Part 7's priority, Cayce's shipper (Part 5), and whether this plan's title and document
-    id drop "Turso".
+9. **H5: RPO for acknowledged commits.** **Owner requirement (2026-11-14):** for action execution with
+   side effects, zero loss of acknowledged commits, or a separate idempotent execution layer.
+   **Working answer:** RPO = 0 at commit, through Turso MVCC's `DurableStorage` (§1.7, Part 5). The
+   spike measured the cost on B2 (+17% to +64%). Actions still run at least once, because a worker can
+   crash after acting and before finalizing. Effects therefore still need an idempotency key derived
+   from the durable intent, plus a durable "started" record and reconciliation for targets that
+   cannot deduplicate. Open: checkpoint shipping (§1.7 gap 1) before RPO = 0 holds across checkpoints.
+10. **Engine.** **Owner direction (2026-11-14):** invest in Turso, which is Rust and open source, and
+    close gaps upstream; no Go runtime and no Litestream. Working engine: Turso MVCC with an
+    S3-backed `DurableStorage` (§1.7). **Open:** whether Turso MVCC can reach the B1 and B2 targets
+    after the upstream fixes. On tmpfs it is 2.7× slower than SQLite, and its projected 5M B2 (about
+    640 s) misses the 5-minute target and only just meets the 10-minute floor. SQLite stays the
+    comparison arm in every gate run.
 
 ## Proposed beads (not filed)
 
 | Phase | Bead |
 |---|---|
-| 0 | Write the queue implementation ADR. Raise the §1.4 time decision (options A or C) and open items 7–10 with the owner. Re-vendor Turso on 0.8.3 (Part 7) only if Turso stays the engine; otherwise with Phase 5. Send API-006's missing limit for `update`, `set_gates`, and `purge` (§3.5a) to the interface session. |
-| 1a | Crate skeleton over the SQLite stand-in handle, with an H1-only mode. Schema and migration. Read-schema views and golden test. Push and upsert. Claim with lazy expiry, and its query-plan test. Lease operations. Update, gates, and purge, capped per §3.5a. Reads and discovery. Conformance, including the H1-only run. P and B benchmark report against the object-log baseline and the §1.6 spike. |
+| 0 | Write the queue implementation ADR. Raise the §1.4 time decision (options A or C) and open items 7 and 8 with the owner. Re-vendor Turso on 0.8.3 (Part 7). Upstream work for the §1.7 gaps, starting with checkpoint shipping and the MVCC index comparison cost. Send API-006's missing limit for `update`, `set_gates`, and `purge` (§3.5a) to the interface session. |
+| 1a | Crate skeleton over the Turso MVCC stand-in handle (SQLite as comparison arm), with an H1-only mode. Schema and migration. Read-schema views and golden test. Push and upsert. Claim with lazy expiry, and its query-plan test. Lease operations. Update, gates, and purge, capped per §3.5a. Reads and discovery. Conformance, including the H1-only run. P and B benchmark report against the object-log baseline and the §1.6 spike. |
 | 1b | After the handle spike: the extension (`in_tx` or statement plans); move to the shared handle interface; Snorri example; conformance through the extension. |
 | 3 | Fireweed commit hook for Cayce's S3 hosting. |
 | 4 | Each feature and family, as a consumer needs it. |
