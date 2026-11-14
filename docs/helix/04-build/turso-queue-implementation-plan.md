@@ -818,6 +818,42 @@ As of 2026-11-13, crates.io lists `turso` 0.8.3 (2026-10-12) as the latest stabl
    stable release triggers steps 1–4. Pre-releases are not vendored unless a fix Fireweed needs exists
    only there.
 
+**Step 1 result (2026-11-13), from reading the code with `patch --dry-run`. Nothing was built or
+tested.**
+
+- **None of the six listed fixes is in 0.8.3.** The vendor tree stays. Each finding cites the 0.8.3
+  code:
+  - `wal_autocheckpoint`: the threshold is hard-coded at 1000 (`storage/wal.rs:4845`), and the
+    pragma is silently ignored.
+  - Checkpoint order: checkpoint still sorts by frame id (`storage/wal.rs:5005`).
+  - Evictable-page count: no recount after commit.
+  - Freed pages: not zeroed.
+  - Partial-index `UPDATE`: still evaluates the new key unconditionally. This one is from reading the
+    code; the regression test was not run.
+  - Rollback: the binding still issues `ROLLBACK` unconditionally (`turso/src/connection.rs:101`).
+    0.8.3 also adds a second copy of that path, `maybe_handle_dangling_tx_without_operation_guard`,
+    which needs the same guard.
+- **The patches carry undocumented changes.**
+  - Selective page-cache invalidation in `begin_read_tx`: a real change, still needed.
+  - `FIREWEED_PROJECTION_IO_TRACE`: a diagnostic.
+  - `Row::into_values()`: an API Fireweed calls.
+  - Register-copy buffer reuse: the `Copy` half has landed upstream; the `Variable` half has not.
+- **The patches do not apply cleanly.** Six core hunks fail and need a hand rebase (page cache,
+  checkpoint order, trace, `Copy`). Two hunks that do apply would break the build: the trace field
+  and a test calling the removed `copy_register_range`. The manifest trims must keep `num-traits`
+  (used unconditionally in 0.8.3), and keep `uncased` if `fts` is ever enabled.
+- **Re-vendor plan.** Rebase every remaining fix onto 0.8.3, including selective invalidation and the
+  `Variable` half. Guard both dangling-transaction paths. Keep the optional sync SDK and
+  `into_values`. Drop the landed `Copy` half. Decide whether the trace is still wanted. Document all
+  of it in `FIREWEED.md`. Then run:
+  - the native page-cache, WAL, and pager tests;
+  - `checkpoint_policy.rs`, `checkpoint_locality.rs`, `freelist_wal.rs`, and
+    `partial_index_updates_skip_keys_outside_the_predicate`.
+
+**Scope note.** Under §1.5 the queue crate does not depend on Turso. The vendored Turso matters to the
+Turso handle implementation (Cayce's) and to the object-log implementation, not to
+`fireweed-sql-queue`.
+
 ---
 
 ## Part 8 — Risks and open questions
