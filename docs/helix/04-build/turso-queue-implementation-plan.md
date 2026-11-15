@@ -14,44 +14,60 @@ ddx:
   status: draft
 ---
 
-# Build Plan: A Turso Queue Implementation, and Snorri on Turso Directly
+# Build Plan: The Local Engine (Turso MVCC with an S3 Log) behind Fireweed's Data-Plane Interface
 
-> **Engine status (2026-11-14, updated).** The Cayce storage spike (§1.6) favoured SQLite. The owner
-> has since directed investment in Turso: it is Rust and open source, so Fireweed closes gaps
-> upstream instead of mixing runtimes (no Go, no Litestream). The owner also set the durability
-> requirement for action execution: zero loss of acknowledged commits, or a separate idempotent
-> execution layer. The Turso MVCC spike (§1.7) shows Turso can hold each commit until it is in S3.
-> The working engine is therefore **Turso in MVCC mode with an S3-backed `DurableStorage`**, with the
-> gaps in §1.7 to close. The handle stays swappable, and the queue crate names no engine.
+> **Re-scoped 2026-11-15.** ADR-025 revision 5 makes Fireweed the complete data-plane storage API for
+> Snorri and Cayce: queues, tables, event logs and blobs behind one `DataPlane` interface (API-006
+> revision 5). Decision D9 (owner, relayed by the Cayce orchestrator; ADR-025 says the owner confirms
+> it before acceptance) makes PostgreSQL the first full implementation. Postgres runs on a shared
+> server and defines the semantics. This plan is now the later **local engine**: Turso MVCC on NVMe,
+> with S3 in the commit path, behind the same interface. It must pass the same conformance suite
+> (`fireweed-interface-conformance`) and the differential test against Postgres. It is ADR-025
+> migration step 5. Snorri and Cayce build on Postgres now and do not wait for it.
+>
+> The engine choice stands. The owner directed Turso (Rust, open source, gaps closed upstream; no Go,
+> no Litestream). The Turso MVCC spike (§1.7) showed that Turso can hold a commit until its log frame
+> is in S3. SQLite stays the comparison arm.
+>
+> Section numbers are kept, because ADR-025 cites §1.4 and §3.8. What still holds:
+>
+> | Section | Status after the re-scope |
+> |---|---|
+> | §1.1–§1.3, §1.5 (shared handle, in-transaction extension) | Superseded. Consumers call `DataPlane`; group commit across queues and tables replaces the in-transaction extension. The engine facts in §1.5 remain evidence. |
+> | §1.4 (time) | Decided in ADR-025: eligibility time adopted, caller-supplied lease time rejected. |
+> | §1.6, §1.7 (spikes) | Hold. |
+> | Part 2 (Snorri on Turso directly) | Superseded. Snorri's state goes into `DataPlane` tables (ADR-025 Consequences), not engine tables. |
+> | §3.1–§3.3, §3.9 (crate scope and handoff to Snorri) | Superseded by Part 4. |
+> | §3.4–§3.5a (schema, claim, chunking) | Hold as the local engine's internal design, with the 2026-11-15 corrections to lease expiry (§3.4, §3.5, §8 open item 11). |
+> | §3.4a (`fw_read_v1` views) | API-006's declared reads are the read interface. Direct SQL reads by Cayce's UI are not settled here. |
+> | §3.6–§3.8 (SQL features, checks, gates) | Hold. The gates apply to the local engine only (ADR-025 D9). |
+> | Part 4 (phases), Part 6 (documents) | Rewritten 2026-11-15. |
+> | Part 5 (durability) | Holds, with durability levels from ADR-025 §7 (§5.1) and stale-writer fencing (§5.2). |
+> | Part 7 (Turso version) | Holds. |
+> | Part 8 | Updated 2026-11-15. |
 
 ## Scope
 
-Fireweed's surface is becoming a support library for queue semantics. Its boundary is the queue
-operation model, defined by the proposed ADR-025 ("the queue interface is the implementation
-boundary") and the draft API-006 ("queue implementation interface"). Both live on branch
-`claude/fireweed-interface-definition-0a54e5`. When that branch merges, this plan adds them to
-`depends_on`.
+This plan covers the local engine: an implementation of API-006's `DataPlane` that declares
+`SingleProcess` per space, with durability `Local` at minimum and `Replicated` on request (ADR-025
+§7, draft pending owner). It covers four things:
 
-This plan does not redefine that interface. It covers four things:
+1. **The engine's storage design.** One Turso MVCC database per space, queue state in tables as the
+   system of record (§3.4), the claim statement (§3.5), and chunked multi-item writes (§3.5a). Tables,
+   event logs and blobs follow in the order the conformance suite needs them (Part 4).
+2. **The S3 log.** A Turso `DurableStorage` that ships the logical log to S3 (§1.7, Part 5), reports
+   each commit's durability level (§5.1), and fences a stale writer (§5.2).
+3. **Speed gates B1 to B4** (§3.8). They apply to this engine only; Postgres has none in this plan.
+4. **The Turso dependency** and upstream work on the gaps the spike found (§1.7, Part 7).
 
-1. **A queue implementation of API-006 over the shared SQLite database handle.** Turso, SQLite, and
-   Durable Object handles are swapped at construction (§1.5). Queue state lives in tables in the
-   tenant database, which is the system of record. There is no command log.
-2. **An in-transaction extension on that implementation's concrete type.** An embedder that owns the
-   same Turso database can run queue operations inside its own transaction.
-3. **What Snorri moves to Turso directly.** Snorri's instance state, audit, outbox, awaits, and input
-   acknowledgements are not queue semantics. Snorri keeps them in its own Turso tables, in the same
-   database and transaction as its queue operations.
-4. **The Turso dependency.** Fireweed moves to the latest Turso release, and vendors only if it
-   still has to. With Turso as the working engine (§1.7), Fireweed also invests upstream in the MVCC
-   gaps the spike found (Part 7).
-
-Durability to S3 for a Turso database is Cayce's hosting concern, not part of Fireweed's queue
-surface (Part 5).
+It does not define the interface (ADR-025, API-006), build the Postgres implementation (ADR-025
+migration step 3), or move Snorri and Cayce onto the interface (step 4).
 
 ## Stack context
 
-The owner's stack architecture, as relayed by the Cayce orchestrator on 2026-11-13:
+The owner's stack architecture, as relayed by the Cayce orchestrator on 2026-11-13. ADR-025 D9
+(2026-11-15) changes two rows: Fireweed is the data-plane storage API, not only the priority queue,
+and Postgres also hosts Fireweed's first implementation.
 
 | Component | Role |
 |---|---|
@@ -66,6 +82,10 @@ The sharding unit is the machine. One machine hosts several tenant databases, an
 queues may span machines.
 
 ## Principle
+
+> **Superseded (2026-11-15).** ADR-025 makes Fireweed the data-plane API, so Snorri's non-queue state
+> goes into `DataPlane` tables, not engine tables. The "Why" list below still describes what the old
+> adapter lacked; ADR-025's tables, group commit and request records answer it.
 
 > Anything that does not need or benefit from the queue interface uses Turso directly.
 
@@ -100,6 +120,9 @@ Each item is a database feature that Snorri gets by using Turso directly.
 ---
 
 ## Part 1 — The interface Snorri sees
+
+> **Superseded (2026-11-15), except §1.4's options as history, §1.5's engine facts, §1.6 and §1.7.**
+> Consumers see API-006's `DataPlane`, not a shared handle plus a queue provider.
 
 Snorri sees two surfaces:
 
@@ -469,13 +492,10 @@ a crash between PUT and publication; real S3; and 5M rows.
 
 ## Part 2 — Snorri on Turso
 
-> **Conflict to resolve (§8, open item 8).** This part follows the principle that non-queue state uses
-> the database directly, so it gives Snorri its own tables. Snorri's TD-011 says the opposite: Snorri
-> has no tables of its own and no side records. Its only database objects are views over Fireweed's
-> read schema, and every Snorri write is a Fireweed commit group. If TD-011 stands, this part, the
-> in-transaction extension's purpose (§1.3, §1.5), and the reduced profile in §6.1 do not apply.
-> Fireweed would then need an atomic multi-operation commit group carrying Snorri's state as item
-> data. That is close to API-006's `ClaimedWorkCommit` family. The owner decides which design holds.
+> **Superseded (2026-11-15).** ADR-025 gives Snorri `DataPlane` tables and group commit, which settles
+> open item 8 in favour of commit groups. Snorri builds on Postgres first (ADR-025 migration step 4).
+> This part is kept as a record of the earlier design; the §2.2 transition commit still defines the
+> workload for gates P1 and P2 (§3.8).
 
 This part is guidance for Snorri's new adapter. Snorri owns the final design.
 
@@ -586,6 +606,10 @@ guarded entries (§1.5). Graph-edge validation stays in Snorri code, before any 
 
 ## Part 3 — Simplest implementation (the Phase 1 handoff)
 
+> **Status (2026-11-15).** §3.1–§3.3 and §3.9 are superseded by Part 4: the crate implements
+> `DataPlane`, not `QueueProvider` over a shared handle, and there is no handoff to Snorri. §3.4–§3.8
+> hold as the local engine's internal design.
+
 ### 3.1 Scope
 
 **In scope**
@@ -691,10 +715,13 @@ CREATE INDEX fw_requests_expiry ON fw_requests (expires_at);
 
 Base tables are private and may change in any release. The read contract is the views in §3.4a.
 
-**Lazy expiry.** A row with `state = 1` and `lease_expires_at < now` is treated as Pending by claim,
-`get_live_items`, and `metrics`. The claim statement selects such rows directly, and moves them to
-Failed instead if their attempts are exhausted. Lease expiry does not change `item_version`
-(ADR-025 §4). Terminal rows past retention are invisible to reads and deleted opportunistically, at
+**Lazy expiry.** A row with `state = 1` and `lease_expires_at <= now` is treated as Pending by claim,
+reads, and metrics; API-001 counts a lease as active only while `lease_expires_at > now`. The claim
+statement selects such rows directly. An expired lease returns the item to Pending whatever its
+`attempt_count`: expiry charges nothing, the next delivery charges one attempt, and `max_attempts` is
+checked only when a `retry` finalize is applied (API-001 `retry_policy.max_attempts`). This corrects
+the earlier draft, which failed such items at claim (§8, open item 11). Lease expiry does not change
+`item_version` (ADR-025 §4). Terminal rows past retention are invisible to reads and deleted opportunistically, at
 most 64 per write transaction.
 
 ### 3.4a Versioned read schema
@@ -752,9 +779,8 @@ UPDATE fw_items
  WHERE item_id IN (
    SELECT item_id FROM fw_items
     WHERE tenant_id = ?t AND queue_id = ?q
-      AND (state = 0 OR (state = 1 AND lease_expires_at < ?now))
+      AND (state = 0 OR (state = 1 AND lease_expires_at <= ?now))
       AND (not_before IS NULL OR not_before <= ?eligible_at)
-      AND attempt_count < max_attempts
       AND NOT EXISTS (SELECT 1 FROM fw_item_gates ig JOIN fw_gate_state gs
                         ON gs.tenant_id = ?t AND gs.queue_id = ?q AND gs.gate_key = ig.gate_key
                        WHERE ig.item_id = fw_items.item_id)
@@ -770,14 +796,17 @@ the claim stays a single statement on an H1 handle (§1.5). The gate clause is a
 `RETURNING` order is not guaranteed, so rows are sorted in Rust.
 
 **Validation.** The spike (§1.6) confirmed that `UPDATE … RETURNING` with a `UNION ALL` subquery runs
-on Durable Objects, and B2 passed on SQLite. Neither run used this exact statement with gates, lazy
-expiry, and exhausted-attempt handling. Phase 1a validates the full statement on SQLite before
+on Durable Objects, and B2 passed on SQLite. Neither run used this exact statement with gates and lazy
+expiry. Phase L1 validates the full statement on Turso MVCC and SQLite before
 building on it:
 - `EXPLAIN QUERY PLAN` shows both `UNION ALL` branches using `fw_items_ready` and `fw_items_leased`,
   with no full scan of `fw_items`. A test asserts this.
-- Conformance covers ordering, gates, lazy expiry, and attempt exhaustion through this statement.
+- Conformance covers ordering, gates, lazy expiry (expired at equality), and attempt charging through
+  this statement.
 - P3 and B2 measure it at 1M and 5M items.
-- An exhausted expired lease moves to Failed in the same batch as the claim, not in a later pass.
+- An expired lease whose attempts are used up is claimable again and charged one more attempt
+  (API-001). The claim does not filter on `attempt_count < max_attempts`: that filter would strand an
+  item released at its limit, Pending but never claimable and never failed.
 
 ### 3.5a Chunked multi-item writes
 
@@ -785,10 +814,11 @@ There is one writer per database, so a write transaction blocks every claim unti
 the spike, one claim waited about 2.3 s behind an unchunked 500,000-row `UPDATE` (§1.6). Every
 multi-item write is therefore bounded.
 
-- **Provider calls.** `SqlQueues` declares `max_push_batch_size` and `max_claim_batch_size` in
-  API-006's `ImplementationLimits` (proposed default: 5,000 each). It applies the same cap to the
-  item list of `update`, `set_gates`, and `purge`, and rejects a larger call with `BatchTooLarge`.
-  API-006 has no limit field for those three operations; that gap goes to the interface session.
+- **Requests.** The engine sets API-006 revision 5's limits: `max_entries_per_commit` and
+  `max_claim_batch_size` (proposed default: 5,000 each), and `max_writer_scan_rows` and
+  `max_selector_affected` for `Where` mutations. A larger request fails with `BatchTooLarge`, or runs
+  as API-006 chunk steps. Revision 5 closed the earlier gap (no limit for `update`, `set_gates`, and
+  `purge`).
 - **Bulk changes** (B3: select by SQL predicate, then reschedule or gate) are a sequence of bounded
   calls. Each chunk is its own atomic unit with its own request id. A bulk change is not atomic as a
   whole; a crash leaves a prefix applied, and re-running the selection finishes the rest.
@@ -796,7 +826,7 @@ multi-item write is therefore bounded.
   budget. Fireweed cannot enforce this (§1.3, write budget). The contract note (§3.9) states it.
 - **Opportunistic cleanup** stays at 64 terminal rows per write transaction (§3.4).
 - **Chunk size.** At the spike's B3 rate (about 4.6 µs per row), 5,000 rows hold the writer for
-  about 23 ms. Phase 1a measures the size against B4 and records it in `SqlQueueOptions`.
+  about 23 ms. Phase L2 measures the size against B4 and records it in the engine's options.
 
 ### 3.6 SQL features this depends on
 
@@ -817,13 +847,14 @@ handle.
 
 ### 3.7 Conformance and checks
 
-- **The ADR-025 black-box suite** (`fireweed-conformance` `run_core` and `run_extensions`) against
-  the provider.
-- **The same suite through the Phase 1b extension** (`in_tx` or statement plans). A harness adapter
+- **The ADR-025 black-box suite** (`fireweed-interface-conformance`) against the engine, through
+  `DataPlane` only.
+- *(Superseded: no extension.)* **The same suite through the Phase 1b extension** (`in_tx` or statement plans). A harness adapter
   submits each call inside a caller's atomic unit that commits. It also runs the scenarios that roll
   back or are guarded off, and checks that they leave no request record.
-- **An H1-only run.** The whole core suite runs on a handle that refuses interactive transactions.
-- **The differential test** against the Postgres reference, once ADR-025 step 6 exists.
+- *(Superseded: no shared handle.)* **An H1-only run.**
+- **The differential test** against the Postgres implementation, once it passes the suite (ADR-025
+  step 3).
 - **Table ownership.** In test builds, a wrapper snapshots `fw_` row counts and checksums around each
   embedder statement and fails on any change.
 - **Crash.** Kill a child process after `tx.commit()` returns: the effects are present after reopen.
@@ -831,10 +862,12 @@ handle.
 
 ### 3.8 Performance gates
 
-The harness runs the §2.2 transition commit with Snorri-sized payloads (state head of about 400 B,
+These gates apply to the local engine only (ADR-025 D9). The harness runs the §2.2 transition commit,
+expressed as one `DataPlane` group commit (a queue finalize plus Snorri's table writes), with
+Snorri-sized payloads (state head of about 400 B,
 audit of about 1 KB, one continuation per transition) on the host Snorri used for its shard sweep.
 
-| Gate | Target | Floor (below this, Phase 2 waits for a decision) |
+| Gate | Target | Floor (below this, no consumer moves from Postgres to the local engine without an owner decision) |
 |---|---|---|
 | P1: one database, 512 transitions per transaction | ≥ 20,000 transitions/s | > 8,100/s, Snorri's current end-to-end peak |
 | P2: four databases on four cores | ≥ 3× P1 | ≥ 2× P1 |
@@ -854,13 +887,15 @@ queue item per recipient, spread over the machine's shard databases (default: on
 | B4: claim p99 for a concurrent worker during B3 | ≤ 100 ms (proposed: the P3 floor), with the chunk size recorded | ≤ 250 ms | About 2.3 s for one claim, unchunked |
 
 **Baseline.** The legacy Fireweed object-log path ran about 100 recipients/s end to end (§1.6).
-Phase 1a must also hold the SQLite spike numbers above within its gates, with the full API-006
-semantics the spike did not implement (request records, gates, lazy expiry, read views). Chunking
-will make B3 slower than the spike's 2.3 s; the 30 s target leaves room for that. The Phase 1
-report shows the baseline, the spike, and Phase 1a side by side, with the machine specification.
-The spike ran on one macOS machine with other load; Phase 1a reruns on the Linux host Snorri used.
+On Turso MVCC (§1.7, tmpfs, 1M rows, local durability) B1 took 27.2 s and B2 97.2 s; the projected
+5M B2 of about 640 s misses the target and only just meets the floor (open item 10). Phase L2 must
+reach the gates with the full API-006 semantics the spikes did not implement (request records,
+gates, lazy expiry, declared reads). Chunking will make B3 slower than the spike's 2.3 s; the 30 s
+target leaves room for that. The gate report shows the baseline, both spikes, and the engine side by
+side, with the machine specification, and runs on the Linux host Snorri used, not the macOS machine
+of §1.6.
 
-These targets are estimates. Phase 1 replaces them with measurements.
+These targets are estimates. Phase L2 replaces them with measurements.
 
 ### 3.9 Handoff package
 
@@ -874,102 +909,97 @@ These targets are estimates. Phase 1 replaces them with measurements.
 
 ---
 
-## Part 4 — Phases
+## Part 4 — Phases (rewritten 2026-11-15)
 
-### Phase 0 — Prerequisites
+ADR-025's migration order puts the local engine at step 5. Before it come the interface (step 1),
+the conformance suite with the in-memory reference (step 2), the Postgres implementation (step 3),
+and Snorri and Cayce adopting the interface on Postgres (step 4). Steps 1 and 2 have started on
+branch `claude/fireweed-interface-definition-0a54e5` (commit 219b56ba: 89 rule tests, 65 passing on
+the in-memory reference, 24 skipped). Phases L0 to L2 depend only on the interface and the suite, so
+they can run alongside steps 3 and 4. The differential test needs Postgres to pass the suite first.
+The object-log and RESP decisions are ADR-025 step 6, not this plan.
+
+### Phase L0 — Prerequisites
 
 **Work**
-- **Engine.** Turso MVCC with an S3-backed `DurableStorage` (§1.7, open item 10). Phase 1a can start
-  before the upstream gaps close.
-- **Turso version** (Part 7). Move to the latest release and re-vendor only what upstream still lacks.
-  The §1.7 gaps are added to the upstream work list.
-- **Interface.** ADR-025 and API-006 are accepted on their branch, with the §1.4 time decision and the
-  §6.1 profile change.
-- **ADR.** Write the next free ADR number: "The SQL queue implementation keeps queue state as the
-  system of record". It records:
-  - the shared-handle dependency and the extension form chosen after the spike;
-  - the table-ownership rule;
-  - `SingleProcess`, relying on the host for single-writer placement;
-  - the versioned read schema;
+- **Interface.** ADR-025 and API-006 accepted, with the owner's answers to ADR-025 open questions 13
+  (local durability, §5.1), 16 (stale-writer fencing, §5.2), 17 and 18 (§8, open items 12 and 13).
+- **Turso version** (Part 7): 0.8.3 or later. Upstream work on the §1.7 gaps starts with checkpoint
+  shipping, the silent restore truncation, and the MVCC index comparison cost.
+- **ADR.** Next free number: "The local engine keeps each space in Turso MVCC with an S3 log". It
+  records:
+  - tables as the system of record, with no command log;
+  - `SingleProcess` per space, with one group-commit writer per space;
+  - the durability levels and the S3 log format (§5.1);
+  - the fencing rule (§5.2);
   - the chunking rule for multi-item writes (§3.5a);
-  - the principle that non-queue state uses the database directly.
+  - lazy expiry under ADR-025's time rule (§3.4).
 
-  Under ADR-025, ADR-016 becomes internal to the object-log implementation. This new ADR applies only
-  to the Turso queue implementation.
+**Exit:** the ADR is accepted and the Turso version is fixed.
 
-**Exit:** the ADR is accepted, the engine is confirmed, and, if Turso stays in use, its version is
-fixed.
-
-### Phase 1 — The handoff
-
-**Depends on** ADR-025 migration steps 1 (`fireweed-interface`) and 3 (the black-box conformance
-suite).
+### Phase L1 — Queues and tables on the suite
 
 **Work**
-- **1a.** Part 3 core on H1-only statements, against the Turso MVCC stand-in handle, with SQLite as
-  the comparison arm (§3.1). Includes the claim statement validation (§3.5), chunked multi-item
-  writes (§3.5a), and B1–B4 against the §1.6 and §1.7 baselines.
-- **1b.** After the handle spike reports: the extension in the supported form (§1.5), and a move from
-  the stand-in to the shared handle interface.
+- New crate `fireweed-local` (working name) implementing `DataPlane` over `turso_core` in MVCC mode.
+  It depends on `fireweed-interface` and on no other Fireweed crate. SQLite (`rusqlite`, WAL) is a
+  comparison arm behind the same internal statement layer, as a dev-dependency only.
+- Queues per §3.4 to §3.5a, then tables, group commit, request records, declared reads, metrics and
+  discovery, in the order the suite's capabilities need them.
+- The claim statement's query-plan test (§3.5).
 
-**Exit**
-- Conformance is green: direct, H1-only, and through the 1b extension.
-- P1–P3 and B1–B4 meet the targets, or the floors with a recorded decision.
-- The claim statement's query-plan test passes (§3.5).
-- The `fw_read_v1` views ship, and their golden test is in place.
-- The handoff package is published.
+**Exit:** `fireweed-interface-conformance` is green for every capability the engine declares. The
+differential test against Postgres is green once Postgres passes the suite.
 
-### Phase 2 — Snorri adoption (Snorri repository)
+### Phase L2 — Speed gates
 
 **Work**
-- Snorri adds an adapter implementing `RuntimeStateStorePort` and `WorkflowStateStore` over the shared
-  handle plus `SqlQueues`. It depends on Phase 1b.
-- It deletes the in-memory inventories, census, await-routing caches, adapter clock, and commit
-  bookkeeping.
-- It updates CONTRACT-003 and CONTRACT-005 to name Turso as the state store.
+- P1 to P3 and B1 to B4 (§3.8) with `Local` durability, on the Linux host, with the SQLite arm and
+  the §1.6 and §1.7 baselines.
+- If Turso MVCC misses the B1 or B2 target, the upstream index comparison fix comes first, then an
+  owner decision (open item 10).
 
-**Exit**
-- Snorri's durable end-to-end tests pass.
-- Its 10k-member benchmark beats the current adapter.
-- Snorri switches its default backend.
+**Exit:** every gate meets its target, or its floor with a recorded decision.
 
-### Phase 3 — Durability beyond one disk (Cayce)
-
-**Work:** Cayce's hosting work (Part 5). Fireweed's share is only the commit hook and the checkpoint
-compatibility check. Waits for the owner's RPO decision (H5, §8 open item 9).
-
-### Phase 4 — Feature parity in the Turso implementation
+### Phase L3 — The S3 log
 
 **Work**
-- Add, each with conformance coverage, as needed by a consumer other than Snorri or by the server
-  default:
-  - cohorts
-  - group batching
-  - recurrence
-  - typed payload schemas
-  - secondary indexes
-  - the `ItemMutation` and `OperatorRepair` families
-- A two-index claim plan for queues whose low priorities are mostly future-dated.
+- A `DurableStorage` that uploads log frames in order, in batches, after the local fsync, with a
+  shipped watermark and `Replicated` waits (§5.1). The spike built only the two modes that hold every
+  commit; this third mode is new.
+- Conditional log keys, the takeover record, and the writer lease if the owner adopts it (§5.2).
+- Checkpoint shipping (§1.7 gap 1). Restore from snapshot plus log, with a check that rejects a log
+  that does not continue the snapshot (gap 2).
+- Tests:
+  - kill between the PUT and publication;
+  - kill during a checkpoint;
+  - a restore equals the acknowledged `Replicated` prefix;
+  - two processes on one bucket: the stale one is fenced;
+  - B2 rerun with every send intent requiring `Replicated`.
 
-**Exit:** the Turso implementation meets the profile the server needs.
+**Exit:** the crash and fencing tests pass, and B2 with `Replicated` send intents meets its floor.
 
-### Phase 5 — Server default and the object-log implementation
+### Phase L4 — Remaining shapes
 
-**Work**
-- Decide whether `fireweed-server` composes the Turso implementation by default. Under ADR-025 §12
-  the server is the composition root.
-- Decide whether the object-log × Turso implementation is retired or kept as a second implementation.
-  If retired, the crates ADR-025 leaves as its internals (`fireweed-engine`, `fireweed-objectlog`'s
-  command store, `fireweed-projection`, `fireweed-relational`, `fireweed-turso`, `fireweed-memory`)
-  are deleted, along with the documents ADR-025 rescopes to that implementation.
+**Work:** event logs (sequence per open item 13), blobs (in S3), cohorts, group batching, and
+history, each when the suite or a consumer needs it.
+
+**Exit:** the local engine declares the same capabilities as Postgres, or the owner accepts a
+smaller profile.
+
+### Phase L5 — Moving consumers
+
+**Work:** move spaces that need the speed from Postgres to the local engine. The facade names no
+implementation, so this is configuration plus data. This plan has no design for copying a space's
+data from Postgres to the local engine; it is raised with the owner before L5 (open item 15).
 
 ---
 
-## Part 5 — Durability to S3 (Cayce's hosting concern)
+## Part 5 — Durability to S3
 
-A Turso database's durability does not depend on queue semantics, so it is not part of Fireweed's
-queue surface. Cayce owns it: opening, NVMe placement, replication to S3, snapshots, truncation, and
-restore. The options below are input to Cayce's decision, recorded in Cayce's own ADR.
+**Changed 2026-11-15.** This part first treated S3 durability as Cayce's hosting concern. Under
+ADR-025 each write response reports the durability level its commit reached (§7), so durability is
+the local engine's job. Cayce still provides the host, the NVMe placement, and the bucket. The
+options table and H5 below are kept as the reasoning behind §5.1.
 
 **Working engine (§1.7):** Turso MVCC. Each commit's logical-log frame is stored in S3 by a
 `DurableStorage` before the commit is published, which gives RPO = 0 for acknowledged commits. A
@@ -1001,59 +1031,103 @@ user). The window between acknowledgement and arrival in S3 is the recovery poin
   - **A bounded RPO** (for example, N seconds of shipping lag): an asynchronous shipper with a lag
     alarm. Commits stay at local-disk speed.
   - **A split:** a bounded RPO by default, with a synchronous "wait until shipped" barrier that a
-    caller requests before an irreversible external effect.
+    caller requests before an irreversible external effect. ADR-025 §7 drafts this split as
+    `Local` by default and `Replicated` on request (§5.1).
 - **Recovery behaviour.** After a restore that lost a tail, leases, request records, and item states
   from that tail are gone. A worker may then repeat an effect it already performed. Consumers need
   their effect idempotency to tolerate this, or the RPO must be 0.
 
-If Cayce chooses the `object_log` shipper, it lives with Cayce or next to `object_log`, with no
-dependency on `fireweed-interface`. Fireweed needs two things to be compatible with it:
+The earlier commit-hook design (a host-supplied commit wrapper, host-owned checkpointing) assumed
+Cayce owned replication. It is superseded by §5.1.
 
-- **Checkpointing** belongs to the host. Fireweed never issues a checkpoint, so the host can
-  checkpoint only frames that have shipped.
-- **A commit hook.** `SqlQueueOptions` accepts the host's commit wrapper, so provider calls (those
-  not made through `in_tx`) acknowledge only after the host says the commit is durable. Commits made
-  through `in_tx` are the caller's, and the caller's commit path is already Cayce's. With a bounded
-  RPO the hook returns at the local commit; with RPO = 0 it waits for the shipper.
+### 5.1 Durability levels in the local engine
+
+ADR-025 §7 (draft pending owner, open question 13): `Local` at minimum, `Replicated` on request.
+
+- **`Local`:** the commit's logical-log frame is fsynced on the local disk (`synchronous=FULL`).
+- **`Replicated`:** the frame, and every frame before it, is in S3. The `DurableStorage` uploads
+  frames in order and in batches without holding commits, and keeps a contiguous shipped watermark.
+  A request that requires `Replicated` waits until the watermark passes its commit. Replaying its
+  `request_id` waits again (ADR-025 §7).
+- **Cost.** The spike measured the expensive end, with every commit waiting for S3: +17% to +64% on
+  B2 (§1.7). With `Replicated` on request, claims and other `Local` commits run at local MVCC speed,
+  and only requests that ask for `Replicated` wait for a batch.
+- **The owner's zero-loss requirement for actions** maps onto this: Snorri's send intents require
+  `Replicated`. Effects still run at least once (open item 9).
+- **Visibility.** Each write response reports the level reached, and the engine exports the
+  watermark's lag behind the last local commit.
+
+### 5.2 Fencing a stale writer (ADR-025 open question 16)
+
+The local engine is `SingleProcess` per space. If a space moves to another host while the old
+process still runs (a network partition or a long pause), the old process is a stale writer. The
+question is how it is fenced before it acknowledges a `Local` commit.
+
+**What Turso provides.** No fencing. `turso_core` is an embedded engine inside one process, with no
+lease, epoch, or ownership concept. It does provide the place for a check:
+`DurableStorage::on_log_write_complete` returns a `Completion` that gates publication, and an error
+there fails the commit (§1.7 showed a failed PUT failing the commit). A fencing check therefore needs
+no Turso change.
+
+**What S3 provides.** Conditional writes. According to AWS's documentation, `PutObject` with
+`If-None-Match: *` creates a key only if it is absent (since August 2024), and `If-Match: <etag>`
+replaces an object only if it is unchanged (since November 2024). Neither was tested in the spike,
+and MinIO's support was not checked. S3 has no time-bounded lock, and nothing on S3 can reject a
+write to a local disk.
+
+**What that gives.**
+1. **`Replicated` commits can be fenced exactly.** Log objects use sequence-numbered keys written with
+   `If-None-Match: *` (the spike wrote `{prefix}/{seq:020}` unconditionally). A new writer takes
+   over by reading the log tail and writing a takeover record, carrying its epoch, at the next
+   sequence number. The stale writer's next upload then targets an existing key and fails. The engine
+   treats that as permanent: it fails every pending `Replicated` wait and stops accepting requests.
+   A stale-writer frame that reached S3 before the takeover record is in the log the new writer
+   replays, so no commit acknowledged as `Replicated` is lost.
+2. **`Local` commits cannot be fenced by S3 alone.** A `Local` commit touches only the old host's
+   disk, and the conflict surfaces only when its frame fails to upload. In between, the stale writer
+   can acknowledge `Local` commits that the new writer never sees: enqueues lost, finalizes undone,
+   a lease granted twice. Shipping after the acknowledgement cannot prevent this, as the open question
+   says.
+3. **Options for `Local`:**
+   - **(a) A time-bounded writer lease in S3.** A lease object holds the owner and epoch, renewed with
+     `If-Match`. The writer acknowledges `Local` commits only while its lease is valid by its own
+     monotonic clock less a margin, checked in `on_log_write_complete`. A new writer waits a full
+     lease period after the last renewal it saw before writing its takeover record. This narrows the
+     window, but it relies on bounded clock-rate drift and on no pause longer than the margin between
+     the check and the response. It does not guarantee safety.
+   - **(b) No takeover while the old process might be alive.** A space moves only after the old
+     process is known dead: the orchestrator killed it, or its host is fenced by the infrastructure.
+     Unshipped `Local` commits are then lost with the host, which is what `Local` already means.
+   - **(c) A round trip per commit.** Every acknowledgement waits for a conditional S3 write (the
+     spike's mode). This fences everything, but it makes every commit `Replicated`, the cost ADR-025
+     revision 4 removed.
+
+**Recommendation for the owner:** rule (b), with (a) as defence in depth and the conditional keys of
+point 1 always on. Requests whose loss is unacceptable require `Replicated`, which is fenced exactly.
+A takeover starts from the S3 log, so `Local` commits a stale writer acknowledged after its last
+shipped frame are treated as lost, the same as machine loss.
+
+**What is missing.** The conditional keys, takeover record, and lease are this engine's
+`DurableStorage` code, not Turso changes. Untested: conditional writes from the harness against MinIO
+and AWS, and whether Turso's local recovery replays a frame whose publication failed. The second
+matters only if a fenced host reopens its own database, which (b) forbids.
 
 ---
 
-## Part 6 — Documents
-
-This plan touches fewer documents than the earlier draft, because ADR-025's "Documents this ADR
-changes" table already handles the storage-language removal, API-005, and the ADR-008/012/013/016/017
-rescoping.
+## Part 6 — Documents (rewritten 2026-11-15)
 
 | Document | Action | Phase |
 |---|---|---|
-| New ADR: Turso queue implementation keeps queue state as the system of record | Create | 0 |
-| New TD: Turso queue implementation schema, lazy expiry, in-transaction extension | Create | 1 |
-| ADR-025 | Owner decisions: §1.4 time option; Snorri profile reduced (§6.1 below) | 0 (on its branch) |
-| API-006 | If option A: optional claim times. Planned implementations table gains the Turso queue implementation (`Durable`, `Immediate`, `SingleProcess`). | 0 (on its branch) |
-| TP-004 (Snorri acceptance) | Rewritten around the shared handle plus `SqlQueues` | 2 |
-| Read schema (`fw_read_v1`) contract | Part of the new TD, with its golden test | 1 |
-| S3 durability for tenant databases, including the H5 RPO | Cayce's ADR, in the Cayce repository | 3 |
-| Snorri CONTRACT-003, CONTRACT-005, architecture | Updated by Snorri | 2 |
+| New ADR: the local engine keeps each space in Turso MVCC with an S3 log | Create | L0 |
+| New TD: local engine schema, lazy expiry, S3 log format, fencing | Create | L1, L3 |
+| ADR-025 | Answers to open questions 13, 16, 17, and 18 from §5.1, §5.2, and §8 | L0, on its branch |
+| API-001 | Amended only if the owner adds a server-side bound on redelivery (open item 11) | L0 |
+| Cayce hosting ADR | Host, NVMe placement, and bucket for the local engine; replication moves to the engine | L3 |
 
 ### 6.1 Snorri's profile under ADR-025
 
-ADR-025 open question 2 proposes this Snorri profile:
-
-- families: `Upsert`, `ItemMutation`, `ClaimedWorkCommit`, `IndexQuery`, `ProjectionQuery`
-- features: `TypedPayloadSchema`, `SecondaryIndexes`, `DynamicGates`
-
-Under this plan, and only if open item 8 resolves in favour of Snorri-owned tables, Snorri needs
-**core, `Upsert`, and `DynamicGates`** only. The rest exist because
-Snorri had no database:
-
-- `ClaimedWorkCommit` and its side records are replaced by Snorri tables in the same transaction.
-- `IndexQuery`, `ProjectionQuery`, `TypedPayloadSchema`, and `SecondaryIndexes` are replaced by
-  Snorri's own SQL.
-- `ItemMutation` is replaced by SQL selection plus core `update`, `set_gates`, and `purge`.
-
-If no other consumer needs those families, ADR-025 can drop them from the roadmap instead of
-specifying them. API-006 already lists `ClaimedWorkCommit` as needing a written contract before it
-becomes normative.
+> **Superseded (2026-11-15).** ADR-025 replaced the profile and family model this section reduced.
+> Snorri's needs are now `DataPlane` shapes, defined by ADR-025 and Snorri.
 
 ---
 
@@ -1074,7 +1148,7 @@ a Cargo `[patch]` exists so that downstream crates such as Snorri get the patche
 As of 2026-11-13, crates.io lists `turso` 0.8.3 (2026-10-12) as the latest stable release, with
 `0.8.4-pre.3` and `0.9.0-pre.5` as pre-releases.
 
-**Phase 0 work**
+**Phase L0 work**
 1. For each patch, check whether 0.8.3 already contains the fix. Use each patch's existing native
    regression test.
 2. If all of them have landed, drop the vendor tree and depend on `turso = "0.8.3"` from crates.io.
@@ -1123,7 +1197,7 @@ tested.**
 pattern tried for each, which does not overturn the code reading above. `tursodb` 0.8.3 missed B1 by
 0.25 s and failed B2 (344 s), and a WAL shipper does not work on its files.
 
-**Turso is the working engine (§1.7).** The re-vendor goes ahead in Phase 0, and the vendored base
+**Turso is the working engine (§1.7).** The re-vendor goes ahead in Phase L0, and the vendored base
 also carries the upstream work for the §1.7 gaps until each lands upstream: checkpoint shipping,
 reporting a restore that stops early, the MVCC index comparison cost, checkpoint stalls, the group
 commit hook (#9512), and exposing `durable_storage` in the `turso` crate. Each fix goes upstream as a
@@ -1137,38 +1211,44 @@ Turso handle implementation (Cayce's) and to the object-log implementation, not 
 
 ## Part 8 — Risks and open questions
 
+Rows on the in-transaction extension, Snorri SQL, writes to `fw_` tables, the handle spike, and two
+Turso implementations no longer apply (ADR-025). They are kept struck through as a record.
+
 | Risk or question | Impact | Mitigation or owner |
 |---|---|---|
-| §1.4 time conflict unresolved | Snorri cannot adopt without breaking CONTRACT-005 | Owner decision in ADR-025 before Phase 1 ends |
-| The in-transaction extension drifts from provider semantics | Different results in and out of a transaction | Conformance runs every core scenario both ways |
-| Snorri SQL holds the writer too long | Queue operations stall behind it | Snorri's responsibility; the hold time is recorded per transaction in the harness |
-| Snorri writes `fw_` tables | Broken queue invariants | Test-build checker; Turso has no authorizer hook for hard enforcement |
-| One writer per database caps a hot shard | The 100k/s target needs about 5–8 busy shards | Snorri hashes instances across shards; P2 measures scaling |
+| ~~§1.4 time conflict unresolved~~ | ~~Snorri cannot adopt without breaking CONTRACT-005~~ | Resolved in ADR-025: eligibility time |
+| ~~The in-transaction extension drifts from provider semantics~~ | — | Superseded |
+| ~~Snorri SQL holds the writer too long~~ | — | Superseded; long `DataPlane` writes are chunked (§3.5a) |
+| ~~Snorri writes `fw_` tables~~ | — | Superseded; consumers have no SQL access |
+| One writer per space caps a hot space | The 100k/s target needs about 5–8 busy spaces | Space granularity is ADR-025 open question 2; P2 measures scaling |
 | A long write blocks claims on the single writer | One claim waited about 2.3 s behind an unchunked 500k-row `UPDATE` in the spike | Chunked multi-item writes (§3.5a); B4 target ≤ 100 ms |
-| Engine maturity on the features in §3.6 | Correctness or speed surprises | Conformance and P1–P3 on every engine upgrade; Turso failed B2 in the spike |
-| S3 durability is not in Phase 1 | Snorri on local disk only until Cayce's Phase 3 work lands | Same as Snorri today with the local backends |
-| H5: acknowledged commits not yet in S3 | Machine loss loses acknowledged work inside the RPO, and effects may repeat after restore | Owner sets the RPO (open item 9); Part 5 gives the options |
-| Read-schema drift breaks Cayce's UI | UI errors after a Fireweed upgrade | Versioned views, golden test, deprecation window (§3.4a) |
-| The recipient table is hot for writes and UI reads at once | UI queries slow the writer, or claims slow the UI | UI reads use reader connections on WAL snapshots; B4 measures it |
-| The handle spike finds Durable Objects offer only H1 | Snorri's commit becomes optimistic read-then-guarded-batch; the in-transaction extension becomes statement plans | Phase 1a is H1-only already; §1.5 gives the H1 shapes; B2 measures guard and retry cost |
-| API-006 revision 2 still has blocking review findings: cohort-deadline semantics, lost-response state, the metrics observation rule, harness reopen and clock sharing, and missing change-table entries | The request and response types and the conformance harness this plan builds on will change | Phase 1a starts only on an accepted API-006; until then, spike work tracks the interface session's branch |
-| Two queue implementations over Turso coexist until Phase 5 | Confusion over which one is "the Turso implementation" | Distinct crate names; ADR-025's implementation table lists both |
+| Engine maturity on the features in §3.6 | Correctness or speed surprises | Conformance, the differential test, and P1–P3 on every engine upgrade |
+| Turso MVCC misses B1 or B2 | The local engine is not faster than needed, and consumers stay on Postgres | Upstream index comparison fix (§1.7); SQLite arm in every run; open item 10 |
+| Local engine results differ from Postgres | Moving a space changes behaviour | The suite and the differential test (ADR-025) |
+| A stale writer acknowledges `Local` commits after a takeover | Acknowledged writes lost, or a lease granted twice | §5.2: no takeover while the old process may live; `Replicated` for loss-intolerant requests |
+| H5: acknowledged commits not yet in S3 | Machine loss loses `Local` commits, and effects may repeat after restore | `Replicated` on request (§5.1); open item 9 |
+| ~~Read-schema drift breaks Cayce's UI~~ | — | Superseded by declared reads, unless the owner keeps direct SQL reads |
+| The recipient table is hot for writes and UI reads at once | UI queries slow the writer, or claims slow the UI | Reads on MVCC snapshots; B4 measures it |
+| ~~The handle spike finds Durable Objects offer only H1~~ | — | Superseded; Durable Objects are not scheduled (ADR-025 D9) |
+| The interface changes before acceptance | The engine tracks a moving target | L1 builds against the suite on the interface branch, and reruns it on each revision |
 
-**Open questions**
-1. Option A or B for time (§1.4)?
-2. Does ADR-025 drop `ClaimedWorkCommit`, `IndexQuery`, and `ProjectionQuery` from the roadmap if
+**Open questions.** Items 1 to 8 predate ADR-025 and are kept as a record; their status is noted.
+Items 11 to 15 were added on 2026-11-15.
+
+1. ~~Option A or B for time (§1.4)?~~ Decided in ADR-025: eligibility time.
+2. *(Superseded by ADR-025's shapes.)* Does ADR-025 drop `ClaimedWorkCommit`, `IndexQuery`, and `ProjectionQuery` from the roadmap if
    Snorri no longer needs them (§6.1)?
-3. Should Snorri's effects and timers be Fireweed queues (§2.1), or its own tables with plain due-time
+3. *(Snorri's design under ADR-025.)* Should Snorri's effects and timers be Fireweed queues (§2.1), or its own tables with plain due-time
    indexes?
-4. Snorri TD-012 handle story. Is the handle the shared SQLite handle (§1.5), or a connection or pool
+4. *(Superseded: no shared handle.)* Snorri TD-012 handle story. Is the handle the shared SQLite handle (§1.5), or a connection or pool
    that Cayce hands out? Who orders migrations across Snorri and Fireweed? Does TD-012 say anything about
    time sources? That session was not reachable from this host, so these are unconfirmed.
-5. The owner calls Fireweed "an optimized interface that treats a set of tables as a priority queue".
+5. *(Still relevant inside the engine.)* The owner calls Fireweed "an optimized interface that treats a set of tables as a priority queue".
    This plan keeps queue state in Fireweed's own `fw_items`, with the recipient rows in an embedder
    table joined by `item_id`. Should Fireweed instead run its queue over an embedder-defined table,
    such as the recipient table itself? The B2 and B3 gates measure the join design; the alternative
    needs its own spike.
-6. **Handle capability (depends on the handle spike).** Does the shared handle offer interactive
+6. *(Superseded: no shared handle; Durable Objects not scheduled.)* **Handle capability.** Does the shared handle offer interactive
    transactions (H2) on every engine, or only atomic statement batches (H1) on Durable Objects? The
    answer decides the form of the Phase 1b extension (`in_tx` or statement plans), and whether Snorri's
    transition commit is interactive or optimistic with guarded entries (§1.5). Phase 1b and Phase 2
@@ -1179,11 +1259,12 @@ Turso handle implementation (Cayce's) and to the object-log implementation, not 
    non-atomic. Durable Objects also failed B1 and B2. **Remaining question:** are Durable Objects
    still a handle target? If yes, Phase 1b ships statement plans as the portable form, with `in_tx`
    on H2 handles. If no, Phase 1b ships `in_tx` alone.
-7. **Neutral handle crate (owner's call).** Snorri's TD-012 R1/R2 forbid Fireweed types in Snorri's
+7. *(Superseded: no shared handle.)* **Neutral handle crate.** Snorri's TD-012 R1/R2 forbid Fireweed types in Snorri's
    public API, so the shared handle type cannot be defined by Fireweed. Should it live in Cayce's
    hosting library, or in a small standalone handle crate that Snorri, Fireweed, and Cayce all depend
    on (§1.1)?
-8. **Snorri-owned tables or Fireweed commit groups (owner's call).** The owner's principle ("anything
+8. *(Closed by ADR-025: `DataPlane` tables and group commit.)* **Snorri-owned tables or Fireweed
+   commit groups.** The owner's principle ("anything
    that does not need the queue interface uses the database directly") puts Snorri's instance state,
    audit, and ledgers in Snorri tables (Part 2). Snorri's TD-011 gives Snorri no tables, only views
    over Fireweed's read schema, with every Snorri write a Fireweed commit group.
@@ -1218,8 +1299,10 @@ Turso handle implementation (Cayce's) and to the object-log implementation, not 
    answer.
 9. **H5: RPO for acknowledged commits.** **Owner requirement (2026-11-14):** for action execution with
    side effects, zero loss of acknowledged commits, or a separate idempotent execution layer.
-   **Working answer:** RPO = 0 at commit, through Turso MVCC's `DurableStorage` (§1.7, Part 5). The
-   spike measured the cost on B2 (+17% to +64%). Actions still run at least once, because a worker can
+   **Working answer (revised 2026-11-15 to ADR-025 §7):** `Local` by default, `Replicated` on request,
+   through Turso MVCC's `DurableStorage` (§5.1). Send intents require `Replicated`. The spike measured
+   the cost of making every commit wait for S3 on B2 (+17% to +64%); `Replicated` on request costs
+   less. Actions still run at least once, because a worker can
    crash after acting and before finalizing. Effects therefore still need an idempotency key derived
    from the durable intent, plus a durable "started" record and reconciliation for targets that
    cannot deduplicate. Open: checkpoint shipping (§1.7 gap 1) before RPO = 0 holds across checkpoints.
@@ -1230,13 +1313,47 @@ Turso handle implementation (Cayce's) and to the object-log implementation, not 
     640 s) misses the 5-minute target and only just meets the 10-minute floor. SQLite stays the
     comparison arm in every gate run.
 
+11. **Expired lease with attempts used up (reconciled 2026-11-15; the owner confirms).** This plan
+    said the claim moves such an item to Failed. API-001 says otherwise, and the interface's
+    in-memory reference follows API-001:
+    - lease expiry returns the item to Pending and charges no attempt;
+    - the next delivery charges one attempt;
+    - `max_attempts` is enforced only when a `retry` finalize is applied;
+    - workers detect poison items from `attempt_count`, which every claim returns.
+
+    **API-001 is right for the interface, and this plan was wrong.** §3.4 and §3.5 are corrected. The
+    old claim filter (`attempt_count < max_attempts`) also stranded an item released at its limit:
+    Pending, never claimable, never failed. **Consequence for the owner:** an item that crashes its
+    worker before finalize is redelivered without limit, with `attempt_count` growing past
+    `max_attempts`, unless the worker checks the count. A server-side bound (fail at expiry once
+    attempts are used up) would be an API-001 amendment for every implementation, not a local-engine
+    rule.
+12. **Renew and `item_version` (ADR-025 open question 17).** The local engine is indifferent. Renew
+    already rewrites the row (`lease_expires_at`), so bumping `item_version` adds no write. All writes
+    in a space go through one group-commit writer, so a heartbeat and a guarded request do not
+    conflict inside MVCC; the guard decides. The choice is semantic only.
+13. **Event-log sequence (ADR-025 open question 18).** The local engine assigns the sequence inside
+    its single writer per space, at commit, so entries are gapless and in commit order with no extra
+    lock. Either Postgres answer works for it: if the interface allows gaps, the engine produces none;
+    if it promises none, the engine meets that. The engine needs the cursor rule stated as "a reader
+    never later sees an entry with a lower sequence than one already returned", not in terms of a
+    Postgres watermark. If the engine ever runs concurrent writers in one space (`BEGIN CONCURRENT`),
+    a counter row would conflict on every append, so the sequence would still be assigned at the
+    commit serialization point.
+14. **Stale-writer fencing (ADR-025 open question 16).** Answered in §5.2: Turso offers a hook but no
+    fencing; S3 conditional writes fence `Replicated` commits exactly; `Local` commits need a rule
+    that no takeover happens while the old process may be alive, optionally backed by a time-bounded
+    lease.
+15. **Moving a space from Postgres to the local engine** (Phase L5). This plan has no design for
+    copying a space's state between implementations.
+
 ## Proposed beads (not filed)
 
 | Phase | Bead |
 |---|---|
-| 0 | Write the queue implementation ADR. Raise the §1.4 time decision (options A or C) and open items 7 and 8 with the owner. Re-vendor Turso on 0.8.3 (Part 7). Upstream work for the §1.7 gaps, starting with checkpoint shipping and the MVCC index comparison cost. Send API-006's missing limit for `update`, `set_gates`, and `purge` (§3.5a) to the interface session. |
-| 1a | Crate skeleton over the Turso MVCC stand-in handle (SQLite as comparison arm), with an H1-only mode. Schema and migration. Read-schema views and golden test. Push and upsert. Claim with lazy expiry, and its query-plan test. Lease operations. Update, gates, and purge, capped per §3.5a. Reads and discovery. Conformance, including the H1-only run. P and B benchmark report against the object-log baseline and the §1.6 spike. |
-| 1b | After the handle spike: the extension (`in_tx` or statement plans); move to the shared handle interface; Snorri example; conformance through the extension. |
-| 3 | Fireweed commit hook for Cayce's S3 hosting. |
-| 4 | Each feature and family, as a consumer needs it. |
-| 5 | Server default decision; object-log implementation retirement decision. |
+| L0 | Write the local engine ADR. Send the §5.1, §5.2, and open items 11–13 answers to the interface session for ADR-025 open questions 13, 16, 17, and 18. Re-vendor Turso on 0.8.3 (Part 7). Upstream work for the §1.7 gaps, starting with checkpoint shipping and the MVCC index comparison cost. |
+| L1 | `fireweed-local` skeleton implementing `DataPlane` over Turso MVCC, with the SQLite arm. Queues (schema, enqueue, claim with lazy expiry and its query-plan test, lease verbs, chunked `Mutate`), then tables, group commit, request records, declared reads, metrics, and discovery. Conformance green per declared capability. |
+| L2 | Gate report for P1–P3 and B1–B4 against the object-log baseline and both spikes. |
+| L3 | S3 log: ordered batched upload with watermark and `Replicated` waits; conditional keys and takeover record; writer lease if adopted; checkpoint shipping; restore with a continuity check; crash and fencing tests. |
+| L4 | Event logs, blobs, cohorts, group batching, and history, as needed. |
+| L5 | Design for moving a space from Postgres to the local engine. |
