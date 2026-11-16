@@ -66,7 +66,9 @@ fn state_name(s: St) -> &'static str {
 }
 
 pub fn exists(db: &mut dyn Sql) -> DpResult<bool> {
-    Ok(db.query_opt("SELECT 1 FROM fw_space WHERE id = 0", &[])?.is_some())
+    Ok(db
+        .query_opt("SELECT 1 FROM fw_space WHERE id = 0", &[])?
+        .is_some())
 }
 
 /// Creates the space row for a new space.
@@ -108,9 +110,10 @@ pub fn load(
         let n = name.as_str();
         if let Some(decl) = schema.queues.iter().find(|q| &q.name == name) {
             let mut q = handlers::empty_queue(decl);
-            if let Some(m) =
-                db.query_opt("SELECT data FROM fw_queue_meta WHERE queue = ?1", &[P::T(n)])?
-            {
+            if let Some(m) = db.query_opt(
+                "SELECT data FROM fw_queue_meta WHERE queue = ?1",
+                &[P::T(n)],
+            )? {
                 let meta: QueueMeta = de(m[0].text()?)?;
                 q.paused = meta.paused;
                 q.drain_intake = meta.drain_intake;

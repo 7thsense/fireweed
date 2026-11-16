@@ -29,12 +29,12 @@ mod store;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use fireweed_interface::*;
 use fireweed_interface_engine::Space;
 use fireweed_interface_engine::handlers::{self, Profile};
+use sql::Sql as _;
 
 pub use sql::Backend;
 
@@ -109,9 +109,7 @@ struct OpenSpace {
 struct Shared {
     cfg: Config,
     spaces: Mutex<HashMap<SpaceKey, Arc<Mutex<OpenSpace>>>>,
-    /// Set for good once a higher epoch has taken over a space this engine
-    /// wrote (rule 4).
-    fenced: AtomicBool,
+    uploader: OnceLock<ship::Uploader>,
 }
 
 pub struct LocalDataPlane {
@@ -125,13 +123,14 @@ fn hex(s: &str) -> String {
 
 impl LocalDataPlane {
     pub fn open(cfg: Config, clock: Arc<dyn Clock>) -> DpResult<Self> {
-        std::fs::create_dir_all(&cfg.dir).map_err(|e| DataPlaneError::Unavailable(e.to_string()))?;
+        std::fs::create_dir_all(&cfg.dir)
+            .map_err(|e| DataPlaneError::Unavailable(e.to_string()))?;
         Ok(Self {
             clock,
             shared: Arc::new(Shared {
                 cfg,
                 spaces: Mutex::new(HashMap::new()),
-                fenced: AtomicBool::new(false),
+                uploader: OnceLock::new(),
             }),
         })
     }
@@ -145,9 +144,23 @@ impl LocalDataPlane {
         }
     }
 
-    /// Whether a higher epoch has fenced this engine.
-    pub fn is_fenced(&self) -> bool {
-        self.shared.fenced.load(Ordering::Acquire)
+    /// Whether a higher epoch has fenced this engine's copy of `key`.
+    pub fn is_fenced(&self, key: &SpaceKey) -> bool {
+        let m = self.shared.spaces.lock().unwrap_or_else(|p| p.into_inner());
+        m.get(key).is_some_and(|s| {
+            s.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .shipper
+                .as_ref()
+                .is_some_and(|sh| sh.is_fenced())
+        })
+    }
+
+    /// The space's shipper, if it is open with shipping (for tests).
+    pub fn shipper(&self, key: &SpaceKey) -> Option<Arc<ship::SpaceShipper>> {
+        let m = self.shared.spaces.lock().unwrap_or_else(|p| p.into_inner());
+        m.get(key)
+            .and_then(|s| s.lock().unwrap_or_else(|p| p.into_inner()).shipper.clone())
     }
 
     /// Closes every open space, releasing their locks. With shipping, waits
@@ -182,11 +195,14 @@ impl LocalDataPlane {
         self.clock.now().0
     }
 
-    fn live(&self) -> DpResult<()> {
-        if self.is_fenced() {
-            return Err(DataPlaneError::InstanceSuperseded);
+    /// Before a request: a fenced space answers `InstanceSuperseded`; a
+    /// write is also refused while shipping is behind.
+    fn admit(sp: &OpenSpace, write: bool) -> DpResult<()> {
+        match &sp.shipper {
+            Some(sh) if write => sh.admit(),
+            Some(sh) if sh.is_fenced() => Err(DataPlaneError::InstanceSuperseded),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     fn path(&self, key: &SpaceKey) -> PathBuf {
@@ -206,7 +222,13 @@ impl LocalDataPlane {
         let dir = self.path(key);
         let db_path = dir.join("space.db");
         if !create && !db_path.exists() {
-            return Ok(None);
+            let remote = match &self.shared.cfg.shipping {
+                Some(cfg) => ship::log_exists(cfg, key)?,
+                None => false,
+            };
+            if !remote {
+                return Ok(None);
+            }
         }
         let s = Arc::new(Mutex::new(self.open_space(key, &dir, &db_path)?));
         m.insert(key.clone(), s.clone());
@@ -227,28 +249,49 @@ impl LocalDataPlane {
             Err(std::fs::TryLockError::WouldBlock) => return Err(DataPlaneError::SpaceBusy),
             Err(std::fs::TryLockError::Error(e)) => return Err(io(e)),
         }
-        let (mut db, shipper): (Box<dyn sql::Sql>, _) = match (&self.shared.cfg.shipping, self.shared.cfg.backend) {
-            (Some(sh), Backend::TursoMvcc) => {
-                let shipper = ship::SpaceShipper::start(sh, key, db_path, self.shared.clone_fence())?;
-                let db = sql::TursoSql::open(db_path, Some(shipper.durable_storage()))?;
-                (Box::new(db), Some(shipper))
+        let Some(cfg) = &self.shared.cfg.shipping else {
+            let mut db = sql::open(self.shared.cfg.backend, db_path)?;
+            for s in store::DDL {
+                db.exec(s, &[])?;
             }
-            (Some(_), Backend::Sqlite) => {
-                return Err(DataPlaneError::FeatureUnsupported(Unsupported::Durability(
-                    DurabilityLevel::Durable,
-                )));
-            }
-            (None, b) => (sql::open(b, db_path)?, None),
+            return Ok(OpenSpace {
+                db,
+                read_floor: i64::MIN,
+                shipper: None,
+                _lock: lock,
+            });
         };
+        if self.shared.cfg.backend != Backend::TursoMvcc {
+            return Err(DataPlaneError::FeatureUnsupported(Unsupported::Durability(
+                DurabilityLevel::Durable,
+            )));
+        }
+        let uploader = self
+            .shared
+            .uploader
+            .get_or_init(|| ship::Uploader::start(cfg.interval));
+        // Take over (restoring if a lower epoch wrote last) before opening.
+        let opened = ship::SpaceShipper::open(cfg, key, db_path, uploader)?;
+        let mut db = sql::TursoSql::open(db_path, None)?;
+        // The engine runs checkpoints itself, so the log it ships never
+        // restarts under it (module `ship`).
+        db.exec("PRAGMA mvcc_checkpoint_threshold = -1", &[])?;
         for s in store::DDL {
             db.exec(s, &[])?;
         }
-        Ok(OpenSpace {
-            db,
+        let mut sp = OpenSpace {
+            db: Box::new(db),
             read_floor: i64::MIN,
-            shipper,
+            shipper: Some(opened.shipper.clone()),
             _lock: lock,
-        })
+        };
+        if opened.needs_base || !opened.shipper.matches_local_log()? {
+            sp.db.checkpoint()?;
+            opened.shipper.after_checkpoint()?;
+        } else {
+            opened.shipper.after_commit()?;
+        }
+        Ok(sp)
     }
 
     /// Runs a write request in one transaction on the space.
@@ -260,13 +303,15 @@ impl LocalDataPlane {
         durability: Option<DurabilityLevel>,
         f: impl FnOnce(&mut Space, i64) -> DpResult<T>,
     ) -> DpResult<T> {
-        self.live()?;
         let profile = self.profile();
         handlers::check_durability(profile, durability)?;
         let level = profile.level(durability);
-        let h = self.space(key, false)?.ok_or(DataPlaneError::SpaceNotFound)?;
+        let h = self
+            .space(key, false)?
+            .ok_or(DataPlaneError::SpaceNotFound)?;
         let mut guard = h.lock().unwrap_or_else(|p| p.into_inner());
         let sp = &mut *guard;
+        Self::admit(sp, true)?;
         let now = self.now().max(sp.read_floor);
         let out = transaction(sp, level, |db| {
             let mut space = store::load(db, &objects, request)?;
@@ -280,14 +325,19 @@ impl LocalDataPlane {
         Ok(out)
     }
 
-    /// After a commit: waits for `Durable` if asked, and reports a fence.
+    /// After a commit: queues its log bytes for shipping, checkpoints when
+    /// the log is long, and waits for `Durable` if asked.
     fn settle(&self, sp: &mut OpenSpace, level: DurabilityLevel) -> DpResult<()> {
-        if let Some(sh) = &sp.shipper {
-            if level == DurabilityLevel::Durable {
-                sh.await_durable(sh.committed())?;
-            } else {
-                sh.check()?;
-            }
+        let Some(sh) = sp.shipper.clone() else {
+            return Ok(());
+        };
+        let mut n = sh.after_commit()?;
+        if sh.checkpoint_due() {
+            sp.db.checkpoint()?;
+            n = sh.after_checkpoint()?;
+        }
+        if level == DurabilityLevel::Durable {
+            sh.await_durable(n, DurabilityLevel::Tracked)?;
         }
         Ok(())
     }
@@ -301,27 +351,18 @@ impl LocalDataPlane {
         request: Option<&RequestId>,
         f: impl FnOnce(&Space, i64) -> DpResult<T>,
     ) -> DpResult<T> {
-        self.live()?;
-        let h = self.space(key, false)?.ok_or(DataPlaneError::SpaceNotFound)?;
+        let h = self
+            .space(key, false)?
+            .ok_or(DataPlaneError::SpaceNotFound)?;
         let mut guard = h.lock().unwrap_or_else(|p| p.into_inner());
         let sp = &mut *guard;
+        Self::admit(sp, false)?;
         let schema_only = store::load(sp.db.as_mut(), &BTreeSet::new(), None)?;
         let objs = objects(&schema_only.schema);
         let mut space = store::load(sp.db.as_mut(), &objs, request)?;
         let t = handlers::begin(&mut space, self.now().max(sp.read_floor));
         sp.read_floor = t;
         f(&space, t)
-    }
-}
-
-impl Shared {
-    fn clone_fence(self: &Arc<Self>) -> Arc<dyn Fn() + Send + Sync> {
-        let me = Arc::downgrade(self);
-        Arc::new(move || {
-            if let Some(s) = me.upgrade() {
-                s.fenced.store(true, Ordering::Release);
-            }
-        })
     }
 }
 
@@ -384,12 +425,12 @@ impl DataPlane for LocalDataPlane {
 
     fn apply_schema(&self, r: ApplySchemaRequest) -> DpFuture<'_, ApplySchemaResponse> {
         Box::pin(std::future::ready((|| {
-            self.live()?;
             let caps = self.capabilities();
             let profile = self.profile();
             let h = self.space(&r.space, true)?.expect("created");
             let mut guard = h.lock().unwrap_or_else(|p| p.into_inner());
             let sp = &mut *guard;
+            Self::admit(sp, true)?;
             let now = self.now().max(sp.read_floor);
             let level = profile.default_durability;
             let resp = transaction(sp, level, |db| {
@@ -425,9 +466,12 @@ impl DataPlane for LocalDataPlane {
 
     fn get_schema(&self, space: SpaceKey) -> DpFuture<'_, Option<SchemaState>> {
         Box::pin(std::future::ready(
-            match self.read_space(&space, |_| BTreeSet::new(), None, |s, _| {
-                Ok(handlers::schema_state(s))
-            }) {
+            match self.read_space(
+                &space,
+                |_| BTreeSet::new(),
+                None,
+                |s, _| Ok(handlers::schema_state(s)),
+            ) {
                 Ok(s) => Ok(Some(s)),
                 Err(DataPlaneError::SpaceNotFound) => Ok(None),
                 Err(e) => Err(e),

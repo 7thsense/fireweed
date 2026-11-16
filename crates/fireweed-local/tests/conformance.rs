@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fireweed_interface::{DataPlane, ImplementationLimits, ManualClock};
 use fireweed_interface_conformance::{Instance, Status, run};
+use std::time::Duration;
+
+use fireweed_local::ship::{DirLogStore, Shipping};
 use fireweed_local::{Backend, Config, LocalDataPlane, default_limits};
 
 fn test_limits() -> ImplementationLimits {
@@ -30,10 +33,17 @@ fn scratch(tag: &str) -> std::path::PathBuf {
     d
 }
 
-fn run_arm(backend: Backend, tag: &str) {
+fn run_arm(backend: Backend, tag: &str, shipping: bool) {
     let factory = |clock: Arc<ManualClock>| -> Instance {
         let mut cfg = Config::new(scratch(tag), backend);
         cfg.limits = test_limits();
+        if shipping {
+            let store = Arc::new(DirLogStore::new(scratch(&format!("{tag}-store"))));
+            let mut s = Shipping::new(store, "fleet", 1);
+            s.interval = Duration::from_millis(1);
+            s.checkpoint_bytes = 256 << 10;
+            cfg.shipping = Some(s);
+        }
         let plane = Arc::new(LocalDataPlane::open(cfg, clock).expect("open"));
         let primary = plane.clone();
         Instance::new(plane).with_peer(Arc::new(move |clock: Arc<ManualClock>| {
@@ -57,10 +67,15 @@ fn run_arm(backend: Backend, tag: &str) {
 
 #[test]
 fn conformance_turso_mvcc() {
-    run_arm(Backend::TursoMvcc, "turso");
+    run_arm(Backend::TursoMvcc, "turso", false);
+}
+
+#[test]
+fn conformance_turso_mvcc_shipping() {
+    run_arm(Backend::TursoMvcc, "turso-ship", true);
 }
 
 #[test]
 fn conformance_sqlite() {
-    run_arm(Backend::Sqlite, "sqlite");
+    run_arm(Backend::Sqlite, "sqlite", false);
 }

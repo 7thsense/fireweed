@@ -65,6 +65,14 @@ pub trait Sql: Send {
     /// Called outside a transaction.
     fn set_sync(&mut self, fsync: bool) -> DpResult<()>;
 
+    /// Runs a `TRUNCATE` checkpoint (Turso MVCC only), outside a
+    /// transaction.
+    fn checkpoint(&mut self) -> DpResult<()> {
+        Err(DataPlaneError::Internal(
+            "checkpoint is a Turso MVCC operation".into(),
+        ))
+    }
+
     fn query_opt(&mut self, sql: &str, p: &[P<'_>]) -> DpResult<Option<Vec<V>>> {
         Ok(self.query(sql, p)?.into_iter().next())
     }
@@ -90,7 +98,10 @@ impl SqliteSql {
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
             .map_err(unavailable)?;
         conn.set_prepared_statement_cache_capacity(64);
-        Ok(Self { conn, sync: Some(true) })
+        Ok(Self {
+            conn,
+            sync: Some(true),
+        })
     }
 
     fn bind(st: &mut rusqlite::CachedStatement<'_>, p: &[P<'_>]) -> DpResult<()> {
@@ -184,7 +195,8 @@ impl TursoSql {
             let db = Database::open(io.clone(), p, OpenOptions::new(Arc::new(SqliteDialect)))
                 .map_err(unavailable)?;
             let c = db.connect().map_err(unavailable)?;
-            c.execute("PRAGMA journal_mode = 'mvcc'").map_err(unavailable)?;
+            c.execute("PRAGMA journal_mode = 'mvcc'")
+                .map_err(unavailable)?;
             c.close().map_err(unavailable)?;
         }
         let mut opts = OpenOptions::new(Arc::new(SqliteDialect));
@@ -251,6 +263,15 @@ impl Sql for TursoSql {
 
     fn query(&mut self, sql: &str, p: &[P<'_>]) -> DpResult<Vec<Vec<V>>> {
         self.run(sql, p)
+    }
+
+    fn checkpoint(&mut self) -> DpResult<()> {
+        self.conn
+            .checkpoint(turso_core::CheckpointMode::Truncate {
+                upper_bound_inclusive: None,
+            })
+            .map_err(unavailable)?;
+        Ok(())
     }
 
     fn begin(&mut self) -> DpResult<()> {
