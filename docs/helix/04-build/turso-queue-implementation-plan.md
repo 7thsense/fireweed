@@ -23,6 +23,9 @@ ddx:
 > migration step 5). Turso is the owner's choice (Rust, open source, gaps closed upstream; no Go).
 > SQLite is the comparison arm.
 >
+> **Implementation (2026-11-16).** Crate `fireweed-local` on this branch implements phase L1 and a
+> first increment of L3: see "Status" at the start of Part 4.
+>
 > Earlier drafts planned a queue library over a shared SQL handle, with Snorri using Turso directly.
 > Those sections were removed on 2026-11-15 and remain in git history (commit d0e46c55). The
 > surviving sections keep their numbers because ADR-025 cites §1.4 and §3.8.
@@ -512,6 +515,92 @@ second instance on the same storage. Phases L0 to L2 depend only on the interfac
 they can run alongside steps 3 and 4. The differential test needs Postgres to pass the suite first.
 The object-log and RESP decisions are ADR-025 step 6, not this plan.
 
+### Status (2026-11-16)
+
+Crate `crates/fireweed-local`, on Turso 0.8.3 from crates.io, implements `DataPlane`. Local commits only,
+not pushed.
+
+**L1, first increment.** One database per space, one writer per space under a mutex, one transaction
+per write request. The request logic is the shared `fireweed-interface-engine`, as in the PostgreSQL
+first increment: a request loads the objects it names and writes back what changed, stored as JSON
+records. The §3.4 schema and the §3.5 claim statement are not built yet, so a request costs time in
+proportion to its queue's size. Phase L2 numbers are therefore meaningless until they are.
+
+| Conformance run | Passed | Failed | Skipped |
+|---|---|---|---|
+| Turso MVCC | 137 | 0 | 11 |
+| SQLite arm | 137 | 0 | 11 |
+| Turso MVCC with shipping (`Durable` declared) | 136 | 0 | 12 |
+
+DSL-1 to DSL-18 pass on every arm. The skips are IDX-2 and REC-4 (harness hooks), SCAN-6, GRP-9,
+GRP-13 and COH-1 (cohorts are not declared), DUR-2 (it runs only without `Durable`), DUR-3 to DUR-6
+and SHARE-1. The engine's own tests (`tests/engine.rs`, `tests/s3.rs`) cover:
+
+- SHARE-1;
+- DUR-3, DUR-5 and DUR-6;
+- a clean handover;
+- the fence;
+- an open below the log's epoch.
+
+DUR-4 (SIGKILL) is not covered yet.
+
+**L3, first increment.** It differs from §5.1 and §5.2 in these ways:
+
+- **Shipping reads the log file.** After each commit the engine reads the new bytes of Turso's
+  logical log (`space.db-log`) and queues them. It does not wrap `DurableStorage`, so Turso is
+  unchanged. One uploader thread per engine batches each space's bytes into one object per interval.
+- **The engine runs checkpoints.** Turso's automatic checkpoint is off
+  (`mvcc_checkpoint_threshold = -1`). Past a threshold (default 16 MB of log), the engine:
+  1. captures the log;
+  2. runs a `TRUNCATE` checkpoint;
+  3. ships the database file as a base, which starts a new generation.
+
+  A restore is the latest base plus that generation's frames, after a continuity check. This closes
+  §1.7 gaps 1 and 2 without an upstream change. Each base is a whole copy of the database, so upload
+  volume grows with database size times checkpoint rate; incremental checkpoint shipping upstream is
+  still wanted.
+- **The fence is per space.** A put that finds its sequence taken fences that space only. The
+  engine's other spaces keep serving.
+- **Takeover happens at first open.** `LocalDataPlane::acquire(key)` opens a space at once, so the
+  control plane can take it over (and fence the old owner) when it grants it. Otherwise the takeover
+  happens at the space's first request.
+- **A reopen at the same epoch keeps the local files** and ships a fresh base, because the local log
+  may hold commits the S3 log never got.
+- **`Durable` waits outside the space lock**, so transitions keep committing while a claim waits.
+- **MinIO honours `If-None-Match: *`** (tested). Real S3 is not tested.
+
+**First gate measurements.** These are harness checks, not gate results:
+
+- 5,000 items for B5 and 256 spaces for B6;
+- `/tmp` on tmpfs, so there is no fsync cost;
+- MinIO on the same machine;
+- the load-whole-queue engine above.
+
+Harness: `cargo run --release -p fireweed-local --features s3 --example gates -- b5|b6`.
+
+| Gate | Measured | Target |
+|---|---|---|
+| B5, 10 ms interval, +0 / +40 ms latency | `Durable` claims at 89% / 78% of the `Tracked` pass | ≥ 80% |
+| B5, 100 ms interval, +0 / +40 ms latency | 63% / 52% | ≥ 80% |
+| B6, idle S3 requests | 0 over 5 s | 0 |
+| B6, per idle space | 4.7 MB RSS; 6 open files (database, WAL, log, lock file and Turso's own) | ≤ 4 MB; ≤ 3 |
+| B6, threads | 1 for the whole engine (the uploader) | none per space |
+| B6, per active space at 100 ms | about 200 commits/s, 11 PUTs/s | recorded |
+| B6, takeover | 10 MB of items: 0.15 s. 100 MB of items (152 MB database and log): 0.45 s | ≤ 5 s for 100 MB |
+
+At long intervals, B5 misses because a `Durable` claim waits up to a full interval before its batch
+uploads. One fix is to upload early when a `Durable` request is waiting, at the cost of more PUTs.
+Without shipping, the `Tracked` pass ran at a third of the speed it reached with shipping, because
+Turso's automatic checkpoints run inside commits.
+
+**Not done:**
+- L1: the §3.4 schema and §3.5 claim; the differential test against Postgres.
+- L2: every gate.
+- L3:
+  - kill tests: between a PUT and publication, during a checkpoint, and DUR-4;
+  - B5 and B6 at gate scale, on NVMe and real S3.
+- L0: the ADR.
+
 ### Phase L0 — Prerequisites
 
 **Work**
@@ -661,10 +750,10 @@ construction parameter of the local engine, not a `DataPlane` operation.
   The embedder may park an item sooner from `attempt_count`. Attempt charges from claims acknowledged
   at `Tracked` after the last shipped frame are lost with the machine; a consumer that needs every
   charge to survive claims at `Durable`.
-- **Turso and S3.** Turso has no fencing of its own. The epoch and close checks sit in
-  `DurableStorage::on_log_write_complete`, which gates publication, so no Turso change is needed. AWS
-  documents `If-None-Match: *` on `PutObject` since August 2024. The spike did not use it, and MinIO
-  support is unchecked; Phase L3 tests both.
+- **Turso and S3.** Turso has no fencing of its own. The fence is in the engine's uploader, which
+  reads the local log after each commit (Part 4, Status), so no Turso change is needed. AWS documents
+  `If-None-Match: *` on `PutObject` since August 2024. MinIO honours it (tested 2026-11-16). Real S3
+  is not tested yet.
 
 ### 5.3 Alternatives considered
 
