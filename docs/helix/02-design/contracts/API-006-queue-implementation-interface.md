@@ -14,7 +14,7 @@ ddx:
 # API-006: Fireweed data-plane interface
 
 **Type**: Rust trait and request-type contract (implementation boundary)
-**Version**: v0 (draft, revision 7)
+**Version**: v0 (draft, revision 8)
 **Status**: draft. Proposed by ADR-025. Not normative until ADR-025 is accepted.
 **Related**: API-001, API-002, API-003, API-004, API-005, ADR-025, TD-002, TD-006
 
@@ -55,7 +55,22 @@ Timestamp span, request-size limits on every verb, claim-by-id replay
 expiry, filtered same-group claims, the full range access term in reads,
 and paging for `fw_gates`.
 
-Revision 7 (2026-11-15) applies the owner's rulings (ADR-025 D13 to D28).
+Revision 7 (2026-11-15) applies the owner's rulings (ADR-025 D13 to D28;
+D29 to D32 were added on 2026-11-16).
+
+Revision 8 (2026-11-16, draft for review) follows ADR-025 D33 and D34:
+Fireweed becomes `fireweed-compiler` and `fireweed-engine`, in the pattern
+of weft and truss. §Compilation model states the new structure: requests
+are programs in a typed IR, space schemas are UMF documents, and each
+backend lowers the compiler's logical plan to SQL or refuses. The request,
+expression, time, durability and conformance rules below keep their
+meaning and become the IR's semantics. Sections that describe the
+revision 7 verbs, the `DataPlane` methods and §Implementation rules
+§PostgreSQL are restated by that section and are rewritten once the
+review accepts it. The owner's rulings D36 to D40 narrow the `DataPlane`
+trait to `apply_schema`, `get_schema`, `execute(program)`, `read(query)`,
+`get_request` and `metrics`, keep YAML or JSON as the only syntax in v1,
+and publish the `umf.fireweed` extension in UMF.
 Durability levels are Niflheim's `FireAndForget`, `Tracked` and `Durable`,
 chosen per request; PostgreSQL commits are `Durable`. The Blob and
 EventLog shapes and queue history are removed; a table with
@@ -89,8 +104,9 @@ states every change; ADR-025 lists the API-001 amendments.
   configuration, storage layout, recovery, replication and maintenance API;
   authentication and authorization (the adapter in front of the interface).
 - Owning crate: `fireweed-interface` (working name).
-- Non-goals: SQL; joins; a storage-port SPI; large payloads (ADR-025 D16);
-  history and analytics beyond live data (Niflheim).
+- Non-goals: SQL as the consumer surface (Fireweed generates SQL; consumers
+  never send it); joins in v1; a storage-port SPI; large payloads (ADR-025
+  D16); history and analytics beyond live data (Niflheim).
 
 ## Terms
 
@@ -133,6 +149,95 @@ states every change; ADR-025 lists the API-001 amendments.
 
 A workspace test enforces rules 1, 4, 5 and 6 from `cargo metadata`, and a
 compile test checks rule 3.
+
+Under revision 8 (§Compilation model), rule 1 also allows `umf-core`, and
+rules 4 to 6 apply to `fireweed-engine` backends in place of implementation
+crates. `fireweed-compiler` depends on `fireweed-interface`, `umf-core` and
+the crates it shares with weft (ADR-025 D35), and on no I/O, clock or
+storage crate.
+
+## Compilation model (revision 8, draft)
+
+ADR-025 §2, §4 and §6 give the reasons; this section states the contract.
+
+### Parts
+
+| Part | Input | Output | May not |
+|------|-------|--------|---------|
+| Schema | A UMF document with the `umf.fireweed` extension, and one UMF physical binding document per backend (UMF CONTRACT-042) | A resolved, versioned space schema; DDL per backend | Change meaning per backend: a binding chooses layout and indexes only |
+| Compiler | A program (§Programs), the resolved schema, a backend's capability manifest | A typed logical plan, then that backend's target plan, or a refusal with diagnostics | Read storage or a clock; fall back to another plan; return a partial plan |
+| Engine | A target plan, request time, the requested durability level | The program's results and its request record, committed in one transaction | Reinterpret names or types; skip an obligation the plan lists |
+
+### Programs
+
+A program is a list of statements for one space, run in list order as one
+commit (§Request and response types, group commit rules). Draft statements:
+`Insert`, `Claim`, `Settle`, `Renew`, `Reassign`, `Mutate`, `Assert`,
+`Query`, `SetGates`, `SetQueueState` (ADR-025 §4). Programs and schemas are
+YAML or JSON documents read by one reader (ADR-025 D37). Each
+revision 7 verb maps to a one-statement program with the same outcomes:
+
+| Revision 7 | Revision 8 |
+|------------|------------|
+| `enqueue` | `Insert` into a queue |
+| `claim`, `claim_by_item_ids` | `Claim` with a selection, or with item ids |
+| `renew`, `finalize` | `Renew`; `Settle` with the outcome |
+| `commit` with `WriteOp`s | A program with several statements |
+| `get`, `read` | `Query`; a declared read is a stored `Query` |
+
+A standalone `Settle` keeps per-item outcomes (a stale lease affects that
+entry only); inside a program with other statements, staleness rejects the
+program, as group commit does today.
+
+### Types
+
+Every field and expression has a UMF type. The revision 7 `ScalarType`
+values map to UMF core types with facets; where UMF core has no admitted
+meaning (temporal facets, UMF CONTRACT-047; text sets; the JSON body), the
+`umf.fireweed` extension states it (ADR-025 D38, DocumentDrivenDX/umf#172). `Timestamp` is a
+UTC instant in milliseconds. The rules in §Expressions (evaluation order,
+nulls, overflow, casts, collation, aggregate precision) become the typing
+and evaluation rules of the IR; there are no implicit casts.
+
+### Logical plan
+
+The plan is typed data with no table names, column names or SQL. The
+compiler expands queue semantics into it:
+
+1. Every `Claim` gets the eligibility predicate of §Time (due, not leased or
+   lease expired, gates open, not exhausted) and the queue's claim order.
+2. `Settle`, `Renew` and `Reassign` get a lease-token check; `Mutate` gets
+   its lease policy.
+3. Attempt charges, `item_version` bumps and `attempts-exhausted` failure on
+   expiry are plan nodes, not backend choices.
+4. An item's system fields (state, lease token, lease expiry, attempt count,
+   item version) are written only by `Claim`, `Settle`, `Renew` and
+   `Reassign`. A `Mutate` or `Insert` that names one is refused.
+5. Time-driven state is a predicate on stored fields and the request-time
+   parameter. The engine writes a derived transition back when a statement
+   touches the record or a sweep passes; the processing order of §Time
+   applies.
+6. Every selection keeps its access term (§Index rule) and every statement
+   its caps (§Work limits); the plan records the scan budget it may spend.
+
+### Backends
+
+A backend publishes a capability manifest: the statements, expression
+forms, types and isolation it supports, each with conformance evidence, as
+weft's backend manifests do. Lowering a plan that needs a missing
+capability is a refusal. Each lowered plan lists its SQL, bound
+parameters, result decoders and obligations (for example: run at
+`SERIALIZABLE`, or hold the space's writer lease).
+
+| Backend | Dialect | Layout | Claim lowering |
+|---------|---------|--------|----------------|
+| PostgreSQL | PostgreSQL 16+ | Real tables from each schema version (ADR-025 question 31) | `UPDATE … FROM (SELECT … ORDER BY … LIMIT $n FOR UPDATE SKIP LOCKED) … RETURNING` |
+| Turso | Turso SQL | One database per space | Same, without `SKIP LOCKED`; one writer per space |
+| SQLite | SQLite 3 | One database per space | As Turso |
+| Memory | None | In-memory records | Interprets the logical plan; the reference for the differential test |
+
+Compiled plans are cached by schema version, statement shape and backend,
+and prepared once per connection.
 
 ## Data model
 
@@ -1498,7 +1603,8 @@ A rejected group is a recorded outcome, not an error.
 
 ### PostgreSQL
 
-These rules describe the target concurrent protocol. The first increment,
+Revision 8: these rules become obligations of the PostgreSQL backend's
+lowered plans (§Compilation model). The first increment,
 `fireweed-interface-postgres`, does not follow rules 1, 3 and 4 yet: every
 write to a space takes a lock on that space's row, so writes to one space
 are serialized across all processes, and a request loads the whole queues
@@ -1562,10 +1668,11 @@ request; indexed loading and the protocol below are the next steps.
    transaction. Time is non-decreasing per space.
 2. Durability follows Niflheim's write modes (§Durability): one local fsync
    per batch, and commit frames shipped to S3 in order and in batches.
-3. Ownership belongs to the embedder's control plane (ADR-025 D15). The
-   engine is constructed with the ownership epoch the control plane
-   granted; it is not a `DataPlane` operation. Before accepting writes, the
-   engine writes a takeover record at the next S3 log sequence. Log objects
+3. Ownership belongs to the embedder's control plane (ADR-025 D15), which
+   grants an epoch per space. The engine takes a space at the granted epoch
+   through a method on its own type (`LocalDataPlane::acquire`), not a
+   `DataPlane` operation. Before accepting writes to the space, the engine
+   writes a takeover record at the next S3 log sequence of that space. Log objects
    are written with `If-None-Match: *`, so a stale writer's next upload
    fails and that engine stops. `FireAndForget` and `Tracked` commits are
    protected only by the control plane's rule: no new epoch while the old
@@ -1573,8 +1680,9 @@ request; indexed loading and the protocol below are the next steps.
    while the holder lives. Clients recheck placement on an interval and
    after `SpaceBusy` or `InstanceSuperseded`.
 4. **Fenced.** When an upload fails because a higher epoch wrote the next
-   sequence, the engine stops for good: every later request, and every
-   request still waiting for `Durable`, fails with `InstanceSuperseded`
+   sequence of a space, the engine stops serving that space for good: every
+   later request to it, and every request to it still waiting for
+   `Durable`, fails with `InstanceSuperseded`
    (definitive; it did not commit on the current owner). A space opened at a
    higher epoch restores from the S3 log up to its takeover record; commits
    the old writer acknowledged at `FireAndForget` or `Tracked` after its last
@@ -1610,15 +1718,21 @@ repository). Rates are per recipient of a single-send campaign.
 | 5 | Handler idempotency per idempotency key | Small; one write per handler call | Table keyed by idempotency key with `RowExpiry::AfterWrite`. |
 | 6 | External events and dedupe | Up to 64 KiB per event; 31-day dedupe; at most 3 claims per event | Event items keyed by provider event id, with `client_item_key_retention_ms` of 31 days. |
 | 7 | Audit and history | One per transition | Hash chain and last 16 summaries in the body (`Patch` `Append`, `keep_last: 16`). The timeline the UI and event triggers need is a sequenced table written in each transition's group (ADR-025 D16). Full history is exhaust for Niflheim (Snorri's TransitionObserver). |
-| 8 | Definitions | 31–43 KB, up to 8 MiB; once per artifact per queue | Stored outside Fireweed (ADR-025 D16), referenced from a table row keyed by artifact digest and queue. |
+| 8 | Definitions | 31–43 KB measured; capped at 256 KiB (ADR-025 D31); once per artifact per queue | Table row keyed by artifact digest and queue, with the definition in a `Bytes` or `Text` field within `max_value_bytes`. Shipped templates are 939 to 2,428 bytes. An oversized definition is rejected when it is created; a write past the cap gets `ValueTooLarge`. |
 | 9 | Admission in-flight chunk | About 100 B per run per shard; twice per chunk | Table row keyed by run and shard: created with `PutRows` and `RowConflict::Reject`, then updated by `Mutate` with `Keys` and `expected_version` set to the version last read (ADR-025 D21). |
 | 10 | Rate-limit counters (today Dragonfly in Cayce) | One counter per slot key (account, contact, hour); one conditional increment per effect intent | Table rows keyed by slot and hour bucket with expiry. In one group: `PutRows` with `RowConflict::Skip` and `count = 0` (creates the bucket if absent), then `Mutate` with `Keys`, `filter: count < limit`, `Set count = count + 1` and `expect: { min: 1, max: 1 }`. `count` is `NonDecreasing`. Keyed by account, so it lives outside a campaign space (ADR-025 open questions 5 and 25). |
+| 11 | Enrolment history for re-entry across runs | One row per (workflow family, subject); one write at admission and one at the enrolment's end | Table in a family space (ADR-025 D29): `rule`, and `NonDecreasing` `last_enrolled_at` and `last_ended_at`. A first enrolment is `PutRows` with `RowConflict::Reject`. A re-entry is a `Mutate` with `Keys`, a filter on the rule and the timestamps, `Set last_enrolled_at = now()` and `expect: { min: 1, max: 1 }`. The end is a `Mutate` filtered on `(last_ended_at IS NULL OR last_ended_at < $ended_at) AND last_enrolled_at = $enrolled_at` with `expect: { min: 0, max: 1 }`, so a stale or repeated end commits as a no-op. An enrolment is open while `last_ended_at` is null or earlier than `last_enrolled_at`. |
 
 Durability by class (Snorri TD-012 revision 7, uncommitted there):
 `Durable` for effect intents, admission chunks, event delivery and
 operator writes; `Tracked` for transitions, event consumption, receipts,
 poison parking and sweeper writes; no `FireAndForget`. On PostgreSQL every
 one of these commits is `Durable` (§Durability).
+
+Snorri's queues declare `max_attempts = u32::MAX` (ADR-025 D30): Snorri
+parks an item after K claims without a commit and reports it to Cayce's
+control plane, instead of letting lease expiry fail it. On the local engine
+it claims at `Durable`, so a crash cannot lose a charged attempt.
 
 Not shapes: the compiled WASM cache; the open-runs list and next-wake time
 (derived through `fw_queue_counts` and a declared read ordered by
@@ -1672,10 +1786,24 @@ storage (in-memory: shared state; PostgreSQL: a new connection to the same
 schema). Tests that need concurrent instances (REC-5, MULTI-1, TIME-3,
 PG-1 to PG-3, DSL-5, DSL-8) run on threads across peers when a peer
 exists. The time authority is a `ManualClock` shared by every instance.
-The design below adds what only a storage-owning implementation can
-provide (the local engine): child processes, fault hooks and storage loss.
-Tests that need them are skipped with a reason that starts "harness gap:"
-or "local engine only:".
+
+An `Instance` may also carry `Controls`, the engine's own handles for the
+durability and ownership tests. Each is optional, and a test whose control
+is missing is skipped with "engine supplies no `<control>` control", so
+every engine runs the same tests from the shared suite and reports the
+same gaps:
+
+| Control | Does | Tests |
+|---------|------|-------|
+| `hold_replication(bool)` | Stops commits reaching `Durable`, then releases them | DUR-3, DUR-6 |
+| `crash_and_reopen(clock)` | Abandons the instance without a clean close (a killed child process where the engine runs one) and opens the same storage | DUR-4, SHARE-1 |
+| `lose_local_storage(clock)` | Abandons the instance, discards local storage, opens from what reached `Durable` | DUR-5 |
+| `open_competing(clock)` | Opens the space a second time on one host without a new grant; must fail | SHARE-1 |
+| `take_over(clock)` | The control plane grants the space to a new owner at a higher epoch | FENCE-1 |
+
+The child-process protocol below remains the design for faults inside one
+request (`StallAtReceive`, REC-4) and for SIGKILL; an engine may implement
+`crash_and_reopen` with it.
 
 ```rust
 pub trait Harness: Send + Sync + 'static {
@@ -1800,16 +1928,17 @@ vectors. IDs are stable and cited in failures.
 | COH-1 | Cohort deadline | A missing member, a gated member and a paused queue each fail the cohort at the deadline, including when the gate or pause is removed after the deadline before any request touches the cohort; a claimed cohort is exempt; enqueue after failure is `CohortFailed`. |
 | DUR-1 | Levels reported | Every write response, including rejections and `apply_schema`, reports a level within the declared range. |
 | DUR-2 | min_durability above max | Fails `InvalidRequest`. |
-| DUR-3 | DurabilityPending | With `HoldReplication`, the request returns `DurabilityPending { reached: Tracked }`; a replay after `Release` returns `Durable`. |
-| DUR-6 | Prefix-closed | After a later commit reaches `Durable`, every earlier commit reports `Durable` on replay. |
-| DUR-4 | Crash | Kill the child around acknowledged commits; every commit acknowledged at `Tracked` or above is present after reopen. |
+| DUR-3 | DurabilityPending | With `hold_replication`, a commit asked for at `Durable` returns `DurabilityPending { reached }` with `reached` below `Durable`; a replay after release returns `Durable`. |
+| DUR-6 | Prefix-closed | A commit acknowledged below `Durable` while replication is held reports `Durable` on replay once a later commit is `Durable`. |
+| DUR-4 | Crash | After `crash_and_reopen`, every commit acknowledged at `Tracked` or above is present. |
 | DUR-5 | Storage loss | After `lose_local_storage`, every commit acknowledged at `Durable` is present. |
 | DUR-7 | Requested level | Each offered level is acknowledged at or above what was asked and at most the maximum. |
 | LEASE-MAX | Redelivery bound | Lease expiry returns the item to pending until its claims have used `max_attempts`; the expiry after that fails it with `attempts-exhausted` at the expiry instant, without a version bump. |
 | LEASE-MAX-2 | Claim past the limit | After `max_attempts` claims each ended by `Release`, the item is pending with `attempt_count = max_attempts` and still claimable; that claim charges `max_attempts + 1`. Its lease expiry fails the item with `attempts-exhausted` at `lease_expires_at` with `item_version` unchanged; a `Retry` on it instead fails it the same way. |
 | LIN-1 | Concurrent claims | Peers never hold two active leases on one item. |
 | LIN-2 | Read after commit | A read starting after a commit's response observes it, across shapes. |
-| SHARE-1 | SingleProcess | A second open fails or supersedes while the holder lives; after the holder is killed, open succeeds. |
+| SHARE-1 | SingleProcess | `open_competing` fails with `SpaceBusy` while the holder lives; after `crash_and_reopen`, the space opens and has its schema. |
+| FENCE-1 | Fenced writer | After `take_over`, the new owner has every commit acknowledged at `Durable`; the old owner's next `Durable` commit, and every request after it, fails with `InstanceSuperseded`; the new owner commits. |
 | ASSERT-1 | Assert writes nothing | A passing `Assert` changes no version and refreshes no expiry. |
 | ASSERT-2 | Assert rejects | A failing `Assert` rejects the group and rolls back earlier operations; a version guard fails with `VersionMismatch`. |
 | ASSERT-3 | Assert and leases | `Assert` counts leased items and leaves `item_version` unchanged, so the worker's guarded finalize still commits. |
@@ -1864,17 +1993,22 @@ assert on final state through `get` and `read`.
 
 | Implementation | Pass | Fail | Skip |
 |----------------|------|------|------|
-| `fireweed-interface-memory` | 137 | 0 | 11 |
-| `fireweed-interface-postgres` (PostgreSQL 16) | 136 | 0 | 12 |
+| `fireweed-interface-memory` | 137 | 0 | 12 |
+| `fireweed-interface-postgres` (PostgreSQL 16) | 137 | 0 | 12 |
 
 Skipped on both: GRP-9, GRP-13 and COH-1 (cohorts are not declared yet);
 IDX-2 (harness gap: an index still building); REC-4 (harness gap:
-`StallAtReceive`); DUR-4 (harness gap: a child process killed with
-SIGKILL); SCAN-6 (local engine only: expired rows still stored). In-memory
-also skips DUR-3, DUR-5 and DUR-6 (`Durable` not declared) and SHARE-1
-(local engine only). PostgreSQL also skips DUR-2 (`Durable` is offered),
-DUR-3 and DUR-6 (harness gap: `HoldReplication`), DUR-5 (harness gap:
-`lose_local_storage`) and SHARE-1 (`MultiProcess`; MULTI-1 covers it).
+`StallAtReceive`); SCAN-6 (local engine only: expired rows still stored);
+FENCE-1 (no `take_over` control: neither has ownership epochs). In-memory
+also skips DUR-3 to DUR-6 (`Durable` and `Tracked` not declared) and
+SHARE-1 (no `open_competing` control). PostgreSQL also skips DUR-2
+(`Durable` is offered), DUR-3, DUR-5 and DUR-6 (no `hold_replication` or
+`lose_local_storage` control: the server is assumed fully replicated, so
+neither fault exists) and SHARE-1 (`MultiProcess`; MULTI-1 covers it). Its
+`crash_and_reopen` opens a new instance on the same database, so DUR-4
+runs. The Turso-queue session's `fireweed-local` reports 137/0/11 on
+Turso and SQLite before these controls; wiring its engine tests into them
+moves DUR-3 to DUR-6, SHARE-1 and FENCE-1 into the shared suite.
 Several tests still cover only part of what their row claims (TYP-1,
 CAST-1, GRP-3); generating them from the tables is open work.
 
@@ -1901,9 +2035,10 @@ type, selector writes, chunk sequences, aggregates and clock moves.
 
 | Implementation | Durability (min / max) | Visibility | Sharing | Shapes |
 |----------------|------------------------|------------|---------|--------|
-| PostgreSQL (`fireweed-interface-postgres`) | `FireAndForget` / `Durable` (default `Durable`) | `Immediate` | `MultiProcess` | Queue, Table |
-| Local engine (Turso MVCC on NVMe, S3 log; SQLite comparison arm) | `FireAndForget` / `Durable` (default `Tracked`) | `Immediate` | `SingleProcess` per space | Queue, Table |
-| In-memory (`fireweed-interface-memory`) | `FireAndForget` / `FireAndForget` | `Immediate` | `SingleProcess` | Queue, Table |
+| `fireweed-engine` PostgreSQL backend (today `fireweed-interface-postgres`, an interpreter over loaded records) | `FireAndForget` / `Durable` (default `Durable`) | `Immediate` | `MultiProcess` | Queue, Table |
+| `fireweed-engine` Turso backend (MVCC on NVMe, S3 log) | `FireAndForget` / `Durable` (default `Tracked`) | `Immediate` | `SingleProcess` per space | Queue, Table |
+| `fireweed-engine` SQLite backend | `FireAndForget` / `Tracked` (default `Tracked`) | `Immediate` | `SingleProcess` per space | Queue, Table |
+| `fireweed-engine` memory backend (today `fireweed-interface-memory`) | `FireAndForget` / `FireAndForget` | `Immediate` | `SingleProcess` | Queue, Table |
 
 ## Facade binding (summary for API-005)
 

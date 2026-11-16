@@ -23,7 +23,7 @@ ddx:
 
 | Date | Status | Deciders | Related | Confidence |
 |------|--------|----------|---------|------------|
-| 2026-11-13, revised 2026-11-15 | Proposed | Project owner | API-001, API-002, API-003, API-004, API-005, API-006, ADR-007, ADR-008, ADR-009, ADR-010, ADR-011, ADR-012, ADR-013, ADR-014, ADR-018, ADR-022, ADR-024, TD-002, TD-003, TD-006, TD-007, TD-008 | Medium |
+| 2026-11-13, revised 2026-11-16 | Proposed | Project owner | API-001, API-002, API-003, API-004, API-005, API-006, ADR-007, ADR-008, ADR-009, ADR-010, ADR-011, ADR-012, ADR-013, ADR-014, ADR-018, ADR-022, ADR-024, TD-002, TD-003, TD-006, TD-007, TD-008 | Medium |
 
 Revision 3 (2026-11-15) widens the boundary from a priority-queue interface
 to the data-plane storage interface for Snorri and Cayce. It follows owner
@@ -66,6 +66,30 @@ merge rules, and group commits gain a guard-only `Assert`. RESP is
 deprecated in favour of the request DSL; object-log is deprecated once the
 local engine ships its S3 log. Eighteen questions are resolved; questions 5
 and 15 wait on background for the owner, and questions 25 to 29 are new.
+
+A 2026-11-16 amendment to revision 7 records two more owner rulings on
+Snorri's items. Re-entry across runs is checked against a keyed record in
+a family space (D29), and a queue may opt out of the store's redelivery
+bound when its embedder parks crash-looping items itself (D30). Snorri's
+TD-012 revision 7 text answers question 15, which moves to the resolved
+table. Definitions larger than one value were question 30, settled the
+same day by capping their size (D31). The owner also accepted Snorri's
+space granularity, one space per (run, shard) (D32), which closes
+question 29.
+
+Revision 8 (2026-11-16, draft for review) recasts Fireweed as a compiler
+and an engine, in the pattern of weft and truss (D33, D34).
+`fireweed-compiler` checks a typed request IR against a space schema
+written in UMF and lowers it to SQL for one backend. `fireweed-engine` owns
+storage layout and runs the compiled SQL under Fireweed's rules for time,
+leases, durability and request records, on Turso, PostgreSQL, SQLite or in
+memory. Claims, bulk changes and queries become statements of one IR
+instead of fixed verbs beside a request model. Sections 2, 4, 6, 8, 11 and
+12 change, as do the alternatives, consequences and migration order; the
+rest of revision 7 stands. Where weft already has the machinery, Fireweed
+shares it, and weft changes to make that possible (D35). The owner then
+ruled on the new questions and on 26 to 28 (D36 to D40); question 31
+waits on a measurement.
 
 ## Context
 
@@ -155,7 +179,7 @@ needs Cayce's confirmation.
 | # | Decision | Source | Status in revision 7 |
 |---|----------|--------|----------------------|
 | D1 | Time-driven transitions are in the contract; no caller tick. | Owner, 2026-11-13 | Kept (§8). |
-| D2 | One time authority per storage. | Owner, 2026-11-13 | Kept. Claims take an optional eligibility time; lease time always comes from the authority (§8), pending Snorri O2. The Cayce project withdrew its "clock as an input to claim and lease" wording on 2026-11-15. |
+| D2 | One time authority per storage. | Owner, 2026-11-13 | Kept. Claims take an optional eligibility time; lease time always comes from the authority (§8). Snorri accepts this as its O2 (TD-012 revision 7). The Cayce project withdrew its "clock as an input to claim and lease" wording on 2026-11-15. |
 | D3 | ADR-008 ownership becomes internal to object-log, which declares `SingleProcess`. | Owner, 2026-11-13 | Moot once object-log is deprecated (D24). |
 | D4 | `Bounded` new-work visibility allowed, fails closed. | Owner, 2026-11-13 | Kept in the type. No v1 implementation declares it, and v1 conformance defines `Immediate` only (§7). |
 | D5 | RESP gets a `StreamGroup` family. | Owner, 2026-11-13 | Superseded by D25: RESP is deprecated. |
@@ -165,8 +189,8 @@ needs Cayce's confirmation.
 | D9 | The Postgres implementation is first-class, not only an oracle. A local engine (Turso MVCC on NVMe, S3 in the commit path; SQLite as comparison arm) follows and passes the same suite. Speed gates B1 to B4 apply to the local engine only. Durable Objects stay possible, not scheduled. | Owner via Cayce, 2026-11-15 | Adopted (§11). |
 | D10 | Cayce reads queue data only through versioned, named, declared reads, never engine tables. | Owner via Cayce, 2026-11-15 | Adopted (§6). |
 | D11 | All high-volume, fast-changing durable workflow data goes through Fireweed. The control plane is separate. Exhaust goes to Niflheim. | Owner via Cayce, 2026-11-15 | Adopted (§1). |
-| D12 | Requests are typed data with a selector, an action and a limit; a group commit is a list of them. Claim, bulk enqueue and complete stay fixed verbs. No SQL. Small expression language. Every write capped. Durability reported per commit. v1 covers what the Cayce UI and the recipient-lifecycle bulk operations need. Fireweed also provides ancillary storage shapes. | Owner via Cayce, 2026-11-15 | Adopted (§3 to §6, §10). |
-| D13 | "atomic writes should be per workflow or per campaign." | Owner, 2026-11-15 | A space is one workflow or one campaign (§3). Account-scoped records are open question 25. |
+| D12 | Requests are typed data with a selector, an action and a limit; a group commit is a list of them. Claim, bulk enqueue and complete stay fixed verbs. No SQL. Small expression language. Every write capped. Durability reported per commit. v1 covers what the Cayce UI and the recipient-lifecycle bulk operations need. Fireweed also provides ancillary storage shapes. | Owner via Cayce, 2026-11-15 | Adopted (§3 to §6, §10); the fixed verbs are amended by D33. |
+| D13 | "atomic writes should be per workflow or per campaign." | Owner, 2026-11-15 | A space never spans workflows or campaigns (§3); D32 splits Snorri's runs by shard. Account-scoped records are open question 25. |
 | D14 | Durability is chosen per request with Niflheim's write modes: "we need to be able to control the level of durability required and wait accordingly. niflheim has a spec for this, we should try to use the same if possible - durable, tracked, fire and forget". For PostgreSQL: "Just assume postgres is fully replicated and design the protocol to ensure transactions are used to achieve that assuming perfect server durability." | Owner via the Turso-queue session, and owner, 2026-11-15 | Adopted (§7). Resolves questions 13, 14 and 19. |
 | D15 | "fencing should happen by the control plane. we'll have to have some sort of recheck interval to force readers to switch to the new node." Via the Turso-queue session: "the same applies to stopping old writers. the lease can be managed by the control plane via the embedder." | Owner, 2026-11-15 | Adopted (§11). Resolves question 16. |
 | D16 | "this system isn't really meant to store blobs. even history will need to be supported for timeline and event triggering … fireweed is exposing a generic interface similar to a sql database but with more constraints. define another table, be done." | Owner, 2026-11-15 | Shapes are queues and tables; history and event feeds are sequenced tables (§3). Resolves questions 4 and 18. |
@@ -182,6 +206,18 @@ needs Cayce's confirmation.
 | D26 | "no need to migrate spaces"; via the Turso-queue session: "we don't need a migration path". | Owner, 2026-11-15 | A space stays on the implementation it starts on (§11). Resolves question 22. |
 | D27 | Via the Turso-queue session: "we do need to ensure that the dsl can be fully implemented on this model". | Owner, 2026-11-15 | The Turso-queue session mapped every Snorri DSL construct onto revision 6 (its plan, Part 2). The one gap, a guard-only operation, is D20; three smaller additions are questions 26 to 28. |
 | D28 | Crashes are the embedder's: "crashes can be handled by the control plane via the embedder (snorri/cayce)". | Owner via the Turso-queue session, 2026-11-15 | The control plane grants ownership; the store still bounds redelivery (D17). |
+| D29 | "use the family space record" for re-entry across runs. | Owner, 2026-11-16 | Adopted (§3). |
+| D30 | "accept Snorri's max_attempts opt-out". | Owner, 2026-11-16 | Adopted (§9). Amends D17: the store's bound is the default, and a queue may opt out. |
+| D31 | "Yes, cap at 256 KiB": Snorri caps workflow definitions at 256 KiB, one table value, and keeps transition output at 1 MiB inside the 2 MiB body. | Owner, 2026-11-16 | Adopted. Resolves question 30. No interface change. Cayce measured its shipped templates at 939 to 2,428 bytes in Snorri form, but enforces no size limit; a chain of about 245 send steps crosses 256 KiB. A cap rejects, it does not chunk: Cayce or Snorri's compiler rejects an oversized definition with a typed error when it is created, and Fireweed's `ValueTooLarge` is the backstop. |
+| D32 | "Yes, per run-shard": Snorri's spaces are one per (run, shard). | Owner, 2026-11-16 | Adopted (§3). Narrows D13: a space never spans workflows or campaigns, and a campaign may be split over several spaces. Resolves question 29. Events correlated to instances in several runs are written once per run space, deduplicated per space; cancelling a run is one commit per shard; on the local engine each space and each family space needs its own writer grant from the control plane, which may cover several of one holder's spaces. |
+| D33 | "We are trying to define a DSL that allows for the claim, bulk change, and query flexibility we need without the limitations of a fixed function calling api. It may not need to be sql, and it might be typed, but it's going to need to compile down to sql. Fireweed *is* effectively a compiler from 'some typed ir' to 'some database backend (turso, sqlite, postgres)'." The IR: "Own IR, weft style". The shape: "Fireweed is effectively becomming a similar system to truss + weft: fireweed-compiler + fireweed-engine[turso,postgres,sqlite,memory]". | Owner, 2026-11-16 | Draft in revision 8 (§2, §4, §11, §12). Amends D12: the fixed verbs become statements; consumers still write no SQL. |
+| D34 | "We should leverage umf for the typesystem, underlying schemas, ddl, etc" | Owner, 2026-11-16 | Draft in revision 8 (§6). |
+| D35 | "If there is a machinery we can share with weft, we shuold do so. I own weft and can make channges to it." On types: "the missing types are obvious additions to weft". | Owner, 2026-11-16 | Draft in revision 8 (§2). Fireweed's IR stays its own (D33); the machinery under it is shared with weft where weft has it. |
+| D36 | Question 31: "we need to measure. i'm worried deletes and indices will become problematic if we don't use indpendent tables" | Owner, 2026-11-16 | Question 31 stays open until both PostgreSQL layouts are measured (§11). |
+| D37 | Question 32: "yaml (json) syntax is ok for now." | Owner, 2026-11-16 | Programs and schemas are YAML or JSON documents read by one reader, as Snorri's workflow DSL is (§4). No text syntax in v1. |
+| D38 | Question 33: "it can live in umf, open an issue for it" | Owner, 2026-11-16 | The `umf.fireweed` extension is published in UMF: DocumentDrivenDX/umf#172 (§6). |
+| D39 | Question 34: "ok". Question 35: "yes". Questions 26, 27 and 28: "ok". | Owner, 2026-11-16 | Drafts adopted: no UMF declarative actions in v1; the engine trait narrows (§2); claim indexes lead with due time (§6); no combined-action statement; non-charging waits use `Rearm` on a recurring queue. |
+| D40 | Question 36: "do it. make sure to evolve the rest of the weft tooling around any reorganization." The missing types: "obvious additions to weft". | Owner, 2026-11-16 | Extraction from weft starts in the weft repository, in the draft order of §2, and weft's bindings, WASM build, specs and CI move with it. |
 
 ## Decision
 
@@ -204,24 +240,64 @@ Outside Fireweed:
 Fireweed's analytics cover live data only: counts by state, lag, and rate
 windows.
 
-### 2. The boundary is one interface crate
+### 2. A compiler and an engine
 
-API-006 defines the interface as Rust types and traits in one crate,
-`fireweed-interface` (working name). It depends on `fireweed-core` id types
-and general-purpose crates only. No public item exposes an implementation's
-internal mechanism: command log, command position, projection, apply
-frontier, ownership epoch, storage cell.
+Fireweed has the shape of weft and truss (D33). Weft compiles a query over
+UMF models into SQL for a registered backend and never runs it; truss owns
+a storage layout on PostgreSQL. Fireweed has three parts:
 
-An implementation is a crate that implements the interface with whatever
-internal design suits it. It depends on no other implementation crate.
-Consumers (`Fireweed` facade, Snorri, Cayce, `fireweed-resp`,
-`fireweed-conformance`) depend on the interface, not on implementations.
-`fireweed-server` and the embedding application are composition roots.
+| Crate | Role |
+|-------|------|
+| `fireweed-interface` | The IR types, the space schema types, the result and error types, and the `DataPlane` trait: `apply_schema`, `get_schema`, `execute(program)` for writes, `read(query)` for snapshot reads, `get_request` and `metrics` (D39). Depends on `fireweed-core` id types, `umf-core` and general-purpose crates only. |
+| `fireweed-compiler` | Resolves and type-checks a program against the space schema, builds a logical plan, and lowers it to one backend's SQL with bound parameters and result decoders, or refuses. Pure: no I/O, no clock, no storage crate. |
+| `fireweed-engine` | Owns each backend's storage layout and DDL, and runs compiled plans: transactions, request time, leases, durability, request records, replay, fencing and sweeps. Backends: Turso, PostgreSQL, SQLite and memory. |
+
+Fireweed shares weft's machinery wherever weft has it (D35), moved into
+crates both projects depend on, with weft changed as needed. Candidates,
+from weft's `weft-core` and `weft-postgresql`:
+
+- UMF model loading, name resolution to UMF identities, and typing by UMF
+  type families and facets;
+- exact literals, exact arithmetic and exact instants;
+- the typed expression and predicate core (field references, literals,
+  comparisons, boolean operators, arithmetic) and weft's selection format
+  for bulk updates (weft CONTRACT-009);
+- the backend boundary: capability manifests, binding validation, assess,
+  lower and emit, and refusal diagnostics (weft CONTRACT-002);
+- PostgreSQL emission: quoting, parameter slots, typed casts, collation and
+  result decoders;
+- canonical JSON encoding, golden plan fixtures and the conformance runner.
+
+Types weft lacks today, such as nullable fields, timestamps and floats, are
+added to weft (D35). Fireweed adds what weft has no reason to hold: queue
+statements and their
+semantics, leases, time, durability, request records, and execution.
+SQLite and Turso emission are new for both projects. Extraction starts
+with UMF model loading, resolution and typing, and exact values; then the
+expression and predicate core; then the backend boundary and PostgreSQL
+emission. Each part becomes a versioned crate in the weft repository that
+weft itself depends on, and weft's Python bindings, WASM build, specs and
+CI move with it (D40).
+
+The memory backend interprets the logical plan directly, without SQL. It is
+the reference interpreter: consumers test against it, and the differential
+test compares every SQL backend with it. Today's
+`fireweed-interface-engine`, the request logic that the in-memory and
+PostgreSQL implementations share, becomes that interpreter.
+
+No public item exposes a backend's internal mechanism: log, log position,
+ownership epoch or physical table name. Consumers (`Fireweed` facade,
+Snorri, Cayce, `fireweed-conformance`) depend on `fireweed-interface`.
+`fireweed-server` and the embedding application are composition roots that
+choose a backend.
 
 ### 3. Spaces and shapes
 
-A **space** is one atomic and ordering domain, owned by one tenant: one
-workflow or one campaign (D13). It holds named objects of two shapes,
+A **space** is one atomic and ordering domain, owned by one tenant, and
+never wider than one workflow or one campaign (D13). Snorri's spaces are
+one per (run, shard), where a campaign is a run and members are spread
+over a run's shards by subject hash (D32); every operation on one
+instance is then one commit. It holds named objects of two shapes,
 queues and tables, declared in the space's schema. A sequenced table is a
 table whose key the implementation assigns:
 
@@ -249,26 +325,77 @@ is no atomicity or ordering. Records that belong to an account rather than a
 campaign, such as suppression and per-contact send caps, cannot share a
 group with a campaign's effects; open question 25.
 
-### 4. Requests are typed data
+A rule that spans runs, such as Snorri's re-entry rules `never` and
+`after_duration`, is checked against one keyed record per (workflow family,
+subject) in a family space (D29). Admission updates that record with a
+guarded `Mutate` and then enqueues in the run's space. Two runs admitting
+the same subject at once serialize on the record, so only one wins. A
+crash between the two writes spends an enrolment without admitting the
+subject; replaying the admission with the same request ids repairs it.
 
-Every request is a Rust value, serializable as JSON. Together the requests
-and expressions are Fireweed's request DSL, which replaces RESP as the way
-consumers drive Fireweed (D25). Protobuf is dropped unless the DSL needs it.
-There is no method per operation and no SQL or SQL subset.
+### 4. Requests are programs in a typed IR
 
-- **Hot-path verbs** stay fixed and hand-tuned: `enqueue` (bulk push),
-  `claim`, `claim_by_item_ids`, `renew`, `finalize` (complete, fail, retry,
-  release, rearm).
-- **Writes** are operations: `Enqueue`, `Finalize`, `Renew`, `Reassign`,
-  `SetGates`, `SetQueueState`, `PutRows`, `Assert`, and `Mutate`. A `Mutate`
-  has a target object, a selection (keys, or a predicate over declared
-  fields), an action (set or increment fields, patch a JSON body by path,
-  reschedule, transition, change item gates, retire), a limit, and an
-  optional expectation on the number of matches. An unmet expectation
-  rejects the group, which gives compare-and-swap and conditional
-  increment. `Assert` is the same selection and expectation with no action:
-  a guard that never writes and never changes a version (D20).
-- **Reads** are point gets by id or key, and declared reads (§6).
+A consumer sends a **program**: typed data, serialized as JSON, never SQL
+text (D12). Together the IR and its expressions are Fireweed's request DSL,
+which replaces RESP as the way consumers drive Fireweed (D25). A program is
+a list of statements run in one space as one commit (§5). Draft statement
+set:
+
+- `Insert`: enqueue items or put table rows, with a key-conflict policy.
+- `Claim`: a selection over a queue, a claim order, a limit and a lease
+  duration; returns the leased items with their tokens.
+- `Settle`: complete, fail, retry, release or rearm items by id and token.
+  `Renew` and `Reassign` change a lease.
+- `Mutate`: a target object, a selection (keys, or a
+  predicate over declared fields), actions (set or increment fields, patch a
+  JSON body by path, reschedule, transition, change item gates, retire), a
+  lease policy, a limit, and an optional expectation on the number of
+  matches. An unmet expectation rejects the program, which gives
+  compare-and-swap and conditional increment.
+- `Assert`: a selection and an expectation with no action; a guard that
+  never writes and never changes a version (D20).
+- `Query`: a selection, a projection or aggregate with group by, an order
+  and a row cap. A declared read (§6) is a named, versioned `Query` stored
+  in the schema.
+- `SetGates` and `SetQueueState`.
+
+The `enqueue`, `claim`, `renew` and `finalize` calls of revisions 3 to 7
+become one-statement programs, and the facade keeps helpers that build
+them (§13).
+
+Compilation follows weft's layers (D33):
+
+1. **Resolve and type.** Names resolve to the space schema's UMF
+   identities, and every expression gets a UMF type (§6). There are no
+   implicit casts. An unknown, ambiguous or unsupported construct is
+   refused, never guessed.
+2. **Logical plan.** A typed tree with no table names, column names or
+   backend SQL. Queue semantics are expanded here. The compiler adds the
+   eligibility predicate to every claim, adds lease-token checks to settle,
+   renew and reassign, and adds attempt charges and version bumps. Only
+   `Claim`, `Settle`, `Renew` and `Reassign` may write an item's system
+   fields (state, lease token, lease expiry, attempt count, item version);
+   a `Mutate` that names one is refused. So D6, D17 and D18 hold without
+   fixed functions.
+3. **Lowering.** A backend lowers the plan to its SQL dialect with bound
+   parameters, result decoders and obligations, or refuses. Each backend
+   publishes a capability manifest; a missing capability is a refusal,
+   never a fallback to another strategy.
+4. **Execution.** The engine runs the SQL in one transaction, passes
+   request time as a bound parameter, and writes the request record in the
+   same transaction.
+
+A `Claim` on PostgreSQL lowers to one statement of the form `UPDATE items
+SET <lease, attempt, version> FROM (SELECT id FROM items WHERE <eligible>
+AND <filter> ORDER BY <claim order> LIMIT $n FOR UPDATE SKIP LOCKED) …
+RETURNING …`. SQLite and Turso use the same statement without `SKIP
+LOCKED`, since one writer owns a space. The engine caches compiled plans by
+schema version and statement shape, so the hot statements are compiled and
+prepared once; that cache replaces the hand-written verbs of revision 7.
+
+Programs are YAML or JSON documents read by one reader, as Snorri's
+workflow DSL is (D37). A text syntax may come later as a frontend that
+compiles to the IR, in weft's style.
 
 The expression language has literals, declared-field and JSON-path access,
 parameters, `now()`, comparison and boolean operators, `in`, arithmetic,
@@ -300,7 +427,18 @@ The standalone verbs keep API-001's per-item outcomes: a stale lease in a
 `finalize` call affects that entry only. Inside a group the same staleness
 rejects the group.
 
-### 6. Declared schema and declared reads
+### 6. The schema is UMF
+
+A space's schema is a UMF document (D34). UMF core types are the IR's type
+system. A published UMF extension, `umf.fireweed`, declares what UMF core
+does not: queues and their system fields, priority, leases, gates,
+cohorts, recurrence, merge rules, sequenced keys, row expiry, key retention
+and declared reads. It is published in UMF (D38,
+DocumentDrivenDX/umf#172). A UMF physical binding document per
+backend (UMF CONTRACT-042) holds layout and index choices. The engine
+generates each backend's DDL from the schema and its binding, the way UMF's
+DDD-to-PostgreSQL projection does (UMF CONTRACT-043). Fireweed reads UMF
+through the Rust crate `umf-core`, as weft does.
 
 Each space has a versioned schema: its objects, their typed fields, index
 hints, retention, and its declared reads. Only declared fields can appear in
@@ -309,13 +447,18 @@ values, such as an instance's await keys) and indexed per value. The
 implementation turns declarations into indexes. A field becomes usable once
 its index is ready, and `get_schema` reports index state. Schema changes
 are additive only (D22): spaces have finite lives, and a consumer that needs
-a different shape starts a new space.
+a different shape starts a new space. UMF's core-evolution check (UMF
+CONTRACT-083) decides whether a new schema version only adds.
 
 A table field may declare a **merge rule** (D20): `AddOnly` for a set (a
 write may add values, never remove them) or `NonDecreasing` for an integer,
 float or timestamp. A write that breaks a rule rejects the group, unless it
 is a `Mutate` that declares it overrides merge rules, which is how a
 suppression is lifted or a counter reset.
+
+A queue's claim index leads with due time, so a claim skips items that are
+not yet due without spending its scan budget (D39). Claim order within the
+eligible items stays priority.
 
 A declared read has a name, a version, a source object, parameters, a
 filter, a projection or aggregate, an order and a row cap. Consumers invoke
@@ -368,7 +511,11 @@ committed before its linearization point, whatever its durability level.
 **Observable state is a function of committed operations and time.** Lease
 expiry, `not_before` and backoff, cohort deadlines and retention take effect
 at their due instant. An implementation may sweep, evaluate lazily, or both.
-No caller drives a tick. API-006 fixes the processing order for transitions
+No caller drives a tick. Under compilation, time-driven state is derived:
+the compiler turns "lease expired", "due" and "past retention" into
+predicates that compare stored fields with the request-time parameter, so
+every statement sees due transitions. The engine writes a derived
+transition back when a statement touches the record or a sweep passes. API-006 fixes the processing order for transitions
 due at the same instant.
 
 **One time authority per space.** Each request uses one request time for
@@ -382,7 +529,7 @@ group, and after taking its locks in a `READ COMMITTED` verb (API-006
 §PostgreSQL rule 3). The first increment keeps request time on the space's
 row, which every write locks.
 
-`claim` and `claim_by_item_ids` take an optional `eligibility_time`. It
+A `Claim` (and `claim_by_item_ids`) takes an optional `eligibility_time`. It
 replaces the authority only when deciding whether `not_before` and backoff
 have passed for that claim. Lease expiry, attempt timestamps, cohort
 deadlines, retention and `now()` in expressions always use the authority.
@@ -411,6 +558,17 @@ an item every time therefore cannot loop on it forever. This amends
 API-001, where expiry charged nothing and `max_attempts` was checked only on
 a retry finalize.
 
+A queue may opt out of that bound by declaring `max_attempts = u32::MAX`
+(D30). Snorri does: it parks an item after K claims without a commit and
+reports it to the control plane, so the item's pending effect goes through
+recovery instead of failing silently. An embedder that opts out takes over
+the bound, and its count is only as good as the claims' durability: on
+the local engine a claim lost in a crash leaves no attempt charged, so
+Snorri claims at `Durable` there (one durable write per claim batch), or
+at `Tracked` except for two lease periods after a crash takeover, which
+needs a `previous_released` flag on the control plane's grant. Neither
+needs an interface change. On PostgreSQL every claim is `Durable`.
+
 A `Mutate` that selects a leased item applies its lease policy: skip it
 (default), reject the group, preserve the lease (only for reschedule,
 field, body and gate changes), require a matching token, or break the lease
@@ -438,17 +596,20 @@ key). A chunked `Mutate` must be the only operation in its commit. A step
 that reaches a cohort it cannot take whole skips that cohort and counts it,
 so every step makes progress.
 
-### 11. Implementations
+### 11. Engine backends
 
 | Implementation | Status | Durability | Sharing |
 |----------------|--------|------------|---------|
-| PostgreSQL (`fireweed-interface-postgres`) | First-class and production-supported. Defines correct semantics for the differential test. Snorri and Cayce build against it now. | `FireAndForget`; `Durable` by default | `MultiProcess` |
-| Local engine: Turso MVCC on NVMe, S3 log; SQLite as comparison arm | Later, in the Turso-queue session's phases L0 to L4. Passes the same suite and the differential test. Speed gates B1 to B4 (Turso-queue plan §3.8) apply here only. | All three; `Tracked` by default | `SingleProcess` per space |
-| In-memory (`fireweed-interface-memory`) | For consumers' tests, so that nobody re-implements Fireweed in memory. | `FireAndForget` | `SingleProcess` |
+| PostgreSQL | First-class and production-supported. Snorri and Cayce build against it first. Real tables generated from each space schema; per-space or shared tables, decided by measurement (question 31, D36). | `FireAndForget`; `Durable` by default | `MultiProcess` |
+| Turso: MVCC on NVMe, S3 log | The local engine, in the Turso-queue session's phases L0 to L4. Speed gates B1 to B4 (Turso-queue plan §3.8) apply here only. One database per space. | All three; `Tracked` by default | `SingleProcess` per space |
+| SQLite | The local engine's comparison arm and a single-process backend. One database per space. | `FireAndForget`, `Tracked` | `SingleProcess` per space |
+| Memory | The reference interpreter (§2), for consumers' tests and the differential test. | `FireAndForget` | `SingleProcess` |
 | Object log × Turso (current runtime) | Deprecated once the local engine's S3 log passes (D24). Not wrapped. | — | — |
 | Durable Objects | Possible: every request is one atomic step. Not scheduled. | — | — |
 
-The Postgres implementation keeps TD-002's queue tables, indexes, `SKIP
+The PostgreSQL backend replaces the revision 6 increment
+(`fireweed-interface-postgres`), which loads whole queues and tables and
+runs the shared request logic in Rust. It keeps TD-002's indexes, `SKIP
 LOCKED` claim and group and cohort locking, and drops the command log,
 `LeaseExpired` commands, `assignment_epoch` fencing and epoch-fenced
 sweepers. Group commits and chunk steps run at `SERIALIZABLE` where they
@@ -467,10 +628,12 @@ next upload fails and no `Durable` commit is lost or forked. `FireAndForget`
 and `Tracked` commits touch only the local disk, so only the control
 plane's rule protects them: no new epoch while the old process may still
 run. Clients recheck placement on an interval and after a refusal, so
-readers move to the new node. Ownership is a constructor parameter, not a
-`DataPlane` operation. A fenced engine fails every later request with the
-definitive `InstanceSuperseded`, and a space opened at a higher epoch
-restores from the S3 log. Item state, including attempt counts, moves with
+readers move to the new node. The control plane grants an epoch per space,
+and the engine takes a space through a method on its own type
+(`LocalDataPlane::acquire`), not a `DataPlane` operation. Fencing is per
+space: a fenced space fails every later request to it with the definitive
+`InstanceSuperseded`, while the engine's other spaces keep serving, and a
+space opened at a higher epoch restores from the S3 log. Item state, including attempt counts, moves with
 the log: a clean handover keeps all of it, and a crash keeps everything up
 to the last shipped frame. Item leases stay with Fireweed; the control
 plane's lease covers only which node writes the space.
@@ -485,16 +648,21 @@ The conformance suite tests through the interface only. It reads
 atomicity, caps and chunking, declared reads, the expression semantics, the
 time rules under a manual clock, concurrent claims, and crash and reopen in
 a killed child process. Each rule is pinned by a named test (API-006
-§Rule-pinning tests) that every implementation runs. A test-only crate runs
-a differential test against the Postgres implementation, including
-generated expressions and aggregates. The suite starts as
+§Rule-pinning tests) that every backend runs. As weft requires of its
+backends, the suite is one corpus of programs, expected results and
+expected refusals that every backend must pass before it claims a
+capability. A test-only crate runs a differential test of every SQL backend
+against the memory backend's interpreter, including generated expressions,
+aggregates and programs; the compiler's logical plans are checked against
+golden fixtures. The suite starts as
 `fireweed-interface-conformance` beside the existing `fireweed-conformance`,
 which keeps testing the current runtime until migration step 6.
 
 ### 13. The facade and RESP
 
 `Fireweed` (API-005) becomes a concrete wrapper over `Arc<dyn DataPlane>`,
-with convenience helpers over the verbs and request types. It names no
+with helpers that build the common programs (enqueue, claim, settle,
+renew). It names no
 implementation. RESP is deprecated for now in favour of the request DSL
 (D25): `fireweed-resp` stays frozen on the current runtime and is not
 ported.
@@ -519,7 +687,12 @@ not on the interface or on `Fireweed`.
 | Postgres as test oracle only | Less to support | Snorri and Cayce cannot build until the local engine exists | Rejected (D9) |
 | A separate store per shape | Each store tuned to its shape | No atomic commit across shapes; consumers coordinate stores themselves | Rejected |
 | Caller-supplied lease time, or a two-reading `Clock` (Turso queue plan §1.4 options A and C) | Matches CONTRACT-005 directly | Two time sources for lease fencing | Rejected for lease time; eligibility time adopted |
-| **One data-plane interface: spaces, queues and tables, typed requests, group commit, declared reads, Postgres first** | Matches the intent; one abstraction for all workflow data | Large interface to specify and test | **Proposed** |
+| Interpret requests in Rust over records loaded from storage (revisions 5 to 7) | One code path for every implementation | Loads whole objects; cannot use indexes or `SKIP LOCKED`; every database is a store, not an engine | Rejected (D33); kept as the memory backend's reference interpreter |
+| Fixed verbs beside a request model (revisions 3 to 7) | Hand-tuned hot paths | Each new claim or bulk need is a new verb | Rejected (D33); the plan cache keeps hot statements fast |
+| Extend weft with queue statements | One language across truss, ashlar and Fireweed | Weft has no writes beyond a bulk `UPDATE` and no nulls, timestamps or floats; queue semantics would enter a read-and-transform compiler | Rejected for the IR (D33) |
+| Share weft's machinery under Fireweed's own IR | One implementation of UMF resolution, typing, exactness, backend manifests and PostgreSQL emission; fixes land in both | Weft's code is sliced by dialect version and feature-gated, so shared parts must first move into stable crates | Adopted (D35) |
+| Fireweed's own schema language and type system | No dependency | Duplicates UMF's types, evolution check and DDL generation | Rejected (D34) |
+| **One data-plane IR over spaces, queues and tables, typed by UMF, compiled to SQL per backend, with group commit and declared reads; PostgreSQL first** | Matches the intent; one abstraction for all workflow data; claims, bulk changes and queries in one language | A compiler and four backends to specify and test | **Proposed** |
 
 ## Consequences
 
@@ -531,8 +704,13 @@ not on the interface or on `Fireweed`.
 | Positive | Body patches shrink requests, and table rows take independently changing data out of the instance body. Engines still rewrite a stored JSON value on update. |
 | Negative | Large payloads (Snorri's transition outputs, workflow definitions) need a store outside Fireweed, referenced by a field. |
 | Negative | Records scoped to an account cannot be checked atomically with a campaign's effects (open question 25). |
+| Negative | With one space per (run, shard) (D32), an event for instances in several runs is one commit per run space, deduplicated per space only, and cancelling a run is one commit per shard. |
 | Positive | Expression, aggregate, group-commit and time rules are pinned by named conformance tests that both engines run. |
-| Positive | Correctness is defined by observable behaviour and checked against Postgres. |
+| Positive | Correctness is defined by observable behaviour and checked against the reference interpreter on every backend. |
+| Positive | New claim shapes, bulk changes and queries need no new API: they are programs the compiler checks and lowers. |
+| Positive | Schemas, types and DDL come from UMF, so the Cayce UI, generated types and Niflheim exports can read the same schema. |
+| Negative | Fireweed takes on a compiler: name resolution, typing, plan building and lowering for three SQL dialects, with golden fixtures for each. |
+| Negative | Fireweed depends on UMF's Rust crates and on UMF types it needs that are not in core yet (D38, DocumentDrivenDX/umf#172). |
 | Negative | The interface is much larger than a queue API. The expression language must behave identically on every implementation. |
 | Negative | Snorri migrates its side records, fences and in-memory idempotency to Fireweed shapes, and to token-addressed finalize. |
 | Negative | Every selector and read needs an index-backed conjunct, which constrains ad-hoc queries. |
@@ -575,16 +753,18 @@ object-log, RESP and TD-003 changes land at step 6.
 2. Write `fireweed-interface-conformance` against it, and the in-memory
    implementation `fireweed-interface-memory` alongside, so the suite has a
    first target. (Started in revision 5.)
-3. Build the Postgres implementation: queues and verbs, then group commit,
-   tables, declared reads and sequenced tables. Add the differential test;
-   Postgres becomes the reference once it passes the suite. (Started in
-   revision 6: queues, tables, group commit, request records, claims,
-   selector writes and declared reads, with a per-space lock and whole-object
-   loads; indexed loading and the concurrent protocol come next.)
+3. Build `fireweed-compiler` and `fireweed-engine` (revision 8): the space
+   schema as UMF with the `umf.fireweed` extension; the IR and logical plan;
+   the memory backend as the reference interpreter, from today's
+   `fireweed-interface-engine`; then the PostgreSQL backend as SQL lowering,
+   with DDL generated from UMF. Add the differential test. Revision 6's
+   PostgreSQL increment, which interprets requests over loaded records, is
+   superseded and kept only until the PostgreSQL backend passes the
+   suite.
 4. Cut `Fireweed` over to the interface. Snorri and Cayce adopt it on
    Postgres. The old facade and runtime stay frozen until this step lands.
-5. Build the local engine and run it through the suite, the differential
-   test and gates B1 to B4.
+5. Build the SQLite and Turso backends and run them through the suite, the
+   differential test and, for Turso, gates B1 to B4.
 6. Deprecate object-log once the local engine's S3 log passes (D24), and
    RESP (D25). Retire
    `StorageConfig`, `RETIRED_STORAGE_CELL` and whatever the decisions remove.
@@ -597,7 +777,7 @@ object-log, RESP and TD-003 changes land at step 6.
 | # | Question | Ruling |
 |---|----------|--------|
 | 1 | Names | Kept (D23). |
-| 2 | Space granularity | One workflow or one campaign (D13); consequence in question 25. |
+| 2 | Space granularity | At most one workflow or campaign (D13); Snorri uses one per (run, shard) (D32); consequence in question 25. |
 | 3 | Object-log's future | Deprecated once the local engine's S3 log passes (D24). |
 | 4 | Blobs, event logs, history in v1 | No blobs; history and event feeds are sequenced tables (D16). |
 | 6 | Admission chunk state | A table row in the data plane (D21). |
@@ -613,11 +793,41 @@ object-log, RESP and TD-003 changes land at step 6.
 | 17 | Renew and `item_version` | Renew bumps it (D18). |
 | 18 | Event log sequence on Postgres | Event logs are gone; a sequenced table's counter is assigned under the space's writer lock today, and its row lock under the target protocol (D16). |
 | 19 | Postgres per-request durability | Per request: `synchronous_commit = off` for `FireAndForget`, a normal commit otherwise (D14). |
-| 20 | Bounding redelivery | Lease expiry counts toward `max_attempts` (D17). |
+| 15 | Snorri's open items | Answered by Snorri TD-012 revision 7 (below). |
+| 20 | Bounding redelivery | Lease expiry counts toward `max_attempts` (D17); a queue may opt out with `u32::MAX` (D30). |
+| 30 | Definitions larger than one value | Snorri caps definitions at 256 KiB and transition output at 1 MiB (D31). |
+| 29 | A space per Snorri shard | One space per (run, shard) (D32); re-entry across runs uses the family record (D29). |
+| 26 | Claim order with sleeping items | Claim indexes lead with due time (D39). |
+| 27 | Several actions on one record | No combined statement; a program holds several statements on one key (D39). |
+| 28 | Timers that do not charge attempts | `Rearm` on a recurring queue (D39). |
+| 32 | Statement set and surface | The §4 statements; YAML or JSON documents, no text syntax in v1 (D37). |
+| 33 | The `umf.fireweed` extension | Published in UMF, DocumentDrivenDX/umf#172 (D38). |
+| 34 | UMF declarative actions | Not in v1 (D39). |
+| 35 | The engine trait | Narrowed (D39). |
+| 36 | What to extract from weft | The §2 order, with weft's tooling evolved around it (D40). |
 | 21 | Choices made without a ruling | Adopted as needed, including `SERIALIZABLE` where it is required (D19). |
 | 22 | Moving spaces between implementations | Not needed (D26). |
 | 23 | Merge policies | `AddOnly` and `NonDecreasing` field rules, with an explicit override (D20). |
 | 24 | Guard-only operation | `WriteOp::Assert` (D20). |
+
+Snorri's TD-012 revision 7 (uncommitted there; sent to this session on
+2026-11-16) answers question 15:
+
+- O2, claim time: callers pass only an eligibility time; lease time comes
+  from the store (D2).
+- O14, how Cayce tells Snorri where the queues live: a Snorri-defined
+  store configuration from which Snorri builds the implementation. It is
+  between Snorri and Cayce and needs nothing from this interface.
+- O15, durability: withdrawn; Snorri uses per-request levels (D14) and its
+  per-class choices are in API-006's Snorri inventory.
+- O16, ancillary state: counters and admission state become tables (D21,
+  question 5); history goes to Niflheim and to sequenced tables (D16);
+  idempotency maps become a table with row expiry. Definitions of 31 to
+  43 KB fit a table row, and Snorri caps them at 256 KiB (D31).
+- O17, what a space is: one per (run, shard) (D32).
+- O18 and O19, the ownership-epoch and poison-report ports: interfaces
+  between Snorri and Cayce's control plane. They fit §11's fencing, and
+  O19's attempt counting is D30.
 
 ### Still open
 
@@ -635,13 +845,6 @@ object-log, RESP and TD-003 changes land at step 6.
    account, so it falls under question 25; and Snorri's TD-011 recorded an
    owner decision that "cap counters stay in Dragonfly", shared with 7th
    Sense, which D21 reverses unless 7th Sense must keep reading them.
-15. **Snorri's open items O2, O14, O15 and O16.** Their text is in Snorri's
-    TD-012 revision 6, which was never committed; no copy exists on this
-    machine. From how this ADR used them: O2 (claim time) matches §8's
-    `eligibility_time`, and D2 settles it; O14 and O15 (durability) are
-    answered by D14; O16 (counters and admission state in Fireweed) is
-    answered in direction by D21 and in shape by question 5. The Snorri
-    session should confirm against its own text.
 25. **Account-scoped records across campaign spaces.** Suppression and
     per-contact send caps belong to an account, but a space is one
     workflow or campaign (D13), and a group cannot span spaces. Options:
@@ -654,34 +857,23 @@ object-log, RESP and TD-003 changes land at step 6.
     first and give the slot back if the send's commit fails, as Cayce's
     design does today (it accepts no refund and fails open). Draft: (a) for
     suppression, which must be exact at send time; (c) for send caps.
-26. **Claim order with sleeping items.** A claim's scan budget counts items
-    that are gated or not yet due, and claim order is priority only, so
-    sleeping Snorri instances at the head of a queue can exhaust the budget
-    and starve claims. Snorri's workaround is priority = due time. Add a
-    claim order of due time first, or require implementations to skip items
-    not yet due without charging the budget? (Turso-queue session.)
-27. **Several actions on one record.** A Snorri wake patches the inbox,
-    removes the await key and reschedules, which today takes three `Mutate`
-    operations on one key in one group. Add `Action::Seq(Vec<Action>)`?
-    (Turso-queue session.)
-28. **Timers that do not charge attempts.** A Snorri `wait` through
-    `Retry { not_before }` counts toward `max_attempts`. On a queue
-    declared with `recurrence`, `Rearm` reschedules without charging, and
-    the DSL scenarios use it (DSL-2 shows both). Is declaring instance
-    queues recurring acceptable, or should any queue get a non-charging
-    reschedule? Draft: use `Rearm`; no new outcome. (Turso-queue session.)
-29. **A space per Snorri shard.** The Snorri API session (TD-012 revision
-    7, uncommitted there) asks that each space hold at least one whole
-    shard, so every workflow operation is one commit. That fits D13 if a
-    Snorri shard never spans workflows or campaigns; if a shard holds
-    instances of several campaigns, D13 splits it and cross-campaign
-    operations in one shard stop being atomic. Which does Snorri shard by?
+31. **PostgreSQL layout.** Each space schema becomes real tables. Either
+    every space gets its own tables (in its own PostgreSQL schema), or spaces
+    on one schema version share tables with the space id leading every key
+    and index. The owner is concerned that deletes and indexes become a
+    problem without independent tables (D36), so both are measured before
+    choosing. The measurement: 1,024 Snorri spaces and more, at the Snorri
+    inventory's rates; claim and commit latency; index size and bloat;
+    vacuum and autovacuum load; the cost of creating a space and of
+    retiring or deleting a whole space; and catalog and plan-cache cost
+    with thousands of tables.
 
 ## Risks
 
 | Risk | Prob | Impact | Mitigation |
 |------|------|--------|------------|
 | Expression and aggregate results differ between Postgres and the local engine (collation, nulls, overflow, float rounding) | H | H | API-006 fixes evaluation order, faults, casts and aggregate precision; rule-pinning tests and the differential test check them. |
+| Compiled SQL diverges from the reference interpreter on one backend | H | H | Golden plan fixtures, the shared corpus with expected refusals, and generated programs in the differential test. A backend refuses what it cannot honour. |
 | Postgres group commits at `SERIALIZABLE` retry under contention | M | M | Bounded retries, then `Contention`; hot paths use the verbs at `READ COMMITTED` with explicit locks. The first increment serializes writes per space instead. |
 | The interface grows into a general database | M | H | No joins, capped requests, index-backed selectors, live data only; history to Niflheim. |
 | A hot table row (counter, rollup) serializes commits on Postgres | M | M | Open question 5; rate windows keyed by bucket spread the load. |
