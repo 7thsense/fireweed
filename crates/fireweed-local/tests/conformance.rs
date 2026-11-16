@@ -91,14 +91,6 @@ fn next_owner(cfg: &Config, tag: &str) -> Config {
     c
 }
 
-/// DSL-12 still compares a replayed tick with the original including
-/// `durability` (`scenarios.rs`, "replayed tick differs"); 8faede5e moved
-/// the other eight replay checks to `same_replay`. With shipping, a replay
-/// reports the level reached now (API-006 §Replay rule 2), so it differs in
-/// that field alone. Reported to the interface session on 2026-11-16;
-/// remove once DSL-12 uses `same_replay`.
-const REPLAY_DURABILITY: &[&str] = &["DSL-12"];
-
 fn run_arm(backend: Backend, tag: &str, shipping: bool) {
     let factory = |clock: Arc<ManualClock>| -> Instance {
         let mut cfg = Config::new(scratch(tag), backend);
@@ -160,17 +152,7 @@ fn run_arm(backend: Backend, tag: &str, shipping: bool) {
     };
     let report = run(&factory);
     println!("{tag}: {}", report.summary());
-    let failures: Vec<_> = report
-        .failures()
-        .into_iter()
-        .filter(|(id, _)| {
-            let known = shipping && REPLAY_DURABILITY.contains(id);
-            if known {
-                println!("{tag}: KNOWN SUITE CONFLICT {id}: compares a replay's `durability`");
-            }
-            !known
-        })
-        .collect();
+    let failures = report.failures();
     assert!(
         failures.is_empty(),
         "{tag}: {} rule-pinning tests failed:\n{}",
