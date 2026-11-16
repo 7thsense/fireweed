@@ -332,25 +332,26 @@ impl LocalDataPlane {
             store::store(db, &before, &space, t)?;
             Ok(out)
         })?;
-        self.settle(sp, level)?;
+        let wait = self.settle(sp, level)?;
+        drop(guard);
+        await_durable(wait)?;
         Ok(out)
     }
 
-    /// After a commit: queues its log bytes for shipping, checkpoints when
-    /// the log is long, and waits for `Durable` if asked.
-    fn settle(&self, sp: &mut OpenSpace, level: DurabilityLevel) -> DpResult<()> {
+    /// After a commit, under the space lock: queues its log bytes for
+    /// shipping and checkpoints when the log is long. Returns what a
+    /// `Durable` request must wait for; the caller waits after releasing
+    /// the space lock, so other writers go on meanwhile.
+    fn settle(&self, sp: &mut OpenSpace, level: DurabilityLevel) -> DpResult<Option<DurableWait>> {
         let Some(sh) = sp.shipper.clone() else {
-            return Ok(());
+            return Ok(None);
         };
         let mut n = sh.after_commit()?;
         if sh.checkpoint_due() {
             sp.db.checkpoint()?;
             n = sh.after_checkpoint()?;
         }
-        if level == DurabilityLevel::Durable {
-            sh.await_durable(n, DurabilityLevel::Tracked)?;
-        }
-        Ok(())
+        Ok((level == DurabilityLevel::Durable).then_some((sh, n)))
     }
 
     /// Runs a read on the space. Request time is fixed under the space lock
@@ -399,6 +400,16 @@ fn transaction<T>(
             let _ = db.exec("ROLLBACK", &[]);
             Err(e)
         }
+    }
+}
+
+/// A shipper and the commit index a `Durable` request waits for.
+type DurableWait = (Arc<ship::SpaceShipper>, u64);
+
+fn await_durable(wait: Option<DurableWait>) -> DpResult<()> {
+    match wait {
+        Some((sh, n)) => sh.await_durable(n, DurabilityLevel::Tracked),
+        None => Ok(()),
     }
 }
 
@@ -470,7 +481,9 @@ impl DataPlane for LocalDataPlane {
                 store::store(db, &before, &space, space.last_time)?;
                 Ok(resp)
             })?;
-            self.settle(sp, level)?;
+            let wait = self.settle(sp, level)?;
+            drop(guard);
+            await_durable(wait)?;
             Ok(resp)
         })()))
     }
