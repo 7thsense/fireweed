@@ -22,6 +22,8 @@
 //! in SQL, loading only the records a request touches, MVCC snapshot reads
 //! concurrent with the writer, group batching of commits.
 
+#[cfg(feature = "s3")]
+pub mod s3;
 pub mod ship;
 pub mod sql;
 mod store;
@@ -154,6 +156,15 @@ impl LocalDataPlane {
                 .as_ref()
                 .is_some_and(|sh| sh.is_fenced())
         })
+    }
+
+    /// Opens `key` now rather than on its first request. With shipping,
+    /// this is the takeover: it restores the space if a lower epoch wrote
+    /// it last and writes the takeover record, which fences the previous
+    /// owner. The control plane calls it when it grants this engine the
+    /// space. Returns whether the space exists (locally or in the log).
+    pub fn acquire(&self, key: &SpaceKey) -> DpResult<bool> {
+        Ok(self.space(key, false)?.is_some())
     }
 
     /// The space's shipper, if it is open with shipping (for tests).
