@@ -520,11 +520,36 @@ The object-log and RESP decisions are ADR-025 step 6, not this plan.
 Crate `crates/fireweed-local`, on Turso 0.8.3 from crates.io, implements `DataPlane`. Local commits only,
 not pushed.
 
-**L1, first increment.** One database per space, one writer per space under a mutex, one transaction
-per write request. The request logic is the shared `fireweed-interface-engine`, as in the PostgreSQL
-first increment: a request loads the objects it names and writes back what changed, stored as JSON
-records. The §3.4 schema and the §3.5 claim statement are not built yet, so a request costs time in
-proportion to its queue's size. Phase L2 numbers are therefore meaningless until they are.
+**L1.** One database per space, one writer per space under a mutex, one transaction per write
+request. The request logic is the shared `fireweed-interface-engine`. A request loads only what it
+needs, through indexes, and writes back what changed:
+
+| Request | Loads |
+|---|---|
+| Claim | A prefix of claim order (pending items, and leased items with an expired lease), widened until the claim is decided |
+| Enqueue | The items with the same client keys |
+| Finalize, renew, reassign, claim by ids | The lease targets |
+| Row writes and gets | Those keys |
+| Reads, metrics, discovery, `Where` selections, writes to objects with a `Unique` field | The whole object, for now |
+
+Items are stored as JSON records with indexed columns: state, claim-order priority, lease expiry,
+attempt count and client key. The claim index is partial on pending items.
+
+Two Turso 0.8.3 planner gaps shaped the layout; both are upstream candidates:
+- With a `(queue, item_id)` key, Turso chose that index for `queue = ? AND ckey = ?` and scanned the
+  queue. `item_id` is now the rowid.
+- Turso ignores a partial index for `ckey = ?`. The key index is now a plain index.
+
+**Against API-006 revision 8 (draft, 2026-11-16).** Revision 8 makes requests programs in a typed IR.
+`fireweed-compiler` lowers them to SQL per backend, and `fireweed-engine` runs the result. This crate
+is the revision 7 shape: it interprets requests over loaded records, which revision 8 keeps only for
+the memory backend. Two things carry over as the Turso backend:
+- the storage layout, one database per space with the claim index;
+- the engine's duties: transactions, request time, durability, log shipping, takeover and fencing.
+
+The claim prefix query is the shape revision 8 lowers a `Claim` to. Moving the semantics into SQL
+waits for the compiler. That is under way only as the weft extraction, and the interface session has
+not started the compiler or the engine crates.
 
 | Conformance run | Passed | Failed | Skipped |
 |---|---|---|---|
@@ -569,7 +594,29 @@ DUR-4 (SIGKILL) is not covered yet.
 - **`Durable` waits outside the space lock**, so transitions keep committing while a claim waits.
 - **MinIO honours `If-None-Match: *`** (tested). Real S3 is not tested.
 
-**First gate measurements.** These are harness checks, not gate results:
+**Measurements after targeted loading (2026-11-16).** All on tmpfs, so with no fsync cost, and one
+run each.
+
+- **B2 without shipping, 100,000 items:** 20 s, or 5,068 items/s. The first increment ran 1,278/s at
+  5,000 items and grew quadratically.
+- **The checkpoint threshold dominates with shipping.** Turso's default is about 4 MB. At 16 MB the
+  in-memory MVCC store grows, and `SortableIndexKey::compare` alone takes 21% of CPU. At 50,000
+  items, shipping with `Tracked` claims ran:
+  - 804 items/s at 16 MB;
+  - 3,870 items/s at 4 MB;
+  - 3,659 items/s at 1 MB.
+
+  The default is now 4 MB. At 100,000 items, `Tracked` with shipping ran 3,267–3,539 items/s.
+- **`Durable` claims ran at only 39–43% of `Tracked` at 100,000 items.** A `Durable` claim waits
+  behind any page delta or base queued before it.
+- **Each checkpoint reads and diffs the whole database file.** This costs time in proportion to the
+  database's size, and full bases recur once deltas outgrow the database. Upload volume is about
+  12 KB per item for this workload.
+
+Fixing the `Durable` and checkpoint costs needs Turso to expose the pages a checkpoint writes (§1.7
+gap 1), so the engine can ship them without reading the file.
+
+**First gate measurements (before targeted loading).** These are harness checks, not gate results:
 
 - 5,000 items for B5 and 256 spaces for B6;
 - `/tmp` on tmpfs, so there is no fsync cost;
