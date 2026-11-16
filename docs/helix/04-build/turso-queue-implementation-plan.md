@@ -17,8 +17,7 @@ ddx:
 # Build Plan: The Local Engine (Turso MVCC with an S3 Log) behind Fireweed's Data-Plane Interface
 
 > **Status (2026-11-15).** ADR-025 makes Fireweed the complete data-plane storage API for
-> Snorri and Cayce: queues, tables, event logs and blobs behind one `DataPlane` interface (API-006
-> revision 6). PostgreSQL is the first full implementation and defines the semantics. This plan is
+> Snorri and Cayce: queues and tables behind one `DataPlane` interface (API-006 revision 7). PostgreSQL is the first full implementation and defines the semantics. This plan is
 > the later **local engine**: Turso MVCC on NVMe with S3 in the commit path, behind the same
 > interface, passing the same conformance suite and the differential test against Postgres (ADR-025
 > migration step 5). Turso is the owner's choice (Rust, open source, gaps closed upstream; no Go).
@@ -31,8 +30,9 @@ ddx:
 ## Scope
 
 1. **Storage design.** One Turso MVCC database per space, with queue state in tables as the system of
-   record (§3.4), the claim statement (§3.5), and chunked multi-item writes (§3.5a). Tables, event
-   logs and blobs follow in the order the conformance suite needs them (Part 4).
+   record (§3.4), the claim statement (§3.5), and chunked multi-item writes (§3.5a). Tables, including
+   sequenced tables for history and event feeds, follow in the order the conformance suite needs them
+   (Part 4).
 2. **Durability and ownership.** Niflheim's write modes per request, an S3 log through Turso's
    `DurableStorage` (§5.1), and ownership epochs supplied by the embedder's control plane (§5.2).
 3. **Speed gates B1 to B4** (§3.8), which apply to this engine only (ADR-025 D9).
@@ -47,8 +47,8 @@ which is not needed (owner, 2026-11-15).
 
 | Who | Owns |
 |---|---|
-| Embedder's control plane (Snorri or Cayce, on Postgres) | Space placement and ownership leases; deciding when a space moves; handling crash loops and poison items from `attempt_count` |
-| Local engine | Storage; acknowledging each request at its write mode; enforcing the ownership epoch it was given; stopping when S3 shows a newer owner |
+| Embedder's control plane (Snorri or Cayce, on Postgres) | Space placement and ownership epochs; deciding when a space moves; parking a poison item before `max_attempts` if it wants to |
+| Local engine | Storage; bounding redelivery with `max_attempts` (ADR-025 D17); acknowledging each request at its write mode; enforcing the ownership epoch it was given; stopping when S3 shows a newer owner |
 | Cayce hosting | Machines, NVMe placement, the S3 bucket |
 
 ## Stack context
@@ -61,7 +61,7 @@ which is not needed (owner, 2026-11-15).
 | Niflheim | The tenant's analytic data plane. Its write modes are the model for §5.1. |
 | Postgres | Control plane and orchestration, including space ownership (§5.2). Also the first Fireweed implementation. |
 
-One machine hosts several spaces. Space granularity is ADR-025 open question 2.
+One machine hosts several spaces. A space is one workflow or one campaign (ADR-025 D13).
 
 ---
 
@@ -220,7 +220,7 @@ a crash between PUT and publication; real S3; and 5M rows.
 
 Owner requirement (2026-11-15): the Snorri DSL must be fully implementable on this model. The check
 below maps each DSL construct (Snorri `dsl-language-reference.md`, main as of 2026-10-15, with
-`storage-needs-first.md` and `storage-decision-packet.md` of 2026-11-13) onto API-006 revision 6. Newer
+`storage-needs-first.md` and `storage-decision-packet.md` of 2026-11-13) onto API-006 revision 7. Newer
 DSL work that has not been pushed is not covered.
 
 **Result.** Every construct can be implemented, and none needs a new storage shape. One gap is real
@@ -229,14 +229,14 @@ engine, constructs that span spaces become per-space loops.
 
 | DSL construct | `DataPlane` shapes and operations | Fit |
 |---|---|---|
-| Workflow id and version, compiled artifact | Blob plus a table row keyed by digest | Fits; blobs are not implemented in either implementation yet |
+| Workflow id and version, compiled artifact | A table row keyed by digest (no blobs, ADR-025 D16) | Fits |
 | `state_schema`, `update_state` | JSON item body; `FinalizeEntry.patch` | Fits |
 | Transition atomicity (state, effects, consumed inputs, wake time) | One group commit: Finalize the instance (token and `expected_item_version`), Enqueue effects, Mutate events and counters | Fits within one space |
 | `entry` (manual, api, list, audience) | Bulk Enqueue keyed by (run, subject) with `KeyConflict::Duplicate`; chunk state in a table | Pattern; dedupe lasts as long as key retention |
 | `entry` on an event | Event item keyed by provider id; a group that finalizes the event and enqueues the instance | Fits when the event is routed to the subject's space |
 | `entry` on a schedule | A recurring item whose `Rearm` enqueues each tick; Snorri computes cron times | Pattern; `Recurrence` is missing from the `snorri` profile |
-| `gate`, `suppression` | Predicates in WASM; the rows they read are validated at commit by a guard | **Gap 1** |
-| `wait` | Finalize `Retry { not_before }`, priority = due time | Pattern; see gap 4 |
+| `gate`, `suppression` | Predicates in WASM; the rows they read are checked at commit by `WriteOp::Assert` | Fits (Assert added in revision 7); suppression reasons use the `AddOnly` merge rule |
+| `wait` | `Rearm` on a recurring queue, which charges no attempt (conformance DSL-2); priority = due time | Pattern; see addition 3 |
 | `await_external_event` | Indexed `awaits` set (`SetAdd`, `SetRemove`); routing by a declared read with `Contains`; wake by `Mutate` | Pattern; see gap 3 |
 | Event arrives before its wait | Each side's group carries a `Mutate` with `expect {0,0}` on the other's record | Pattern; one linearization point, so no recheck loop |
 | One correlation key, many waiters | Chunked `Mutate` with `run` as the access term | Pattern; not atomic across spaces |
@@ -246,35 +246,32 @@ engine, constructs that span spaces become per-space loops.
 | `hubspot_branch` cohort assignment | A declared field or completion code, read by aggregate | Fits |
 | `exit` | Finalize `Complete { code }`; terminal retention | Fits |
 | Pause, cancel, archive | Claim filter on open runs; chunked `Mutate` | Fits, per space |
-| Fencing and poison items | Lease token plus version; `attempt_count` in every claim | Pattern; poison handling is Snorri's (§5.2) |
+| Fencing and poison items | Lease token plus version; `max_attempts` bounds redelivery at expiry; `attempt_count` in every claim | Fits; Snorri may park sooner |
 | Rate caps | Table row plus a `Mutate` filtered on `count < limit` | Fits per contact; a per-account cap spans spaces |
 | Migrating running instances to a new version | Chunked `Mutate` on (workflow, node), or claim and recompute | Pattern |
-| Counts, visibility, history | Aggregate declared reads; body `Append keep_last: 16`; history and outbox event logs | Fits; event logs and history are not implemented yet |
+| Counts, visibility, history | Aggregate declared reads; body `Append keep_last: 16`; history and outbox as sequenced tables read from a cursor (ADR-025 D16) | Fits |
 
-**Additions to propose to the interface session**
-1. **A guard-only operation** (ADR-025 open question 24). A transition must check what it read
-   (suppression rows, subject rows, the wait-and-event race) without writing it. Today that takes a
-   no-op `Set` with `expect`, but API-006 does not say whether a no-op bumps `item_version`. If it
-   does, the instance's own fenced commit fails. Smallest addition: `WriteOp::Assert { target,
-   selection, expect }`, which never changes a version.
-2. **Claim scan starvation.** The claim scan budget counts gated and not-yet-due items, and claim
-   order is priority only. Sleeping or held instances at the head of a queue can starve claims. The
-   workaround is priority = due time. The addition is a claim order of due time first, or an index
-   that skips items not yet due. The local engine's claim (§3.5) already indexes ready rows apart from
-   leased ones, so this is cheap here.
-3. **One action per `Mutate`.** A wake needs three operations on one key: patch the inbox, remove
-   the await, reschedule. Addition: `Action::Seq(Vec<Action>)`.
-4. **Timers charge attempts.** A wait through `Retry` counts toward `max_attempts`. Addition: a
-   finalize outcome that reschedules without charging, like `Rearm` without recurrence. The
-   alternative is to document `max_attempts = u32::MAX` for instance queues.
+**Status of the additions this check proposed** (interface revision 7). The guard-only operation is
+implemented as `WriteOp::Assert`, which never bumps a version. Three remain open in ADR-025:
+
+1. **Claim scan starvation** (open question 26). The claim scan budget counts gated and not-yet-due
+   items, and claim order is priority only, so sleeping instances at the head of a queue can starve
+   claims. The workaround is priority = due time. The local engine's claim (§3.5) already indexes
+   ready rows apart from leased ones, so a due-time-first order is cheap here.
+2. **One action per `Mutate`** (open question 27). A wake needs three operations on one key; the
+   proposal is `Action::Seq(Vec<Action>)`.
+3. **Non-charging reschedule** (open question 28). Drafted as "use `Rearm` on a recurring queue";
+   conformance DSL-2 shows `Rearm` charges no attempts.
+
+The conformance suite now runs the DSL as scenario tests DSL-1 to DSL-14; the local engine runs them
+in Phase L1.
 
 **What the local engine adds to the check.** The patterns above are atomic only inside one space,
-and a space has one writer. The suppression check beside its effect, per-account rate caps, routing
-of literal correlation keys, event-triggered entry, and schedule fan-out all need either co-location in
-one space or a per-space loop with idempotent keys. Postgres can make one space as large as needed;
-the local engine cannot do that without capping the space at one writer's rate. Space granularity
-(ADR-025 open question 2) therefore decides how much of the DSL runs as single commits on this
-engine. The race guards in the patterns cost nothing extra on a single writer.
+and a space has one writer. A space is one workflow or one campaign (ADR-025 D13), so everything a
+workflow's transitions touch commits atomically. Records scoped wider than a workflow (suppression
+by address, per-account rate caps, event routing across workflows) need a per-space loop with
+idempotent keys; ADR-025 open question 25 decides where they live. The race guards cost nothing
+extra on a single writer.
 
 **Without a migration path** (owner, 2026-11-15), spaces start on the engine they will keep. Workflows
 that wait for months then stay on Postgres until they finish.
@@ -335,13 +332,14 @@ CREATE INDEX fw_requests_expiry ON fw_requests (expires_at);
 Base tables are private and may change in any release. Consumers read through API-006's declared
 reads only.
 
-**Lazy expiry.** A row with `state = 1` and `lease_expires_at <= now` is treated as Pending by claim,
-reads, and metrics; API-001 counts a lease as active only while `lease_expires_at > now`. The claim
-statement selects such rows directly. An expired lease returns the item to Pending whatever its
-`attempt_count`: expiry charges nothing, the next delivery charges one attempt, and `max_attempts` is
-checked only when a `retry` finalize is applied (API-001 `retry_policy.max_attempts`). This corrects
-the earlier draft, which failed such items at claim (Part 8, note 1). Lease expiry does not change
-`item_version` (ADR-025 §4). Terminal rows past retention are invisible to reads and deleted opportunistically, at
+**Lazy expiry** (API-006 revision 7, time-driven transitions; ADR-025 D17). A lease has expired when
+`lease_expires_at <= now`. An expired row with `attempt_count < max_attempts` reads as Pending and is
+claimable. An expired row with `attempt_count >= max_attempts` reads as Failed, with code
+`attempts-exhausted` and `terminal_at = lease_expires_at`, and is not claimable. Expiry charges
+nothing (each claim already charged its attempt) and does not change `item_version`. Reads and
+metrics apply the same rule in SQL, and write transactions materialize such rows opportunistically
+without a version bump. A Pending row at its limit (for example, after `release`) stays claimable; a
+`retry` finalize at the limit fails it as before. Terminal rows past retention are invisible to reads and deleted opportunistically, at
 most 64 per write transaction.
 
 ### 3.5 Claim statement
@@ -353,7 +351,8 @@ UPDATE fw_items
  WHERE item_id IN (
    SELECT item_id FROM fw_items
     WHERE tenant_id = ?t AND queue_id = ?q
-      AND (state = 0 OR (state = 1 AND lease_expires_at <= ?now))
+      AND (state = 0 OR (state = 1 AND lease_expires_at <= ?now
+                             AND attempt_count < max_attempts))
       AND (not_before IS NULL OR not_before <= ?eligible_at)
       AND NOT EXISTS (SELECT 1 FROM fw_item_gates ig JOIN fw_gate_state gs
                         ON gs.tenant_id = ?t AND gs.queue_id = ?q AND gs.gate_key = ig.gate_key
@@ -378,9 +377,9 @@ building on it:
 - Conformance covers ordering, gates, lazy expiry (expired at equality), and attempt charging through
   this statement.
 - P3 and B2 measure it at 1M and 5M items.
-- An expired lease whose attempts are used up is claimable again and charged one more attempt
-  (API-001). The claim does not filter on `attempt_count < max_attempts`: that filter would strand an
-  item released at its limit, Pending but never claimable and never failed.
+- An expired lease whose attempts are used up is not claimed; it reads as Failed
+  (`attempts-exhausted`, conformance LEASE-MAX). The limit applies only to the expired-lease branch,
+  so a Pending item at its limit is still claimable.
 
 ### 3.5a Chunked multi-item writes
 
@@ -388,7 +387,7 @@ There is one writer per database, so a write transaction blocks every claim unti
 the spike, one claim waited about 2.3 s behind an unchunked 500,000-row `UPDATE` (§1.6). Every
 multi-item write is therefore bounded.
 
-- **Requests.** The engine sets API-006 revision 6's limits: `max_entries_per_commit` and
+- **Requests.** The engine sets API-006 revision 7's limits: `max_entries_per_commit` and
   `max_claim_batch_size` (proposed default: 5,000 each), and `max_writer_scan_rows` and
   `max_selector_affected` for `Where` mutations. A larger request fails with `BatchTooLarge`, or runs
   as API-006 chunk steps. Revision 5 closed the earlier gap (no limit for `update`, `set_gates`, and
@@ -418,7 +417,9 @@ list.
 - **The ADR-025 suite** (`fireweed-interface-conformance`) against the engine, through `DataPlane`
   only.
 - **The differential test** against the Postgres implementation, once Postgres passes the suite.
-- **DSL coverage** cases from Part 2, as example workflows run through `DataPlane`.
+- **DSL scenarios** DSL-1 to DSL-14 from the suite (Part 2).
+- **Peer.** The suite's `Peer` hook opens a second instance on the same storage; the engine answers
+  `SpaceBusy` on one host, and `InstanceSuperseded` once fenced by a higher epoch (§5.2).
 - **Crash.** Kill the process after a `Tracked` acknowledgement: the commit is present after reopen.
   Kill it before the acknowledgement: the commit is absent or whole, never partial.
   `FireAndForget` commits may be absent. `Durable` restore tests are in Phase L3.
@@ -466,9 +467,9 @@ These targets are estimates. Phase L2 replaces them with measurements.
 ADR-025's migration order puts the local engine at step 5. Before it come the interface (step 1),
 the conformance suite with the in-memory reference (step 2), the Postgres implementation (step 3),
 and Snorri and Cayce adopting the interface on Postgres (step 4). Steps 1 to 3 are under way on
-branch `claude/fireweed-interface-definition-0a54e5`: at revision 6 the in-memory and PostgreSQL 16
-implementations each pass 96 rule tests and skip 23 (cohorts, event logs, blobs, queue history,
-`Replicated`). Phases L0 to L2 depend only on the interface and the suite, so
+branch `claude/fireweed-interface-definition-0a54e5`, now at revision 7 with in-memory and
+PostgreSQL 16 implementations, DSL scenario tests DSL-1 to DSL-14, and a `Peer` hook that opens a
+second instance on the same storage. Phases L0 to L2 depend only on the interface and the suite, so
 they can run alongside steps 3 and 4. The differential test needs Postgres to pass the suite first.
 The object-log and RESP decisions are ADR-025 step 6, not this plan.
 
@@ -525,15 +526,18 @@ differential test against Postgres is green once Postgres passes the suite.
   - kill between the PUT and publication;
   - kill during a checkpoint;
   - a restore equals the acknowledged `Durable` prefix;
-  - two processes on one bucket: the one with the older epoch is fenced;
+  - two processes on one bucket: the one with the older epoch is fenced and returns
+    `InstanceSuperseded`, and the newer one restores to its takeover record;
   - B2 rerun with every send intent `Durable`.
 
 **Exit:** the crash and fencing tests pass, and B2 with `Durable` send intents meets its floor.
 
 ### Phase L4 — Remaining shapes
 
-**Work:** event logs (sequence per Part 8, note 3), blobs (in S3), cohorts, group batching, and
-history, each when the suite or a consumer needs it.
+**Work:** sequenced tables (`KeyAssignment::Sequence`): a per-table counter inside the space's writer,
+consumed only by a stored row, so keys are gapless and in commit order and never reused. Then
+cohorts and group batching, each when the suite or a consumer needs it. There are no blobs or event
+logs (ADR-025 D16).
 
 **Exit:** the local engine declares the same capabilities as Postgres, or the owner accepts a
 smaller profile.
@@ -582,13 +586,14 @@ vocabulary (Part 8, note 4).
 - **Effects still run at least once.** A worker can crash after acting and before finalizing. Effects
   carry an idempotency key derived from the durable intent.
 
-On Postgres, per-transaction `synchronous_commit` (`off`, `local`, and the standby levels) gives the
-same three modes. `Durable` there needs a synchronous standby.
+The local engine offers all three and defaults to `Tracked`. PostgreSQL is assumed fully replicated
+(ADR-025 D14): it offers `FireAndForget` (`synchronous_commit = off`) and `Durable` (the default), and
+acknowledges a `Tracked` request at `Durable`.
 
 ### 5.2 Ownership and stale writers
 
 The embedder's control plane (Snorri or Cayce, on Postgres) owns space placement and ownership
-leases (owner, 2026-11-15). The engine runs no lease and no clock for this. Ownership is a
+leases (ADR-025 D15). API-006 §Local engine rules 3 to 5 specify what follows. The engine runs no lease and no clock for this. Ownership is a
 construction parameter of the local engine, not a `DataPlane` operation.
 
 - **Open.** The embedder opens a space with the ownership epoch its control plane granted. Before
@@ -597,15 +602,22 @@ construction parameter of the local engine, not a `DataPlane` operation.
 - **Close.** When the lease ends, the embedder closes the space. The engine refuses new requests and
   fails pending waits.
 - **Backstop.** A stale writer's next upload targets a key the new owner already wrote and fails. The
-  engine then stops for good. No `Durable` commit is lost or forked, whatever the control plane
-  does.
+  engine then stops for good: every later request, and every request still waiting for `Durable`,
+  fails with the definitive `InstanceSuperseded`. No `Durable` commit is lost or forked, whatever
+  the control plane does.
+- **Takeover.** A space opened at a higher epoch restores from the S3 log up to its takeover record.
+  Item state (attempt counts, versions, leases) moves with the log. A second open on the same host
+  fails with `SpaceBusy` while the holder lives. Clients recheck placement on an interval and after
+  `SpaceBusy` or `InstanceSuperseded`.
 - **The control plane's rule.** `FireAndForget` and `Tracked` commits touch only the local disk, so
   only the control plane can fence them: it grants a new epoch only once the old process is dead or
   its lease has lapsed. Commits the old writer acknowledged after its last shipped frame are then lost,
   the same as machine loss.
-- **Crash loops.** A worker crash lets the lease expire. The item returns to pending, and its next
-  delivery charges an attempt (API-001). The embedder fails or parks an item whose `attempt_count`
-  passes its limit; no API-001 change is needed.
+- **Crash loops.** A worker crash lets the lease expire. Below `max_attempts` the item returns to
+  pending; at the limit it fails with `attempts-exhausted` at the expiry instant (ADR-025 D17, §3.4).
+  The embedder may park an item sooner from `attempt_count`. Attempt charges from claims acknowledged
+  at `Tracked` after the last shipped frame are lost with the machine; a consumer that needs every
+  charge to survive claims at `Durable`.
 - **Turso and S3.** Turso has no fencing of its own. The epoch and close checks sit in
   `DurableStorage::on_log_write_complete`, which gates publication, so no Turso change is needed. AWS
   documents `If-None-Match: *` on `PutObject` since August 2024. The spike did not use it, and MinIO
@@ -723,28 +735,14 @@ object-log implementation until ADR-025 step 6 decides its future.
 | Engine maturity on the features in §3.6 | Correctness or speed surprises | Conformance, the differential test and P1–P3 on every Turso upgrade |
 | The interface changes before acceptance | The engine tracks a moving target | L1 reruns the suite on each revision |
 
-**Notes for the interface session.** These answer ADR-025's questions as they affect the local
-engine. None needs an owner decision.
+**Interface status (revision 7).** The questions this plan answered are settled in ADR-025: durability
+uses Niflheim's write modes (D14), ownership belongs to the control plane (D15), history and feeds are
+sequenced tables (D16), lease expiry counts toward `max_attempts` (D17), and no migration is needed.
+Still open and relevant here: account-scoped records (open question 25), due-time-first claim order
+(26), `Action::Seq` (27), and the non-charging reschedule (28).
 
-1. **Expired lease with attempts used up** (open question 20). API-001 and the in-memory reference are right: expiry
-   returns the item to pending, the next delivery charges one attempt, and `max_attempts` applies
-   only to a `retry` finalize. This plan's earlier claim-time failure was wrong and is removed (§3.4,
-   §3.5). Crash loops are the embedder's (§5.2).
-2. **Renew and `item_version`** (ADR-025 open question 17). The local engine is indifferent: renew
-   already rewrites the row, and one writer per space means no MVCC conflict, so the choice is
-   semantic only.
-3. **Event-log sequence** (open question 18). The local engine assigns it inside the space's writer,
-   at commit: gapless and in commit order, with no extra lock, so either Postgres answer works. State
-   the cursor rule as "a reader never later sees an entry with a lower sequence than one already
-   returned", not in terms of a Postgres watermark.
-4. **Durability** (open questions 13, 14 and 19). Use Niflheim's `FireAndForget`, `Tracked` and
-   `Durable`, chosen per request, with a wait-for-mode by commit sequence (§5.1).
-5. **Stale-writer fencing** (open question 16). Ownership is the embedder's control plane's;
-   the local engine takes an epoch at construction and fences `Durable` commits through S3 (§5.2).
-   Nothing is needed in `DataPlane`.
-6. **Migration** (open question 22). Not needed (owner, 2026-11-15).
-7. **DSL additions** (Part 2): a guard-only operation (open question 24), a due-time-first claim
-   order, `Action::Seq`, and a non-charging reschedule.
+**Object-log.** ADR-025 D24 deprecates object-log once this engine's S3 log works without it, so
+Phase L3 is the condition (bead `fireweed-edea1e1c`, filed by the interface session).
 
 ## Proposed beads (not filed)
 
@@ -754,4 +752,4 @@ engine. None needs an owner decision.
 | L1 | `fireweed-local` implementing `DataPlane` over Turso MVCC, with the SQLite arm. Queues (schema, enqueue, claim with lazy expiry and its query-plan test, lease verbs, chunked `Mutate`), then tables, group commit, request records, declared reads, metrics and discovery. Conformance green per declared capability; DSL coverage cases. |
 | L2 | Gate report for P1–P3 and B1–B4 against the object-log baseline and both spikes. |
 | L3 | Write modes, ordered batched upload with the watermark and backpressure, ownership epochs and takeover records, checkpoint shipping, restore with a continuity check, crash and fencing tests. |
-| L4 | Event logs, blobs, cohorts, group batching and history, as needed. |
+| L4 | Sequenced tables with the per-table counter; cohorts and group batching, as needed. |
