@@ -118,6 +118,8 @@ struct Shared {
     cfg: Config,
     spaces: Mutex<HashMap<SpaceKey, Arc<Mutex<OpenSpace>>>>,
     uploader: OnceLock<ship::Uploader>,
+    /// Set by [`LocalDataPlane::crash`]: the engine serves nothing more.
+    abandoned: std::sync::atomic::AtomicBool,
 }
 
 pub struct LocalDataPlane {
@@ -139,6 +141,7 @@ impl LocalDataPlane {
                 cfg,
                 spaces: Mutex::new(HashMap::new()),
                 uploader: OnceLock::new(),
+                abandoned: std::sync::atomic::AtomicBool::new(false),
             }),
         })
     }
@@ -150,6 +153,31 @@ impl LocalDataPlane {
             clock,
             shared: self.shared.clone(),
         }
+    }
+
+    /// Abandons the engine as a crash would, for tests: every open space is
+    /// dropped without a clean close (no flush, no shipping of what is still
+    /// queued), its lock is released, and every later request fails. Only
+    /// what the commits themselves made durable remains, as after a kill.
+    pub fn crash(&self) {
+        self.shared
+            .abandoned
+            .store(true, std::sync::atomic::Ordering::Release);
+        let spaces: Vec<_> = {
+            let mut m = self.shared.spaces.lock().unwrap_or_else(|p| p.into_inner());
+            m.drain().map(|(_, v)| v).collect()
+        };
+        for s in &spaces {
+            if let Some(sh) = &s.lock().unwrap_or_else(|p| p.into_inner()).shipper {
+                sh.abandon();
+            }
+        }
+    }
+
+    /// The spaces this engine has open.
+    pub fn open_spaces(&self) -> Vec<SpaceKey> {
+        let m = self.shared.spaces.lock().unwrap_or_else(|p| p.into_inner());
+        m.keys().cloned().collect()
     }
 
     /// Whether a higher epoch has fenced this engine's copy of `key`.
@@ -232,6 +260,15 @@ impl LocalDataPlane {
 
     /// The open space, opening it if its database exists (or `create`).
     fn space(&self, key: &SpaceKey, create: bool) -> DpResult<Option<Arc<Mutex<OpenSpace>>>> {
+        if self
+            .shared
+            .abandoned
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(DataPlaneError::Unavailable(
+                "the engine was abandoned".into(),
+            ));
+        }
         let mut m = self.shared.spaces.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(s) = m.get(key) {
             return Ok(Some(s.clone()));
@@ -312,7 +349,7 @@ impl LocalDataPlane {
     }
 
     /// Runs a write request in one transaction on the space.
-    fn write<T>(
+    fn write<T: Reached>(
         &self,
         key: &SpaceKey,
         need: impl FnOnce(&SpaceSchema) -> need::Need,
@@ -331,36 +368,50 @@ impl LocalDataPlane {
         Self::admit(sp, true)?;
         let now = self.now().max(sp.read_floor);
         let limits = *self.limits();
-        let out = transaction(sp, level, |db| {
+        let (out, replay) = transaction(sp, level, |db| {
             let schema = store::load_schema(db)?.schema;
             let need = need::finish(need(&schema), &schema);
             let mut space = store::load(db, &need, request, now, &limits)?;
+            // A stored record for this request id: the handler replays it
+            // (or refuses a different request under the same id).
+            let replay = request.is_some_and(|r| space.records.contains_key(r));
             let before = space.clone();
             let t = handlers::begin(&mut space, now);
             let out = f(&mut space, t)?;
             store::store(db, &before, &space, t)?;
-            Ok(out)
+            Ok((out, replay))
         })?;
-        let wait = self.settle(sp, level)?;
+        let wait = self.settle(sp, level, replay)?;
         drop(guard);
-        await_durable(wait)?;
+        let mut out = out;
+        await_durable(wait, &mut out)?;
         Ok(out)
     }
 
     /// After a commit, under the space lock: queues its log bytes for
-    /// shipping and checkpoints when the log is long. Returns what a
-    /// `Durable` request must wait for; the caller waits after releasing
-    /// the space lock, so other writers go on meanwhile.
-    fn settle(&self, sp: &mut OpenSpace, level: DurabilityLevel) -> DpResult<Option<DurableWait>> {
+    /// shipping and checkpoints when the log is long. Returns the commit
+    /// index the request's effects are in, and whether it must wait for
+    /// `Durable`; the caller waits after releasing the space lock, so other
+    /// writers go on meanwhile.
+    fn settle(
+        &self,
+        sp: &mut OpenSpace,
+        level: DurabilityLevel,
+        replay: bool,
+    ) -> DpResult<Option<DurableWait>> {
         let Some(sh) = sp.shipper.clone() else {
             return Ok(None);
         };
+        // A replay's effects are in its original commit, which is at or
+        // before every commit captured so far.
+        let earlier = sh.watermarks().0;
         let mut n = sh.after_commit()?;
         if sh.checkpoint_due() {
             sp.db.checkpoint()?;
             n = sh.after_checkpoint()?;
         }
-        Ok((level == DurabilityLevel::Durable).then_some((sh, n)))
+        let effects = if replay { earlier } else { n };
+        Ok(Some((sh, effects, level == DurabilityLevel::Durable)))
     }
 
     /// Runs a read on the space. Request time is fixed under the space lock
@@ -413,14 +464,58 @@ fn transaction<T>(
     }
 }
 
-/// A shipper and the commit index a `Durable` request waits for.
-type DurableWait = (Arc<ship::SpaceShipper>, u64);
+/// A shipper, the commit index a request's effects are in, and whether
+/// the request waits for `Durable`.
+type DurableWait = (Arc<ship::SpaceShipper>, u64, bool);
 
-fn await_durable(wait: Option<DurableWait>) -> DpResult<()> {
-    match wait {
-        Some((sh, n)) => sh.await_durable(n, DurabilityLevel::Tracked),
-        None => Ok(()),
+/// A write response whose `durability` can be raised to what the commit
+/// has reached.
+trait Reached {
+    fn raise(&mut self, level: DurabilityLevel);
+}
+
+macro_rules! reached {
+    ($($t:ty),*) => {$(
+        impl Reached for $t {
+            fn raise(&mut self, level: DurabilityLevel) {
+                self.durability = self.durability.max(level);
+            }
+        }
+    )*};
+}
+reached!(
+    EnqueueResponse,
+    ClaimResponse,
+    ClaimByItemIdsResponse,
+    RenewResponse,
+    FinalizeResponse,
+    ApplySchemaResponse
+);
+
+impl Reached for CommitResponse {
+    fn raise(&mut self, level: DurabilityLevel) {
+        if let Some(d) = &mut self.durability {
+            *d = (*d).max(level);
+        }
     }
+}
+
+/// Waits for `Durable` if the request asked for it, then reports the level
+/// the request's effects have reached. A replay reports the level its
+/// commit has now: once every commit up to the space's latest is stored,
+/// it is `Durable` too (levels are prefix-closed, API-006 §Durability
+/// rule 6).
+fn await_durable(wait: Option<DurableWait>, out: &mut impl Reached) -> DpResult<()> {
+    let Some((sh, n, durable)) = wait else {
+        return Ok(());
+    };
+    if durable {
+        sh.await_durable(n, DurabilityLevel::Tracked)?;
+    }
+    if sh.is_stored(n) {
+        out.raise(DurabilityLevel::Durable);
+    }
+    Ok(())
 }
 
 impl DataPlane for LocalDataPlane {
@@ -487,9 +582,10 @@ impl DataPlane for LocalDataPlane {
                 store::store(db, &before, &space, space.last_time)?;
                 Ok(resp)
             })?;
-            let wait = self.settle(sp, level)?;
+            let wait = self.settle(sp, level, false)?;
             drop(guard);
-            await_durable(wait)?;
+            let mut resp = resp;
+            await_durable(wait, &mut resp)?;
             Ok(resp)
         })()))
     }

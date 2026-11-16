@@ -345,6 +345,8 @@ struct ShipState {
     /// Highest commit index whose bytes are stored.
     shipped: u64,
     fenced: bool,
+    /// The engine was abandoned (a crash in tests): nothing more ships.
+    abandoned: bool,
     /// Set when the uploader last failed; cleared on success.
     last_error: Option<String>,
     /// Page hashes of the database image the log holds (empty: unknown, so
@@ -574,6 +576,20 @@ impl SpaceShipper {
         self.lock().fenced
     }
 
+    /// Drops everything still queued and ships nothing more, as a crash
+    /// would.
+    pub(crate) fn abandon(&self) {
+        let mut st = self.lock();
+        st.abandoned = true;
+        st.pending.clear();
+        self.cv.notify_all();
+    }
+
+    /// Whether commit `n` and every commit before it are stored.
+    pub(crate) fn is_stored(&self, n: u64) -> bool {
+        self.lock().shipped >= n
+    }
+
     fn enqueue(self: &Arc<Self>, st: &mut ShipState, obj: Obj) -> u64 {
         st.captured += 1;
         st.unshipped_bytes += obj.payload.len() as u64;
@@ -688,6 +704,11 @@ impl SpaceShipper {
             if st.fenced {
                 return Err(DataPlaneError::InstanceSuperseded);
             }
+            if st.abandoned {
+                return Err(DataPlaneError::Unavailable(
+                    "the engine was abandoned".into(),
+                ));
+            }
             if st.shipped >= n {
                 return Ok(());
             }
@@ -725,7 +746,7 @@ impl SpaceShipper {
         loop {
             let (seq, jobs) = {
                 let mut st = self.lock();
-                if st.fenced || st.pending.is_empty() {
+                if st.fenced || st.abandoned || st.pending.is_empty() {
                     return;
                 }
                 let mut jobs = vec![st.pending.pop_front().expect("non-empty")];
