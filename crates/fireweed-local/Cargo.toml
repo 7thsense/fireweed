@@ -1,0 +1,20 @@
+[package]
+name = "fireweed-local"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Local engine for the Fireweed data-plane interface (API-006 §Local engine): one Turso MVCC database per space on local disk, with a SQLite comparison arm."
+
+[dependencies]
+fireweed-interface = { path = "../fireweed-interface" }
+fireweed-interface-engine = { path = "../fireweed-interface-engine" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+turso_core = { version = "=0.8.3" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[dev-dependencies]
+fireweed-interface-conformance = { path = "../fireweed-interface-conformance" }
+futures = "0.3"

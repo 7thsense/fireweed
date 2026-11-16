@@ -1,0 +1,548 @@
+//! Local engine for the Fireweed data-plane interface (API-006 §Local
+//! engine; Turso-queue plan, phase L1).
+//!
+//! - One database per space under a root directory, with one writer: every
+//!   request on a space runs under that space's mutex, and every write
+//!   request is one transaction (rule 1).
+//! - Two storage arms: Turso with `journal_mode = mvcc` (the engine) and
+//!   SQLite in WAL mode (the comparison arm, plan §3.7).
+//! - The request logic is `fireweed-interface-engine`, shared with the
+//!   in-memory and PostgreSQL implementations. Like PostgreSQL's first
+//!   increment, a request loads the objects it references and writes back
+//!   the records that changed.
+//! - Durability (§Durability): `FireAndForget` commits without fsync,
+//!   `Tracked` (the default) after the local fsync. `Durable` is offered
+//!   only when the engine ships its log (see [`ship`]).
+//! - Sharing is `SingleProcess` per space: a second engine opening a space
+//!   another live engine holds gets `SpaceBusy` (an advisory lock on the
+//!   space's lock file). [`LocalDataPlane::peer`] gives another handle on
+//!   the same engine, for the conformance suite's peer hook.
+//!
+//! Not yet done (plan §3.4, §3.5): indexed SQL claims and lazy lease expiry
+//! in SQL, loading only the records a request touches, MVCC snapshot reads
+//! concurrent with the writer, group batching of commits.
+
+pub mod ship;
+pub mod sql;
+mod store;
+
+use std::collections::{BTreeSet, HashMap};
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use fireweed_interface::*;
+use fireweed_interface_engine::Space;
+use fireweed_interface_engine::handlers::{self, Profile};
+
+pub use sql::Backend;
+
+const LOCAL: Profile = Profile {
+    offered: &[DurabilityLevel::FireAndForget, DurabilityLevel::Tracked],
+    default_durability: DurabilityLevel::Tracked,
+};
+
+const SHIPPING: Profile = Profile {
+    offered: &[
+        DurabilityLevel::FireAndForget,
+        DurabilityLevel::Tracked,
+        DurabilityLevel::Durable,
+    ],
+    default_durability: DurabilityLevel::Tracked,
+};
+
+pub fn default_limits() -> ImplementationLimits {
+    ImplementationLimits {
+        max_ops_per_commit: 64,
+        max_entries_per_commit: 10_000,
+        max_request_bytes: 8 << 20,
+        max_in_list: 1000,
+        max_writer_scan_rows: 50_000,
+        max_read_scan_rows: 5_000_000,
+        max_cohort_size: 0,
+        max_selector_affected: 10_000,
+        max_body_bytes: 2 << 20,
+        max_value_bytes: 256 << 10,
+        max_set_values: 128,
+        max_dry_run_count: 100_000,
+        max_read_rows: 1000,
+        max_claim_batch_size: 1000,
+        max_lease_duration_ms: 3_600_000,
+        max_request_id_retention_ms: 7 * 86_400_000,
+        max_objects_per_space: 256,
+    }
+}
+
+/// How to construct an engine.
+#[derive(Clone)]
+pub struct Config {
+    /// Root directory; each space is a database under it.
+    pub dir: PathBuf,
+    pub backend: Backend,
+    pub limits: ImplementationLimits,
+    /// Log shipping and the ownership epoch (API-006 §Local engine rules
+    /// 2–4). `None`: no shipping, no `Durable`.
+    pub shipping: Option<ship::Shipping>,
+}
+
+impl Config {
+    pub fn new(dir: impl Into<PathBuf>, backend: Backend) -> Self {
+        Self {
+            dir: dir.into(),
+            backend,
+            limits: default_limits(),
+            shipping: None,
+        }
+    }
+}
+
+struct OpenSpace {
+    db: Box<dyn sql::Sql>,
+    /// The latest time a read fixed; no later write gets an earlier time
+    /// (API-006 §Time rule 3).
+    read_floor: i64,
+    shipper: Option<Arc<ship::SpaceShipper>>,
+    _lock: File,
+}
+
+struct Shared {
+    cfg: Config,
+    spaces: Mutex<HashMap<SpaceKey, Arc<Mutex<OpenSpace>>>>,
+    /// Set for good once a higher epoch has taken over a space this engine
+    /// wrote (rule 4).
+    fenced: AtomicBool,
+}
+
+pub struct LocalDataPlane {
+    clock: Arc<dyn Clock>,
+    shared: Arc<Shared>,
+}
+
+fn hex(s: &str) -> String {
+    s.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+impl LocalDataPlane {
+    pub fn open(cfg: Config, clock: Arc<dyn Clock>) -> DpResult<Self> {
+        std::fs::create_dir_all(&cfg.dir).map_err(|e| DataPlaneError::Unavailable(e.to_string()))?;
+        Ok(Self {
+            clock,
+            shared: Arc::new(Shared {
+                cfg,
+                spaces: Mutex::new(HashMap::new()),
+                fenced: AtomicBool::new(false),
+            }),
+        })
+    }
+
+    /// Another handle on the same engine (same open spaces, same writer),
+    /// with its own clock.
+    pub fn peer(&self, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            clock,
+            shared: self.shared.clone(),
+        }
+    }
+
+    /// Whether a higher epoch has fenced this engine.
+    pub fn is_fenced(&self) -> bool {
+        self.shared.fenced.load(Ordering::Acquire)
+    }
+
+    /// Closes every open space, releasing their locks. With shipping, waits
+    /// until every commit is shipped (a clean handover, rule 5).
+    pub fn close(&self) -> DpResult<()> {
+        let spaces: Vec<_> = {
+            let mut m = self.shared.spaces.lock().unwrap_or_else(|p| p.into_inner());
+            m.drain().map(|(_, v)| v).collect()
+        };
+        for s in spaces {
+            let sp = s.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(sh) = &sp.shipper {
+                sh.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn profile(&self) -> &'static Profile {
+        if self.shared.cfg.shipping.is_some() {
+            &SHIPPING
+        } else {
+            &LOCAL
+        }
+    }
+
+    fn limits(&self) -> &ImplementationLimits {
+        &self.shared.cfg.limits
+    }
+
+    fn now(&self) -> i64 {
+        self.clock.now().0
+    }
+
+    fn live(&self) -> DpResult<()> {
+        if self.is_fenced() {
+            return Err(DataPlaneError::InstanceSuperseded);
+        }
+        Ok(())
+    }
+
+    fn path(&self, key: &SpaceKey) -> PathBuf {
+        self.shared
+            .cfg
+            .dir
+            .join(hex(key.tenant_id.as_str()))
+            .join(key.space_id.as_str())
+    }
+
+    /// The open space, opening it if its database exists (or `create`).
+    fn space(&self, key: &SpaceKey, create: bool) -> DpResult<Option<Arc<Mutex<OpenSpace>>>> {
+        let mut m = self.shared.spaces.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(s) = m.get(key) {
+            return Ok(Some(s.clone()));
+        }
+        let dir = self.path(key);
+        let db_path = dir.join("space.db");
+        if !create && !db_path.exists() {
+            return Ok(None);
+        }
+        let s = Arc::new(Mutex::new(self.open_space(key, &dir, &db_path)?));
+        m.insert(key.clone(), s.clone());
+        Ok(Some(s))
+    }
+
+    fn open_space(&self, key: &SpaceKey, dir: &Path, db_path: &Path) -> DpResult<OpenSpace> {
+        let io = |e: std::io::Error| DataPlaneError::Unavailable(e.to_string());
+        std::fs::create_dir_all(dir).map_err(io)?;
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("space.lock"))
+            .map_err(io)?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Err(DataPlaneError::SpaceBusy),
+            Err(std::fs::TryLockError::Error(e)) => return Err(io(e)),
+        }
+        let (mut db, shipper): (Box<dyn sql::Sql>, _) = match (&self.shared.cfg.shipping, self.shared.cfg.backend) {
+            (Some(sh), Backend::TursoMvcc) => {
+                let shipper = ship::SpaceShipper::start(sh, key, db_path, self.shared.clone_fence())?;
+                let db = sql::TursoSql::open(db_path, Some(shipper.durable_storage()))?;
+                (Box::new(db), Some(shipper))
+            }
+            (Some(_), Backend::Sqlite) => {
+                return Err(DataPlaneError::FeatureUnsupported(Unsupported::Durability(
+                    DurabilityLevel::Durable,
+                )));
+            }
+            (None, b) => (sql::open(b, db_path)?, None),
+        };
+        for s in store::DDL {
+            db.exec(s, &[])?;
+        }
+        Ok(OpenSpace {
+            db,
+            read_floor: i64::MIN,
+            shipper,
+            _lock: lock,
+        })
+    }
+
+    /// Runs a write request in one transaction on the space.
+    fn write<T>(
+        &self,
+        key: &SpaceKey,
+        objects: BTreeSet<ObjectName>,
+        request: Option<&RequestId>,
+        durability: Option<DurabilityLevel>,
+        f: impl FnOnce(&mut Space, i64) -> DpResult<T>,
+    ) -> DpResult<T> {
+        self.live()?;
+        let profile = self.profile();
+        handlers::check_durability(profile, durability)?;
+        let level = profile.level(durability);
+        let h = self.space(key, false)?.ok_or(DataPlaneError::SpaceNotFound)?;
+        let mut guard = h.lock().unwrap_or_else(|p| p.into_inner());
+        let sp = &mut *guard;
+        let now = self.now().max(sp.read_floor);
+        let out = transaction(sp, level, |db| {
+            let mut space = store::load(db, &objects, request)?;
+            let before = space.clone();
+            let t = handlers::begin(&mut space, now);
+            let out = f(&mut space, t)?;
+            store::store(db, &before, &space, t)?;
+            Ok(out)
+        })?;
+        self.settle(sp, level)?;
+        Ok(out)
+    }
+
+    /// After a commit: waits for `Durable` if asked, and reports a fence.
+    fn settle(&self, sp: &mut OpenSpace, level: DurabilityLevel) -> DpResult<()> {
+        if let Some(sh) = &sp.shipper {
+            if level == DurabilityLevel::Durable {
+                sh.await_durable(sh.committed())?;
+            } else {
+                sh.check()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs a read on the space. Request time is fixed under the space lock
+    /// and recorded, so no later write gets an earlier time.
+    fn read_space<T>(
+        &self,
+        key: &SpaceKey,
+        objects: impl FnOnce(&SpaceSchema) -> BTreeSet<ObjectName>,
+        request: Option<&RequestId>,
+        f: impl FnOnce(&Space, i64) -> DpResult<T>,
+    ) -> DpResult<T> {
+        self.live()?;
+        let h = self.space(key, false)?.ok_or(DataPlaneError::SpaceNotFound)?;
+        let mut guard = h.lock().unwrap_or_else(|p| p.into_inner());
+        let sp = &mut *guard;
+        let schema_only = store::load(sp.db.as_mut(), &BTreeSet::new(), None)?;
+        let objs = objects(&schema_only.schema);
+        let mut space = store::load(sp.db.as_mut(), &objs, request)?;
+        let t = handlers::begin(&mut space, self.now().max(sp.read_floor));
+        sp.read_floor = t;
+        f(&space, t)
+    }
+}
+
+impl Shared {
+    fn clone_fence(self: &Arc<Self>) -> Arc<dyn Fn() + Send + Sync> {
+        let me = Arc::downgrade(self);
+        Arc::new(move || {
+            if let Some(s) = me.upgrade() {
+                s.fenced.store(true, Ordering::Release);
+            }
+        })
+    }
+}
+
+/// Runs `f` in a write transaction and commits it, fsyncing if `level` is
+/// `Tracked` or above. Rolls back on error.
+fn transaction<T>(
+    sp: &mut OpenSpace,
+    level: DurabilityLevel,
+    f: impl FnOnce(&mut dyn sql::Sql) -> DpResult<T>,
+) -> DpResult<T> {
+    let db = sp.db.as_mut();
+    db.set_sync(level >= DurabilityLevel::Tracked)?;
+    db.begin()?;
+    match f(db) {
+        Ok(out) => match db.exec("COMMIT", &[]) {
+            Ok(()) => Ok(out),
+            Err(e) => {
+                let _ = db.exec("ROLLBACK", &[]);
+                Err(e)
+            }
+        },
+        Err(e) => {
+            let _ = db.exec("ROLLBACK", &[]);
+            Err(e)
+        }
+    }
+}
+
+fn one<T: Ord>(x: T) -> BTreeSet<T> {
+    [x].into_iter().collect()
+}
+
+impl DataPlane for LocalDataPlane {
+    fn guarantees(&self) -> Guarantees {
+        Guarantees {
+            durability: DurabilityLevel::FireAndForget,
+            new_work_visibility: Visibility::Immediate,
+            sharing: Sharing::SingleProcess,
+        }
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            max_durability: self.profile().max(),
+            shapes: [ShapeKind::Queue, ShapeKind::Table].into_iter().collect(),
+            queue_features: [
+                QueueFeature::DynamicGates,
+                QueueFeature::MetadataBlockers,
+                QueueFeature::Recurrence,
+            ]
+            .into_iter()
+            .collect(),
+            priority_kinds: [PriorityKind::Int64, PriorityKind::Timestamp]
+                .into_iter()
+                .collect(),
+            ordering_modes: [OrderingMode::Strict].into_iter().collect(),
+            limits: *self.limits(),
+        }
+    }
+
+    fn apply_schema(&self, r: ApplySchemaRequest) -> DpFuture<'_, ApplySchemaResponse> {
+        Box::pin(std::future::ready((|| {
+            self.live()?;
+            let caps = self.capabilities();
+            let profile = self.profile();
+            let h = self.space(&r.space, true)?.expect("created");
+            let mut guard = h.lock().unwrap_or_else(|p| p.into_inner());
+            let sp = &mut *guard;
+            let now = self.now().max(sp.read_floor);
+            let level = profile.default_durability;
+            let resp = transaction(sp, level, |db| {
+                if !store::exists(db)? {
+                    let (resp, new) = handlers::apply_schema(None, &r, &caps, profile, now)?;
+                    let space = new.expect("new space");
+                    store::create(db, &space)?;
+                    let empty = Space {
+                        queues: Default::default(),
+                        tables: Default::default(),
+                        ..space.clone()
+                    };
+                    store::store(db, &empty, &space, space.last_time)?;
+                    return Ok(resp);
+                }
+                // A schema change loads every object, so the handler can
+                // apply expirations due under the old policy before
+                // installing the new one; request records are expired here
+                // under the old retention for the same reason.
+                let old = store::load(db, &BTreeSet::new(), None)?;
+                store::expire_requests(db, now - old.schema.request_id_retention_ms as i64)?;
+                let names = store::all_objects(db)?;
+                let mut space = store::load(db, &names, None)?;
+                let before = space.clone();
+                let (resp, _) = handlers::apply_schema(Some(&mut space), &r, &caps, profile, now)?;
+                store::store(db, &before, &space, space.last_time)?;
+                Ok(resp)
+            })?;
+            self.settle(sp, level)?;
+            Ok(resp)
+        })()))
+    }
+
+    fn get_schema(&self, space: SpaceKey) -> DpFuture<'_, Option<SchemaState>> {
+        Box::pin(std::future::ready(
+            match self.read_space(&space, |_| BTreeSet::new(), None, |s, _| {
+                Ok(handlers::schema_state(s))
+            }) {
+                Ok(s) => Ok(Some(s)),
+                Err(DataPlaneError::SpaceNotFound) => Ok(None),
+                Err(e) => Err(e),
+            },
+        ))
+    }
+
+    fn enqueue(&self, r: EnqueueRequest) -> DpFuture<'_, EnqueueResponse> {
+        Box::pin(std::future::ready(self.write(
+            &r.header.space,
+            one(r.queue.clone()),
+            Some(&r.header.request_id),
+            r.header.min_durability,
+            |sp, t| handlers::enqueue(sp, t, self.limits(), self.profile(), &r),
+        )))
+    }
+
+    fn claim(&self, r: ClaimRequest) -> DpFuture<'_, ClaimResponse> {
+        Box::pin(std::future::ready(self.write(
+            &r.header.space,
+            one(r.queue.clone()),
+            Some(&r.header.request_id),
+            r.header.min_durability,
+            |sp, t| handlers::claim(sp, t, self.limits(), self.profile(), &r),
+        )))
+    }
+
+    fn claim_by_item_ids(&self, r: ClaimByItemIdsRequest) -> DpFuture<'_, ClaimByItemIdsResponse> {
+        Box::pin(std::future::ready(self.write(
+            &r.header.space,
+            one(r.queue.clone()),
+            Some(&r.header.request_id),
+            r.header.min_durability,
+            |sp, t| handlers::claim_by_item_ids(sp, t, self.limits(), self.profile(), &r),
+        )))
+    }
+
+    fn renew(&self, r: RenewRequest) -> DpFuture<'_, RenewResponse> {
+        Box::pin(std::future::ready(self.write(
+            &r.header.space,
+            one(r.queue.clone()),
+            Some(&r.header.request_id),
+            r.header.min_durability,
+            |sp, t| handlers::renew(sp, t, self.limits(), self.profile(), &r),
+        )))
+    }
+
+    fn finalize(&self, r: FinalizeRequest) -> DpFuture<'_, FinalizeResponse> {
+        Box::pin(std::future::ready(self.write(
+            &r.header.space,
+            one(r.queue.clone()),
+            Some(&r.header.request_id),
+            r.header.min_durability,
+            |sp, t| handlers::finalize(sp, t, self.limits(), self.profile(), &r),
+        )))
+    }
+
+    fn commit(&self, r: CommitRequest) -> DpFuture<'_, CommitResponse> {
+        Box::pin(std::future::ready(self.write(
+            &r.header.space,
+            handlers::commit_objects(&r),
+            Some(&r.header.request_id),
+            r.header.min_durability,
+            |sp, t| handlers::commit(sp, t, self.limits(), self.profile(), &r),
+        )))
+    }
+
+    fn get_request(&self, r: GetRequestRequest) -> DpFuture<'_, Option<RequestRecord>> {
+        Box::pin(std::future::ready(self.read_space(
+            &r.space,
+            |_| BTreeSet::new(),
+            Some(&r.request_id),
+            |sp, _| Ok(handlers::get_request(sp, &r)),
+        )))
+    }
+
+    fn get(&self, r: GetRequest) -> DpFuture<'_, GetResponse> {
+        Box::pin(std::future::ready(self.read_space(
+            &r.space,
+            |_| handlers::get_objects(&r),
+            None,
+            |sp, t| handlers::get(sp, t, self.limits(), &r),
+        )))
+    }
+
+    fn read(&self, r: ReadRequest) -> DpFuture<'_, ReadResponse> {
+        Box::pin(std::future::ready(self.read_space(
+            &r.space,
+            |s| handlers::read_objects(s, &r),
+            None,
+            |sp, t| handlers::read(sp, t, self.limits(), &r),
+        )))
+    }
+
+    fn metrics(&self, r: MetricsRequest) -> DpFuture<'_, QueueMetrics> {
+        Box::pin(std::future::ready(self.read_space(
+            &r.space,
+            |_| one(r.queue.clone()),
+            None,
+            |sp, t| handlers::metrics(sp, t, &r),
+        )))
+    }
+
+    fn discover_active_scopes(&self, r: DiscoverRequest) -> DpFuture<'_, DiscoverResponse> {
+        Box::pin(std::future::ready(self.read_space(
+            &r.space,
+            |s| {
+                s.queues
+                    .iter()
+                    .map(|q| q.name.clone())
+                    .filter(|n| r.queues.as_ref().is_none_or(|a| a.contains(n)))
+                    .collect()
+            },
+            None,
+            |sp, t| Ok(handlers::discover(sp, t, &r)),
+        )))
+    }
+}

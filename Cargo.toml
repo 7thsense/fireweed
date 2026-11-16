@@ -26,6 +26,7 @@ members = [
     "crates/fireweed-interface-conformance",
     "crates/fireweed-interface-engine",
     "crates/fireweed-interface-postgres",
+    "crates/fireweed-local",
 ]
 exclude = ["vendor/turso_core", "vendor/turso", "vendor/turso_sdk_kit", "vendor/turso_sync_sdk_kit", "vendor/turso_sync_engine"]
 resolver = "3"
