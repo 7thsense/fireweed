@@ -199,9 +199,48 @@ fn durable_survives_loss_of_local_storage() {
     let got = drain_keys(&b, "d");
     assert_eq!(got.len(), expect.len());
     assert_eq!(got, expect);
-    // "74" is the tenant "t" in hex.
-    let objects = store.list("fleet/74/s/log/").unwrap().len();
-    assert!(objects > 5, "expected several log objects, got {objects}");
+    // The restored engine checkpoints and ships page deltas against the
+    // image it restored; a third owner restores through them.
+    {
+        let mut s = shipping(&store, 2);
+        s.checkpoint_bytes = 64 << 10;
+        drop(b);
+        let b = engine(
+            &scratch("b2"),
+            Some({
+                let mut s3 = s.clone();
+                s3.epoch = 3;
+                s3
+            }),
+            &c,
+        )
+        .unwrap();
+        let mut more = BTreeSet::new();
+        for n in 0..20 {
+            let ks = keys(&format!("m{n:02}-"), 50);
+            enqueue(&b, &format!("m{n}"), ks.clone(), None).unwrap();
+            more.extend(ks);
+        }
+        enqueue(&b, "last", keys("z", 1), Some(DurabilityLevel::Durable)).unwrap();
+        more.insert("z00000".into());
+        s.epoch = 4;
+        let d = engine(&scratch("d"), Some(s), &c).unwrap();
+        // Everything drained by `b` at epoch 2 stays leased; the new items
+        // are pending.
+        assert_eq!(drain_keys(&d, "x"), more);
+    }
+    // Byte 4 of a log object is its kind: 2 a full base, 3 a page delta.
+    let kinds: Vec<u8> = store
+        .list("fleet/74/s/log/")
+        .unwrap()
+        .iter()
+        .map(|k| store.get(k).unwrap().unwrap()[4])
+        .collect();
+    let (bases, deltas) = (
+        kinds.iter().filter(|k| **k == 2).count(),
+        kinds.iter().filter(|k| **k == 3).count(),
+    );
+    assert!(deltas > bases, "bases {bases}, deltas {deltas}");
 }
 
 /// A clean handover (close, then open at the next epoch elsewhere) keeps

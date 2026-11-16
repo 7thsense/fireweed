@@ -8,7 +8,12 @@
 //! - **Takeover**: written at the next sequence when an engine opens the
 //!   space at its ownership epoch, before it accepts writes.
 //! - **Base**: a full copy of the database file right after a checkpoint
-//!   the engine ran itself. A new base starts a new generation.
+//!   the engine ran itself. It starts a new generation.
+//! - **Delta**: the database pages that changed since the image the log
+//!   already holds, right after a checkpoint; also a new generation. A full
+//!   base replaces deltas once the deltas since the last base outgrow the
+//!   database, which bounds a restore to one base plus deltas of at most
+//!   the database's size.
 //! - **Frames**: a contiguous byte range of the local Turso logical log
 //!   (`space.db-log`) in the current generation.
 //!
@@ -139,8 +144,8 @@ pub struct Shipping {
     pub durable_wait: Duration,
     /// Writes are refused while more than this many bytes wait to ship.
     pub max_unshipped_bytes: u64,
-    /// The engine checkpoints (and ships a base) when the local log passes
-    /// this size.
+    /// The engine checkpoints (and ships a delta or base) when the local log
+    /// passes this size.
     pub checkpoint_bytes: u64,
 }
 
@@ -153,7 +158,10 @@ impl Shipping {
             interval: Duration::from_millis(10),
             durable_wait: Duration::from_secs(10),
             max_unshipped_bytes: 64 << 20,
-            checkpoint_bytes: 16 << 20,
+            // Turso's own default (about 4 MB). Larger thresholds grow the
+            // in-memory MVCC store, and every index operation slows with it:
+            // at 16 MB a B2 pass ran at a quarter of the speed.
+            checkpoint_bytes: 4 << 20,
         }
     }
 }
@@ -168,6 +176,7 @@ enum Kind {
     Takeover = 0,
     Frames = 1,
     Base = 2,
+    Delta = 3,
 }
 
 #[derive(Clone, Debug)]
@@ -202,6 +211,7 @@ impl Obj {
             0 => Kind::Takeover,
             1 => Kind::Frames,
             2 => Kind::Base,
+            3 => Kind::Delta,
             _ => return Err(bad()),
         };
         Ok(Self {
@@ -212,6 +222,67 @@ impl Obj {
             payload: b[HEADER..].to_vec(),
         })
     }
+}
+
+/// The database page size, from the SQLite header (offset 16, big-endian;
+/// 1 means 65,536).
+fn page_size(db: &[u8]) -> usize {
+    match db.get(16..18) {
+        Some(b) => match u16::from_be_bytes([b[0], b[1]]) {
+            1 => 65_536,
+            n if n >= 512 => n as usize,
+            _ => 4096,
+        },
+        None => 4096,
+    }
+}
+
+fn page_hashes(db: &[u8], ps: usize) -> Vec<u64> {
+    use std::hash::{Hash, Hasher};
+    db.chunks(ps)
+        .map(|p| {
+            let mut h = std::hash::DefaultHasher::new();
+            p.hash(&mut h);
+            h.finish()
+        })
+        .collect()
+}
+
+/// Delta payload: new length (u64), page size (u32), page count (u32),
+/// then each page number (u32) and its bytes.
+fn encode_delta(db: &[u8], ps: usize, pages: &[usize]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(16 + pages.len() * (4 + ps));
+    v.extend_from_slice(&(db.len() as u64).to_le_bytes());
+    v.extend_from_slice(&(ps as u32).to_le_bytes());
+    v.extend_from_slice(&(pages.len() as u32).to_le_bytes());
+    for &n in pages {
+        v.extend_from_slice(&(n as u32).to_le_bytes());
+        let end = ((n + 1) * ps).min(db.len());
+        v.extend_from_slice(&db[n * ps..end]);
+    }
+    v
+}
+
+fn apply_delta(image: &mut Vec<u8>, d: &[u8]) -> DpResult<()> {
+    let bad = || DataPlaneError::Internal("delta does not decode".into());
+    let u32_at = |i: usize| -> DpResult<usize> {
+        Ok(u32::from_le_bytes(d.get(i..i + 4).ok_or_else(bad)?.try_into().expect("4")) as usize)
+    };
+    let len = u64::from_le_bytes(d.get(0..8).ok_or_else(bad)?.try_into().expect("8")) as usize;
+    let ps = u32_at(8)?;
+    let n = u32_at(12)?;
+    image.resize(len, 0);
+    let mut at = 16;
+    for _ in 0..n {
+        let page = u32_at(at)?;
+        at += 4;
+        let start = page * ps;
+        let end = ((page + 1) * ps).min(len);
+        let bytes = d.get(at..at + (end - start)).ok_or_else(bad)?;
+        image[start..end].copy_from_slice(bytes);
+        at += end - start;
+    }
+    Ok(())
 }
 
 fn store_err(e: String) -> DataPlaneError {
@@ -276,6 +347,12 @@ struct ShipState {
     fenced: bool,
     /// Set when the uploader last failed; cleared on success.
     last_error: Option<String>,
+    /// Page hashes of the database image the log holds (empty: unknown, so
+    /// the next checkpoint ships a full base).
+    pages: Vec<u64>,
+    page_size: usize,
+    /// Delta bytes shipped since the last full base.
+    delta_since_base: u64,
 }
 
 pub struct SpaceShipper {
@@ -374,32 +451,57 @@ impl SpaceShipper {
                 let base = base.ok_or_else(|| {
                     DataPlaneError::Internal("the space's log has no base".into())
                 })?;
+                // Apply deltas in order; keep the frames of the generation
+                // the last image starts, checking they are contiguous.
+                let mut image = base.payload.clone();
+                let mut generation = base.generation;
+                let mut since_base = 0u64;
                 let mut log = vec![];
-                for o in tail.iter().filter(|o| o.kind == Kind::Frames) {
-                    if o.generation != base.generation || o.start != log.len() as u64 {
-                        return Err(DataPlaneError::Internal(format!(
-                            "the space's log is not contiguous: generation {} offset {} after {} bytes of generation {}",
-                            o.generation,
-                            o.start,
-                            log.len(),
-                            base.generation
-                        )));
+                for o in &tail {
+                    match o.kind {
+                        Kind::Delta => {
+                            apply_delta(&mut image, &o.payload)?;
+                            since_base += o.payload.len() as u64;
+                            generation = o.generation;
+                            log.clear();
+                        }
+                        Kind::Frames => {
+                            if o.generation != generation || o.start != log.len() as u64 {
+                                return Err(DataPlaneError::Internal(format!(
+                                    "the space's log is not contiguous: generation {} offset {} after {} bytes of generation {}",
+                                    o.generation,
+                                    o.start,
+                                    log.len(),
+                                    generation
+                                )));
+                            }
+                            log.extend_from_slice(&o.payload);
+                        }
+                        _ => {}
                     }
-                    log.extend_from_slice(&o.payload);
                 }
                 let io = |e: std::io::Error| DataPlaneError::Unavailable(e.to_string());
                 for ext in ["", "-log", "-wal", "-shm"] {
                     let _ = std::fs::remove_file(format!("{}{ext}", db_path.display()));
                 }
-                std::fs::write(db_path, &base.payload).map_err(io)?;
+                std::fs::write(db_path, &image).map_err(io)?;
                 if !log.is_empty() {
                     std::fs::write(&log_path, &log).map_err(io)?;
                 }
-                st.generation = base.generation;
+                st.generation = generation;
                 st.read_off = log.len() as u64;
+                st.page_size = page_size(&image);
+                st.pages = page_hashes(&image, st.page_size);
+                st.delta_since_base = since_base;
                 false
             } else {
-                st.generation = base.map_or(0, |b| b.generation + 1);
+                // The next generation after anything the log holds.
+                st.generation = tail
+                    .iter()
+                    .map(|o| o.generation)
+                    .chain(base.map(|b| b.generation))
+                    .max()
+                    .map_or(0, |g| g + 1);
                 true
             };
             let takeover = Obj {
@@ -519,8 +621,9 @@ impl SpaceShipper {
         self.lock().read_off >= self.cfg.checkpoint_bytes
     }
 
-    /// After an engine checkpoint (`TRUNCATE`): queues a base of the
-    /// database file and starts a new generation.
+    /// After an engine checkpoint (`TRUNCATE`): queues the pages that
+    /// changed since the image the log holds (or a full base), and starts a
+    /// new generation.
     pub(crate) fn after_checkpoint(self: &Arc<Self>) -> DpResult<u64> {
         let io = |e: std::io::Error| DataPlaneError::Unavailable(e.to_string());
         let wal = PathBuf::from(format!("{}-wal", self.db_path.display()));
@@ -530,22 +633,48 @@ impl SpaceShipper {
             ));
         }
         let db = std::fs::read(&self.db_path).map_err(io)?;
-        let log_len = self.log_len()?;
-        let mut st = self.lock();
-        st.generation += 1;
-        st.read_off = log_len;
-        if log_len != 0 {
+        if self.log_len()? != 0 {
             return Err(DataPlaneError::Internal(
                 "the logical log is not empty after a TRUNCATE checkpoint".into(),
             ));
         }
-        let obj = Obj {
-            kind: Kind::Base,
-            epoch: self.cfg.epoch,
-            generation: st.generation,
-            start: 0,
-            payload: db,
+        let ps = page_size(&db);
+        let hashes = page_hashes(&db, ps);
+        let mut st = self.lock();
+        st.generation += 1;
+        st.read_off = 0;
+        let changed: Vec<usize> = hashes
+            .iter()
+            .enumerate()
+            .filter(|(i, h)| st.pages.get(*i) != Some(*h))
+            .map(|(i, _)| i)
+            .collect();
+        let delta_bytes = (changed.len() * ps) as u64;
+        let full = st.pages.is_empty()
+            || st.page_size != ps
+            || st.delta_since_base + delta_bytes > db.len() as u64;
+        let obj = if full {
+            st.delta_since_base = 0;
+            Obj {
+                kind: Kind::Base,
+                epoch: self.cfg.epoch,
+                generation: st.generation,
+                start: 0,
+                payload: db,
+            }
+        } else {
+            let payload = encode_delta(&db, ps, &changed);
+            st.delta_since_base += payload.len() as u64;
+            Obj {
+                kind: Kind::Delta,
+                epoch: self.cfg.epoch,
+                generation: st.generation,
+                start: 0,
+                payload,
+            }
         };
+        st.pages = hashes;
+        st.page_size = ps;
         Ok(self.enqueue(&mut st, obj))
     }
 
@@ -588,78 +717,81 @@ impl SpaceShipper {
     }
 
     /// Uploads everything queued, in order: consecutive frames as one
-    /// object, each base on its own.
+    /// object, each base or delta on its own. Jobs are taken off the queue
+    /// under the lock and merged outside it, so the writer is never held up
+    /// by a copy; only this uploader takes jobs, so a failed put puts them
+    /// back at the front.
     fn upload_pending(self: &Arc<Self>) {
         loop {
-            let (seq, obj, upto, nbytes, njobs) = {
-                let st = self.lock();
+            let (seq, jobs) = {
+                let mut st = self.lock();
                 if st.fenced || st.pending.is_empty() {
                     return;
                 }
-                let first = &st.pending[0];
-                let mut obj = first.obj.clone();
-                let mut upto = first.upto;
-                let mut n = 1;
-                if obj.kind == Kind::Frames {
-                    for j in st.pending.iter().skip(1) {
+                let mut jobs = vec![st.pending.pop_front().expect("non-empty")];
+                if jobs[0].obj.kind == Kind::Frames {
+                    let mut end = jobs[0].obj.start + jobs[0].obj.payload.len() as u64;
+                    while let Some(j) = st.pending.front() {
                         if j.obj.kind != Kind::Frames
-                            || j.obj.generation != obj.generation
-                            || j.obj.start != obj.start + obj.payload.len() as u64
+                            || j.obj.generation != jobs[0].obj.generation
+                            || j.obj.start != end
                         {
                             break;
                         }
-                        obj.payload.extend_from_slice(&j.obj.payload);
-                        upto = j.upto;
-                        n += 1;
+                        end += j.obj.payload.len() as u64;
+                        jobs.push(st.pending.pop_front().expect("front"));
                     }
                 }
-                let nbytes = obj.payload.len() as u64;
-                (st.next_seq, obj, upto, nbytes, n)
+                (st.next_seq, jobs)
+            };
+            let upto = jobs.last().expect("non-empty").upto;
+            let nbytes: u64 = jobs.iter().map(|j| j.obj.payload.len() as u64).sum();
+            let body = {
+                let first = &jobs[0].obj;
+                let mut v = Vec::with_capacity(HEADER + nbytes as usize);
+                v.extend_from_slice(MAGIC);
+                v.push(first.kind as u8);
+                v.extend_from_slice(&first.epoch.to_le_bytes());
+                v.extend_from_slice(&first.generation.to_le_bytes());
+                v.extend_from_slice(&first.start.to_le_bytes());
+                for j in &jobs {
+                    v.extend_from_slice(&j.obj.payload);
+                }
+                v
             };
             let key = format!("{}{seq:020}", self.log_prefix);
-            let body = obj.encode();
-            let res = self.cfg.store.put_if_absent(&key, &body);
+            let mut stored = match self.cfg.store.put_if_absent(&key, &body) {
+                Ok(true) => Ok(()),
+                // The sequence is taken: ours (a retried put that landed)
+                // or a newer owner's.
+                Ok(false) => match self.cfg.store.get(&key) {
+                    Ok(Some(b)) if b == body => Ok(()),
+                    Ok(Some(_)) => Err(None),
+                    Ok(None) | Err(_) => Err(Some(format!("{key} taken but unreadable"))),
+                },
+                Err(e) => Err(Some(e)),
+            };
             let mut st = self.lock();
-            match res {
-                Ok(true) => {
+            match stored {
+                Ok(()) => {
                     st.next_seq += 1;
                     st.shipped = st.shipped.max(upto);
                     st.unshipped_bytes -= nbytes;
-                    st.pending.drain(..njobs);
                     st.last_error = None;
                     self.cv.notify_all();
                 }
-                Ok(false) => {
-                    drop(st);
-                    // The sequence is taken. Ours (a retried put that had
-                    // landed) or a newer owner's.
-                    let theirs = self.cfg.store.get(&key);
-                    let mut st = self.lock();
-                    match theirs {
-                        Ok(Some(b)) if b == body => {
-                            st.next_seq += 1;
-                            st.shipped = st.shipped.max(upto);
-                            st.unshipped_bytes -= nbytes;
-                            st.pending.drain(..njobs);
-                            self.cv.notify_all();
-                        }
-                        Ok(Some(_)) => {
-                            // A different object at our next sequence: a
-                            // takeover by another epoch. Stop for good.
-                            st.fenced = true;
-                            self.cv.notify_all();
-                            return;
-                        }
-                        Ok(None) | Err(_) => {
-                            st.last_error = Some(format!("{key} taken but unreadable"));
-                            drop(st);
-                            self.retry_later();
-                            return;
-                        }
-                    }
+                Err(None) => {
+                    // A different object at our next sequence: a takeover by
+                    // another epoch. Stop for good.
+                    st.fenced = true;
+                    self.cv.notify_all();
+                    return;
                 }
-                Err(e) => {
-                    st.last_error = Some(e);
+                Err(Some(ref mut e)) => {
+                    st.last_error = Some(std::mem::take(e));
+                    for j in jobs.into_iter().rev() {
+                        st.pending.push_front(j);
+                    }
                     drop(st);
                     self.retry_later();
                     return;

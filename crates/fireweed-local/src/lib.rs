@@ -22,13 +22,14 @@
 //! in SQL, loading only the records a request touches, MVCC snapshot reads
 //! concurrent with the writer, group batching of commits.
 
+mod need;
 #[cfg(feature = "s3")]
 pub mod s3;
 pub mod ship;
 pub mod sql;
 mod store;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -53,6 +54,11 @@ const SHIPPING: Profile = Profile {
     ],
     default_durability: DurabilityLevel::Tracked,
 };
+
+/// The per-space DDL (for tools and tests).
+pub fn ddl() -> &'static [&'static str] {
+    store::DDL
+}
 
 pub fn default_limits() -> ImplementationLimits {
     ImplementationLimits {
@@ -309,7 +315,7 @@ impl LocalDataPlane {
     fn write<T>(
         &self,
         key: &SpaceKey,
-        objects: BTreeSet<ObjectName>,
+        need: impl FnOnce(&SpaceSchema) -> need::Need,
         request: Option<&RequestId>,
         durability: Option<DurabilityLevel>,
         f: impl FnOnce(&mut Space, i64) -> DpResult<T>,
@@ -324,8 +330,11 @@ impl LocalDataPlane {
         let sp = &mut *guard;
         Self::admit(sp, true)?;
         let now = self.now().max(sp.read_floor);
+        let limits = *self.limits();
         let out = transaction(sp, level, |db| {
-            let mut space = store::load(db, &objects, request)?;
+            let schema = store::load_schema(db)?.schema;
+            let need = need::finish(need(&schema), &schema);
+            let mut space = store::load(db, &need, request, now, &limits)?;
             let before = space.clone();
             let t = handlers::begin(&mut space, now);
             let out = f(&mut space, t)?;
@@ -359,7 +368,7 @@ impl LocalDataPlane {
     fn read_space<T>(
         &self,
         key: &SpaceKey,
-        objects: impl FnOnce(&SpaceSchema) -> BTreeSet<ObjectName>,
+        need: impl FnOnce(&SpaceSchema) -> need::Need,
         request: Option<&RequestId>,
         f: impl FnOnce(&Space, i64) -> DpResult<T>,
     ) -> DpResult<T> {
@@ -369,10 +378,11 @@ impl LocalDataPlane {
         let mut guard = h.lock().unwrap_or_else(|p| p.into_inner());
         let sp = &mut *guard;
         Self::admit(sp, false)?;
-        let schema_only = store::load(sp.db.as_mut(), &BTreeSet::new(), None)?;
-        let objs = objects(&schema_only.schema);
-        let mut space = store::load(sp.db.as_mut(), &objs, request)?;
-        let t = handlers::begin(&mut space, self.now().max(sp.read_floor));
+        let now = self.now().max(sp.read_floor);
+        let schema = store::load_schema(sp.db.as_mut())?.schema;
+        let need = need(&schema);
+        let mut space = store::load(sp.db.as_mut(), &need, request, now, self.limits())?;
+        let t = handlers::begin(&mut space, now);
         sp.read_floor = t;
         f(&space, t)
     }
@@ -411,10 +421,6 @@ fn await_durable(wait: Option<DurableWait>) -> DpResult<()> {
         Some((sh, n)) => sh.await_durable(n, DurabilityLevel::Tracked),
         None => Ok(()),
     }
-}
-
-fn one<T: Ord>(x: T) -> BTreeSet<T> {
-    [x].into_iter().collect()
 }
 
 impl DataPlane for LocalDataPlane {
@@ -472,10 +478,10 @@ impl DataPlane for LocalDataPlane {
                 // apply expirations due under the old policy before
                 // installing the new one; request records are expired here
                 // under the old retention for the same reason.
-                let old = store::load(db, &BTreeSet::new(), None)?;
+                let old = store::load_schema(db)?;
                 store::expire_requests(db, now - old.schema.request_id_retention_ms as i64)?;
                 let names = store::all_objects(db)?;
-                let mut space = store::load(db, &names, None)?;
+                let mut space = store::load(db, &need::all(names), None, now, &caps.limits)?;
                 let before = space.clone();
                 let (resp, _) = handlers::apply_schema(Some(&mut space), &r, &caps, profile, now)?;
                 store::store(db, &before, &space, space.last_time)?;
@@ -492,7 +498,7 @@ impl DataPlane for LocalDataPlane {
         Box::pin(std::future::ready(
             match self.read_space(
                 &space,
-                |_| BTreeSet::new(),
+                |_| need::Need::new(),
                 None,
                 |s, _| Ok(handlers::schema_state(s)),
             ) {
@@ -506,7 +512,7 @@ impl DataPlane for LocalDataPlane {
     fn enqueue(&self, r: EnqueueRequest) -> DpFuture<'_, EnqueueResponse> {
         Box::pin(std::future::ready(self.write(
             &r.header.space,
-            one(r.queue.clone()),
+            |_| need::enqueue(&r),
             Some(&r.header.request_id),
             r.header.min_durability,
             |sp, t| handlers::enqueue(sp, t, self.limits(), self.profile(), &r),
@@ -516,7 +522,7 @@ impl DataPlane for LocalDataPlane {
     fn claim(&self, r: ClaimRequest) -> DpFuture<'_, ClaimResponse> {
         Box::pin(std::future::ready(self.write(
             &r.header.space,
-            one(r.queue.clone()),
+            |_| need::claim(&r),
             Some(&r.header.request_id),
             r.header.min_durability,
             |sp, t| handlers::claim(sp, t, self.limits(), self.profile(), &r),
@@ -526,7 +532,7 @@ impl DataPlane for LocalDataPlane {
     fn claim_by_item_ids(&self, r: ClaimByItemIdsRequest) -> DpFuture<'_, ClaimByItemIdsResponse> {
         Box::pin(std::future::ready(self.write(
             &r.header.space,
-            one(r.queue.clone()),
+            |_| need::claim_by_item_ids(&r),
             Some(&r.header.request_id),
             r.header.min_durability,
             |sp, t| handlers::claim_by_item_ids(sp, t, self.limits(), self.profile(), &r),
@@ -536,7 +542,7 @@ impl DataPlane for LocalDataPlane {
     fn renew(&self, r: RenewRequest) -> DpFuture<'_, RenewResponse> {
         Box::pin(std::future::ready(self.write(
             &r.header.space,
-            one(r.queue.clone()),
+            |_| need::renew(&r),
             Some(&r.header.request_id),
             r.header.min_durability,
             |sp, t| handlers::renew(sp, t, self.limits(), self.profile(), &r),
@@ -546,7 +552,7 @@ impl DataPlane for LocalDataPlane {
     fn finalize(&self, r: FinalizeRequest) -> DpFuture<'_, FinalizeResponse> {
         Box::pin(std::future::ready(self.write(
             &r.header.space,
-            one(r.queue.clone()),
+            |_| need::finalize(&r),
             Some(&r.header.request_id),
             r.header.min_durability,
             |sp, t| handlers::finalize(sp, t, self.limits(), self.profile(), &r),
@@ -556,7 +562,7 @@ impl DataPlane for LocalDataPlane {
     fn commit(&self, r: CommitRequest) -> DpFuture<'_, CommitResponse> {
         Box::pin(std::future::ready(self.write(
             &r.header.space,
-            handlers::commit_objects(&r),
+            |schema| need::resolve_rows(need::commit(&r), &r, schema),
             Some(&r.header.request_id),
             r.header.min_durability,
             |sp, t| handlers::commit(sp, t, self.limits(), self.profile(), &r),
@@ -566,7 +572,7 @@ impl DataPlane for LocalDataPlane {
     fn get_request(&self, r: GetRequestRequest) -> DpFuture<'_, Option<RequestRecord>> {
         Box::pin(std::future::ready(self.read_space(
             &r.space,
-            |_| BTreeSet::new(),
+            |_| need::Need::new(),
             Some(&r.request_id),
             |sp, _| Ok(handlers::get_request(sp, &r)),
         )))
@@ -575,7 +581,7 @@ impl DataPlane for LocalDataPlane {
     fn get(&self, r: GetRequest) -> DpFuture<'_, GetResponse> {
         Box::pin(std::future::ready(self.read_space(
             &r.space,
-            |_| handlers::get_objects(&r),
+            |_| need::get(&r),
             None,
             |sp, t| handlers::get(sp, t, self.limits(), &r),
         )))
@@ -584,7 +590,7 @@ impl DataPlane for LocalDataPlane {
     fn read(&self, r: ReadRequest) -> DpFuture<'_, ReadResponse> {
         Box::pin(std::future::ready(self.read_space(
             &r.space,
-            |s| handlers::read_objects(s, &r),
+            |s| need::all(handlers::read_objects(s, &r)),
             None,
             |sp, t| handlers::read(sp, t, self.limits(), &r),
         )))
@@ -593,7 +599,7 @@ impl DataPlane for LocalDataPlane {
     fn metrics(&self, r: MetricsRequest) -> DpFuture<'_, QueueMetrics> {
         Box::pin(std::future::ready(self.read_space(
             &r.space,
-            |_| one(r.queue.clone()),
+            |_| need::all([r.queue.clone()]),
             None,
             |sp, t| handlers::metrics(sp, t, &r),
         )))
@@ -603,11 +609,12 @@ impl DataPlane for LocalDataPlane {
         Box::pin(std::future::ready(self.read_space(
             &r.space,
             |s| {
-                s.queues
-                    .iter()
-                    .map(|q| q.name.clone())
-                    .filter(|n| r.queues.as_ref().is_none_or(|a| a.contains(n)))
-                    .collect()
+                need::all(
+                    s.queues
+                        .iter()
+                        .map(|q| q.name.clone())
+                        .filter(|n| r.queues.as_ref().is_none_or(|a| a.contains(n))),
+                )
             },
             None,
             |sp, t| Ok(handlers::discover(sp, t, &r)),

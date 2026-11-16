@@ -10,6 +10,7 @@
 //! ```
 //!
 //! Without `--s3` the log store is a local directory (no network cost).
+//! `--checkpoint-kb` sets the engine's checkpoint threshold (default 4 MB).
 //! `--extra` adds that many milliseconds before every log put, to model S3
 //! Express (+10) and S3 Standard (+40) over local MinIO (the §1.7 arms).
 //!
@@ -371,8 +372,13 @@ fn shipping(store: Arc<Measured>, prefix: &str, epoch: u64, interval_ms: u64) ->
     let mut s = Shipping::new(store, prefix, epoch);
     s.interval = Duration::from_millis(interval_ms);
     s.durable_wait = Duration::from_secs(60);
+    if let Some(kb) = CHECKPOINT_KB.get() {
+        s.checkpoint_bytes = kb << 10;
+    }
     s
 }
+
+static CHECKPOINT_KB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 
 // ------------------------------------------------------------ B5
 
@@ -601,6 +607,9 @@ fn b6(a: &Args) {
 
 fn main() {
     let a = Args::parse();
+    if let Some(kb) = a.flags.get("checkpoint-kb").and_then(|v| v.parse().ok()) {
+        let _ = CHECKPOINT_KB.set(kb);
+    }
     match a.cmd.as_str() {
         "b5" => b5(&a),
         "b6" => b6(&a),
