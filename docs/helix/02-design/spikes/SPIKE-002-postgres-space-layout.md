@@ -29,12 +29,23 @@ throughput, index size and bloat, vacuum load, the cost of creating a space,
 the cost of retiring a whole space (DROP SCHEMA against DELETE by space id,
 with the vacuum that follows), and catalog and plan-cache cost.
 
+That first set was measured while a Snorri space was one run shard (D32).
+The owner has since ruled that a space is one workflow holding every run
+(D50). A second set measures what D50 makes the main cost: retiring a
+finished run inside a workflow's queue, by stepwise `DELETE` or by
+partitioning the queue by run, and, for ADR-025 question 40, a narrow lease
+table beside the item table.
+
 This report recommends; it does not decide.
 
 ## Summary
 
-Measured on PostgreSQL 18.7, 1,024 and 4,096 spaces, a Snorri-shaped
-workload of claims and serializable group commits, 24 workers.
+Two sets of measurements, both on PostgreSQL 18.7.
+
+### Space count (measured under D32, when a space was a run shard)
+
+1,024 and 4,096 spaces, a Snorri-shaped workload of claims and
+serializable group commits, 24 workers.
 
 | Question | Layout A: tables per space | Layout B: shared tables |
 |----------|----------------------------|-------------------------|
@@ -56,11 +67,39 @@ another kind: they grow with the number of spaces on every connection and
 every maintenance cycle, and at these counts they produced the worst
 latency measured.
 
-**Recommendation** (for the owner's ruling): layout B, with retirement and
-SERIALIZABLE plan rules as explicit obligations of the PostgreSQL lowering,
-and one more measurement before the lowering is built: layout B with shared
-tables partitioned by retire unit, so that retiring a run is
-`DROP PARTITION` rather than `DELETE`.
+### Retiring a run inside one workflow's space (D50)
+
+The owner then ruled that a Snorri space is one workflow holding every run,
+with the run as an indexed field (D50, superseding D32). The second set
+measures one workflow queue of about 1 million items, built with the
+PostgreSQL executor's table shapes and statements, while claims run:
+
+| Question | Result |
+|----------|--------|
+| Delete a finished run of 300,000 items in 1,000-row steps | 18.6 s. One 5 s window with claim p99 2.1 s (buffer-content and WAL waits); otherwise no change in claim latency. Autovacuum reclaimed the rows with the rest of the churn |
+| The same run as a LIST partition: `DETACH PARTITION CONCURRENTLY` and `DROP` | 0.23 s; no stall; nothing to vacuum |
+| Claim batches per second: plain table, and 5, 50, 500 run partitions | about 1,000; 571; 205; 24. Planning one claim takes 1.6, 4.7, 31 and 236 ms |
+| A narrow lease table beside the item table (question 40) | 7% more claims, 22% less WAL per claim and settle, the same index growth, point reads 0.5 ms slower |
+
+### Recommendation (for the owner's ruling)
+
+- **Do not partition a workflow's queue by run.** A claim wants the
+  earliest due items across all runs, so it cannot prune partitions, and its
+  cost grows with the number of runs kept. Retire a run with the executor's
+  bounded `DELETE` by run, and let autovacuum (with settings sized for the
+  queue) reclaim it.
+- **Layout follows the number of spaces per database.** Under D50 that is
+  the number of workflows, plus Cayce's spaces. At 1,024 spaces and more,
+  shared tables (layout B) did better on every steady-state measure, and
+  per-space tables (layout A, which the executor implements) produced
+  multi-second stalls, hundreds of MiB per connection and thousands of
+  autovacuum jobs. If a database will hold on the order of a thousand
+  spaces or more, use layout B. If it will hold a few hundred or fewer,
+  layout A is reasonable, with connections given space affinity and
+  autovacuum and analyze thresholds raised for small tables. Below 1,024
+  spaces is not measured here.
+- **Question 40:** the narrow lease table does not pay for itself at this
+  scale.
 
 ## Method
 
@@ -754,9 +793,133 @@ commits only.
 | Create a space | 21–48 ms and 0.6–0.8 MiB WAL of DDL | One row insert |
 | Different schema versions | Natural: each space has its own DDL | One table set per schema version; a space on a new version uses that version's tables |
 
+## Retiring a run inside a workflow's space (D50)
+
+### Method
+
+One database holds one workflow's queue, built with the shapes and
+statements of the PostgreSQL executor in `crates/fireweed-dsl-postgres`
+(commit c4f9df67 on `claude/fireweed-interface-definition-0a54e5`):
+
+- **Table**: `id`, `key`, `state`, `priority`, `due_at`, `attempts`,
+  `version`, lease owner and token, created, updated and finished times, a
+  `jsonb` body (about 0.7 KiB), and the run as an indexed field `f_run`;
+  `fillfactor = 80`.
+- **Indexes**: primary key; unique `key`; the claim index
+  `(due_at, priority, id) WHERE state IN ('pending', 'leased')`; `finished_at`
+  where set; `due_at` where leased (the sweep); `(f_run, id)`.
+- **Claim**: the executor's CTE, `ORDER BY due_at, priority, id LIMIT 8 FOR
+  UPDATE SKIP LOCKED`, then `UPDATE … FROM` the CTE.
+- **Settle**: `UPDATE … FROM jsonb_to_recordset(…)` guarded by lease token.
+- **Execution**: statements unprepared (`query_typed`), at READ COMMITTED.
+
+The queue holds about 1 million items: one finished run of 300,000
+completed items (run 1, loaded first, as the oldest run would be) and four
+live runs of 175,000 items each, 25,000 of them pending. Sixteen workers
+loop: claim up to 8 due items; settle the batch, four in five back to
+pending with a 1–10 s delay and one in five completed and replaced by a new
+pending item in a random live run; read one live item by key. Workers use
+`synchronous_commit = off`, as in the space-count runs. A third server,
+`fw-layout-pg-wq`, has the same image and settings; the other two were
+stopped during these runs.
+
+| Variant | Table | Retire run 1 at 120 s | Run length |
+|---------|-------|-----------------------|------------|
+| Plain | One table | `WITH m AS (SELECT id … WHERE f_run = 1 ORDER BY id LIMIT 1000 FOR UPDATE) DELETE … USING m`, repeated until empty | 600 s, then manual `VACUUM` |
+| LIST, 5 partitions | `PARTITION BY LIST (f_run)`, one partition per run | `ALTER TABLE q DETACH PARTITION q_1 CONCURRENTLY`; `DROP TABLE q_1` | 600 s, then manual `VACUUM` |
+| LIST, 50 and 500 partitions | The same 1 million items over 50 or 500 runs | none | 180 s |
+| Plain and narrow, steady | One table, or a narrow `q_lease (id, state, priority, due_at, attempts, lease_token, lease_owner)` holding the claim and sweep indexes beside a wide `q` | none | 300 s each, fresh load |
+
+A partitioned table's primary key and unique key must include the
+partition key, so in the LIST variants they are `(id, f_run)` and
+`(key, f_run)`, and statements carry `f_run` wherever they look an item up
+(the settle and the read).
+
+### Results
+
+**Retiring a 300,000-item run under load**
+
+| | Plain: stepwise `DELETE` | LIST: detach and drop |
+|---|---|---|
+| Time to retire | 18.6 s (301 steps; step p50 23 ms, p99 1.2 s, max 4.5 s) | 0.23 s (detach 47 ms, drop 180 ms) |
+| Claim batches/s, before / during / next 60 s | 650 / 797 / 810 | 769 / 493 / 523 |
+| Claim p99, mean of 5 s windows, before / during / next 60 s | 28 / 550 / 14 ms | 25 / 33 / 28 ms |
+| Worst claim during the retire | 2.2 s (one 5 s window: 952 claims, waits on `LWLock:BufferContent` and WAL) | 41 ms |
+| WAL rate, before / during | 8.0 / 23.5 MB/s | 9.5 MB/s / none |
+| Dead tuples, peak | 1.34 million (churn plus the run) | 0.84 million (churn) |
+| Autovacuum on the queue during the run | 9 passes, 52 s in total | 40 passes (per partition), 42 s in total |
+| Manual `VACUUM` after the run | 0.55 s | 0.43 s |
+
+The plain table's claim latency also follows a sawtooth with a period of
+about a minute (p50 5 to 12 ms) whether or not a run is being deleted:
+every claim and settle moves `due_at`, so it is never a HOT update and adds
+an entry to every index, and the claim index's leaf density was 23–54% at the
+end of the plain runs. That churn, not the run delete, produced most of the dead
+tuples.
+
+**What LIST partitioning by run costs claims** (1 million items in every
+case; claim planning and execution measured with `EXPLAIN ANALYZE`, three
+times each, on an idle server)
+
+| Partitions | Claim batches/s | Claim p50 / p99 | Settle p50 / p99 | Planning one claim | Executing it |
+|------------|-----------------|-----------------|------------------|--------------------|--------------|
+| none (plain) | 995 (retire run), 662 (steady run) | 6.9 / 21.6 ms | 5.2 / 33.9 ms | 1.6–1.7 ms | 0.9–1.3 ms |
+| 5 | 571 | 8.3 / 30.1 ms | 10.5 / 62.4 ms | 4.4–5.0 ms | 1.5–2.3 ms |
+| 50 | 205 | 42.9 / 92.8 ms | 30.1 / 63.4 ms | 30–33 ms | 5.9–7.3 ms |
+| 500 | 24 | 401 / 704 ms | 246 / 413 ms | 234–239 ms | 34–42 ms |
+
+**Narrow lease table (question 40)**, 300 s each from a fresh load
+
+| | Plain | Narrow lease table |
+|---|---|---|
+| Claim batches/s | 662 | 710 |
+| Claim p50 / p99 | 8.9 / 21.2 ms | 8.5 / 22.0 ms |
+| Settle p50 / p99 | 9.6 / 59.7 ms | 9.1 / 54.9 ms |
+| Point read by key p50 / p99 | 0.70 / 3.9 ms | 1.21 / 4.7 ms (join) |
+| WAL per claim and settle of a batch | 13.3 KB | 10.4 KB |
+| Index growth / heap growth in 300 s | 106 / 380 MiB | 110 / 371 MiB |
+
+### Findings
+
+**FINDING 9: A stepwise delete by run is a modest cost.** Deleting 300,000
+items in 1,000-row steps took 18.6 s while claims ran. Claims slowed badly
+once, for about 5 s (p99 2.1 s), while the delete tripled the WAL rate and
+backends queued on buffer-content locks; for the rest of the delete and
+afterwards, claim latency was no worse than before. The deleted rows became
+dead tuples beside the much larger number the claim churn leaves, and the
+same autovacuum passes reclaimed both. Retirement does not need its own
+mechanism; it needs autovacuum settings sized for the queue's churn, and
+steps small enough (and possibly paced) that one step does not hold buffer
+locks for seconds.
+
+**FINDING 10: Partitioning by run makes retirement free and claims expensive.**
+Detaching and dropping a run's partition took 0.23 s with no effect on
+claims and nothing to vacuum. But a claim cannot name a run, so the planner
+cannot prune partitions: each claim plans and runs a merge over every
+partition's claim index. Claim throughput fell 43% with 5 partitions, 79%
+with 50 and 98% with 500, and planning alone took 236 ms at 500. Preparing
+the statement would remove the planning but leave execution growing about
+35-fold from one table to 500 partitions. HASH partitioning would not help
+retirement either, because a hash partition holds many runs and a run
+could not be detached alone. A workflow that keeps tens of runs would pay
+more for claims every second than it saves at retirement.
+
+**FINDING 11: A narrow lease table saves WAL but not much else.** Moving the
+lease columns and claim indexes into a narrow table cut WAL per claim and
+settle by 22% and raised claim throughput by 7%, while point reads that join
+the two tables were 0.5 ms slower at p50. Index growth was the same: since
+PostgreSQL 14, bottom-up index deletion removes the version churn that
+non-HOT updates leave in indexes whose keys did not change, so the wide
+table's other indexes were not bloating much to begin with. One run per
+variant on this host cannot separate a 7% difference from noise.
+
 ## Recommendation
 
-**Layout B**, for the owner's ruling, with these conditions.
+The summary gives the recommendation. The reasoning follows.
+
+### Layout
+
+At 1,024 spaces and more, **layout B**, with these conditions.
 
 Layout A's costs scale with the number of spaces on every connection and
 every maintenance cycle: memory per backend, catalog size, autovacuum and
@@ -786,19 +949,28 @@ Layout B's costs sit in two places the engine controls:
    failure rates at thousands of spaces, because the retry storm in the
    4,096-space main run is not explained.
 
-**Before the lowering is built**, measure one hybrid: layout B's shared
-tables partitioned by retire unit (LIST by run, since a run's shards retire
-together, or RANGE over blocks of space ids). Retiring a run would then be
-`DETACH`/`DROP PARTITION`, with no shared-table vacuum, while the catalog
-grows with live runs rather than with spaces (a 1M-recipient run at the
-inventory's 125,000 due items per shard has eight shards, so eight times
-fewer relations than layout A). This spike did
-not measure it.
+Partitioning shared tables by retire unit, proposed here before D50, was
+measured under D50 (Finding 10): partitioning a queue by run makes every
+claim scale with the number of partitions, so it is not recommended.
 
-**What would change this.** If production holds no more than a few hundred
-spaces per database, layout A's per-space costs shrink proportionally and
-its cheap retire may win. If retire volume dominates the workload (many
-short-lived spaces), the partitioned hybrid matters more.
+**What would change this.** Below 1,024 spaces per database (not measured
+here), layout A's per-space costs shrink in proportion, its `DROP SCHEMA`
+retire of a whole workflow stays cheap, and it keeps serializable
+isolation inside the space without plan rules. Under D50, where a space is
+a workflow, a few hundred spaces per database is plausible, and there
+layout A, as the executor implements it, is a reasonable choice.
+
+### Retiring a run (D50)
+
+Use one table per queue and the executor's bounded `DELETE` by run
+(question 42's `retire`), with autovacuum settings sized for the queue's
+churn and steps paced if a step's latency grows (Finding 9). Do not
+partition by run (Finding 10).
+
+### Question 40
+
+Keep the lease columns in the item table (Finding 11). Revisit if WAL
+volume, rather than latency, becomes the limit.
 
 ## Reproduction
 
@@ -824,7 +996,25 @@ PGLOG=$PWD/pg.log CONTAINER_B=fw-layout-pg-b URL_B=postgres://postgres:fw@127.0.
 python3 summarize.py results 1024
 ```
 
-The raw results of this spike (every JSON file the harness wrote, the
+The D50 measurements use the `wq-setup` and `wq-run` commands (source in
+`src/wq.rs`) against a third server:
+
+```bash
+./measure.sh container fw-layout-pg-wq 55442
+B=target/release/pg-layout-spike; big="--runs 5 --run-items 175000"
+$B wq-setup --mode plain $big --pending 25000 --retire-items 300000
+$B wq-run --mode plain $big --secs 600 --threads 16 --retire-at 120 --step 1000 --vacuum-after --out retire-plain.json
+$B wq-setup --mode list $big --pending 25000 --retire-items 300000
+$B wq-run --mode list $big --secs 600 --threads 16 --retire-at 120 --vacuum-after --out retire-list5.json
+$B wq-setup --mode list --runs 500 --run-items 2000 --pending 200 --retire-items 2000
+$B wq-run --mode list --runs 500 --run-items 2000 --secs 180 --threads 16 --out steady-list500.json
+$B wq-setup --mode narrow $big --pending 25000 --retire-items 300000
+$B wq-run --mode narrow $big --secs 300 --threads 16 --out steady-narrow.json
+```
+
+Their raw results are in `scripts/pg-layout-spike/data/results-d50.tar.gz`.
+
+The raw results of the space-count measurements (every JSON file the harness wrote, the
 SIRead-lock samples and query plans of the Finding 5 follow-up, and the
 autovacuum log summaries) are in `scripts/pg-layout-spike/data/results.tar.gz`.
 The Finding 5 follow-up ran `pg-layout-spike run --url … --layout b --secs

@@ -14,8 +14,10 @@
 //!   run      --secs S --threads T --prep cache|none [--churn-ms X --retire-mode M] --out F
 //!   stats    [--bloat] --out F
 //!   plancost --spaces N --prep cache|none --out F
+//!   wq-setup / wq-run: one workflow's queue under ADR-025 D50 (see wq.rs)
 
 mod sql;
+mod wq;
 
 use postgres::error::SqlState;
 use postgres::types::{ToSql, Type};
@@ -1358,6 +1360,8 @@ fn main() {
         "run" => run(&a),
         "stats" => stats_cmd(&a),
         "plancost" => plancost(&a),
+        "wq-setup" => wq::setup(&a),
+        "wq-run" => wq::run(&a),
         _ => panic!("unknown command {cmd}"),
     }
 }
