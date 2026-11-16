@@ -458,7 +458,46 @@ target leaves room for that. The gate report shows the baseline, both spikes, an
 side, with the machine specification, and runs on the Linux host Snorri used, not the macOS machine
 of §1.6.
 
-These targets are estimates. Phase L2 replaces them with measurements.
+**Durability and space-count gates (Phase L3).** Requested by the interface session for Snorri's
+proposal of one space per (run, shard), about 1,024 spaces per fleet (16 runs × 64 shards).
+
+| Gate | Measures | Target | Floor |
+|---|---|---|---|
+| B5: B2 with `Durable` claims and `Tracked` transitions | Throughput, and claim p50/p99, at ship intervals of 10, 50 and 100 ms, with S3 latency at local MinIO and +10 ms and +40 ms injected (the §1.7 arms) | ≥ 80% of B2 at `Tracked` | B2's floor |
+| B6: 1,024 spaces on the fleet's machines, 5% active | Per idle space: memory, open files, threads, S3 requests per second. Per active space: fsyncs/s and PUTs/s. Takeover: time to open a space at a higher epoch and restore it, at 10 MB, 100 MB and 1 GB of state | Idle space: 0 S3 requests/s, ≤ 4 MB, ≤ 3 open files, no thread of its own. Takeover of a 100 MB space ≤ 5 s | Takeover ≤ 30 s |
+
+B5 matters because a `Durable` claim waits for its own frame and every earlier frame, so it also makes
+the `Tracked` transitions before it durable (§5.1). Only the figure with every commit waiting for S3
+exists so far: +17% to +64% on B2 (§1.7). In the mix, each claim batch waits about one ship interval
+plus one PUT, and the writer keeps committing transitions meanwhile, so throughput should stay close
+to `Tracked`. Claim latency rises by roughly the ship interval plus the PUT time. None of this is
+measured yet.
+
+**What is known or derivable about B6 now**
+- **Idle S3 requests are zero by design.** The engine ships only when it has frames, and ownership is
+  the control plane's, so there is no heartbeat to S3. Opening a space costs one takeover-record PUT
+  plus the restore reads.
+- **Active S3 cost scales with active spaces × ship rate, not with data volume.** Each space ships to
+  its own prefix, because fencing uses per-space conditional keys. At 100 ms, 1,024 active spaces
+  make about 10,240 PUTs/s. At S3 Standard's $0.005 per 1,000 PUTs, that is about $51 per thousand
+  seconds, or about $4,400 a day. At 20 ms it is five times that. The per-prefix limit (3,500 PUTs/s)
+  is not reached. `Durable` claims force a ship per claim batch, so they set the PUT rate for busy
+  spaces. Options if the cost matters: a longer interval for spaces with no waiting `Durable`
+  request, or one coalesced data object per machine per interval with a small per-space conditional
+  index object. The second still needs one PUT per space and so only halves the bytes, not the
+  requests. B6 records the measured rate.
+- **Fsyncs scale with active spaces.** Each active space fsyncs its own log once per batch. On the
+  laptop disk of §1.7 a synchronous write took about 25 ms; a data-centre NVMe with power-loss
+  protection is far faster. B6 records fsyncs/s per machine.
+- **Writers should be tasks, not threads.** One OS thread per space would mean about 1,024 threads
+  per fleet; the engine runs each space's writer as an async task on a shared runtime.
+- **Memory and restore time are unmeasured.** The spike's 154 MB high-water mark (§1.7) was one
+  1M-row space under load. An idle space holds Turso's page cache plus the MVCC rows since its last
+  checkpoint (default threshold about 4 MB of log), so a cap per space is set in L3. Restore reads
+  the latest snapshot, lists the space's log prefix, and replays the log since the snapshot, so
+  checkpoint shipping (§1.7 gap 1) bounds it.
+
+These targets are estimates. Phases L2 and L3 replace them with measurements.
 
 ---
 
@@ -506,7 +545,7 @@ differential test against Postgres is green once Postgres passes the suite.
 ### Phase L2 — Speed gates
 
 **Work**
-- P1 to P3 and B1 to B4 (§3.8) with `Local` durability, on the Linux host, with the SQLite arm and
+- P1 to P3 and B1 to B4 (§3.8) at `Tracked`, on the Linux host, with the SQLite arm and
   the §1.6 and §1.7 baselines.
 - If Turso MVCC misses the B1 or B2 target, the upstream index comparison fix comes first, then an
   owner decision (Part 8, risks).
@@ -528,9 +567,12 @@ differential test against Postgres is green once Postgres passes the suite.
   - a restore equals the acknowledged `Durable` prefix;
   - two processes on one bucket: the one with the older epoch is fenced and returns
     `InstanceSuperseded`, and the newer one restores to its takeover record;
-  - B2 rerun with every send intent `Durable`.
+  - B2 rerun with every send intent `Durable`;
+  - B5 (`Durable` claims between `Tracked` transitions) and B6 (1,024 spaces, idle cost, takeover
+    time) from §3.8.
 
-**Exit:** the crash and fencing tests pass, and B2 with `Durable` send intents meets its floor.
+**Exit:** the crash and fencing tests pass, and B2 with `Durable` send intents, B5 and B6 meet their
+floors.
 
 ### Phase L4 — Remaining shapes
 
@@ -596,7 +638,8 @@ The embedder's control plane (Snorri or Cayce, on Postgres) owns space placement
 leases (ADR-025 D15). API-006 §Local engine rules 3 to 5 specify what follows. The engine runs no lease and no clock for this. Ownership is a
 construction parameter of the local engine, not a `DataPlane` operation.
 
-- **Open.** The embedder opens a space with the ownership epoch its control plane granted. Before
+- **Open.** The embedder opens a space with the ownership epoch its control plane granted. An epoch
+  only has to exceed the space's previous one, so one counter shared across all spaces is enough. Before
   accepting writes, the engine writes a takeover record carrying that epoch at the next log sequence
   in S3. Log objects are written with `If-None-Match: *`, so a key is never overwritten.
 - **Close.** When the lease ends, the embedder closes the space. The engine refuses new requests and
@@ -751,5 +794,5 @@ Phase L3 is the condition (bead `fireweed-edea1e1c`, filed by the interface sess
 | L0 | Write the local engine ADR. Send Part 8's notes and the Part 2 gaps to the interface session. Re-vendor Turso on 0.8.3 (Part 7). Upstream work for the §1.7 gaps, starting with checkpoint shipping and the MVCC index comparison cost. |
 | L1 | `fireweed-local` implementing `DataPlane` over Turso MVCC, with the SQLite arm. Queues (schema, enqueue, claim with lazy expiry and its query-plan test, lease verbs, chunked `Mutate`), then tables, group commit, request records, declared reads, metrics and discovery. Conformance green per declared capability; DSL coverage cases. |
 | L2 | Gate report for P1–P3 and B1–B4 against the object-log baseline and both spikes. |
-| L3 | Write modes, ordered batched upload with the watermark and backpressure, ownership epochs and takeover records, checkpoint shipping, restore with a continuity check, crash and fencing tests. |
+| L3 | Write modes, ordered batched upload with the watermark and backpressure, ownership epochs and takeover records, checkpoint shipping, restore with a continuity check, crash and fencing tests, gates B5 and B6. |
 | L4 | Sequenced tables with the per-table counter; cohorts and group batching, as needed. |
