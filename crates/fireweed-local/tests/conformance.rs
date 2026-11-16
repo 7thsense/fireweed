@@ -91,15 +91,13 @@ fn next_owner(cfg: &Config, tag: &str) -> Config {
     c
 }
 
-/// Tests that compare a replay with the original response field for field,
-/// `durability` included. API-006 §Replay rule 2 says a replay reports the
-/// level its commit has reached now; with shipping, that rises to `Durable`
-/// once the log is stored (DUR-6 requires it), so these differ in that one
-/// field. Reported to the interface session on 2026-11-16; remove once the
-/// suite compares replays without `durability`.
-const REPLAY_DURABILITY: &[&str] = &[
-    "EVAL-3", "REC-1", "REC-6", "REC-7", "REC-9", "SUPP-1", "DSL-9", "DSL-12", "DSL-17",
-];
+/// DSL-12 still compares a replayed tick with the original including
+/// `durability` (`scenarios.rs`, "replayed tick differs"); 8faede5e moved
+/// the other eight replay checks to `same_replay`. With shipping, a replay
+/// reports the level reached now (API-006 §Replay rule 2), so it differs in
+/// that field alone. Reported to the interface session on 2026-11-16;
+/// remove once DSL-12 uses `same_replay`.
+const REPLAY_DURABILITY: &[&str] = &["DSL-12"];
 
 fn run_arm(backend: Backend, tag: &str, shipping: bool) {
     let factory = |clock: Arc<ManualClock>| -> Instance {
@@ -165,15 +163,14 @@ fn run_arm(backend: Backend, tag: &str, shipping: bool) {
     let failures: Vec<_> = report
         .failures()
         .into_iter()
-        .filter(|(id, _)| !(shipping && REPLAY_DURABILITY.contains(id)))
+        .filter(|(id, _)| {
+            let known = shipping && REPLAY_DURABILITY.contains(id);
+            if known {
+                println!("{tag}: KNOWN SUITE CONFLICT {id}: compares a replay's `durability`");
+            }
+            !known
+        })
         .collect();
-    for (id, _) in report.failures() {
-        if shipping && REPLAY_DURABILITY.contains(&id) {
-            println!(
-                "{tag}: KNOWN SUITE CONFLICT {id}: compares a replay's `durability` with the original's"
-            );
-        }
-    }
     assert!(
         failures.is_empty(),
         "{tag}: {} rule-pinning tests failed:\n{}",
