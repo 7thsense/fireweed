@@ -34,7 +34,10 @@ The owner has since ruled that a space is one workflow holding every run
 (D50). A second set measures what D50 makes the main cost: retiring a
 finished run inside a workflow's queue, by stepwise `DELETE` or by
 partitioning the queue by run, and, for ADR-025 question 40, a narrow lease
-table beside the item table.
+table beside the item table. A third set measures the unit the owner
+reaffirmed in D53, one workflow space with up to 64 open runs, at 1 and 4
+million items, and asks whether a workflow outgrows one space (the
+alternative being one space per run).
 
 This report recommends; it does not decide.
 
@@ -67,7 +70,7 @@ another kind: they grow with the number of spaces on every connection and
 every maintenance cycle, and at these counts they produced the worst
 latency measured.
 
-### Retiring a run inside one workflow's space (D50)
+### Retiring a run inside one workflow's space (D50, D53)
 
 The owner then ruled that a Snorri space is one workflow holding every run,
 with the run as an indexed field (D50, superseding D32). The second set
@@ -80,14 +83,21 @@ PostgreSQL executor's table shapes and statements, while claims run:
 | The same run as a LIST partition: `DETACH PARTITION CONCURRENTLY` and `DROP` | 0.23 s; no stall; nothing to vacuum |
 | Claim batches per second: plain table, and 5, 50, 500 run partitions | about 1,000; 571; 205; 24. Planning one claim takes 1.6, 4.7, 31 and 236 ms |
 | A narrow lease table beside the item table (question 40) | 7% more claims, 22% less WAL per claim and settle, the same index growth, point reads 0.5 ms slower |
+| D53's unit: 64 open runs and 16 finished runs, 1M and 4M items, retiring one finished run every 15 s | Plain table: 884–913 claim batches/s; each run retired in 0.36 s (15,000 items) or 1.3 s (50,000); claim p99 unchanged. 80 LIST partitions: 286–289 batches/s at four times the claim latency; detach and drop under 0.3 s. One partitioned run collapsed to 47 batches/s with 14–44 s detaches; a repeat did not |
 
 ### Recommendation (for the owner's ruling)
 
+- **Keep one space per workflow (D53).** Between 1M and 4M items, with 64
+  open runs, the workflow queue's claims and retirements barely changed;
+  nothing showed a workflow outgrowing its space. One space per run would
+  multiply spaces by up to 64 per workflow, into the range where per-space
+  tables measured worst.
 - **Do not partition a workflow's queue by run.** A claim wants the
   earliest due items across all runs, so it cannot prune partitions, and its
-  cost grows with the number of runs kept. Retire a run with the executor's
-  bounded `DELETE` by run, and let autovacuum (with settings sized for the
-  queue) reclaim it.
+  cost grows with the number of runs kept: at D53's 64–80 runs it ran a
+  third as many claims as one table. Retire a run with the executor's
+  bounded `DELETE` by run (seconds per run, no visible effect on claims),
+  and let autovacuum, with settings sized for the queue's churn, reclaim it.
 - **Layout follows the number of spaces per database.** Under D50 that is
   the number of workflows, plus Cayce's spaces. At 1,024 spaces and more,
   shared tables (layout B) did better on every steady-state measure, and
@@ -913,6 +923,87 @@ non-HOT updates leave in indexes whose keys did not change, so the wide
 table's other indexes were not bloating much to begin with. One run per
 variant on this host cannot separate a 7% difference from noise.
 
+## The workflow space under D53: 64 open runs
+
+The owner then reaffirmed one space per workflow, holding all its versions
+and runs, with a limit on open runs (D53, draft limit 64), and named one
+space per run as the alternative if a workflow outgrows a space. This set
+measures that unit.
+
+### Method
+
+The same harness, table shapes, statements, workload and settings as the
+D50 set, on a fourth server (`fw-layout-pg-d53`, same image and settings),
+with 80 runs in one workflow queue:
+
+| Queue | Open runs | Finished runs awaiting retirement | Items |
+|-------|-----------|-----------------------------------|-------|
+| 1M | 64 × 12,000 items (1,500 pending each) | 16 × 15,000 | 1.01 million |
+| 4M | 64 × 50,000 items (1,500 pending each) | 16 × 50,000 | 4.0 million |
+
+Each queue ran as one plain table and as a table LIST-partitioned by run
+(80 partitions). Sixteen workers ran for 420 s; from 60 s, one finished run
+was retired every 15 s, by stepped `DELETE` (1,000 rows per step) or by
+`DETACH PARTITION CONCURRENTLY` and `DROP`. A manual `VACUUM` followed each
+run.
+
+### Results
+
+| | Plain, 1M | LIST 80, 1M, first run | LIST 80, 1M, repeat | Plain, 4M | LIST 80, 4M |
+|---|---|---|---|---|---|
+| Claim batches/s (8 items each) | 884 | 47 | 286 | 913 | 289 |
+| Claim p50 / p99 | 6.9 / 24 ms | 37 ms / 4.6 s | 30 / 74 ms | 7.8 / 26 ms | 31 / 63 ms |
+| Claim p99 before / during retirements (mean of 5 s windows) | 14 / 14 ms | 3.2 / 3.3 s | 52 / 57 ms | 12 / 19 ms | 70 / 56 ms |
+| Settle p50 / p99 | 5.5 / 52 ms | 28 ms / 2.3 s | 20 / 50 ms | 5.1 / 47 ms | 19 / 40 ms |
+| Retiring one finished run | 0.36 s p50, 0.42 s max (15 steps) | detach 14–44 s, drop up to 17 s; 11 of 16 retired in the run | detach 42–122 ms, drop up to 53 ms | 1.3 s p50, 2.6 s max (50 steps) | detach 39–269 ms, drop up to 69 ms |
+| Delete step p50 / p99 / max | 22 / 51 / 58 ms | — | — | 27 / 78 / 103 ms | — |
+| Dead tuples, peak | 1.30 million | 0.15 million | 0.28 million | 1.78 million | 0.81 million |
+| Autovacuum passes / time in the run | 6 / 35 s | 54 / 99 s | 432 / 17 s | 5 / 52 s | 115 / 9 s |
+| Manual `VACUUM` afterwards | 1.8 s | 46.6 s | 0.8 s | 1.1 s | 0.75 s |
+
+Planning one claim on the 4M partitioned queue after its retirements (64
+partitions): 20 ms, and executing it 5 ms; on a plain table, 1.6 ms and
+under 1.3 ms (D50 set). In the plain queues, throughput fell in the last
+two minutes of each run (to about 520 batches/s) as claim churn built up
+dead tuples (claim index density 34–47%); that happened in both sizes and
+after the retirements were done.
+
+### Findings
+
+**FINDING 12: In the D53 unit a stepped delete retires a run in seconds
+and claims do not notice.** A 15,000-item run took 0.36 s and a 50,000-item
+run 1.3 s; the slowest delete step was 103 ms. Mean claim p99 was 14 ms
+before and during the retirements at 1M items, and 12 and 19 ms at 4M.
+The only stall seen in any stepped delete was the single 5 s window in the
+D50 set's 300,000-item run.
+
+**FINDING 13: At 64–80 run partitions, partitioning costs claims far more
+than it saves at retirement.** With 80 partitions claims ran at 286–289 batches/s
+against 884–913 for the same items in one table, at four times the median
+latency, and every claim spent 20 ms planning over all partitions. Detach
+and drop then took under 0.3 s per run. The first 1M partitioned run went
+much worse: claims fell to 47 batches/s with p99 over 3 s before any
+retirement began, waiting mostly on buffer-content locks (36% of samples)
+and WAL writes (20%), and each `DETACH PARTITION CONCURRENTLY` waited 14–44 s
+for the claims holding the partition. A repeat on a fresh load did not
+reproduce it (waits almost all CPU); it is not explained, and it shows that
+a partition detach is only as quick as the slowest claim it must wait for.
+
+**FINDING 14: A workflow did not outgrow one space between 1M and 4M items.**
+Quadrupling the queue left claim throughput, claim latency and retirement
+latency close to unchanged (Finding 12): a claim reads the claim index, which
+holds only pending and leased items, so its cost follows the pending count
+and the churn, not the total. What grows with size is the time of each
+vacuum pass and of a stepped delete, which is proportional to the run being
+retired (18.6 s for 300,000 items in the D50 set). Signs that a workflow
+had outgrown its space would be a queue whose churn outruns autovacuum
+(dead tuples climbing across passes) or runs so large that their stepped
+delete takes minutes; neither appeared here. One space per run would make
+retirement a `DROP SCHEMA` but multiply the space count by up to 64 open
+runs per workflow: 16 workflows would already be 1,024 spaces, where
+per-space tables showed multi-second stalls and hundreds of MiB per
+connection (Findings 3 and 4).
+
 ## Recommendation
 
 The summary gives the recommendation. The reasoning follows.
@@ -960,12 +1051,13 @@ isolation inside the space without plan rules. Under D50, where a space is
 a workflow, a few hundred spaces per database is plausible, and there
 layout A, as the executor implements it, is a reasonable choice.
 
-### Retiring a run (D50)
+### Retiring a run (D50, D53)
 
 Use one table per queue and the executor's bounded `DELETE` by run
 (question 42's `retire`), with autovacuum settings sized for the queue's
-churn and steps paced if a step's latency grows (Finding 9). Do not
-partition by run (Finding 10).
+churn and steps paced if a step's latency grows (Findings 9 and 12). Do
+not partition by run (Findings 10 and 13). Keep one space per workflow
+rather than one per run (Finding 14).
 
 ### Question 40
 
@@ -1013,6 +1105,17 @@ $B wq-run --mode narrow $big --secs 300 --threads 16 --out steady-narrow.json
 ```
 
 Their raw results are in `scripts/pg-layout-spike/data/results-d50.tar.gz`.
+The D53 runs add `--runs 80 --finished 16` and retire every 15 s:
+
+```bash
+$B wq-setup --mode plain --runs 80 --finished 16 --run-items 12000 --pending 1500 --retire-items 15000
+$B wq-run --mode plain --runs 80 --finished 16 --run-items 12000 --secs 420 --threads 16 \
+  --retire-at 60 --retire-every 15 --vacuum-after --out run-plain-1m.json
+```
+
+with `--mode list` for the partitioned queue and `--run-items 50000
+--retire-items 50000` for 4M items. Raw results:
+`scripts/pg-layout-spike/data/results-d53.tar.gz`.
 
 The raw results of the space-count measurements (every JSON file the harness wrote, the
 SIRead-lock samples and query plans of the Finding 5 follow-up, and the

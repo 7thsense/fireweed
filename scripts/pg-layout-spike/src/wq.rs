@@ -12,8 +12,10 @@
 //! settles as `UPDATE … FROM jsonb_to_recordset` guarded by the lease
 //! token, unprepared statements at READ COMMITTED.
 //!
-//!   wq-setup --mode plain|list|narrow --runs R --run-items N --pending P --retire-items S
-//!   wq-run   --mode … --secs T --threads W [--retire-at S --step 1000] [--vacuum-after] --out F
+//!   wq-setup --mode plain|list|narrow --runs R --run-items N --pending P --retire-items S [--finished F]
+//!   wq-run   --mode … --runs R --run-items N [--finished F] --secs T --threads W
+//!            [--retire-at S --retire-every S --step 1000] [--vacuum-after] --out F
+//! Runs 1..=F (default 1) are finished runs awaiting retirement.
 
 use crate::{connect, now_ms, pct, write_out, Args};
 use postgres::types::{ToSql, Type};
@@ -99,6 +101,8 @@ pub fn setup(a: &Args) {
     let run_items = a.n("run-items", 175_000);
     let pending = a.n("pending", 25_000);
     let retire_items = a.n("retire-items", 300_000);
+    // Runs 1..=finished are finished runs awaiting retirement.
+    let finished = a.n("finished", 1);
     let t = Instant::now();
     match m {
         Mode::Plain => c.batch_execute(&format!("CREATE TABLE q ({COLS}) WITH (fillfactor = 80)")).unwrap(),
@@ -120,10 +124,10 @@ pub fn setup(a: &Args) {
             )
             .unwrap(),
     }
-    // Run 1 is the finished run to retire; runs 2.. are live. Runs load in
+    // Runs 1..=finished are finished runs to retire; the rest are live. Runs load in
     // order, as they would be created over time.
     for r in 1..=runs {
-        let (n, p) = if r == 1 { (retire_items, 0) } else { (run_items, pending) };
+        let (n, p) = if r <= finished { (retire_items, 0) } else { (run_items, pending) };
         let item_sel = format!(
             "SELECT 'r{r}-' || g, CASE WHEN g <= {p} THEN 'pending' ELSE 'complete' END, 0,
                CASE WHEN g <= {p} THEN now() + (g % 60000) * interval '1 ms' ELSE now() - interval '1 hour' END,
@@ -155,7 +159,7 @@ pub fn setup(a: &Args) {
     c.batch_execute("VACUUM ANALYZE").unwrap();
     c.batch_execute("CHECKPOINT").unwrap();
     let out = format!(
-        "{{\"mode\":\"{}\",\"runs\":{runs},\"run_items\":{run_items},\"pending\":{pending},\"retire_items\":{retire_items},\"load_s\":{:.1},\"stats\":{}}}",
+        "{{\"mode\":\"{}\",\"runs\":{runs},\"run_items\":{run_items},\"pending\":{pending},\"retire_items\":{retire_items},\"finished\":{finished},\"load_s\":{:.1},\"stats\":{}}}",
         a.s("mode", "plain"),
         t.elapsed().as_secs_f64(),
         stats(&mut c, false)
@@ -370,7 +374,9 @@ pub fn run(a: &Args) {
     let t0 = Instant::now();
     let start_ms = now_ms();
     let stop = Arc::new(AtomicBool::new(false));
-    let live_runs: Vec<i64> = (2..=runs).collect();
+    let finished = a.n("finished", 1);
+    let retire_every = a.n("retire-every", 0) as u64;
+    let live_runs: Vec<i64> = (finished + 1..=runs).collect();
 
     // Per-second sampler: WAL, dead tuples, autovacuum on the queue, waits.
     let sampler = {
@@ -406,7 +412,8 @@ pub fn run(a: &Args) {
         })
     };
 
-    // Retire run 1 at --retire-at seconds.
+    // Retire runs 1..=finished, the first at --retire-at seconds and each
+    // later one --retire-every seconds after the previous one started.
     let retire = if retire_at > 0 {
         let stop = stop.clone();
         let u = u.clone();
@@ -416,59 +423,78 @@ pub fn run(a: &Args) {
             let mut lat: Vec<(u8, u32, u32)> = Vec::new();
             let start = Instant::now();
             let start_t = t0.elapsed().as_millis();
-            let mut detail = String::new();
-            match m {
-                Mode::List => {
-                    let s = Instant::now();
-                    c.batch_execute("ALTER TABLE q DETACH PARTITION q_1 CONCURRENTLY").unwrap();
-                    let d1 = s.elapsed().as_millis();
-                    let s = Instant::now();
-                    c.batch_execute("DROP TABLE q_1").unwrap();
-                    let d2 = s.elapsed().as_millis();
-                    detail = format!(",\"detach_ms\":{d1},\"drop_ms\":{d2}");
+            let mut per_run = Vec::new();
+            let mut first_detail = String::new();
+            for run in 1..=finished {
+                if stop.load(Ordering::Relaxed) {
+                    break;
                 }
-                _ => {
-                    // The executor's bounded step: lock a batch by id, delete it.
-                    let sql = format!(
-                        "WITH m AS (SELECT o.id FROM q o WHERE o.f_run = 1 ORDER BY o.id LIMIT {step} FOR UPDATE)
-                         DELETE FROM q o USING m WHERE o.id = m.id"
-                    );
-                    loop {
-                        if stop.load(Ordering::Relaxed) {
-                            break;
-                        }
+                let rs = Instant::now();
+                let rs_t = t0.elapsed().as_millis();
+                let mut detail = String::new();
+                let mut steps = 0;
+                match m {
+                    Mode::List => {
                         let s = Instant::now();
-                        let n = if m == Mode::Narrow {
-                            let mut tx = c.transaction().unwrap();
-                            let n = tx
-                                .execute(
-                                    &format!(
-                                        "WITH m AS (SELECT o.id FROM q o WHERE o.f_run = 1 ORDER BY o.id LIMIT {step} FOR UPDATE),
-                                         l AS (DELETE FROM q_lease l USING m WHERE l.id = m.id)
-                                         DELETE FROM q o USING m WHERE o.id = m.id"
-                                    ),
-                                    &[],
-                                )
-                                .unwrap();
-                            tx.commit().unwrap();
-                            n
+                        c.batch_execute(&format!("ALTER TABLE q DETACH PARTITION q_{run} CONCURRENTLY")).unwrap();
+                        let d1 = s.elapsed().as_millis();
+                        let s = Instant::now();
+                        c.batch_execute(&format!("DROP TABLE q_{run}")).unwrap();
+                        let d2 = s.elapsed().as_millis();
+                        detail = format!(",\"detach_ms\":{d1},\"drop_ms\":{d2}");
+                    }
+                    _ => {
+                        // The executor's bounded step: lock a batch by id, delete it.
+                        let sql = if m == Mode::Narrow {
+                            format!(
+                                "WITH m AS (SELECT o.id FROM q o WHERE o.f_run = {run} ORDER BY o.id LIMIT {step} FOR UPDATE),
+                                 l AS (DELETE FROM q_lease l USING m WHERE l.id = m.id)
+                                 DELETE FROM q o USING m WHERE o.id = m.id"
+                            )
                         } else {
-                            c.execute(sql.as_str(), &[]).unwrap()
+                            format!(
+                                "WITH m AS (SELECT o.id FROM q o WHERE o.f_run = {run} ORDER BY o.id LIMIT {step} FOR UPDATE)
+                                 DELETE FROM q o USING m WHERE o.id = m.id"
+                            )
                         };
-                        lat.push((OP_RETIRE_STEP, (s.duration_since(t0)).as_millis() as u32, s.elapsed().as_micros() as u32));
-                        if n == 0 {
-                            break;
+                        loop {
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let s = Instant::now();
+                            let n = c.execute(sql.as_str(), &[]).unwrap();
+                            lat.push((OP_RETIRE_STEP, s.duration_since(t0).as_millis() as u32, s.elapsed().as_micros() as u32));
+                            steps += 1;
+                            if n == 0 {
+                                break;
+                            }
                         }
+                    }
+                }
+                if run == 1 {
+                    first_detail = detail.clone();
+                }
+                per_run.push(format!(
+                    "{{\"run\":{run},\"start_s\":{:.1},\"total_s\":{:.2},\"steps\":{steps}{detail}}}",
+                    rs_t as f64 / 1000.0,
+                    rs.elapsed().as_secs_f64()
+                ));
+                if retire_every > 0 && run < finished {
+                    let next = rs + Duration::from_secs(retire_every);
+                    let now = Instant::now();
+                    if next > now {
+                        std::thread::sleep(next - now);
                     }
                 }
             }
             let end_t = t0.elapsed().as_millis();
             (
                 format!(
-                    "{{\"start_s\":{:.1},\"end_s\":{:.1},\"total_s\":{:.1}{detail}}}",
+                    "{{\"start_s\":{:.1},\"end_s\":{:.1},\"total_s\":{:.1}{first_detail},\"runs\":[{}]}}",
                     start_t as f64 / 1000.0,
                     end_t as f64 / 1000.0,
-                    start.elapsed().as_secs_f64()
+                    start.elapsed().as_secs_f64(),
+                    per_run.join(",")
                 ),
                 lat,
             )
