@@ -2,21 +2,28 @@
 ddx:
   id: spike-postgres-space-layout
   depends_on:
-    - adr-queue-interface-implementation-boundary
-    - api-queue-implementation-interface
+    - adr-data-plane-interface-implementation-boundary
+    - api-data-plane-dsl
   links:
-    - {kind: informed_by, to: adr-queue-interface-implementation-boundary}
-    - {kind: informed_by, to: api-queue-implementation-interface}
+    - {kind: informed_by, to: adr-data-plane-interface-implementation-boundary}
+    - {kind: informed_by, to: api-data-plane-dsl}
   status: completed
 ---
 
-# Technical Spike: PostgreSQL Space Layout (ADR-025 Question 31)
+# Technical Spike: PostgreSQL Space Layout (ADR-027 Question 31)
 
 **Spike ID**: SPIKE-002 | **Date**: 2026-11-16 | **Status**: Measured; the owner rules on question 31
 
+This spike was run against ADR-025 (revision 8) and API-006, which ADR-027
+and API-008 have since replaced. Decision and question numbers carry over
+unchanged (D32, D36, D50, D53; questions 31, 40 and 42), and the section
+references to ADR-025 and API-006 below are to those earlier documents. The
+crate `fireweed-interface-postgres` that set 1 took its table shapes from
+has been removed; sets 2 and 3 follow the executor that replaced it.
+
 ## Objective
 
-ADR-025 question 31 asks how the PostgreSQL backend stores spaces:
+ADR-027 question 31 asks how the PostgreSQL backend stores spaces:
 
 - **Layout A**: each space gets its own tables, in its own PostgreSQL schema.
 - **Layout B**: spaces on one schema version share tables, with the space id
@@ -43,7 +50,8 @@ This report recommends; it does not decide.
 
 ## Summary
 
-Two sets of measurements, both on PostgreSQL 18.7.
+All three sets ran on PostgreSQL 18.7. The summary groups the D50 and D53
+sets.
 
 ### Space count (measured under D32, when a space was a run shard)
 
