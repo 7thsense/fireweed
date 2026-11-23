@@ -73,10 +73,16 @@ pub fn render(tpl: &str, layout: Layout, space: i32) -> Rendered {
     while i < bytes.len() {
         let c = bytes[i];
         let prev = if i > 0 { bytes[i - 1] } else { b' ' };
-        let next = if i + 1 < bytes.len() { bytes[i + 1] } else { b' ' };
+        let next = if i + 1 < bytes.len() {
+            bytes[i + 1]
+        } else {
+            b' '
+        };
         if c == b':' && prev != b':' && next != b':' && next.is_ascii_lowercase() {
             let mut j = i + 1;
-            while j < bytes.len() && (bytes[j].is_ascii_lowercase() || bytes[j] == b'_' || bytes[j].is_ascii_digit()) {
+            while j < bytes.len()
+                && (bytes[j].is_ascii_lowercase() || bytes[j] == b'_' || bytes[j].is_ascii_digit())
+            {
                 j += 1;
             }
             let name = &t[i + 1..j];
@@ -101,7 +107,8 @@ pub fn render(tpl: &str, layout: Layout, space: i32) -> Rendered {
 pub fn param_type(name: &str) -> Type {
     match name {
         "sid" | "n" | "kind" | "q_i" => Type::INT4,
-        "t" | "id" | "tok" | "base" | "c" | "cut" | "lease" | "wait" | "now" | "live" | "done" | "eff" | "tl" | "req" | "idem" => Type::INT8,
+        "t" | "id" | "tok" | "base" | "c" | "cut" | "lease" | "wait" | "now" | "live" | "done"
+        | "eff" | "tl" | "req" | "idem" => Type::INT8,
         "ids" => Type::INT8_ARRAY,
         "keys" => Type::TEXT_ARRAY,
         _ => Type::TEXT,
@@ -181,7 +188,14 @@ CREATE TABLE {T.enrolment} ([[space_id int NOT NULL,]]
 
 /// The tables of one space, in the order a retire deletes them.
 pub const TABLES: &[&str] = &[
-    "instances", "effects", "timeline", "requests", "idem", "enrolment", "seq_counter", "queue_state",
+    "instances",
+    "effects",
+    "timeline",
+    "requests",
+    "idem",
+    "enrolment",
+    "seq_counter",
+    "queue_state",
 ];
 
 /// Registers a space (both layouts) and creates its control rows.
@@ -361,12 +375,33 @@ DELETE FROM {T.idem} WHERE [[space_id = :sid AND]] key IN (
 
 /// Statement ids for the per-connection statement cache.
 pub const STMTS: &[&str] = &[
-    LOCK_QS, CLAIM_INSTANCES, CLAIM_EFFECTS, I_START, I_MID, I_DONE, ENR_END, E_ENQ, E_DONE, WAKE,
-    IDEM_PUT, SEQ_NEXT, TL_INS, REQ_INS, ENR_PUT, I_INS, RET_INSTANCES, RET_EFFECTS, RET_REQUESTS, RET_IDEM,
+    LOCK_QS,
+    CLAIM_INSTANCES,
+    CLAIM_EFFECTS,
+    I_START,
+    I_MID,
+    I_DONE,
+    ENR_END,
+    E_ENQ,
+    E_DONE,
+    WAKE,
+    IDEM_PUT,
+    SEQ_NEXT,
+    TL_INS,
+    REQ_INS,
+    ENR_PUT,
+    I_INS,
+    RET_INSTANCES,
+    RET_EFFECTS,
+    RET_REQUESTS,
+    RET_IDEM,
 ];
 
 pub fn stmt_id(tpl: &str) -> usize {
-    STMTS.iter().position(|s| *s == tpl).expect("unknown statement")
+    STMTS
+        .iter()
+        .position(|s| *s == tpl)
+        .expect("unknown statement")
 }
 
 #[cfg(test)]
@@ -375,10 +410,16 @@ mod tests {
     #[test]
     fn renders_both_layouts() {
         let a = render(LOCK_QS, Layout::A, 7);
-        assert_eq!(a.sql, "SELECT paused FROM s7.queue_state WHERE  queue = $1 FOR SHARE");
+        assert_eq!(
+            a.sql,
+            "SELECT paused FROM s7.queue_state WHERE  queue = $1 FOR SHARE"
+        );
         assert_eq!(a.names, vec!["q"]);
         let b = render(LOCK_QS, Layout::B, 7);
-        assert_eq!(b.sql, "SELECT paused FROM b.queue_state WHERE space_id = $1 AND queue = $2 FOR SHARE");
+        assert_eq!(
+            b.sql,
+            "SELECT paused FROM b.queue_state WHERE space_id = $1 AND queue = $2 FOR SHARE"
+        );
         assert_eq!(b.names, vec!["sid", "q"]);
         let c = render("x = :v::text", Layout::A, 1);
         assert_eq!(c.sql, "x = $1::text");

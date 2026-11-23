@@ -63,7 +63,10 @@ impl Args {
 }
 
 fn now_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
 }
 
 fn base_url(a: &Args) -> String {
@@ -97,7 +100,12 @@ struct Ctx {
 
 impl Ctx {
     fn new(layout: Layout, prep: Prep) -> Ctx {
-        Ctx { layout, prep, rendered: HashMap::new(), stmts: HashMap::new() }
+        Ctx {
+            layout,
+            prep,
+            rendered: HashMap::new(),
+            stmts: HashMap::new(),
+        }
     }
     fn key(&self, sid: i32, id: usize) -> (i32, usize) {
         (if self.layout == Layout::B { -1 } else { sid }, id)
@@ -111,14 +119,26 @@ impl Ctx {
 type P<'a> = [(&'a str, &'a (dyn ToSql + Sync))];
 
 fn lookup<'a>(p: &P<'a>, n: &str) -> &'a (dyn ToSql + Sync) {
-    p.iter().find(|(k, _)| *k == n).map(|(_, v)| *v).unwrap_or_else(|| panic!("missing param {n}"))
+    p.iter()
+        .find(|(k, _)| *k == n)
+        .map(|(_, v)| *v)
+        .unwrap_or_else(|| panic!("missing param {n}"))
 }
 
-fn q<C: GenericClient>(c: &mut C, cx: &mut Ctx, tpl: &'static str, sid: i32, p: &P) -> Result<Vec<Row>, postgres::Error> {
+fn q<C: GenericClient>(
+    c: &mut C,
+    cx: &mut Ctx,
+    tpl: &'static str,
+    sid: i32,
+    p: &P,
+) -> Result<Vec<Row>, postgres::Error> {
     let id = stmt_id(tpl);
     let k = cx.key(sid, id);
     let layout = cx.layout;
-    let r = cx.rendered.entry(k).or_insert_with(|| render(tpl, layout, sid));
+    let r = cx
+        .rendered
+        .entry(k)
+        .or_insert_with(|| render(tpl, layout, sid));
     let vals: Vec<&(dyn ToSql + Sync)> = r.names.iter().map(|n| lookup(p, n)).collect();
     match cx.prep {
         Prep::Cache => {
@@ -134,8 +154,12 @@ fn q<C: GenericClient>(c: &mut C, cx: &mut Ctx, tpl: &'static str, sid: i32, p: 
             c.query(&st, &vals)
         }
         Prep::None => {
-            let typed: Vec<(&(dyn ToSql + Sync), Type)> =
-                r.names.iter().zip(vals.iter()).map(|(n, v)| (*v, param_type(n))).collect();
+            let typed: Vec<(&(dyn ToSql + Sync), Type)> = r
+                .names
+                .iter()
+                .zip(vals.iter())
+                .map(|(n, v)| (*v, param_type(n)))
+                .collect();
             c.query_typed(&r.sql, &typed)
         }
     }
@@ -151,9 +175,20 @@ fn stale_space(e: &postgres::Error) -> bool {
 // ---------------------------------------------------------------- recording
 
 const OPS: &[&str] = &[
-    "claim_instances", "claim_instances_empty", "commit_start", "commit_receipt", "commit_complete",
-    "claim_effects", "claim_effects_empty", "commit_effect", "admit", "retention", "first_touch_claim",
-    "retire_space", "create_space", "seed_space",
+    "claim_instances",
+    "claim_instances_empty",
+    "commit_start",
+    "commit_receipt",
+    "commit_complete",
+    "claim_effects",
+    "claim_effects_empty",
+    "commit_effect",
+    "admit",
+    "retention",
+    "first_touch_claim",
+    "retire_space",
+    "create_space",
+    "seed_space",
 ];
 const OP_CLAIM_I: u8 = 0;
 const OP_CLAIM_I_EMPTY: u8 = 1;
@@ -210,7 +245,11 @@ fn summarize(lat: &[(u8, u32, u32)], op: u8) -> String {
     let mut v: Vec<u32> = lat.iter().filter(|r| r.0 == op).map(|r| r.2).collect();
     v.sort_unstable();
     let n = v.len();
-    let mean = if n > 0 { v.iter().map(|x| *x as u64).sum::<u64>() / n as u64 } else { 0 };
+    let mean = if n > 0 {
+        v.iter().map(|x| *x as u64).sum::<u64>() / n as u64
+    } else {
+        0
+    };
     format!(
         "{{\"n\":{n},\"mean_us\":{mean},\"p50_us\":{},\"p90_us\":{},\"p99_us\":{},\"p999_us\":{},\"max_us\":{}}}",
         pct(&mut v, 0.5), pct(&mut v, 0.9), pct(&mut v, 0.99), pct(&mut v, 0.999), v.last().copied().unwrap_or(0)
@@ -227,15 +266,32 @@ struct Sizes {
     req: i64,
     idem: i64,
 }
-const STD: Sizes = Sizes { live: 300, done: 700, eff: 300, tl: 3100, req: 2000, idem: 300 };
+const STD: Sizes = Sizes {
+    live: 300,
+    done: 700,
+    eff: 300,
+    tl: 3100,
+    req: 2000,
+    idem: 300,
+};
 /// A retiring Snorri shard at the inventory's ceiling: 125,000 recipients,
 /// four timeline rows each, recent request records and idempotency rows.
-const BIG: Sizes = Sizes { live: 0, done: 125_000, eff: 125_000, tl: 500_000, req: 50_000, idem: 10_000 };
+const BIG: Sizes = Sizes {
+    live: 0,
+    done: 125_000,
+    eff: 125_000,
+    tl: 500_000,
+    req: 50_000,
+    idem: 10_000,
+};
 
 fn ensure_db(a: &Args, layout: Layout) {
     let mut c = connect(&format!("{}/layout", base_url(a)));
     let name = format!("layout_{}", layout.name());
-    let exists = !c.query("SELECT 1 FROM pg_database WHERE datname = $1", &[&name]).unwrap().is_empty();
+    let exists = !c
+        .query("SELECT 1 FROM pg_database WHERE datname = $1", &[&name])
+        .unwrap()
+        .is_empty();
     if !exists {
         c.batch_execute(&format!("CREATE DATABASE {name}")).unwrap();
     }
@@ -248,10 +304,14 @@ fn ensure_db(a: &Args, layout: Layout) {
     )
     .unwrap();
     if layout == Layout::B {
-        let has = !d.query("SELECT 1 FROM pg_namespace WHERE nspname = 'b'", &[]).unwrap().is_empty();
+        let has = !d
+            .query("SELECT 1 FROM pg_namespace WHERE nspname = 'b'", &[])
+            .unwrap()
+            .is_empty();
         if !has {
             d.batch_execute("CREATE SCHEMA b").unwrap();
-            d.batch_execute(&render(SPACE_DDL, Layout::B, 0).sql).unwrap();
+            d.batch_execute(&render(SPACE_DDL, Layout::B, 0).sql)
+                .unwrap();
         }
     }
 }
@@ -263,17 +323,36 @@ fn create_space(c: &mut Client, layout: Layout, sid: i32, sz: &Sizes, state: &st
     let mut tx = c.transaction().unwrap();
     if layout == Layout::A {
         tx.batch_execute(&format!("CREATE SCHEMA s{sid}")).unwrap();
-        tx.batch_execute(&render(SPACE_DDL, Layout::A, sid).sql).unwrap();
+        tx.batch_execute(&render(SPACE_DDL, Layout::A, sid).sql)
+            .unwrap();
     }
     let r = render(SPACE_ROWS, layout, sid);
-    let vals: Vec<&(dyn ToSql + Sync)> = r.names.iter().map(|_| &sid as &(dyn ToSql + Sync)).collect();
-    tx.execute(r.sql.trim().trim_end_matches(';'), &vals).unwrap();
+    let vals: Vec<&(dyn ToSql + Sync)> = r
+        .names
+        .iter()
+        .map(|_| &sid as &(dyn ToSql + Sync))
+        .collect();
+    tx.execute(r.sql.trim().trim_end_matches(';'), &vals)
+        .unwrap();
     let r = render(SEQ_ROW, layout, sid);
     let tl = sz.tl;
-    let vals: Vec<&(dyn ToSql + Sync)> =
-        r.names.iter().map(|n| if n == "sid" { &sid as &(dyn ToSql + Sync) } else { &tl as &(dyn ToSql + Sync) }).collect();
+    let vals: Vec<&(dyn ToSql + Sync)> = r
+        .names
+        .iter()
+        .map(|n| {
+            if n == "sid" {
+                &sid as &(dyn ToSql + Sync)
+            } else {
+                &tl as &(dyn ToSql + Sync)
+            }
+        })
+        .collect();
     tx.execute(r.sql.as_str(), &vals).unwrap();
-    tx.execute("INSERT INTO fw_space (space_id, state) VALUES ($1, $2)", &[&sid, &state]).unwrap();
+    tx.execute(
+        "INSERT INTO fw_space (space_id, state) VALUES ($1, $2)",
+        &[&sid, &state],
+    )
+    .unwrap();
     tx.commit().unwrap();
     start.elapsed()
 }
@@ -310,17 +389,32 @@ fn seed_space(c: &mut Client, layout: Layout, sid: i32, sz: &Sizes, now: i64) ->
 }
 
 fn wal_lsn(c: &mut Client) -> String {
-    c.query_one("SELECT pg_current_wal_lsn()::text", &[]).unwrap().get(0)
+    c.query_one("SELECT pg_current_wal_lsn()::text", &[])
+        .unwrap()
+        .get(0)
 }
 fn wal_since(c: &mut Client, lsn: &str) -> i64 {
-    c.query_one("SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), $1::text::pg_lsn)::int8", &[&lsn]).unwrap().get(0)
+    c.query_one(
+        "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), $1::text::pg_lsn)::int8",
+        &[&lsn],
+    )
+    .unwrap()
+    .get(0)
 }
 
 /// Retires one space. A: DROP SCHEMA … CASCADE. B: DELETE by space id,
 /// either one transaction for the whole space (`delete`) or 5,000-row
 /// batches per transaction (`batched`).
-fn retire_space(c: &mut Client, layout: Layout, sid: i32, mode: &str) -> Result<(), postgres::Error> {
-    c.execute("UPDATE fw_space SET state = 'retired', retired_at = clock_timestamp() WHERE space_id = $1", &[&sid])?;
+fn retire_space(
+    c: &mut Client,
+    layout: Layout,
+    sid: i32,
+    mode: &str,
+) -> Result<(), postgres::Error> {
+    c.execute(
+        "UPDATE fw_space SET state = 'retired', retired_at = clock_timestamp() WHERE space_id = $1",
+        &[&sid],
+    )?;
     match (layout, mode) {
         (Layout::A, _) => {
             c.batch_execute(&format!("DROP SCHEMA s{sid} CASCADE"))?;
@@ -353,14 +447,19 @@ fn retire_space(c: &mut Client, layout: Layout, sid: i32, mode: &str) -> Result<
 }
 
 fn live_spaces(c: &mut Client) -> Vec<i32> {
-    c.query("SELECT space_id FROM fw_space WHERE state = 'live' ORDER BY space_id", &[])
-        .unwrap()
-        .iter()
-        .map(|r| r.get(0))
-        .collect()
+    c.query(
+        "SELECT space_id FROM fw_space WHERE state = 'live' ORDER BY space_id",
+        &[],
+    )
+    .unwrap()
+    .iter()
+    .map(|r| r.get(0))
+    .collect()
 }
 fn max_space(c: &mut Client) -> i32 {
-    c.query_one("SELECT coalesce(max(space_id), 0) FROM fw_space", &[]).unwrap().get(0)
+    c.query_one("SELECT coalesce(max(space_id), 0) FROM fw_space", &[])
+        .unwrap()
+        .get(0)
 }
 
 // ---------------------------------------------------------------- stats
@@ -389,7 +488,9 @@ fn chunked(c: &mut Client, layout: Layout, tpl: &str, keys: usize) -> Vec<(Vec<S
     for f in filters {
         for r in c.query(&tpl.replace("{F}", &f), &[]).unwrap() {
             let k: Vec<String> = (0..keys).map(|i| r.get::<_, String>(i)).collect();
-            let v: Vec<f64> = (keys..r.len()).map(|i| r.get::<_, Option<f64>>(i).unwrap_or(0.0)).collect();
+            let v: Vec<f64> = (keys..r.len())
+                .map(|i| r.get::<_, Option<f64>>(i).unwrap_or(0.0))
+                .collect();
             match acc.iter_mut().find(|(kk, _)| *kk == k) {
                 Some((_, vv)) => vv.iter_mut().zip(v).for_each(|(a, b)| *a += b),
                 None => acc.push((k, v)),
@@ -430,7 +531,12 @@ fn sample(c: &mut Client, layout: Layout, sizes: bool) -> String {
             &[],
         )
         .unwrap();
-    let wal = c.query_one("SELECT wal_bytes::int8, wal_fpi::int8, wal_records::int8 FROM pg_stat_wal", &[]).unwrap();
+    let wal = c
+        .query_one(
+            "SELECT wal_bytes::int8, wal_fpi::int8, wal_records::int8 FROM pg_stat_wal",
+            &[],
+        )
+        .unwrap();
     let db = c
         .query_one(
             "SELECT xact_commit::int8, xact_rollback::int8, blks_read::int8, blks_hit::int8, deadlocks::int8
@@ -464,8 +570,16 @@ fn sample(c: &mut Client, layout: Layout, sizes: bool) -> String {
              FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE {F}",
             0,
         );
-        let v = r.first().map(|x| x.1.clone()).unwrap_or_else(|| vec![0.0; 3]);
-        write!(s, ",\"heap_bytes\":{:.0},\"index_bytes\":{:.0},\"total_bytes\":{:.0}", v[0], v[1], v[2]).unwrap();
+        let v = r
+            .first()
+            .map(|x| x.1.clone())
+            .unwrap_or_else(|| vec![0.0; 3]);
+        write!(
+            s,
+            ",\"heap_bytes\":{:.0},\"index_bytes\":{:.0},\"total_bytes\":{:.0}",
+            v[0], v[1], v[2]
+        )
+        .unwrap();
     }
     s.push('}');
     s
@@ -475,8 +589,17 @@ fn sample(c: &mut Client, layout: Layout, sizes: bool) -> String {
 /// density (pgstatindex) and heap bloat (pgstattuple_approx).
 fn full_stats(c: &mut Client, layout: Layout, bloat: bool) -> String {
     let mut s = String::from("{");
-    write!(s, "\"layout\":\"{}\",\"sample\":{}", layout.name(), sample(c, layout, true)).unwrap();
-    let live: i64 = c.query_one("SELECT count(*) FROM fw_space WHERE state = 'live'", &[]).unwrap().get(0);
+    write!(
+        s,
+        "\"layout\":\"{}\",\"sample\":{}",
+        layout.name(),
+        sample(c, layout, true)
+    )
+    .unwrap();
+    let live: i64 = c
+        .query_one("SELECT count(*) FROM fw_space WHERE state = 'live'", &[])
+        .unwrap()
+        .get(0);
     write!(s, ",\"live_spaces\":{live}").unwrap();
     // Relations by name (summed over schemas in layout A).
     s.push_str(",\"relations\":{");
@@ -493,7 +616,11 @@ fn full_stats(c: &mut Client, layout: Layout, bloat: bool) -> String {
             s,
             "{}\"{}\":{{\"kind\":\"{}\",\"count\":{:.0},\"bytes\":{:.0},\"reltuples\":{:.0}}}",
             if i > 0 { "," } else { "" },
-            k[0], k[1], v[0], v[1], v[2]
+            k[0],
+            k[1],
+            v[0],
+            v[1],
+            v[2]
         )
         .unwrap();
     }
@@ -626,8 +753,16 @@ impl Worker {
         F: FnMut(&mut Transaction, &mut Ctx) -> Result<bool, postgres::Error>,
     {
         for _ in 0..8 {
-            let iso = if ser { IsolationLevel::Serializable } else { IsolationLevel::ReadCommitted };
-            let mut tx = self.client.build_transaction().isolation_level(iso).start()?;
+            let iso = if ser {
+                IsolationLevel::Serializable
+            } else {
+                IsolationLevel::ReadCommitted
+            };
+            let mut tx = self
+                .client
+                .build_transaction()
+                .isolation_level(iso)
+                .start()?;
             match f(&mut tx, &mut self.cx) {
                 Ok(true) => match tx.commit() {
                     Ok(()) => return Ok(true),
@@ -656,16 +791,39 @@ impl Worker {
         Ok(false)
     }
 
-    fn timeline(tx: &mut Transaction, cx: &mut Ctx, sid: i32, ids: &[i64], kind: i32, t: i64) -> Result<(), postgres::Error> {
+    fn timeline(
+        tx: &mut Transaction,
+        cx: &mut Ctx,
+        sid: i32,
+        ids: &[i64],
+        kind: i32,
+        t: i64,
+    ) -> Result<(), postgres::Error> {
         let c = ids.len() as i64;
         let last: i64 = q(tx, cx, SEQ_NEXT, sid, &[("sid", &sid), ("c", &c)])?[0].get(0);
         let base = last - c;
         let ids = ids.to_vec();
-        q(tx, cx, TL_INS, sid, &[("sid", &sid), ("base", &base), ("kind", &kind), ("t", &t), ("ids", &ids)])?;
+        q(
+            tx,
+            cx,
+            TL_INS,
+            sid,
+            &[
+                ("sid", &sid),
+                ("base", &base),
+                ("kind", &kind),
+                ("t", &t),
+                ("ids", &ids),
+            ],
+        )?;
         Ok(())
     }
 
-    fn claim(&mut self, sid: i32, effects: bool) -> Result<Vec<(i64, i64, i32, String)>, postgres::Error> {
+    fn claim(
+        &mut self,
+        sid: i32,
+        effects: bool,
+    ) -> Result<Vec<(i64, i64, i32, String)>, postgres::Error> {
         let mut out = Vec::new();
         let w = format!("w{}", self.id);
         let start = Instant::now();
@@ -677,7 +835,13 @@ impl Worker {
             q(tx, cx, LOCK_QS, sid, &[("sid", &sid), ("q", &qn)])?;
             let n: i32 = 8;
             let lease: i64 = 30_000;
-            let p: &P = &[("sid", &sid), ("t", &t), ("lease", &lease), ("w", &w), ("n", &n)];
+            let p: &P = &[
+                ("sid", &sid),
+                ("t", &t),
+                ("lease", &lease),
+                ("w", &w),
+                ("n", &n),
+            ];
             if effects {
                 for r in q(tx, cx, CLAIM_EFFECTS, sid, p)? {
                     out.push((r.get(0), r.get(1), 0, r.get(2)));
@@ -702,7 +866,14 @@ impl Worker {
         Ok(out)
     }
 
-    fn commit_instance(&mut self, sid: i32, id: i64, tok: i64, stage: i32, key: String) -> Result<(), postgres::Error> {
+    fn commit_instance(
+        &mut self,
+        sid: i32,
+        id: i64,
+        tok: i64,
+        stage: i32,
+        key: String,
+    ) -> Result<(), postgres::Error> {
         let start = Instant::now();
         let v = format!("v{}-{}", id, tok);
         let rid = format!("i-{id}-{tok}");
@@ -713,25 +884,96 @@ impl Worker {
                 0 => {
                     let k = format!("aw-{sid}-{id}");
                     let wait: i64 = 3_600_000;
-                    let n = q(tx, cx, I_START, sid, &[("sid", &sid), ("t", &t), ("wait", &wait), ("k", &k), ("v", &v), ("id", &id), ("tok", &tok)])?;
+                    let n = q(
+                        tx,
+                        cx,
+                        I_START,
+                        sid,
+                        &[
+                            ("sid", &sid),
+                            ("t", &t),
+                            ("wait", &wait),
+                            ("k", &k),
+                            ("v", &v),
+                            ("id", &id),
+                            ("tok", &tok),
+                        ],
+                    )?;
                     let _ = n;
                     let ekey = format!("e-{id}-{tok}");
-                    q(tx, cx, E_ENQ, sid, &[("sid", &sid), ("key", &ekey), ("t", &t), ("id", &id), ("k", &k), ("v", &intent)])?;
+                    q(
+                        tx,
+                        cx,
+                        E_ENQ,
+                        sid,
+                        &[
+                            ("sid", &sid),
+                            ("key", &ekey),
+                            ("t", &t),
+                            ("id", &id),
+                            ("k", &k),
+                            ("v", &intent),
+                        ],
+                    )?;
                 }
                 1 => {
-                    q(tx, cx, I_MID, sid, &[("sid", &sid), ("t", &t), ("v", &v), ("id", &id), ("tok", &tok)])?;
+                    q(
+                        tx,
+                        cx,
+                        I_MID,
+                        sid,
+                        &[
+                            ("sid", &sid),
+                            ("t", &t),
+                            ("v", &v),
+                            ("id", &id),
+                            ("tok", &tok),
+                        ],
+                    )?;
                 }
                 _ => {
-                    q(tx, cx, I_DONE, sid, &[("sid", &sid), ("t", &t), ("v", &v), ("id", &id), ("tok", &tok)])?;
-                    q(tx, cx, ENR_END, sid, &[("sid", &sid), ("t", &t), ("subj", &key)])?;
+                    q(
+                        tx,
+                        cx,
+                        I_DONE,
+                        sid,
+                        &[
+                            ("sid", &sid),
+                            ("t", &t),
+                            ("v", &v),
+                            ("id", &id),
+                            ("tok", &tok),
+                        ],
+                    )?;
+                    q(
+                        tx,
+                        cx,
+                        ENR_END,
+                        sid,
+                        &[("sid", &sid), ("t", &t), ("subj", &key)],
+                    )?;
                 }
             }
             Self::timeline(tx, cx, sid, &[id], stage + 1, t)?;
-            q(tx, cx, REQ_INS, sid, &[("sid", &sid), ("rid", &rid), ("t", &t)])?;
+            q(
+                tx,
+                cx,
+                REQ_INS,
+                sid,
+                &[("sid", &sid), ("rid", &rid), ("t", &t)],
+            )?;
             Ok(true)
         })?;
         let t0 = SHARED_T0.with(|x| *x.borrow());
-        self.rec.add(match stage { 0 => OP_START, 1 => OP_MID, _ => OP_DONE }, start, t0);
+        self.rec.add(
+            match stage {
+                0 => OP_START,
+                1 => OP_MID,
+                _ => OP_DONE,
+            },
+            start,
+            t0,
+        );
         if ok && stage >= 2 {
             self.rec.completed += 1;
             self.pending_admit += 1;
@@ -739,18 +981,48 @@ impl Worker {
         Ok(())
     }
 
-    fn commit_effect(&mut self, sid: i32, id: i64, tok: i64, k: String) -> Result<(), postgres::Error> {
+    fn commit_effect(
+        &mut self,
+        sid: i32,
+        id: i64,
+        tok: i64,
+        k: String,
+    ) -> Result<(), postgres::Error> {
         let start = Instant::now();
         let v = format!("receipt-{id}");
         let rid = format!("e-{id}-{tok}");
         let ikey = format!("idem-{id}-{tok}");
         self.txn(true, |tx, cx| {
             let t = now_ms();
-            q(tx, cx, E_DONE, sid, &[("sid", &sid), ("t", &t), ("v", &v), ("id", &id), ("tok", &tok)])?;
-            q(tx, cx, IDEM_PUT, sid, &[("sid", &sid), ("key", &ikey), ("t", &t)])?;
+            q(
+                tx,
+                cx,
+                E_DONE,
+                sid,
+                &[
+                    ("sid", &sid),
+                    ("t", &t),
+                    ("v", &v),
+                    ("id", &id),
+                    ("tok", &tok),
+                ],
+            )?;
+            q(
+                tx,
+                cx,
+                IDEM_PUT,
+                sid,
+                &[("sid", &sid), ("key", &ikey), ("t", &t)],
+            )?;
             q(tx, cx, WAKE, sid, &[("sid", &sid), ("t", &t), ("k", &k)])?;
             Self::timeline(tx, cx, sid, &[id], 9, t)?;
-            q(tx, cx, REQ_INS, sid, &[("sid", &sid), ("rid", &rid), ("t", &t)])?;
+            q(
+                tx,
+                cx,
+                REQ_INS,
+                sid,
+                &[("sid", &sid), ("rid", &rid), ("t", &t)],
+            )?;
             Ok(true)
         })?;
         let t0 = SHARED_T0.with(|x| *x.borrow());
@@ -762,19 +1034,39 @@ impl Worker {
         let start = Instant::now();
         self.counter += 1;
         let run = self.run_id;
-        let keys: Vec<String> = (0..n).map(|j| format!("r{run}-{}-{}-{}", self.id, self.counter, j)).collect();
+        let keys: Vec<String> = (0..n)
+            .map(|j| format!("r{run}-{}-{}-{}", self.id, self.counter, j))
+            .collect();
         let rid = format!("adm-{run}-{}-{}", self.id, self.counter);
         let pad = self.pad.clone();
         let ok = self.txn(true, |tx, cx| {
             let t = now_ms();
-            let put = q(tx, cx, ENR_PUT, sid, &[("sid", &sid), ("t", &t), ("keys", &keys)])?;
+            let put = q(
+                tx,
+                cx,
+                ENR_PUT,
+                sid,
+                &[("sid", &sid), ("t", &t), ("keys", &keys)],
+            )?;
             let _ = put;
-            let ids: Vec<i64> = q(tx, cx, I_INS, sid, &[("sid", &sid), ("t", &t), ("keys", &keys), ("pad", &pad)])?
-                .iter()
-                .map(|r| r.get(0))
-                .collect();
+            let ids: Vec<i64> = q(
+                tx,
+                cx,
+                I_INS,
+                sid,
+                &[("sid", &sid), ("t", &t), ("keys", &keys), ("pad", &pad)],
+            )?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
             Self::timeline(tx, cx, sid, &ids, 0, t)?;
-            q(tx, cx, REQ_INS, sid, &[("sid", &sid), ("rid", &rid), ("t", &t)])?;
+            q(
+                tx,
+                cx,
+                REQ_INS,
+                sid,
+                &[("sid", &sid), ("rid", &rid), ("t", &t)],
+            )?;
             Ok(true)
         })?;
         if ok {
@@ -790,9 +1082,21 @@ impl Worker {
         let t = now_ms();
         let cut = t - 300_000;
         for tpl in [RET_INSTANCES, RET_EFFECTS, RET_REQUESTS] {
-            q(&mut self.client, &mut self.cx, tpl, sid, &[("sid", &sid), ("cut", &cut)])?;
+            q(
+                &mut self.client,
+                &mut self.cx,
+                tpl,
+                sid,
+                &[("sid", &sid), ("cut", &cut)],
+            )?;
         }
-        q(&mut self.client, &mut self.cx, RET_IDEM, sid, &[("sid", &sid), ("t", &t)])?;
+        q(
+            &mut self.client,
+            &mut self.cx,
+            RET_IDEM,
+            sid,
+            &[("sid", &sid), ("t", &t)],
+        )?;
         let t0 = SHARED_T0.with(|x| *x.borrow());
         self.rec.add(OP_RETENTION, start, t0);
         Ok(())
@@ -825,7 +1129,11 @@ fn run(a: &Args) {
     let url = db_url(a, layout);
     let secs = a.n("secs", 60) as u64;
     let threads = a.n("threads", 24) as usize;
-    let prep = if a.s("prep", "cache") == "none" { Prep::None } else { Prep::Cache };
+    let prep = if a.s("prep", "cache") == "none" {
+        Prep::None
+    } else {
+        Prep::Cache
+    };
     let churn_ms = a.n("churn-ms", 0) as u64;
     // SSI takes a relation-level predicate lock for every sequential scan
     // (PostgreSQL manual, "Serializable Isolation Level"). Workers steer the
@@ -834,19 +1142,33 @@ fn run(a: &Args) {
     // Commit durability: "on" is API-006's Durable; "off" isolates layout
     // costs from this host's WAL flush latency.
     let sync = a.s("sync", "off");
-    let retire_mode = a.s("retire-mode", if layout == Layout::A { "drop" } else { "batched" });
+    let retire_mode = a.s(
+        "retire-mode",
+        if layout == Layout::A {
+            "drop"
+        } else {
+            "batched"
+        },
+    );
     let sample_s = a.n("sample-secs", 15) as u64;
     // Relation sizes in the periodic sample (--sizes off drops them: in
     // layout A they stat every relation file of every space).
     let sizes = a.s("sizes", "on") == "on";
     let mut admin = connect(&url);
     let spaces = live_spaces(&mut admin);
-    let shared = Arc::new(Shared { spaces: RwLock::new(spaces.clone()), stop: AtomicBool::new(false), t0: Instant::now() });
+    let shared = Arc::new(Shared {
+        spaces: RwLock::new(spaces.clone()),
+        stop: AtomicBool::new(false),
+        t0: Instant::now(),
+    });
     let t0 = shared.t0;
     let start_ms = now_ms();
     let samples = Arc::new(Mutex::new(Vec::<String>::new()));
     let av_busy = Arc::new(AtomicU64::new(0));
-    samples.lock().unwrap().push(sample(&mut admin, layout, true));
+    samples
+        .lock()
+        .unwrap()
+        .push(sample(&mut admin, layout, true));
 
     // Sampler.
     let sampler = {
@@ -973,7 +1295,11 @@ fn run(a: &Args) {
                 intent.push(char::from_digit((x % 16) as u32, 16).unwrap());
             }
             let mut client = connect(&url);
-            client.batch_execute(&format!("SET enable_seqscan = {seqscan}; SET synchronous_commit = {sync}")).unwrap();
+            client
+                .batch_execute(&format!(
+                    "SET enable_seqscan = {seqscan}; SET synchronous_commit = {sync}"
+                ))
+                .unwrap();
             let mut w = Worker {
                 id: i,
                 client,
@@ -1033,7 +1359,10 @@ fn run(a: &Args) {
     let churn_rec = churn.map(|h| h.join().unwrap());
     sampler.join().unwrap();
     let (av_series, wait_series) = avmon.join().unwrap();
-    samples.lock().unwrap().push(sample(&mut admin, layout, true));
+    samples
+        .lock()
+        .unwrap()
+        .push(sample(&mut admin, layout, true));
     if let Some(r) = &churn_rec {
         all.lat.extend(r.lat.iter().copied());
         all.errors += r.errors;
@@ -1055,11 +1384,25 @@ fn run(a: &Args) {
     .unwrap();
     out.push_str("\"ops\":{");
     for (i, name) in OPS.iter().enumerate() {
-        write!(out, "{}\"{name}\":{}", if i > 0 { "," } else { "" }, summarize(&all.lat, i as u8)).unwrap();
+        write!(
+            out,
+            "{}\"{name}\":{}",
+            if i > 0 { "," } else { "" },
+            summarize(&all.lat, i as u8)
+        )
+        .unwrap();
     }
     out.push('}');
-    let commits = all.lat.iter().filter(|r| matches!(r.0, OP_START | OP_MID | OP_DONE | OP_EFFECT | OP_ADMIT)).count();
-    let claims = all.lat.iter().filter(|r| matches!(r.0, OP_CLAIM_I | OP_CLAIM_E | OP_FIRST)).count();
+    let commits = all
+        .lat
+        .iter()
+        .filter(|r| matches!(r.0, OP_START | OP_MID | OP_DONE | OP_EFFECT | OP_ADMIT))
+        .count();
+    let claims = all
+        .lat
+        .iter()
+        .filter(|r| matches!(r.0, OP_CLAIM_I | OP_CLAIM_E | OP_FIRST))
+        .count();
     write!(
         out,
         ",\"commits_per_s\":{:.0},\"nonempty_claims_per_s\":{:.0},\"recipients_completed_per_s\":{:.1},\
@@ -1079,9 +1422,16 @@ fn run(a: &Args) {
         let lo = w * 10_000;
         let hi = lo + 10_000;
         let inw: Vec<&(u8, u32, u32)> = all.lat.iter().filter(|r| r.1 >= lo && r.1 < hi).collect();
-        let mut claim: Vec<u32> = inw.iter().filter(|r| matches!(r.0, OP_CLAIM_I | OP_CLAIM_E)).map(|r| r.2).collect();
-        let mut commit: Vec<u32> =
-            inw.iter().filter(|r| matches!(r.0, OP_START | OP_MID | OP_DONE | OP_EFFECT)).map(|r| r.2).collect();
+        let mut claim: Vec<u32> = inw
+            .iter()
+            .filter(|r| matches!(r.0, OP_CLAIM_I | OP_CLAIM_E))
+            .map(|r| r.2)
+            .collect();
+        let mut commit: Vec<u32> = inw
+            .iter()
+            .filter(|r| matches!(r.0, OP_START | OP_MID | OP_DONE | OP_EFFECT))
+            .map(|r| r.2)
+            .collect();
         claim.sort_unstable();
         commit.sort_unstable();
         let av: i64 = av_series.iter().skip((w * 10) as usize).take(10).sum();
@@ -1204,7 +1554,13 @@ fn create_cmd(a: &Args) {
     for _ in 0..count {
         let sid = max_space(&mut c) + 1;
         let lsn = wal_lsn(&mut c);
-        let dt = create_space(&mut c, layout, sid, if big { &BIG } else { &STD }, if big { "parked" } else { "live" });
+        let dt = create_space(
+            &mut c,
+            layout,
+            sid,
+            if big { &BIG } else { &STD },
+            if big { "parked" } else { "live" },
+        );
         let wal = wal_since(&mut c, &lsn);
         let lsn = wal_lsn(&mut c);
         let ds = seed_space(&mut c, layout, sid, if big { &BIG } else { &STD }, now_ms());
@@ -1218,7 +1574,14 @@ fn create_cmd(a: &Args) {
     if big {
         c.batch_execute("ANALYZE").unwrap();
     }
-    write_out(a, &format!("{{\"layout\":\"{}\",\"big\":{big},\"spaces\":[{}]}}", layout.name(), rows.join(",")));
+    write_out(
+        a,
+        &format!(
+            "{{\"layout\":\"{}\",\"big\":{big},\"spaces\":[{}]}}",
+            layout.name(),
+            rows.join(",")
+        ),
+    );
 }
 
 /// Retires spaces one at a time and measures each retire's time and WAL,
@@ -1226,17 +1589,27 @@ fn create_cmd(a: &Args) {
 fn retire_cmd(a: &Args) {
     let layout = Layout::parse(&a.s("layout", "a"));
     let url = db_url(a, layout);
-    let mode = a.s("mode", if layout == Layout::A { "drop" } else { "delete" });
+    let mode = a.s(
+        "mode",
+        if layout == Layout::A {
+            "drop"
+        } else {
+            "delete"
+        },
+    );
     let mut c = connect(&url);
     let victims: Vec<i32> = if a.has("space") {
         vec![a.n("space", 0) as i32]
     } else {
         let k = a.n("count", 64);
-        c.query("SELECT space_id FROM fw_space WHERE state = 'live' ORDER BY space_id DESC LIMIT $1", &[&k])
-            .unwrap()
-            .iter()
-            .map(|r| r.get(0))
-            .collect()
+        c.query(
+            "SELECT space_id FROM fw_space WHERE state = 'live' ORDER BY space_id DESC LIMIT $1",
+            &[&k],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect()
     };
     let before = full_stats(&mut c, layout, a.has("bloat"));
     let mut rows = Vec::new();
@@ -1247,7 +1620,10 @@ fn retire_cmd(a: &Args) {
         retire_space(&mut c, layout, *sid, &mode).unwrap();
         let dt = t.elapsed();
         let wal = wal_since(&mut c, &lsn);
-        rows.push(format!("{{\"space\":{sid},\"retire_us\":{},\"wal\":{wal}}}", dt.as_micros()));
+        rows.push(format!(
+            "{{\"space\":{sid},\"retire_us\":{},\"wal\":{wal}}}",
+            dt.as_micros()
+        ));
     }
     let end_ms = now_ms();
     let mid = full_stats(&mut c, layout, a.has("bloat"));
@@ -1264,7 +1640,11 @@ fn retire_cmd(a: &Args) {
         let lsn = wal_lsn(&mut c);
         let t = Instant::now();
         c.batch_execute(&format!("VACUUM {targets}")).unwrap();
-        vac = format!("{{\"vacuum_ms\":{},\"wal\":{}}}", t.elapsed().as_millis(), wal_since(&mut c, &lsn));
+        vac = format!(
+            "{{\"vacuum_ms\":{},\"wal\":{}}}",
+            t.elapsed().as_millis(),
+            wal_since(&mut c, &lsn)
+        );
         after = full_stats(&mut c, layout, a.has("bloat"));
     }
     write_out(
@@ -1291,7 +1671,11 @@ fn stats_cmd(a: &Args) {
 fn plancost(a: &Args) {
     let layout = Layout::parse(&a.s("layout", "a"));
     let url = db_url(a, layout);
-    let prep = if a.s("prep", "cache") == "none" { Prep::None } else { Prep::Cache };
+    let prep = if a.s("prep", "cache") == "none" {
+        Prep::None
+    } else {
+        Prep::Cache
+    };
     let mut c = connect(&url);
     let mut spaces = live_spaces(&mut c);
     spaces.truncate(a.n("spaces", 4096) as usize);
@@ -1310,12 +1694,33 @@ fn plancost(a: &Args) {
         let keys: Vec<String> = vec![];
         let ids: Vec<i64> = vec![];
         let p: &P = &[
-            ("sid", &sid), ("t", &t), ("q", &s), ("lease", &lease), ("w", &s), ("n", &zero), ("wait", &neg), ("k", &s),
-            ("v", &s), ("id", &neg), ("tok", &neg), ("subj", &s), ("key", &s), ("c", &neg), ("base", &neg),
-            ("kind", &zero), ("ids", &ids), ("rid", &s), ("keys", &keys), ("pad", &s), ("cut", &neg),
+            ("sid", &sid),
+            ("t", &t),
+            ("q", &s),
+            ("lease", &lease),
+            ("w", &s),
+            ("n", &zero),
+            ("wait", &neg),
+            ("k", &s),
+            ("v", &s),
+            ("id", &neg),
+            ("tok", &neg),
+            ("subj", &s),
+            ("key", &s),
+            ("c", &neg),
+            ("base", &neg),
+            ("kind", &zero),
+            ("ids", &ids),
+            ("rid", &s),
+            ("keys", &keys),
+            ("pad", &s),
+            ("cut", &neg),
         ];
         for tpl in STMTS {
-            if std::ptr::eq(*tpl, E_ENQ) || std::ptr::eq(*tpl, REQ_INS) || std::ptr::eq(*tpl, IDEM_PUT) {
+            if std::ptr::eq(*tpl, E_ENQ)
+                || std::ptr::eq(*tpl, REQ_INS)
+                || std::ptr::eq(*tpl, IDEM_PUT)
+            {
                 // These insert one row; the rollback discards it.
             }
             q(&mut tx, cx, tpl, sid, p)?;
@@ -1328,7 +1733,10 @@ fn plancost(a: &Args) {
         cold.push(t.elapsed().as_micros() as u32);
         let n = i + 1;
         if n.is_power_of_two() || n % 1024 == 0 || n == spaces.len() {
-            curve.push(format!("{{\"spaces\":{n},\"mem\":{}}}", backend_memory(&mut c)));
+            curve.push(format!(
+                "{{\"spaces\":{n},\"mem\":{}}}",
+                backend_memory(&mut c)
+            ));
         }
     }
     for sid in &spaces {
