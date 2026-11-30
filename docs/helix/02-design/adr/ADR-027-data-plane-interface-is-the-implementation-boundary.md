@@ -264,10 +264,15 @@ A field updated with `{add: …}` holds a count within a space.
 |-------|------|
 | `fireweed-dsl` | The schema and program types, YAML and JSON reading, and the checker. No I/O. |
 | `fireweed-dsl-postgres` | The PostgreSQL executor: DDL from a schema, SQL for each statement, and the functions `apply_schema`, `get_schema`, `execute`, `execute_batch` and `sweep`. |
+| `fireweed-dsl-local` | The SQLite and Turso executor: the same functions over one database per space, with the log shipped to object storage (§Durability). Not published. |
+| `fireweed-dsl-conformance` | The conformance cases every executor runs. Not published. |
 
-A SQLite and Turso executor follows, with the same statement shapes
+The SQLite and Turso executor keeps the same statement shapes
 without `FOR UPDATE SKIP LOCKED`, since one writer holds a space's
-database (§10).
+database (§10). A statement may run as a few SQL statements in that
+writer's transaction: a claim selects through the claim index and leases
+the batch; a guarded update selects up to `limit + 1` ids, counts them and
+updates the first `limit`.
 
 The executor's functions take a database connection and hold nothing
 between calls:

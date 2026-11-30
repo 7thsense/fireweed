@@ -1,0 +1,1402 @@
+//! The cases. Each takes an executor and uses its own space.
+
+use std::collections::BTreeSet;
+
+use fireweed_dsl::{Error, RejectReason, Response, Schema, Status, from_yaml};
+use serde_json::{Value, json};
+
+use crate::*;
+
+fn keys(r: &Response, i: usize) -> Vec<String> {
+    rows(r, i)
+        .iter()
+        .map(|x| x["key"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn fill<C: Conn>(c: &mut C, sp: &str, tag: &str, items: impl Iterator<Item = String>) {
+    let items: Vec<String> = items.collect();
+    for (b, chunk) in items.chunks(1000).enumerate() {
+        run(
+            c,
+            sp,
+            &format!(
+                "request_id: {tag}{b}\nstatements:\n  - insert: {{into: work, rows: [{}]}}\n",
+                chunk.join(", ")
+            ),
+        );
+    }
+}
+
+pub fn schema_changes_only_add<E: Executor>(e: &E) {
+    let (mut c, sp) = setup(e, "ddl");
+    let mut s: Schema = from_yaml(SCHEMA).unwrap();
+    assert!(!c.apply_schema(TENANT, &sp, &s, Some(1)).unwrap().changed);
+    s.version = 2;
+    s.queues.get_mut("work").unwrap().fields.insert(
+        "region".into(),
+        from_yaml("{type: text, index: true}").unwrap(),
+    );
+    assert_eq!(
+        c.apply_schema(TENANT, &sp, &s, Some(5)),
+        Err(Error::SchemaConflict { current: Some(1) })
+    );
+    // An index on a live object would block its writes while it builds.
+    assert!(matches!(
+        c.apply_schema(TENANT, &sp, &s, Some(1)),
+        Err(Error::Invalid(_))
+    ));
+    s.queues
+        .get_mut("work")
+        .unwrap()
+        .fields
+        .insert("region".into(), from_yaml("{type: text}").unwrap());
+    // A new queue may come with indexes.
+    s.queues.insert(
+        "later".into(),
+        from_yaml("{fields: {tag: {type: text, index: true}}}").unwrap(),
+    );
+    assert!(c.apply_schema(TENANT, &sp, &s, Some(1)).unwrap().changed);
+    assert_eq!(c.get_schema(TENANT, &sp).unwrap().unwrap().version, 2);
+    // The new field and queue are usable.
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: n1
+statements:
+  - insert: {into: work, rows: [{key: r1, region: eu}]}
+  - insert: {into: later, rows: [{key: l1, tag: x}]}
+  - select: {from: work, where: {eq: [key, r1]}, fields: [region], limit: 1}
+  - select: {from: later, where: {eq: [tag, x]}, fields: [key], limit: 1}
+"#,
+    );
+    assert_eq!(rows(&r, 2), vec![json!({"region": "eu"})]);
+    assert_eq!(rows(&r, 3), vec![json!({"key": "l1"})]);
+    // Removing a field is refused.
+    s.version = 3;
+    s.queues.get_mut("work").unwrap().fields.remove("step");
+    assert!(matches!(
+        c.apply_schema(TENANT, &sp, &s, Some(2)),
+        Err(Error::Invalid(_))
+    ));
+    // A new space with an expected version conflicts; an unknown one has no schema.
+    let other = space("ddl-new");
+    assert_eq!(
+        c.apply_schema(TENANT, &other, &s, Some(1)),
+        Err(Error::SchemaConflict { current: None })
+    );
+    assert_eq!(c.get_schema(TENANT, &space("ddl-none")).unwrap(), None);
+}
+
+pub fn enqueue_claim_settle<E: Executor>(e: &E) {
+    let (mut c, sp) = setup(e, "queue");
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: e1
+statements:
+  - insert:
+      into: work
+      rows:
+        - {key: a, priority: 2, campaign: c1, body: {n: 1}}
+        - {key: b, priority: 1, campaign: c1}
+        - {key: c, priority: 3, campaign: c2, after: 1h}
+  - insert: {into: work, rows: [{key: a, priority: 9}]}
+"#,
+    );
+    let ins = rows(&r, 0);
+    assert_eq!(
+        ins.iter()
+            .map(|e| e["status"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["inserted", "inserted", "inserted"]
+    );
+    assert_eq!(rows(&r, 1)[0]["status"], "exists");
+    assert_eq!(rows(&r, 1)[0]["id"], ins[0]["id"]);
+
+    let r = run(
+        &mut c,
+        &sp,
+        "request_id: c1\nstatements:\n  - claim: {from: work, limit: 5, lease: 30s, worker: w1}\n",
+    );
+    let got = rows(&r, 0);
+    // c is not due; b (priority 1) before a (priority 2).
+    assert_eq!(keys(&r, 0), ["b", "a"]);
+    assert_eq!(got[1]["body"], json!({"n": 1}));
+    assert_eq!(got[0]["attempts"], json!(1));
+    let (b, tok_b) = (
+        got[0]["id"].clone(),
+        got[0]["token"].as_str().unwrap().to_owned(),
+    );
+    let a = got[1]["id"].clone();
+
+    let r = run(
+        &mut c,
+        &sp,
+        &format!(
+            r#"
+request_id: s1
+statements:
+  - settle: {{queue: work, outcome: complete, items: [{{id: {b}, token: "{tok_b}"}}, {{id: {a}, token: wrong}}], set: {{step: 5}}}}
+"#
+        ),
+    );
+    assert_eq!(
+        rows(&r, 0),
+        vec![
+            json!({"id": b, "status": "ok"}),
+            json!({"id": a, "status": "stale"})
+        ]
+    );
+
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+statements:
+  - select:
+      from: work
+      where: {in: [campaign, [c1, c2]]}
+      aggregate: {n: count}
+      group_by: [state]
+      order_by: [{field: state}]
+      limit: 10
+  - select: {from: work, where: {eq: [key, b]}, fields: [state, step, version], limit: 1}
+"#,
+    );
+    assert_eq!(
+        rows(&r, 0),
+        vec![
+            json!({"state": "complete", "n": 1}),
+            json!({"state": "leased", "n": 1}),
+            json!({"state": "pending", "n": 1}),
+        ]
+    );
+    // Inserted, claimed, then settled: each write takes a new version from
+    // the space's sequence, so the version is past the insert's.
+    let row = &rows(&r, 1)[0];
+    assert_eq!(
+        (&row["state"], &row["step"]),
+        (&json!("complete"), &json!(5))
+    );
+    assert!(row["version"].as_i64().unwrap() >= 3, "{row}");
+
+    // A paused queue claims nothing.
+    run(
+        &mut c,
+        &sp,
+        "request_id: p1\nstatements:\n  - pause: {queue: work}\n",
+    );
+    let r = run(
+        &mut c,
+        &sp,
+        "request_id: c2\nstatements:\n  - claim: {from: work, limit: 5, lease: 30s, worker: w1, eligible_at: \"2100-01-01T00:00:00Z\"}\n",
+    );
+    assert!(rows(&r, 0).is_empty());
+    run(
+        &mut c,
+        &sp,
+        "request_id: p2\nstatements:\n  - resume: {queue: work}\n",
+    );
+    // eligible_at makes the delayed item due; the leased one stays leased.
+    let r = run(
+        &mut c,
+        &sp,
+        "request_id: c3\nstatements:\n  - claim: {from: work, limit: 5, lease: 30s, worker: w1, eligible_at: \"2100-01-01T00:00:00Z\"}\n",
+    );
+    assert_eq!(keys(&r, 0), ["c"]);
+}
+
+pub fn concurrent_claims_never_lease_an_item_twice<E: Executor>(e: &E) {
+    let (mut c, sp) = setup(e, "race");
+    fill(
+        &mut c,
+        &sp,
+        "fill",
+        (0..200).map(|i| format!("{{key: k{i}, priority: {}}}", i % 7)),
+    );
+    let all: Vec<i64> = std::thread::scope(|s| {
+        let tasks: Vec<_> = (0..4)
+            .map(|w| {
+                let sp = sp.clone();
+                s.spawn(move || {
+                    let mut c = e.connect();
+                    let mut got = vec![];
+                    for n in 0..40 {
+                        let r = run(&mut c, &sp, &format!("request_id: w{w}-{n}\nstatements:\n  - claim: {{from: work, limit: 3, lease: 60s, worker: w{w}}}\n"));
+                        got.extend(rows(&r, 0).into_iter().map(|i| i["id"].as_i64().unwrap()));
+                    }
+                    got
+                })
+            })
+            .collect();
+        tasks.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    let distinct: BTreeSet<_> = all.iter().collect();
+    assert_eq!(all.len(), 200, "every item claimed once");
+    assert_eq!(distinct.len(), 200, "an item was leased twice");
+}
+
+pub fn lease_expiry_reclaims_then_fails_at_max_attempts<E: Executor>(e: &E) {
+    let (mut c, sp) = setup(e, "expiry");
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+    run(
+        &mut c,
+        &sp,
+        "request_id: e\nstatements:\n  - insert: {into: work, rows: [{key: x, campaign: c}]}\n",
+    );
+    let claim = |n: u32| {
+        format!(
+            "request_id: c{n}\nstatements:\n  - claim: {{from: work, limit: 1, lease: 10s, worker: w}}\n"
+        )
+    };
+    let r = run(&mut c, &sp, &claim(1));
+    let first = rows(&r, 0)[0].clone();
+    // Still leased: nothing to claim.
+    assert!(rows(&run(&mut c, &sp, &claim(2)), 0).is_empty());
+    c.set_now(Some("2030-01-01T00:00:11Z"));
+    // The renew comes too late: the lease expired.
+    let r = run(
+        &mut c,
+        &sp,
+        &format!(
+            "request_id: r1\nstatements:\n  - renew: {{queue: work, items: [{{id: {}, token: \"{}\"}}], lease: 10s}}\n",
+            first["id"],
+            first["token"].as_str().unwrap()
+        ),
+    );
+    assert_eq!(rows(&r, 0)[0]["status"], "stale");
+    let r = run(&mut c, &sp, &claim(3));
+    assert_eq!(rows(&r, 0)[0]["attempts"], json!(2));
+    c.set_now(Some("2030-01-01T00:00:30Z"));
+    // Attempts used up: the item counts as failed and is not claimed.
+    assert!(rows(&run(&mut c, &sp, &claim(4)), 0).is_empty());
+    let state =
+        "statements:\n  - select: {from: work, where: {eq: [key, x]}, fields: [state], limit: 1}\n";
+    assert_eq!(
+        rows(&run(&mut c, &sp, state), 0),
+        vec![json!({"state": "failed"})]
+    );
+    let swept = c.sweep(TENANT, &sp, 100).unwrap();
+    assert_eq!(swept.expired_leases, 1);
+    assert_eq!(
+        rows(&run(&mut c, &sp, state), 0),
+        vec![json!({"state": "failed"})]
+    );
+}
+
+pub fn replay_conflict_and_recorded_rejection<E: Executor>(e: &E) {
+    let (mut c, sp) = setup(e, "replay");
+    let doc = "request_id: r1\nstatements:\n  - insert: {into: work, rows: [{key: a}]}\n";
+    let first = run(&mut c, &sp, doc);
+    let again = run(&mut c, &sp, doc);
+    assert!(again.replayed);
+    assert_eq!(again.results, first.results);
+    let other = "request_id: r1\nstatements:\n  - insert: {into: work, rows: [{key: b}]}\n";
+    assert_eq!(try_run(&mut c, &sp, other), Err(Error::RequestIdConflict));
+
+    // A rejection rolls back the inserts before it, and is recorded.
+    let rej = r#"
+request_id: r2
+statements:
+  - insert: {into: work, rows: [{key: new1}]}
+  - insert: {into: work, rows: [{key: a}], on_conflict: reject}
+"#;
+    let r = run(&mut c, &sp, rej);
+    assert_eq!(r.status, Status::Rejected);
+    assert_eq!(
+        r.rejected.as_ref().unwrap().reason,
+        RejectReason::KeyConflict
+    );
+    assert_eq!(r.rejected.as_ref().unwrap().statement, 1);
+    let replay = run(&mut c, &sp, rej);
+    assert!(replay.replayed && replay.status == Status::Rejected);
+    let n = run(
+        &mut c,
+        &sp,
+        "statements:\n  - select: {from: work, where: {eq: [key, new1]}, aggregate: {n: count}, limit: 1}\n",
+    );
+    assert_eq!(rows(&n, 0), vec![json!({"n": 0})]);
+}
+
+pub fn counters_merge_rules_and_steps<E: Executor>(e: &E) {
+    let (mut c, sp) = setup(e, "tables");
+    let bump = |n: u32| {
+        format!(
+            r#"
+request_id: b{n}
+statements:
+  - insert: {{into: slots, rows: [{{contact: c1, hour: "2030-01-01T10:00:00Z", count: 0}}]}}
+  - update:
+      target: slots
+      keys: [{{contact: c1, hour: "2030-01-01T10:00:00Z"}}]
+      where: {{lt: [count, 2]}}
+      set: {{count: {{add: [{{field: count}}, 1]}}}}
+      expect: {{min: 1, max: 1}}
+"#
+        )
+    };
+    assert_eq!(run(&mut c, &sp, &bump(1)).status, Status::Committed);
+    assert_eq!(run(&mut c, &sp, &bump(2)).status, Status::Committed);
+    let third = run(&mut c, &sp, &bump(3));
+    assert_eq!(third.rejected.unwrap().reason, RejectReason::ExpectUnmet);
+
+    // non_decreasing: lowering the count rejects unless overridden.
+    let lower = |id: &str, ov: bool| {
+        format!(
+            r#"
+request_id: {id}
+statements:
+  - update: {{target: slots, keys: [{{contact: c1, hour: "2030-01-01T10:00:00Z"}}], set: {{count: 0}}, override_merge: {ov}}}
+"#
+        )
+    };
+    assert_eq!(
+        run(&mut c, &sp, &lower("l1", false))
+            .rejected
+            .unwrap()
+            .reason,
+        RejectReason::MergeViolation
+    );
+    assert_eq!(
+        run(&mut c, &sp, &lower("l2", true)).status,
+        Status::Committed
+    );
+
+    // add_only sets: set_add works; set_remove rejects.
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: s1
+statements:
+  - insert: {into: supp, rows: [{address: x, reasons: [bounce]}]}
+  - update: {target: supp, keys: [{address: x}], set: {reasons: {set_add: [stop, bounce]}}}
+  - select: {from: supp, where: {eq: [address, x]}, fields: [reasons], limit: 1}
+"#,
+    );
+    assert_eq!(rows(&r, 2), vec![json!({"reasons": ["bounce", "stop"]})]);
+    let r = run(
+        &mut c,
+        &sp,
+        "request_id: s2\nstatements:\n  - update: {target: supp, keys: [{address: x}], set: {reasons: {set_remove: [stop]}}}\n",
+    );
+    assert_eq!(r.rejected.unwrap().reason, RejectReason::MergeViolation);
+    // on_conflict update under merge rules: adding passes, lowering rejects.
+    let r = run(
+        &mut c,
+        &sp,
+        "request_id: s3\nstatements:\n  - insert: {into: supp, rows: [{address: x, reasons: [bounce, stop, spam]}], on_conflict: update}\n  - select: {from: supp, where: {eq: [address, x]}, fields: [reasons], limit: 1}\n",
+    );
+    assert_eq!(rows(&r, 0)[0]["status"], "updated");
+    assert_eq!(
+        rows(&r, 1),
+        vec![json!({"reasons": ["bounce", "spam", "stop"]})]
+    );
+    let r = run(
+        &mut c,
+        &sp,
+        "request_id: s4\nstatements:\n  - insert: {into: supp, rows: [{address: x, reasons: [spam]}], on_conflict: update}\n",
+    );
+    assert_eq!(r.rejected.unwrap().reason, RejectReason::MergeViolation);
+    // A send's guard: the address is suppressed, so the program rejects.
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: send1
+statements:
+  - assert: {target: supp, keys: [{address: x}], expect: {max: 0}}
+  - insert: {into: work, rows: [{key: send-x}]}
+"#,
+    );
+    assert_eq!(r.rejected.unwrap().reason, RejectReason::ExpectUnmet);
+
+    // Stepped bulk update over 25 items, 10 at a time.
+    fill(
+        &mut c,
+        &sp,
+        "fill",
+        (0..25).map(|i| format!("{{key: s{i}, campaign: bulk}}")),
+    );
+    let (mut after, mut steps, mut total) = (None::<i64>, 0, 0);
+    loop {
+        let a = after
+            .map(|a| format!(", {{gt: [id, {a}]}}"))
+            .unwrap_or_default();
+        let r = run(
+            &mut c,
+            &sp,
+            &format!(
+                "request_id: step{steps}\nstatements:\n  - update: {{target: work, where: {{and: [{{eq: [campaign, bulk]}}{a}]}}, set: {{step: 1}}, limit: 10, on_limit: step}}\n"
+            ),
+        );
+        let out = &r.results[0];
+        total += out["matched"].as_u64().unwrap();
+        steps += 1;
+        if out.get("more").is_none() {
+            break;
+        }
+        after = out["last"].as_i64();
+    }
+    assert_eq!((steps, total), (3, 25));
+    // Without step, the same update rejects at the limit.
+    let r = run(
+        &mut c,
+        &sp,
+        "request_id: big\nstatements:\n  - update: {target: work, where: {eq: [campaign, bulk]}, set: {step: 2}, limit: 10}\n",
+    );
+    assert_eq!(r.rejected.unwrap().reason, RejectReason::LimitExceeded);
+    // A delete is bounded the same way, and counts what it removes.
+    let r = run(
+        &mut c,
+        &sp,
+        "request_id: del1\nstatements:\n  - delete: {target: work, where: {eq: [campaign, bulk]}, limit: 10}\n",
+    );
+    assert_eq!(r.rejected.unwrap().reason, RejectReason::LimitExceeded);
+    let r = run(
+        &mut c,
+        &sp,
+        "request_id: del2\nstatements:\n  - delete: {target: work, where: {eq: [campaign, bulk]}, limit: 100, expect: {min: 25}}\n  - select: {from: work, where: {eq: [campaign, bulk]}, aggregate: {n: count}, limit: 1}\n",
+    );
+    assert_eq!(r.results[0], json!({"matched": 25, "met": true}));
+    assert_eq!(rows(&r, 1), vec![json!({"n": 0})]);
+}
+
+pub fn sequenced_ids_body_patches_and_reads<E: Executor>(e: &E) {
+    let (mut c, sp) = setup(e, "misc");
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: t1
+statements:
+  - insert: {into: timeline, rows: [{instance: 1, event: a}, {instance: 1, event: b}]}
+  - insert: {into: timeline, rows: [{instance: 2, event: c}]}
+"#,
+    );
+    let ids: Vec<i64> = [rows(&r, 0), rows(&r, 1)]
+        .concat()
+        .iter()
+        .map(|e| e["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids, [1, 2, 3]);
+
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: i1
+statements:
+  - insert: {into: work, rows: [{key: inst, awaits: [evt-1, evt-2], body: {audit: []}}]}
+  - claim: {from: work, limit: 1, lease: 30s, worker: w}
+"#,
+    );
+    let it = rows(&r, 1)[0].clone();
+    let patch = format!(
+        r#"
+request_id: i2
+statements:
+  - settle:
+      outcome: release
+      queue: work
+      items: [{{id: {}, token: "{}"}}]
+      set: {{awaits: {{set_remove: [evt-1]}}}}
+      body:
+        - {{set: /node/name, value: welcome}}
+        - {{append: /audit, value: 1, keep_last: 2}}
+        - {{append: /audit, value: 2, keep_last: 2}}
+        - {{append: /audit, value: 3, keep_last: 2}}
+      require_all: true
+"#,
+        it["id"],
+        it["token"].as_str().unwrap()
+    );
+    assert_eq!(run(&mut c, &sp, &patch).status, Status::Committed);
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+statements:
+  - select: {from: work, where: {eq: [key, inst]}, fields: [body, attempts, state, awaits], limit: 1}
+  - read: {name: awaiting, version: 1, params: {wait: evt-2}}
+  - read: {name: awaiting, version: 1, params: {wait: evt-1}}
+"#,
+    );
+    assert_eq!(
+        rows(&r, 0),
+        vec![
+            json!({"body": {"audit": [2, 3], "node": {"name": "welcome"}}, "attempts": 0, "state": "pending", "awaits": ["evt-2"]})
+        ]
+    );
+    assert_eq!(rows(&r, 1).len(), 1);
+    assert!(rows(&r, 2).is_empty());
+}
+
+pub fn programs_that_break_the_rules_are_refused<E: Executor>(e: &E) {
+    let (mut c, sp) = setup(e, "refuse");
+    let bad = [
+        // No index on step.
+        "statements:\n  - select: {from: work, where: {eq: [step, 1]}, fields: [id], limit: 1}\n",
+        // A write without a request id.
+        "statements:\n  - insert: {into: work, rows: [{key: a}]}\n",
+        // A system column can't be set.
+        "request_id: x\nstatements:\n  - update: {target: work, ids: [1], set: {state: done}}\n",
+        // Type mismatch.
+        "statements:\n  - select: {from: work, where: {eq: [campaign, 3]}, fields: [id], limit: 1}\n",
+        // Unknown field.
+        "statements:\n  - select: {from: work, where: {eq: [nope, a]}, fields: [id], limit: 1}\n",
+        // due_at's only index is the claim index, so it isn't an access term.
+        "statements:\n  - select: {from: work, where: {lt: [due_at, {now: {}}]}, fields: [id], limit: 1}\n",
+        // A range alone can match everything.
+        "statements:\n  - select: {from: work, where: {ge: [id, 0]}, fields: [id], limit: 1}\n",
+        // Comparing a column with itself isn't an access term.
+        "statements:\n  - select: {from: work, where: {eq: [campaign, {field: campaign}]}, fields: [id], limit: 1}\n",
+        // A claim filter without an access term.
+        "request_id: x\nstatements:\n  - claim: {from: work, limit: 1, lease: 30s, worker: w, where: {eq: [step, 1]}}\n",
+        // A lookup must use an index of the other object (email isn't indexed).
+        "statements:\n  - select: {from: work, where: {and: [{eq: [campaign, c]}, {exists: {in: work, match: {email: x}}}]}, fields: [id], limit: 1}\n",
+        // A key twice in one insert.
+        "request_id: x\nstatements:\n  - insert: {into: work, rows: [{key: a}, {key: a}]}\n",
+        // A write after a sequenced insert.
+        "request_id: x\nstatements:\n  - insert: {into: timeline, rows: [{instance: 1, event: a}]}\n  - insert: {into: work, rows: [{key: a}]}\n",
+        // A timestamp that isn't one.
+        "request_id: y\nstatements:\n  - insert: {into: slots, rows: [{contact: c, hour: \"not a time\"}]}\n",
+    ];
+    for doc in bad {
+        assert!(
+            matches!(try_run(&mut c, &sp, doc), Err(Error::Invalid(_))),
+            "{doc}"
+        );
+    }
+    assert_eq!(
+        try_run(
+            &mut c,
+            "no-such-space",
+            "statements:\n  - pause: {queue: work}\n"
+        ),
+        Err(Error::SpaceNotFound)
+    );
+}
+
+/// Claims, indexed selects and keyed updates never scan a whole table
+/// (ADR-027 D41): the count of statements that read the queue table whole
+/// doesn't move while they run over 5,000 items.
+pub fn statements_use_indexes_not_table_scans<E: Executor>(e: &E) {
+    let (mut c, sp) = setup(e, "index");
+    fill(
+        &mut c,
+        &sp,
+        "f",
+        (0..5000).map(|i| {
+            format!(
+                "{{key: k{}-{}, campaign: c{}, priority: {}}}",
+                i / 1000,
+                i % 1000,
+                i % 1000 % 50,
+                i % 1000 % 9
+            )
+        }),
+    );
+    c.analyze(TENANT, &sp);
+    let before = c.table_scans(TENANT, &sp);
+    run(
+        &mut c,
+        &sp,
+        r#"
+request_id: x1
+statements:
+  - claim: {from: work, limit: 10, lease: 30s, worker: w}
+  - claim: {from: work, limit: 5, lease: 30s, worker: w, where: {eq: [campaign, c9]}}
+  - select: {from: work, where: {eq: [campaign, c7]}, aggregate: {n: count}, limit: 1}
+  - select: {from: work, where: {eq: [campaign, c8]}, aggregate: {n: count}, group_by: [state], limit: 5}
+  - update: {target: work, keys: [k1-5, k2-6], set: {step: 1}, leased: preserve}
+  - select: {from: work, where: {eq: [key, k3-3]}, fields: [id, state], limit: 1}
+"#,
+    );
+    // Leases expire; the sweep writes them back through the state index.
+    c.set_now(Some("2100-01-01T00:00:00Z"));
+    let swept = c.sweep(TENANT, &sp, 100).unwrap();
+    assert_eq!(swept.expired_leases, 15);
+    c.set_now(None);
+    assert_eq!(
+        c.table_scans(TENANT, &sp),
+        before,
+        "a statement scanned the whole queue table"
+    );
+}
+
+/// A claim reads only a handful of claim-index entries, whether the queue is
+/// mostly sleeping or mostly due: the scan stops after `limit` claimable
+/// items.
+pub fn claims_read_few_index_entries<E: Executor>(e: &E) {
+    let (mut c, sp) = setup(e, "sleepy");
+    // 5,000 sleeping items, then 3 due ones.
+    fill(
+        &mut c,
+        &sp,
+        "f",
+        (0..5000).map(|i| format!("{{key: s{i}, priority: {}, after: 1h}}", i % 9)),
+    );
+    run(
+        &mut c,
+        &sp,
+        "request_id: due\nstatements:\n  - insert: {into: work, rows: [{key: d1}, {key: d2}, {key: d3}]}\n",
+    );
+    c.analyze(TENANT, &sp);
+    let (reads, scans) = (c.index_reads(TENANT, &sp), c.table_scans(TENANT, &sp));
+    let r = run(
+        &mut c,
+        &sp,
+        "request_id: c1\nstatements:\n  - claim: {from: work, limit: 10, lease: 30s, worker: w}\n",
+    );
+    assert_eq!(rows(&r, 0).len(), 3);
+    assert_eq!(
+        c.table_scans(TENANT, &sp),
+        scans,
+        "a claim scanned the queue"
+    );
+    if let (Some(before), Some(after)) = (reads, c.index_reads(TENANT, &sp)) {
+        let read = after - before;
+        assert!(
+            read < 50,
+            "a claim read {read} index entries of a mostly sleeping queue"
+        );
+    }
+}
+
+/// An update reschedules and reprioritises unleased items in bulk.
+pub fn update_reschedules_unleased_items<E: Executor>(e: &E) {
+    let (mut c, sp) = setup(e, "resched");
+    run(
+        &mut c,
+        &sp,
+        "request_id: f\nstatements:\n  - insert: {into: work, rows: [{key: a, campaign: x}, {key: b, campaign: x}]}\n",
+    );
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: u1
+statements:
+  - update: {target: work, where: {eq: [campaign, x]}, set: {due_at: "2100-01-01T00:00:00Z", priority: 7}}
+  - claim: {from: work, limit: 5, lease: 30s, worker: w}
+  - select: {from: work, where: {eq: [campaign, x]}, fields: [key, priority, state, due_at], order_by: [{field: key}], limit: 5}
+"#,
+    );
+    assert_eq!(r.results[0]["matched"], json!(2));
+    assert!(rows(&r, 1).is_empty(), "rescheduled items are not due");
+    assert_eq!(
+        rows(&r, 2),
+        vec![
+            json!({"key": "a", "priority": 7, "state": "pending", "due_at": "2100-01-01T00:00:00+00:00"}),
+            json!({"key": "b", "priority": 7, "state": "pending", "due_at": "2100-01-01T00:00:00+00:00"}),
+        ]
+    );
+    // Cancelling: state complete; finished items are not claimed.
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: u2
+statements:
+  - update: {target: work, keys: [a], set: {state: complete, due_at: "2000-01-01T00:00:00Z"}}
+  - select: {from: work, where: {eq: [key, a]}, fields: [state], limit: 1}
+  - claim: {from: work, limit: 5, lease: 30s, worker: w}
+"#,
+    );
+    assert_eq!(rows(&r, 1), vec![json!({"state": "complete"})]);
+    assert!(rows(&r, 2).is_empty());
+    // Back to pending and due: claimable again.
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: u3
+statements:
+  - update: {target: work, keys: [a], set: {state: pending}}
+  - claim: {from: work, limit: 5, lease: 30s, worker: w}
+"#,
+    );
+    assert_eq!(keys(&r, 1), ["a"]);
+}
+
+/// An update never leaves a matched item holding a lapsed lease: the old
+/// token can't settle afterwards (ADR-027 D6).
+pub fn update_retires_lapsed_leases<E: Executor>(e: &E) {
+    let (mut c, sp) = setup(e, "lapsed");
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+    run(
+        &mut c,
+        &sp,
+        "request_id: f\nstatements:\n  - insert: {into: work, rows: [{key: a, campaign: x}]}\n",
+    );
+    let r = run(
+        &mut c,
+        &sp,
+        "request_id: c1\nstatements:\n  - claim: {from: work, limit: 1, lease: 10s, worker: w}\n",
+    );
+    let it = rows(&r, 0)[0].clone();
+    c.set_now(Some("2030-01-01T00:01:00Z"));
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: u1
+statements:
+  - update: {target: work, where: {eq: [campaign, x]}, set: {due_at: "2030-01-01T01:00:00Z"}}
+  - select: {from: work, where: {eq: [key, a]}, fields: [state, due_at], limit: 1}
+"#,
+    );
+    assert_eq!(r.results[0]["matched"], json!(1));
+    assert_eq!(rows(&r, 1)[0]["state"], "pending");
+    let r = run(
+        &mut c,
+        &sp,
+        &format!(
+            "request_id: s1\nstatements:\n  - settle: {{queue: work, outcome: complete, items: [{{id: {}, token: \"{}\"}}]}}\n",
+            it["id"],
+            it["token"].as_str().unwrap()
+        ),
+    );
+    assert_eq!(rows(&r, 0)[0]["status"], "stale");
+}
+
+/// A replayed claim returns the items with the tokens it granted, re-read:
+/// the record keeps only ids and tokens.
+pub fn replayed_claims_reread_their_items<E: Executor>(e: &E) {
+    let (mut c, sp) = setup(e, "replay-claim");
+    run(
+        &mut c,
+        &sp,
+        "request_id: f\nstatements:\n  - insert: {into: work, rows: [{key: a, campaign: x, body: {n: 1}}]}\n",
+    );
+    let doc =
+        "request_id: c1\nstatements:\n  - claim: {from: work, limit: 1, lease: 30s, worker: w}\n";
+    let first = run(&mut c, &sp, doc);
+    let again = run(&mut c, &sp, doc);
+    assert!(again.replayed);
+    assert_eq!(again.results, first.results);
+    let stored = c.stored_response(TENANT, &sp, "c1").unwrap();
+    assert!(!stored.contains("\"body\""), "{stored}");
+}
+
+/// `on_unmet: report`: an unmet expectation changes nothing for that
+/// statement and reports `met: false`; the rest of the program commits.
+pub fn unmet_expectations_can_report_instead_of_rejecting<E: Executor>(e: &E) {
+    let (mut c, sp) = setup(e, "report");
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: g1
+statements:
+  - insert: {into: slots, rows: [{contact: a, hour: "2030-01-01T10:00:00Z", count: 2}, {contact: b, hour: "2030-01-01T10:00:00Z", count: 0}]}
+  - update:
+      target: slots
+      keys: [{contact: a, hour: "2030-01-01T10:00:00Z"}]
+      where: {lt: [count, 2]}
+      set: {count: {add: [{field: count}, 1]}}
+      expect: {min: 1, max: 1, on_unmet: report}
+  - update:
+      target: slots
+      keys: [{contact: b, hour: "2030-01-01T10:00:00Z"}]
+      where: {lt: [count, 2]}
+      set: {count: {add: [{field: count}, 1]}}
+      expect: {min: 1, max: 1, on_unmet: report}
+  - assert: {target: supp, keys: [{address: nobody}], expect: {min: 1, on_unmet: report}}
+  - select: {from: slots, where: {in: [contact, [a, b]]}, fields: [contact, count], order_by: [{field: contact}], limit: 2}
+"#,
+    );
+    assert_eq!(r.status, Status::Committed);
+    assert_eq!(r.results[1], json!({"matched": 0, "met": false}));
+    assert_eq!(r.results[2], json!({"matched": 1, "met": true}));
+    assert_eq!(r.results[3], json!({"matched": 0, "met": false}));
+    assert_eq!(
+        rows(&r, 4),
+        vec![
+            json!({"contact": "a", "count": 2}),
+            json!({"contact": "b", "count": 1})
+        ]
+    );
+}
+
+/// Guards read other objects of the space through indexed lookups:
+/// a claim skips suppressed contacts and contacts whose resolved entity
+/// already has a completed item, and an assert checks one address.
+pub fn guards_look_up_other_objects_in_the_space<E: Executor>(e: &E) {
+    let (mut c, sp) = setup(e, "lookups");
+    run(
+        &mut c,
+        &sp,
+        r#"
+request_id: f
+statements:
+  - insert: {into: supp, rows: [{address: b@x, reasons: [bounce]}]}
+  - insert:
+      into: work
+      rows:
+        - {key: done, email: d@x, entity: e1}
+        - {key: a, email: a@x, entity: e2}
+        - {key: b, email: b@x, entity: e3}
+        - {key: d, email: d2@x, entity: e1}
+"#,
+    );
+    // Complete the first e1 item, so e1 is already served.
+    let r = run(
+        &mut c,
+        &sp,
+        "request_id: c0\nstatements:\n  - claim: {from: work, limit: 1, lease: 30s, worker: w}\n",
+    );
+    let first = rows(&r, 0)[0].clone();
+    assert_eq!(first["key"], "done");
+    run(
+        &mut c,
+        &sp,
+        &format!(
+            "request_id: s0\nstatements:\n  - settle: {{queue: work, outcome: complete, items: [{{id: {}, token: \"{}\"}}]}}\n",
+            first["id"],
+            first["token"].as_str().unwrap()
+        ),
+    );
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: c1
+statements:
+  - claim:
+      from: work
+      limit: 10
+      lease: 30s
+      worker: w
+      where:
+        and:
+          - {not: {exists: {in: supp, match: {address: {field: email}}}}}
+          - {not: {exists: {in: work, match: {entity: {field: entity}}, where: {eq: [state, complete]}}}}
+  - assert: {target: supp, keys: [{address: b@x}], expect: {max: 0, on_unmet: report}}
+"#,
+    );
+    // b is suppressed; d's entity e1 already has a completed item.
+    assert_eq!(keys(&r, 0), ["a"]);
+    assert_eq!(r.results[1], json!({"matched": 1, "met": false}));
+}
+
+/// Counts need no equality term when one index holds every column they read,
+/// and they count every row: no cap. Expired leases count as pending.
+pub fn counts_read_an_index<E: Executor>(e: &E) {
+    let (mut c, sp) = setup(e, "counts");
+    fill(
+        &mut c,
+        &sp,
+        "f",
+        (0..5000).map(|i| format!("{{key: k{i}, campaign: c{}}}", i % 1000 % 4)),
+    );
+    run(
+        &mut c,
+        &sp,
+        "request_id: l1\nstatements:\n  - claim: {from: work, limit: 300, lease: 30s, worker: w}\n",
+    );
+    c.analyze(TENANT, &sp);
+    let count = r#"
+statements:
+  - select: {from: work, aggregate: {n: count}, group_by: [state], order_by: [{field: state}], limit: 5}
+  - select: {from: work, aggregate: {n: count}, group_by: [campaign], order_by: [{field: campaign}], limit: 10}
+  - select: {from: work, where: {gt: [campaign, c1]}, aggregate: {n: count}, limit: 1}
+"#;
+    let before = c.table_scans(TENANT, &sp);
+    let r = run(&mut c, &sp, &format!("request_id: n1{count}"));
+    assert_eq!(
+        Value::Array(rows(&r, 0)),
+        json!([{"state": "leased", "n": 300}, {"state": "pending", "n": 4700}])
+    );
+    assert_eq!(rows(&r, 1).len(), 4);
+    assert_eq!(rows(&r, 1)[0], json!({"campaign": "c0", "n": 1250}));
+    assert_eq!(rows(&r, 2), vec![json!({"n": 2500})]);
+    // Once the leases lapse they count as pending, with nothing written.
+    c.set_now(Some("2100-01-01T00:00:00Z"));
+    let r = run(&mut c, &sp, &format!("request_id: n2{count}"));
+    assert_eq!(rows(&r, 0), vec![json!({"state": "pending", "n": 5000})]);
+    c.set_now(None);
+    assert_eq!(
+        c.table_scans(TENANT, &sp),
+        before,
+        "a count scanned the whole queue table"
+    );
+    // A column outside the index needs an equality term.
+    let e = try_run(
+        &mut c,
+        &sp,
+        "request_id: n3\nstatements:\n  - select: {from: work, aggregate: {n: count}, group_by: [step], limit: 5}\n",
+    )
+    .unwrap_err();
+    assert!(matches!(e, Error::Invalid(_)), "{e}");
+}
+
+/// A request issued before the horizon is refused, not run again, even
+/// after its record is swept and the clock goes back; one issued far ahead
+/// of the clock is invalid (ADR-027 D61).
+pub fn expired_requests_are_refused_not_rerun<E: Executor>(e: &E) {
+    let (mut c, sp) = setup(e, "expiry");
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+    let insert = |rid: &str, at: &str| {
+        format!(
+            "request_id: {rid}\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: work, rows: [{{key: {rid}}}]}}\n"
+        )
+    };
+    let e = try_run(&mut c, &sp, &insert("old", "2029-12-30T00:00:00Z")).unwrap_err();
+    assert_eq!(e, Error::RequestExpired);
+    let e = try_run(&mut c, &sp, &insert("ahead", "2030-01-01T00:10:00Z")).unwrap_err();
+    assert!(matches!(e, Error::Invalid(_)), "{e}");
+
+    let doc = insert("once", "2030-01-01T00:00:00Z");
+    assert!(!run(&mut c, &sp, &doc).replayed);
+    assert!(run(&mut c, &sp, &doc).replayed);
+    // Past retention the record may be gone, so the id is refused.
+    c.set_now(Some("2030-01-03T00:00:00Z"));
+    assert_eq!(
+        try_run(&mut c, &sp, &doc).unwrap_err(),
+        Error::RequestExpired
+    );
+    let swept = c.sweep(TENANT, &sp, 100).unwrap();
+    assert!(swept.deleted >= 1, "{swept:?}");
+    // The horizon is stored, so a clock that goes back can't let it run again.
+    c.set_now(Some("2030-01-01T00:00:01Z"));
+    assert_eq!(
+        try_run(&mut c, &sp, &doc).unwrap_err(),
+        Error::RequestExpired
+    );
+    let r = run(
+        &mut c,
+        &sp,
+        "statements:\n  - select: {from: work, where: {eq: [key, once]}, aggregate: {n: count}, limit: 1}\n",
+    );
+    assert_eq!(rows(&r, 0), vec![json!({"n": 1})]);
+}
+
+/// Versions never repeat for a key, even after a delete and a reinsert, so a
+/// stale compare-and-set can't match the new row (ADR-027 D61).
+pub fn versions_never_repeat_after_reinsert<E: Executor>(e: &E) {
+    let (mut c, sp) = setup(e, "versions");
+    let version = |r: &Response| rows(r, 1)[0]["version"].as_i64().unwrap();
+    let get = "  - select: {from: work, where: {eq: [key, v]}, fields: [version], limit: 1}\n";
+    let r = run(
+        &mut c,
+        &sp,
+        &format!(
+            "request_id: v1\nstatements:\n  - insert: {{into: work, rows: [{{key: v}}]}}\n{get}"
+        ),
+    );
+    let first = version(&r);
+    run(
+        &mut c,
+        &sp,
+        "request_id: v2\nstatements:\n  - delete: {target: work, keys: [v]}\n",
+    );
+    let r = run(
+        &mut c,
+        &sp,
+        &format!(
+            "request_id: v3\nstatements:\n  - insert: {{into: work, rows: [{{key: v}}]}}\n{get}"
+        ),
+    );
+    assert!(version(&r) > first, "{} after {first}", version(&r));
+    // A compare-and-set holding the old version matches nothing.
+    let r = run(
+        &mut c,
+        &sp,
+        &format!(
+            "request_id: v4\nstatements:\n  - update: {{target: work, keys: [v], where: {{eq: [version, {first}]}}, set: {{step: 1}}, expect: {{min: 1, max: 1}}}}\n"
+        ),
+    );
+    assert_eq!(r.rejected.unwrap().reason, RejectReason::ExpectUnmet);
+}
+
+/// A batch commits once; each program succeeds, rejects or fails on its own
+/// (ADR-027 D62).
+pub fn batch_programs_are_independent<E: Executor>(e: &E) {
+    let (mut c, sp) = setup(e, "batch");
+    let docs = [
+        "request_id: b1\nstatements:\n  - insert: {into: work, rows: [{key: k1}]}\n",
+        "request_id: b2\nstatements:\n  - insert: {into: work, rows: [{key: k1}], on_conflict: reject}\n",
+        "request_id: b3\nstatements:\n  - insert: {into: nowhere, rows: [{key: k3}]}\n",
+        "request_id: b4\nstatements:\n  - insert: {into: work, rows: [{key: k2}]}\n",
+    ];
+    let programs: Vec<_> = docs.iter().map(|d| program(&mut c, &sp, d)).collect();
+    let out = c.execute_batch(TENANT, &sp, &programs).unwrap();
+    assert_eq!(out[0].as_ref().unwrap().status, Status::Committed);
+    assert_eq!(
+        out[1].as_ref().unwrap().rejected.as_ref().unwrap().reason,
+        RejectReason::KeyConflict
+    );
+    assert!(matches!(out[2], Err(Error::Invalid(_))), "{:?}", out[2]);
+    assert_eq!(out[3].as_ref().unwrap().status, Status::Committed);
+    let r = run(
+        &mut c,
+        &sp,
+        "statements:\n  - select: {from: work, where: {in: [key, [k1, k2, k3]]}, aggregate: {n: count}, limit: 1}\n",
+    );
+    assert_eq!(rows(&r, 0), vec![json!({"n": 2})]);
+    // Sent again, every recorded program replays; the rejection too.
+    let again = c.execute_batch(TENANT, &sp, &programs).unwrap();
+    assert!(again[0].as_ref().unwrap().replayed);
+    assert!(again[1].as_ref().unwrap().replayed);
+    assert!(again[3].as_ref().unwrap().replayed);
+}
+
+/// Every type comes back as written: text, ints, floats, sets (sorted and
+/// without duplicates), JSON bodies, and timestamps in UTC.
+pub fn values_round_trip_by_type<E: Executor>(e: &E) {
+    let (mut c, sp) = setup(e, "types");
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: v1
+statements:
+  - insert: {into: work, rows: [{key: a, campaign: "c é", step: -3, score: 1.5, awaits: [b, a, b], body: {x: [1, {y: true}], s: "t", n: null}}]}
+  - insert: {into: slots, rows: [{contact: c1, hour: "2030-01-01T10:00:00.5+01:00", count: 4}]}
+  - select: {from: work, where: {eq: [key, a]}, fields: [key, campaign, step, score, awaits, body, state, attempts, priority, finished_at, lease_owner], limit: 1}
+  - select: {from: slots, where: {eq: [contact, c1]}, fields: [contact, hour, count], limit: 1}
+  - select: {from: slots, where: {and: [{eq: [contact, c1]}, {eq: [hour, "2030-01-01T09:00:00.5Z"]}]}, aggregate: {n: count}, limit: 1}
+  - select: {from: work, where: {and: [{eq: [key, a]}, {eq: [score, 1.5]}, {lt: [step, 0]}, {contains: [awaits, a]}]}, aggregate: {n: count}, limit: 1}
+"#,
+    );
+    assert_eq!(
+        rows(&r, 2),
+        vec![json!({
+            "key": "a", "campaign": "c é", "step": -3, "score": 1.5, "awaits": ["a", "b"],
+            "body": {"x": [1, {"y": true}], "s": "t", "n": null},
+            "state": "pending", "attempts": 0, "priority": 0, "finished_at": null, "lease_owner": null
+        })]
+    );
+    assert_eq!(
+        rows(&r, 3),
+        vec![json!({"contact": "c1", "hour": "2030-01-01T09:00:00.5+00:00", "count": 4})]
+    );
+    assert_eq!(rows(&r, 4), vec![json!({"n": 1})]);
+    assert_eq!(rows(&r, 5), vec![json!({"n": 1})]);
+}
+
+/// Aggregates by group: count, sum, min, max, avg and exact percentiles.
+pub fn aggregates_and_percentiles<E: Executor>(e: &E) {
+    let (mut c, sp) = setup(e, "aggs");
+    run(
+        &mut c,
+        &sp,
+        r#"
+request_id: f
+statements:
+  - insert:
+      into: work
+      rows:
+        - {key: p1, campaign: p, step: 4}
+        - {key: p2, campaign: p, step: 1}
+        - {key: p3, campaign: p, step: 5}
+        - {key: p4, campaign: p, step: 2}
+        - {key: p5, campaign: p, step: 3}
+        - {key: p6, campaign: p}
+        - {key: q1, campaign: q, step: 20}
+        - {key: q2, campaign: q, step: 10}
+"#,
+    );
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+statements:
+  - select:
+      from: work
+      where: {in: [campaign, [p, q]]}
+      aggregate: {n: count, total: {sum: step}, lo: {min: step}, hi: {max: step}, mean: {avg: step}, mid: {percentile: [step, 0.5]}, p0: {percentile: [step, 0]}, p1: {percentile: [step, 1]}}
+      group_by: [campaign]
+      order_by: [{field: campaign, desc: true}]
+      limit: 10
+"#,
+    );
+    let got = rows(&r, 0);
+    assert_eq!(got.len(), 2);
+    let pick = |v: &Value, k: &str| v[k].as_f64().unwrap();
+    assert_eq!(got[0]["campaign"], "q");
+    assert_eq!(got[1]["campaign"], "p");
+    for (row, want) in got.iter().zip([
+        [2.0, 30.0, 10.0, 20.0, 15.0, 10.0, 10.0, 20.0],
+        [6.0, 15.0, 1.0, 5.0, 3.0, 3.0, 1.0, 5.0],
+    ]) {
+        let have: Vec<f64> = ["n", "total", "lo", "hi", "mean", "mid", "p0", "p1"]
+            .iter()
+            .map(|k| pick(row, k))
+            .collect();
+        assert_eq!(have, want, "{row}");
+    }
+}
+
+/// Body paths read values by type, and patches build what they address.
+pub fn body_paths_and_patches<E: Executor>(e: &E) {
+    let (mut c, sp) = setup(e, "paths");
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: b1
+statements:
+  - insert: {into: work, rows: [{key: b1, body: {a: {n: 2}, tags: [x], name: bob, v: 5}}]}
+  - update:
+      target: work
+      keys: [b1]
+      body:
+        - {remove: /name}
+        - {set: /a/m, value: 3}
+        - {append: /tags, value: y}
+        - {set: /v/w, value: 1}
+        - {set: /deep/er, value: {z: [1]}}
+        - {append: /fresh, value: first}
+  - select: {from: work, where: {eq: [key, b1]}, fields: [body], limit: 1}
+  - select: {from: work, where: {and: [{eq: [key, b1]}, {eq: [{path: /a/n, type: int}, 2]}, {eq: [{path: /a/m, type: text}, "3"]}, {eq: [{path: /deep, type: json}, {value: {er: {z: [1]}}}]}]}, aggregate: {n: count}, limit: 1}
+  - update: {target: work, keys: [b1], body: [{replace: {only: true}}]}
+  - select: {from: work, where: {eq: [key, b1]}, fields: [body], limit: 1}
+"#,
+    );
+    assert_eq!(
+        rows(&r, 2),
+        vec![json!({"body": {
+            "a": {"n": 2, "m": 3}, "tags": ["x", "y"], "v": {"w": 1},
+            "deep": {"er": {"z": [1]}}, "fresh": ["first"]
+        }})]
+    );
+    assert_eq!(rows(&r, 3), vec![json!({"n": 1})]);
+    assert_eq!(rows(&r, 5), vec![json!({"body": {"only": true}})]);
+}
+
+/// The sweep deletes finished items past retention and expired table rows;
+/// before it runs, an insert already takes over such a key.
+pub fn sweep_deletes_what_retention_expired<E: Executor>(e: &E) {
+    let (mut c, sp) = setup(e, "sweep");
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: f
+statements:
+  - insert: {into: work, rows: [{key: a}, {key: b}, {key: z}]}
+  - insert: {into: slots, rows: [{contact: c1, hour: "2030-01-01T10:00:00Z", count: 1}]}
+  - claim: {from: work, limit: 2, lease: 30s, worker: w}
+"#,
+    );
+    let items = rows(&r, 2);
+    let old_a = items[0]["id"].clone();
+    let refs: Vec<String> = items
+        .iter()
+        .map(|i| {
+            format!(
+                "{{id: {}, token: \"{}\"}}",
+                i["id"],
+                i["token"].as_str().unwrap()
+            )
+        })
+        .collect();
+    run(
+        &mut c,
+        &sp,
+        &format!(
+            "request_id: s\nstatements:\n  - settle: {{queue: work, outcome: complete, items: [{}]}}\n",
+            refs.join(", ")
+        ),
+    );
+    // Eight days on: past the queue's 7d retention and the table's 7d expiry.
+    c.set_now(Some("2030-01-09T00:00:00Z"));
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: g
+statements:
+  - insert: {into: work, rows: [{key: a}]}
+  - insert: {into: slots, rows: [{contact: c1, hour: "2030-01-01T10:00:00Z", count: 0}], on_conflict: reject}
+  - select: {from: slots, where: {eq: [contact, c1]}, fields: [count], limit: 5}
+"#,
+    );
+    assert_eq!(rows(&r, 0)[0]["status"], "inserted");
+    assert_ne!(rows(&r, 0)[0]["id"], old_a, "a new item takes the key");
+    assert_eq!(rows(&r, 1)[0]["status"], "inserted");
+    assert_eq!(rows(&r, 2), vec![json!({"count": 0})]);
+    c.set_now(Some("2030-01-17T00:00:00Z"));
+    let swept = c.sweep(TENANT, &sp, 100).unwrap();
+    // b finished past retention; the new slots row expired.
+    assert!(swept.deleted >= 2, "{swept:?}");
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+statements:
+  - select: {from: work, where: {in: [key, [a, b, z]]}, fields: [key, state], order_by: [{field: key}], limit: 5}
+  - select: {from: slots, where: {eq: [contact, c1]}, aggregate: {n: count}, limit: 1}
+"#,
+    );
+    assert_eq!(
+        rows(&r, 0),
+        vec![
+            json!({"key": "a", "state": "pending"}),
+            json!({"key": "z", "state": "pending"})
+        ]
+    );
+    assert_eq!(rows(&r, 1), vec![json!({"n": 0})]);
+}
+
+/// A queue with `priority: desc` claims high priorities first among items
+/// due together; `eligible_at` may be relative to now; a renew in time
+/// extends the lease.
+pub fn priority_desc_and_eligible_at<E: Executor>(e: &E) {
+    let (mut c, sp) = setup(e, "desc");
+    let mut s: Schema = from_yaml(SCHEMA).unwrap();
+    s.version = 2;
+    s.queues
+        .insert("urgent".into(), from_yaml("{priority: desc}").unwrap());
+    c.apply_schema(TENANT, &sp, &s, Some(1)).unwrap();
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+    run(
+        &mut c,
+        &sp,
+        r#"
+request_id: f
+statements:
+  - insert: {into: urgent, rows: [{key: one, priority: 1}, {key: five, priority: 5}, {key: three, priority: 3}, {key: later, priority: 9, after: 1h}]}
+"#,
+    );
+    let r = run(
+        &mut c,
+        &sp,
+        "request_id: c1\nstatements:\n  - claim: {from: urgent, limit: 10, lease: 30s, worker: w}\n",
+    );
+    assert_eq!(keys(&r, 0), ["five", "three", "one"]);
+    let r = run(
+        &mut c,
+        &sp,
+        "request_id: c2\nstatements:\n  - claim: {from: urgent, limit: 10, lease: 30s, worker: w, eligible_at: {now: \"+2h\"}}\n",
+    );
+    assert_eq!(keys(&r, 0), ["later"]);
+    let it = rows(&r, 0)[0].clone();
+    c.set_now(Some("2030-01-01T00:00:20Z"));
+    let r = run(
+        &mut c,
+        &sp,
+        &format!(
+            "request_id: r1\nstatements:\n  - renew: {{queue: urgent, items: [{{id: {}, token: \"{}\"}}], lease: 60s}}\n",
+            it["id"],
+            it["token"].as_str().unwrap()
+        ),
+    );
+    assert_eq!(rows(&r, 0)[0]["status"], "ok");
+    // Past the first lease, inside the renewed one: still leased.
+    c.set_now(Some("2030-01-01T00:00:40Z"));
+    let r = run(
+        &mut c,
+        &sp,
+        "statements:\n  - select: {from: urgent, where: {eq: [key, later]}, fields: [state, attempts], limit: 1}\n",
+    );
+    assert_eq!(rows(&r, 0), vec![json!({"state": "leased", "attempts": 1})]);
+}
+
+/// The microsite's example documents run as their pages describe.
+pub fn site_examples_run_as_their_pages_describe<E: Executor>(e: &E) {
+    use crate::site::*;
+    use fireweed_dsl::Program;
+
+    fn doc(text: &str) -> Program {
+        from_yaml(text).unwrap()
+    }
+    // Runs `p` with the database clock at its `issued_at`, as if sent then.
+    fn go<C: Conn>(c: &mut C, sp: &str, p: &Program) -> Response {
+        let at = p.issued_at.as_deref().unwrap_or("2026-11-16T09:32:00Z");
+        c.set_now(Some(at));
+        c.execute("site", sp, p)
+            .unwrap_or_else(|e| panic!("{e}\n{p:?}"))
+    }
+    fn rejected(r: &Response) -> Option<(usize, RejectReason)> {
+        r.rejected.as_ref().map(|x| (x.statement, x.reason))
+    }
+    fn again(mut p: Program, id: &str) -> Program {
+        p.request_id = Some(id.into());
+        p
+    }
+
+    let mut c = e.connect();
+    let sp = space("examples");
+    let schema: Schema = from_yaml(SCHEMA).unwrap();
+    c.apply_schema("site", &sp, &schema, None).unwrap();
+
+    // Enqueue, claim, settle.
+    let enqueue = doc(ENQUEUE);
+    let r = go(&mut c, &sp, &enqueue);
+    assert_eq!(r.status, Status::Committed);
+    assert!(
+        rows(&r, 0).iter().all(|x| x["status"] == "inserted"),
+        "{r:?}"
+    );
+    let r = go(&mut c, &sp, &enqueue);
+    assert!(r.replayed, "sending the same program again replays it");
+
+    let r = go(&mut c, &sp, &doc(CLAIM));
+    let claimed = rows(&r, 0);
+    let ks: Vec<&Value> = claimed.iter().map(|x| &x["key"]).collect();
+    assert_eq!(ks, [&json!("c7-ana"), &json!("c7-bo")], "{claimed:?}");
+    assert!(claimed.iter().all(|x| x["attempts"] == 1));
+
+    let mut settle = doc(SETTLE);
+    for (name, item) in [("ana", &claimed[0]), ("bo", &claimed[1])] {
+        settle.params.insert(name.into(), item["id"].clone());
+        settle
+            .params
+            .insert(format!("{name}_token"), item["token"].clone());
+    }
+    let r = go(&mut c, &sp, &settle);
+    assert_eq!(r.status, Status::Committed, "{r:?}");
+    for i in 0..2 {
+        assert!(rows(&r, i).iter().all(|x| x["status"] == "ok"), "{r:?}");
+    }
+
+    // Guarded updates.
+    let create = doc(CREATE_CHUNK);
+    assert_eq!(go(&mut c, &sp, &create).status, Status::Committed);
+    let r = go(&mut c, &sp, &again(create, "r1-chunk-3-second-admitter"));
+    assert_eq!(rejected(&r), Some((0, RejectReason::KeyConflict)));
+
+    // The page's version is illustrative; read the row's real one.
+    let r = c
+        .execute(
+            "site",
+            &sp,
+            &doc("statements:\n  - select: {from: chunks, where: {and: [{eq: [run, r1]}, {eq: [chunk, 3]}]}, fields: [version], limit: 1}\n"),
+        )
+        .unwrap();
+    let version = rows(&r, 0)[0]["version"].clone();
+    let mut advance = doc(ADVANCE_CURSOR);
+    advance.params.insert("seen_version".into(), version);
+    let r = go(&mut c, &sp, &advance);
+    assert_eq!(r.results[0], json!({"matched": 1, "met": true}), "{r:?}");
+    // The version moved, so the same compare-and-set from another writer fails.
+    let r = go(&mut c, &sp, &again(advance, "r1-chunk-3-advance-stale"));
+    assert_eq!(rejected(&r), Some((0, RejectReason::ExpectUnmet)));
+
+    let send = doc(GUARDED_SEND);
+    assert_eq!(go(&mut c, &sp, &send).status, Status::Committed);
+    go(
+        &mut c,
+        &sp,
+        &doc(
+            "request_id: suppress-dee\nissued_at: 2026-11-16T09:31:20Z\nstatements:\n  - insert: {into: suppression, rows: [{address: dee@example.com, reasons: [complaint]}]}\n",
+        ),
+    );
+    let r = go(&mut c, &sp, &again(send, "c7-enqueue-dee-again"));
+    assert_eq!(rejected(&r), Some((0, RejectReason::ExpectUnmet)));
+
+    // Indexed counts after the examples above.
+    let r = go(&mut c, &sp, &doc(COUNTS));
+    let by_state = json!([{"state": "complete", "n": 1}, {"state": "pending", "n": 3}]);
+    assert_eq!(r.results[0], by_state, "{r:?}");
+    assert_eq!(r.results[1], json!([{"campaign": "c7", "n": 4}]));
+    assert_eq!(r.results[2], by_state);
+}

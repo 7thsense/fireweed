@@ -723,8 +723,13 @@ it.
 
 ## Conformance
 
-The executor's tests run programs against PostgreSQL and check results and
-the resulting rows. They cover:
+The conformance cases (crate `fireweed-dsl-conformance`) run programs
+against every executor and check results and the resulting rows: PostgreSQL,
+and the local executor on SQLite, Turso and Turso with its log shipped
+(ADR-027 §4). A check that reads backend counters (sequential scans, index
+entries read) uses PostgreSQL's statistics there and each statement's query
+plan on SQLite and Turso. The PostgreSQL tests also check the indexes each
+schema creates and an insert racing a same-key insert. They cover:
 - the DDL each schema creates, its indexes, and additive changes;
 - every statement;
 - rejections rolling back while keeping the request record;
@@ -748,5 +753,11 @@ the resulting rows. They cover:
 - that a key's version after a delete and a reinsert exceeds its old one;
 - that programs in a batch commit, reject or fail independently, and
   replay;
-- that the microsite's example documents run as their pages describe.
-- that a replayed claim re-reads its items, and its record holds no bodies.
+- that the microsite's example documents run as their pages describe;
+- that a replayed claim re-reads its items, and its record holds no bodies;
+- that every type reads back as written, timestamps in UTC;
+- grouped counts, sums, minimums, maximums, averages and exact percentiles;
+- body paths read by type, and patches that build missing parents;
+- that the sweep deletes finished items past retention and expired rows,
+  and an insert takes over such a key before it runs;
+- descending priority, a relative `eligible_at`, and a renew in time.

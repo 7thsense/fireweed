@@ -12,16 +12,43 @@ ddx:
 
 # Build Plan: The Local Engine (Turso MVCC with an S3 Log) behind Fireweed's Data-Plane Interface
 
-> **Status (2026-11-29): to be ported.** ADR-027 (D33, D60, D65) replaced the
-> `DataPlane` interface (API-006) with the data-plane DSL (API-008) and removed
-> the shared interpreter and conformance suite this engine was built on. The
-> engine in `crates/fireweed-local` is excluded from the workspace until it is
-> ported to an API-008 executor for SQLite and Turso (ADR-027 §4). Its shipping
-> layer carries over: the S3 log, page deltas, restore, takeover and the epoch
-> fence (`ship.rs`, `s3.rs`). Its in-memory loading and the interpreter do not.
-> Its last qualification, against API-006 revision 7 at `e14d2d2e`: Turso and
-> SQLite 139 passed, 0 failed, 10 skipped; Turso with S3 shipping 142, 0, 7.
-> Sections below describe that engine.
+> **Status (2026-11-30): ported to API-008.** `crates/fireweed-dsl-local` is the
+> local executor for the data-plane DSL (API-008): the PostgreSQL executor's
+> functions (`apply_schema`, `get_schema`, `execute`, `execute_batch`,
+> `sweep`) over one SQLite or Turso MVCC database per space, with no
+> interpreter and no rows held in the process (ADR-027 D33). Each statement
+> lowers to a few index-driven SQL statements in the space's single-writer
+> transaction (ADR-027 §4). The shipping layer carried over unchanged: the S3
+> log, page deltas, restore, takeover and the epoch fence (`ship.rs`, `s3.rs`).
+>
+> - **Same suite.** `crates/fireweed-dsl-conformance` holds the PostgreSQL
+>   executor's tests as backend-neutral cases, plus cases for types,
+>   aggregates and percentiles, body paths, the sweep and descending
+>   priority: 25 cases. PostgreSQL 18.7 passes all 25 (and its two
+>   PostgreSQL-only checks); SQLite, Turso and Turso with shipping pass all
+>   25 each. Every local statement's plan is read, and a statement that reads
+>   a whole object table fails the index checks.
+> - **Local checks.** `tests/engine.rs` (7): a held space refuses a second
+>   engine, tracked commits survive a reopen, durable commits survive loss of
+>   local storage through bases and deltas across three owners, a clean
+>   handover keeps tracked commits, the epoch fence, a lower epoch is refused,
+>   and held shipping reports `tracked` then backpressure. `tests/s3.rs` (2)
+>   passes against MinIO.
+> - **Layout differences from PostgreSQL** (`ddl.rs`): timestamps are integer
+>   microseconds; a queue's claim index is `(claim_at, priority, id)` over a
+>   column that is null once an item finishes, because SQLite's and Turso's
+>   planners don't use the partial index; an indexed `text_set` has a side
+>   table of `(value, id)`. Every row a statement writes takes that
+>   statement's version, so a key's versions still never repeat.
+> - **Throughput** (`examples/throughput.rs`, tmpfs, 100,000 items, batches
+>   of 100, claim then settle plus an audit row per item): SQLite 14,332
+>   items/s; Turso 3,648; Turso with shipping 3,421 tracked and 3,567 with
+>   durable claims. The interpreter engine below measured 5,068 (Turso), about
+>   3,300–3,500 (shipping) and durable claims at 39–43% of tracked. Turso's
+>   time goes to its in-memory MVCC index (`SortableIndexKey::compare`).
+>
+> The sections below describe the interpreter-era engine (API-006 revision
+> 7, last qualified at `e14d2d2e`); its shipping design still holds.
 
 > **Status (2026-11-15).** ADR-025 makes Fireweed the complete data-plane storage API for
 > Snorri and Cayce: queues and tables behind one `DataPlane` interface (API-006 revision 7). PostgreSQL is the first full implementation and defines the semantics. This plan is
@@ -30,8 +57,8 @@ ddx:
 > migration step 5). Turso is the owner's choice (Rust, open source, gaps closed upstream; no Go).
 > SQLite is the comparison arm.
 >
-> **Implementation (2026-11-16).** Crate `fireweed-local` on this branch implements phase L1 and a
-> first increment of L3: see "Status" at the start of Part 4.
+> **Implementation (2026-11-16).** Crate `fireweed-local` (now `fireweed-dsl-local`) implemented
+> phase L1 and a first increment of L3: see "Status" at the start of Part 4.
 >
 > Earlier drafts planned a queue library over a shared SQL handle, with Snorri using Turso directly.
 > Those sections were removed on 2026-11-15 and remain in git history (commit d0e46c55). The

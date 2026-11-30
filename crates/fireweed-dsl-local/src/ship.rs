@@ -1,8 +1,8 @@
-//! Log shipping and the ownership fence (API-006 §Local engine rules 2–5;
-//! Turso-queue plan §5.1, §5.2, phase L3).
+//! Log shipping and the ownership fence (ADR-027 §Durability; Turso-queue
+//! plan §5.1, §5.2, phase L3).
 //!
 //! Each space has a log of objects in a [`LogStore`] under
-//! `<prefix>/<tenant hex>/<space>/log/<seq>`, written in sequence order with
+//! `<prefix>/<tenant hex>/<space hex>/log/<seq>`, written in sequence order with
 //! put-if-absent (S3 `If-None-Match: *`). An object is one of:
 //!
 //! - **Takeover**: written at the next sequence when an engine opens the
@@ -44,7 +44,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use fireweed_interface::{DataPlaneError, DpResult, DurabilityLevel, SpaceKey};
+use crate::err::{DataPlaneError, DpResult, DurabilityLevel, SpaceKey};
 
 /// Object storage with put-if-absent. S3 with `If-None-Match: *` is the
 /// production store; [`DirLogStore`] is a local stand-in for tests.
@@ -374,7 +374,7 @@ pub(crate) struct Opened {
     pub needs_base: bool,
 }
 
-fn hex(s: &str) -> String {
+pub(crate) fn hex(s: &str) -> String {
     s.bytes().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -389,8 +389,8 @@ fn log_prefix(cfg: &Shipping, key: &SpaceKey) -> String {
     format!(
         "{}/{}/{}/log/",
         cfg.prefix.trim_end_matches('/'),
-        hex(key.tenant_id.as_str()),
-        key.space_id.as_str()
+        hex(&key.tenant),
+        hex(&key.space)
     )
 }
 
@@ -586,7 +586,7 @@ impl SpaceShipper {
     }
 
     /// Whether commit `n` and every commit before it are stored.
-    pub(crate) fn is_stored(&self, n: u64) -> bool {
+    pub fn is_stored(&self, n: u64) -> bool {
         self.lock().shipped >= n
     }
 

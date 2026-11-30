@@ -1,19 +1,17 @@
 [package]
-name = "fireweed-local"
+name = "fireweed-dsl-local"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Local engine for the Fireweed data-plane interface (API-006 §Local engine): one Turso MVCC database per space on local disk, with a SQLite comparison arm."
+description = "Local executor for Fireweed's data-plane DSL (API-008): one Turso MVCC (or SQLite) database per space on local disk, with its log shipped to object storage."
 
 [dependencies]
-fireweed-interface = { path = "../fireweed-interface" }
-fireweed-interface-engine = { path = "../fireweed-interface-engine" }
-serde = { version = "1", features = ["derive"] }
+fireweed-dsl = { path = "../fireweed-dsl" }
 serde_json = "1"
 turso_core = { version = "=0.8.3" }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 aws-sdk-s3 = { version = "1.122", default-features = false, features = ["default-https-client", "http-1x", "rt-tokio", "behavior-version-latest"], optional = true }
 aws-config = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest", "default-https-client"], optional = true }
 aws-credential-types = { version = "1", optional = true }
@@ -24,5 +22,4 @@ tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
 s3 = ["dep:aws-sdk-s3", "dep:aws-config", "dep:aws-credential-types", "dep:tokio"]
 
 [dev-dependencies]
-fireweed-interface-conformance = { path = "../fireweed-interface-conformance" }
-futures = "0.3"
+fireweed-dsl-conformance = { path = "../fireweed-dsl-conformance" }
