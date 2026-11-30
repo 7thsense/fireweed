@@ -669,7 +669,8 @@ contact-keyed inbound events) is resolved by D59: they go to Niflheim.
     queue: a mass delete, with its bloat and vacuum. The measurement
     compares that delete with PostgreSQL 18 partitioning of queue and
     table by `run`, where a run is retired by detaching and dropping its
-    partition.
+    partition. Results and a recommendation, for the owner's ruling:
+    SPIKE-002 (`docs/helix/02-design/spikes/SPIKE-002-postgres-space-layout.md`).
 37. **Cohorts.** Cohorts (claim a group whole, fail it at a
     deadline) are in no Snorri or Cayce inventory item, and no
     implementation supports them. Draft: leave them out of v1.
@@ -699,7 +700,8 @@ contact-keyed inbound events) is resolved by D59: they go to Niflheim.
     item, including the field indexes and the GIN index. Splitting the
     lease columns into a narrow table beside the item would keep lease
     churn off those indexes, at the cost of a join on reads. Draft: measure
-    it in question 31's run before deciding.
+    it in question 31's run before deciding. Measured in SPIKE-002
+    (Finding 11).
 
 42. **Garbage collection of runs.** With one space per workflow (D50), a
     long-lived workflow accumulates runs. Today two mechanisms clear it:
@@ -723,7 +725,8 @@ contact-keyed inbound events) is resolved by D59: they go to Niflheim.
       closes a run. The sweep then only handles retention and expiry.
 
     The run layout measurement (question 31) decides between bounded
-    deletes and partitions.
+    deletes and partitions. SPIKE-002 compares them (Findings 9, 10, 12
+    and 13).
 
 ## Risks
 
@@ -751,6 +754,8 @@ contact-keyed inbound events) is resolved by D59: they go to Niflheim.
 
 ## References
 
+- `docs/helix/02-design/spikes/SPIKE-002-postgres-space-layout.md`
+  (question 31's measurement, with questions 40 and 42)
 - `docs/helix/02-design/contracts/API-008-data-plane-dsl.md`
 - `docs/helix/04-build/turso-queue-implementation-plan.md` (branch
   `claude/fireweed-sqlite-s3-logs-37f26c`)
