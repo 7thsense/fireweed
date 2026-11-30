@@ -2,7 +2,7 @@
 
 Releases are cut by pushing a tag `vX.Y.Z` from `main`; `.github/workflows/release.yml`
 tests the crates against PostgreSQL 18, publishes `fireweed-dsl`, `fireweed-dsl-postgres`
-and `fireweed-umf` to crates.io, and creates the GitHub Release. All three share one
+and `fireweed-umf` to crates.io with Trusted Publishing, and creates the GitHub Release. All three share one
 version.
 
 ## [0.33.0] - 2026-11-30
