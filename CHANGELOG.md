@@ -16,4 +16,4 @@ First release of the data-plane DSL (ADR-027, API-008).
   each, with request-id replay, a request horizon, token-fenced leases and versions that
   never repeat; `sweep` writes back expired leases and deletes what retention expired.
 - `fireweed-umf`: space schemas as UMF core 0.10 documents with the `fireweed.space`
-  extension (API-009), on UMF 0.10.14.
+  extension (API-009), on UMF 0.10.15.

@@ -187,7 +187,7 @@ code point: `fireweed.text_set` sorts with `COLLATE "C"`.
 
 ## Dependencies
 
-`fireweed-umf` depends on `umf-core` and `umf-codegen` 0.10.14 from
+`fireweed-umf` depends on `umf-core` and `umf-codegen` 0.10.15 from
 crates.io, the first UMF release with what it needs:
 - core `json` and `set`;
 - `jsonb`, arrays, GIN and partial indexes;
