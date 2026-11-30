@@ -10,10 +10,17 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.32.0"
+version = "0.33.0"
 edition = "2024"
 rust-version = "1.99.0"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/7thsense/fireweed"
-homepage = "https://github.com/7thsense/fireweed"
+homepage = "https://7thsense.github.io/fireweed/"
+readme = "README.md"
+keywords = ["queue", "dsl", "postgresql", "workflow", "umf"]
+categories = ["database", "data-structures"]
+
+[workspace.dependencies]
+fireweed-dsl = { path = "crates/fireweed-dsl", version = "0.33.0" }
+fireweed-dsl-postgres = { path = "crates/fireweed-dsl-postgres", version = "0.33.0" }
 

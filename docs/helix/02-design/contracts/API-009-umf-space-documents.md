@@ -34,7 +34,7 @@ The crate `fireweed-umf` implements this contract:
 | `deployment(resources, loaded, config)` | UMF's PostgreSQL 18 deployment bundle for the document's tables |
 | `Semantics` | The `fireweed.space` semantics as UMF host capabilities |
 
-The extension package is `schemas/umf/fireweed-space-0.1.0.package.json`.
+The extension package is `crates/fireweed-umf/schemas/fireweed-space-0.1.0.package.json`.
 
 ## The document
 
@@ -187,8 +187,8 @@ code point: `fireweed.text_set` sorts with `COLLATE "C"`.
 
 ## Dependencies
 
-`fireweed-umf` depends on `umf-core` and `umf-codegen` by git revision,
-because the UMF changes it needs aren't in a crates.io release yet:
+`fireweed-umf` depends on `umf-core` and `umf-codegen` 0.10.14 from
+crates.io, the first UMF release with what it needs:
 - core `json` and `set`;
 - `jsonb`, arrays, GIN and partial indexes;
 - `float8`, `fillfactor` and identity columns on insert-allowed tables;
