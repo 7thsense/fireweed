@@ -31,7 +31,7 @@ use umf_core::{Capabilities, Context, Diagnostic, SemanticContext, Severity, Utf
 pub const EXTENSION_ID: &str = "fireweed.space";
 pub const EXTENSION_VERSION: &str = "0.1.0";
 /// The extension package registered with UMF.
-pub const PACKAGE: &str = include_str!("../../../schemas/umf/fireweed-space-0.1.0.package.json");
+pub const PACKAGE: &str = include_str!("../schemas/fireweed-space-0.1.0.package.json");
 /// The registry token Fireweed's host capabilities answer for.
 pub const TOKEN: u64 = 0x0f17_ee0d;
 

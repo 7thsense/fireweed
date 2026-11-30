@@ -272,9 +272,8 @@ def page_home(meta: dict, examples: list[dict]) -> str:
         <div class="callout">
           <p>
             PostgreSQL 18 is the first and currently only executor. The crates
-            <code>fireweed-dsl</code> and <code>fireweed-dsl-postgres</code> are not
-            published to crates.io; build them from the repository. See
-            <a href="support.html">support</a>.
+            <code>fireweed-dsl</code> and <code>fireweed-dsl-postgres</code> are on
+            crates.io. See <a href="support.html">support</a>.
           </p>
         </div>
 
@@ -498,8 +497,8 @@ docker run --rm -d --name fireweed-pg -e POSTGRES_PASSWORD=fireweed \\
 FIREWEED_PG_TEST_URL=postgres://postgres:fireweed@127.0.0.1:5432/postgres \\
   cargo test --workspace"""
     deps = """[dependencies]
-fireweed-dsl = { git = "https://github.com/7thsense/fireweed" }
-fireweed-dsl-postgres = { git = "https://github.com/7thsense/fireweed" }
+fireweed-dsl = "0.33"
+fireweed-dsl-postgres = "0.33"
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 tokio-postgres = "0.7\""""
@@ -533,7 +532,7 @@ tokio-postgres = "0.7\""""
         </div>
         <div class="section-title"><h2>2. Run a program from Rust</h2></div>
         <div class="prose">
-          <p>The crates aren't on crates.io; depend on the repository.</p>
+          <p>Depend on the crates from crates.io.</p>
         </div>
         {code_block("Cargo.toml", deps, "toml")}
         {code_block(f"docs/site/examples/src/{snippet}", source(snippet), "rust")}
@@ -577,9 +576,9 @@ def page_support(meta: dict) -> str:
         <table class="data">
           <thead><tr><th>Component</th><th>Status</th><th>Notes</th></tr></thead>
           <tbody>
-            <tr><td><code>fireweed-dsl</code></td><td><span class="badge ok">in repository</span></td><td>Schema and program types, YAML and JSON reading, and the checker. No I/O.</td></tr>
-            <tr><td><code>fireweed-dsl-postgres</code></td><td><span class="badge ok">in repository</span></td><td>The executor for PostgreSQL 18: DDL from a schema, and one SQL statement per DSL statement. Its tests run on PostgreSQL 18.</td></tr>
-            <tr><td>crates.io</td><td><span class="badge blocked">not published</span></td><td>Both crates set <code>publish = false</code>. Depend on the git repository.</td></tr>
+            <tr><td><code>fireweed-dsl</code></td><td><span class="badge ok">on crates.io</span></td><td>Schema and program types, YAML and JSON reading, and the checker. No I/O.</td></tr>
+            <tr><td><code>fireweed-dsl-postgres</code></td><td><span class="badge ok">on crates.io</span></td><td>The executor for PostgreSQL 18: DDL from a schema, and one SQL statement per DSL statement. Its tests run on PostgreSQL 18.</td></tr>
+            <tr><td><code>fireweed-umf</code></td><td><span class="badge ok">on crates.io</span></td><td>Space schemas as UMF core 0.10 documents with the <code>fireweed.space</code> extension (API-009).</td></tr>
           </tbody>
         </table>
         <div class="prose">

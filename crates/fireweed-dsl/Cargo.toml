@@ -4,7 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish = false
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
 description = "Fireweed's data-plane DSL (API-008): schema and program documents, and the checker that resolves a program against a schema."
 
 [dependencies]

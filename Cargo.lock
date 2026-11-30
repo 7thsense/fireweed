@@ -195,7 +195,7 @@ checksum = "4443176a9f2c162692bd3d352d745ef9413eec5782a80d8fd6f8a1ac692a07f7"
 
 [[package]]
 name = "fireweed-dsl"
-version = "0.32.0"
+version = "0.33.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -205,7 +205,7 @@ dependencies = [
 
 [[package]]
 name = "fireweed-dsl-postgres"
-version = "0.32.0"
+version = "0.33.0"
 dependencies = [
  "fireweed-dsl",
  "futures",
@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "fireweed-umf"
-version = "0.32.0"
+version = "0.33.0"
 dependencies = [
  "fireweed-dsl",
  "fireweed-dsl-postgres",
@@ -781,15 +781,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04d056b875a9d2e6cb9a61d127afee9ac5999b9f87bcb32079d1318e505be714"
 
 [[package]]
-name = "saphyr-parser"
-version = "0.1.0"
-source = "git+https://github.com/DocumentDrivenDX/umf?rev=321d759c77a05b7e4d21e31f10ffc3840d4ff538#321d759c77a05b7e4d21e31f10ffc3840d4ff538"
-dependencies = [
- "arraydeque",
- "thiserror",
-]
-
-[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1056,8 +1047,9 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "umf-codegen"
-version = "0.10.13"
-source = "git+https://github.com/DocumentDrivenDX/umf?rev=321d759c77a05b7e4d21e31f10ffc3840d4ff538#321d759c77a05b7e4d21e31f10ffc3840d4ff538"
+version = "0.10.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09d989ce17560e5bc796a4000688649282d939f1f7f41364e69ee759abf02f24"
 dependencies = [
  "num-bigint",
  "sha2 0.10.9",
@@ -1066,19 +1058,30 @@ dependencies = [
 
 [[package]]
 name = "umf-core"
-version = "0.10.13"
-source = "git+https://github.com/DocumentDrivenDX/umf?rev=321d759c77a05b7e4d21e31f10ffc3840d4ff538#321d759c77a05b7e4d21e31f10ffc3840d4ff538"
+version = "0.10.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "604cdc8d118d8aa3025616667f3eba10682aadd4eb291de377d5acbe07b97b54"
 dependencies = [
  "base64",
  "num-bigint",
  "num-traits",
  "regress",
  "ryu-js",
- "saphyr-parser",
  "serde_json",
  "sha2 0.10.9",
  "subtle",
+ "umf-saphyr-parser",
  "url",
+]
+
+[[package]]
+name = "umf-saphyr-parser"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "101907d8ffd707e56d5d5811b51878feb1f7d31f727c599271a1501e6fdbe5ba"
+dependencies = [
+ "arraydeque",
+ "thiserror",
 ]
 
 [[package]]

@@ -68,13 +68,13 @@ FIREWEED_PG_TEST_URL=postgres://postgres:fireweed@127.0.0.1:5432/postgres \
         </div>
         <div class="section-title"><h2>2. Run a program from Rust</h2></div>
         <div class="prose">
-          <p>The crates aren't on crates.io; depend on the repository.</p>
+          <p>Depend on the crates from crates.io.</p>
         </div>
         <div class="code-block">
   <div class="label"><span>Cargo.toml</span><span>toml</span></div>
   <pre><code>[dependencies]
-fireweed-dsl = { git = &quot;https://github.com/7thsense/fireweed&quot; }
-fireweed-dsl-postgres = { git = &quot;https://github.com/7thsense/fireweed&quot; }
+fireweed-dsl = &quot;0.33&quot;
+fireweed-dsl-postgres = &quot;0.33&quot;
 serde_json = &quot;1&quot;
 tokio = { version = &quot;1&quot;, features = [&quot;rt-multi-thread&quot;, &quot;macros&quot;] }
 tokio-postgres = &quot;0.7&quot;</code></pre>
