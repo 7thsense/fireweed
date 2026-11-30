@@ -124,6 +124,7 @@ The owner's statements of intent, in order:
 | D63 | Asked how a consumer counts a queue: "Why can't we run an aggregate query on the table? Why can't we add indices on the necessary columns so it doesn't require a full table scan?" On the 100,000-row cap: "how in the hell would a count stop at 100k rows? That seems stupid." | Owner, 2026-11-16 | Adopted. No row cap. An aggregate whose columns one btree index holds needs no equality term and reads that index; queues get a `(state, due_at, attempts)` index for counts by state. Programs run with sequential scans off (§9, API-008 §Index rule). |
 | D64 | Asked when ADR-027 takes effect: "Accept now, scrub docs" | Owner, 2026-11-16 | Adopted. ADR-027 is accepted. |
 | D65 | Asked whether to remove the pre-DSL implementation and its documents now or at the cutover: "Remove it now" | Owner, 2026-11-16 | Adopted. The repository holds the DSL and its PostgreSQL executor only. The earlier queue crates, their documents, formal models, CI lanes and release tooling are removed. |
+| D66 | Told the crates could be consumed by git revision: "Both of those are supposed to be released. Do not use vendoring or git pins, get the release cut." | Owner, 2026-11-30 | Adopted. `fireweed-dsl`, `fireweed-dsl-postgres` and `fireweed-umf` are published to crates.io from a `vX.Y.Z` tag on main by `release.yml`, with Trusted Publishing only ("we need to set up trusted publishing"). crates.io can't use Trusted Publishing for a crate's first version, so the owner publishes each crate's first version (0.33.0) once from their machine, then sets each crate to trusted publishing only; `fireweed-umf` depends on UMF 0.10.15 from crates.io. Consumers depend on versions, never on git revisions or vendored copies. |
 
 ## Decision
 
@@ -669,7 +670,8 @@ contact-keyed inbound events) is resolved by D59: they go to Niflheim.
     queue: a mass delete, with its bloat and vacuum. The measurement
     compares that delete with PostgreSQL 18 partitioning of queue and
     table by `run`, where a run is retired by detaching and dropping its
-    partition.
+    partition. Results and a recommendation, for the owner's ruling:
+    SPIKE-002 (`docs/helix/02-design/spikes/SPIKE-002-postgres-space-layout.md`).
 37. **Cohorts.** Cohorts (claim a group whole, fail it at a
     deadline) are in no Snorri or Cayce inventory item, and no
     implementation supports them. Draft: leave them out of v1.
@@ -699,7 +701,8 @@ contact-keyed inbound events) is resolved by D59: they go to Niflheim.
     item, including the field indexes and the GIN index. Splitting the
     lease columns into a narrow table beside the item would keep lease
     churn off those indexes, at the cost of a join on reads. Draft: measure
-    it in question 31's run before deciding.
+    it in question 31's run before deciding. Measured in SPIKE-002
+    (Finding 11).
 
 42. **Garbage collection of runs.** With one space per workflow (D50), a
     long-lived workflow accumulates runs. Today two mechanisms clear it:
@@ -723,7 +726,8 @@ contact-keyed inbound events) is resolved by D59: they go to Niflheim.
       closes a run. The sweep then only handles retention and expiry.
 
     The run layout measurement (question 31) decides between bounded
-    deletes and partitions.
+    deletes and partitions. SPIKE-002 compares them (Findings 9, 10, 12
+    and 13).
 
 ## Risks
 
@@ -751,6 +755,8 @@ contact-keyed inbound events) is resolved by D59: they go to Niflheim.
 
 ## References
 
+- `docs/helix/02-design/spikes/SPIKE-002-postgres-space-layout.md`
+  (question 31's measurement, with questions 40 and 42)
 - `docs/helix/02-design/contracts/API-008-data-plane-dsl.md`
 - `docs/helix/04-build/turso-queue-implementation-plan.md` (branch
   `claude/fireweed-sqlite-s3-logs-37f26c`)

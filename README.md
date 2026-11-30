@@ -26,6 +26,19 @@ is due. The executor keeps nothing in the process between calls.
 |-------|------------|
 | `fireweed-dsl` | Schema and program documents, and the checker that resolves a program against a schema. |
 | `fireweed-dsl-postgres` | The PostgreSQL 18 executor: `apply_schema`, `get_schema`, `execute`, `execute_batch` and `sweep`. |
+| `fireweed-umf` | Space schemas as UMF core 0.10 documents with the `fireweed.space` extension (API-009). |
+
+All three are on crates.io:
+
+```toml
+[dependencies]
+fireweed-dsl = "0.33"
+fireweed-dsl-postgres = "0.33"
+fireweed-umf = "0.33"   # only for UMF schema documents
+```
+
+Releases are cut by pushing a tag `vX.Y.Z` from `main`; see
+[CHANGELOG.md](CHANGELOG.md) and `.github/workflows/release.yml`.
 
 ## Example
 
