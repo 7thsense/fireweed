@@ -2,19 +2,26 @@
 ddx:
   id: build-turso-queue-implementation-plan
   depends_on:
-    - api-native-client-interface
-    - adr-turso-derived-projection
-    - adr-log-single-source-of-truth
-    - tp-fireweed-facade-and-snorri-acceptance
+    - adr-data-plane-interface-implementation-boundary
+    - api-data-plane-dsl
   links:
-    - {kind: informed_by, to: api-native-client-interface}
-    - {kind: informed_by, to: adr-turso-derived-projection}
-    - {kind: informed_by, to: adr-log-single-source-of-truth}
-    - {kind: informed_by, to: tp-fireweed-facade-and-snorri-acceptance}
+    - {kind: informed_by, to: adr-data-plane-interface-implementation-boundary}
+    - {kind: informed_by, to: api-data-plane-dsl}
   status: draft
 ---
 
 # Build Plan: The Local Engine (Turso MVCC with an S3 Log) behind Fireweed's Data-Plane Interface
+
+> **Status (2026-11-29): to be ported.** ADR-027 (D33, D60, D65) replaced the
+> `DataPlane` interface (API-006) with the data-plane DSL (API-008) and removed
+> the shared interpreter and conformance suite this engine was built on. The
+> engine in `crates/fireweed-local` is excluded from the workspace until it is
+> ported to an API-008 executor for SQLite and Turso (ADR-027 §4). Its shipping
+> layer carries over: the S3 log, page deltas, restore, takeover and the epoch
+> fence (`ship.rs`, `s3.rs`). Its in-memory loading and the interpreter do not.
+> Its last qualification, against API-006 revision 7 at `e14d2d2e`: Turso and
+> SQLite 139 passed, 0 failed, 10 skipped; Turso with S3 shipping 142, 0, 7.
+> Sections below describe that engine.
 
 > **Status (2026-11-15).** ADR-025 makes Fireweed the complete data-plane storage API for
 > Snorri and Cayce: queues and tables behind one `DataPlane` interface (API-006 revision 7). PostgreSQL is the first full implementation and defines the semantics. This plan is
