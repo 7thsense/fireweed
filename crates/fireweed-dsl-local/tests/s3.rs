@@ -12,7 +12,7 @@ use std::time::Duration;
 use fireweed_dsl::{Durability, Error, Program, Response, Schema, from_yaml};
 use fireweed_dsl_local::s3::{S3Config, S3LogStore};
 use fireweed_dsl_local::ship::{LogStore, Shipping};
-use fireweed_dsl_local::{Backend, Config, Local, Session, SpaceKey, is_superseded};
+use fireweed_dsl_local::{Config, Local, Session, SpaceKey};
 use serde_json::json;
 
 const T0: &str = "2030-01-01T00:00:00Z";
@@ -56,7 +56,7 @@ fn put_if_absent_is_exclusive() {
 
 fn engine(store: &Arc<S3LogStore>, prefix: &str, epoch: u64) -> (Local, Session) {
     let dir = std::env::temp_dir().join(unique("fireweed-dsl-local-s3"));
-    let mut cfg = Config::new(dir, Backend::TursoMvcc);
+    let mut cfg = Config::new(dir);
     let mut s = Shipping::new(store.clone(), prefix, epoch);
     s.interval = Duration::from_millis(5);
     s.checkpoint_bytes = 64 << 10;
@@ -83,7 +83,7 @@ fn enqueue(
     }))
     .unwrap();
     p.durability = level;
-    s.execute("t", "s", &p)
+    s.blocking_execute("t", "s", &p)
 }
 
 fn drain(s: &Session) -> BTreeSet<String> {
@@ -94,7 +94,7 @@ fn drain(s: &Session) -> BTreeSet<String> {
             "statements": [{"claim": {"from": "work", "limit": 1000, "lease": "60s", "worker": "w"}}],
         }))
         .unwrap();
-        let r = s.execute("t", "s", &p).unwrap();
+        let r = s.blocking_execute("t", "s", &p).unwrap();
         let items = r.results[0].as_array().unwrap().clone();
         if items.is_empty() {
             break;
@@ -117,21 +117,23 @@ fn restore_and_fence_on_s3() {
         "version: 1\nrequest_retention: 10m\nqueues:\n  work: {max_attempts: unlimited}\n",
     )
     .unwrap();
-    sa.apply_schema("t", "s", &schema, None).unwrap();
+    sa.blocking_apply_schema("t", "s", &schema, None).unwrap();
     let mut expect = BTreeSet::new();
     for b in 0..20 {
         let ks: Vec<String> = (0..50).map(|i| format!("b{b:02}-{i:03}")).collect();
-        let level = (b == 19).then_some(Durability::Durable);
-        let r = enqueue(&sa, &format!("e{b}"), &ks, level).unwrap();
-        if level.is_some() {
-            assert_eq!(r.durability, Durability::Durable);
-        }
+        let level = if b == 19 {
+            Durability::Durable
+        } else {
+            Durability::Tracked
+        };
+        let r = enqueue(&sa, &format!("e{b}"), &ks, Some(level)).unwrap();
+        assert_eq!(r.durability, level);
         expect.extend(ks);
     }
     let (b, sb) = engine(&s, &prefix, 2);
     // The control plane hands the space to `b` at epoch 2.
     assert!(b.acquire(&SpaceKey::new("t", "s")).unwrap());
     let e = enqueue(&sa, "late", &["late".into()], Some(Durability::Durable)).unwrap_err();
-    assert!(is_superseded(&e), "{e}");
+    assert_eq!(e, Error::NotOwner);
     assert_eq!(drain(&sb), expect);
 }

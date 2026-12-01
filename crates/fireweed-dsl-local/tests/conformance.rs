@@ -1,6 +1,6 @@
 //! Runs the shared DSL conformance suite (API-008 §Conformance) against the
-//! local executor, on three arms: SQLite, Turso MVCC, and Turso MVCC with
-//! its log shipped to a directory standing in for object storage. Every
+//! local executor, on two arms: Turso MVCC, and Turso MVCC with its log
+//! shipped to a directory standing in for object storage. Every
 //! statement's plan is checked: a statement that reads a whole object table
 //! counts as a table scan.
 
@@ -8,10 +8,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use fireweed_dsl::{Applied, Program, Response, Result, Schema};
-use fireweed_dsl_conformance::{Conn, Executor, Swept, suite};
+use fireweed_dsl::Result;
+use fireweed_dsl_conformance::{Conn, Executor, Swept, runtime, suite};
 use fireweed_dsl_local::ship::{DirLogStore, Shipping};
-use fireweed_dsl_local::{Backend, Config, Local, ScanProbe, Session};
+use fireweed_dsl_local::{Config, Local, ScanProbe, Session};
 
 pub fn scratch(tag: &str) -> std::path::PathBuf {
     static N: AtomicU64 = AtomicU64::new(0);
@@ -30,18 +30,15 @@ pub struct LocalExec {
 }
 
 pub struct LocalConn {
+    rt: tokio::runtime::Runtime,
     s: Session,
     probe: Arc<ScanProbe>,
 }
 
-pub fn make(backend: Backend, shipping: bool) -> Option<LocalExec> {
-    let tag = match (backend, shipping) {
-        (Backend::Sqlite, _) => "sqlite",
-        (_, false) => "turso",
-        (_, true) => "turso-ship",
-    };
+pub fn make(shipping: bool) -> Option<LocalExec> {
+    let tag = if shipping { "turso-ship" } else { "turso" };
     let probe = Arc::new(ScanProbe::default());
-    let mut cfg = Config::new(scratch(tag), backend);
+    let mut cfg = Config::new(scratch(tag));
     cfg.probe = Some(probe.clone());
     if shipping {
         let store = Arc::new(DirLogStore::new(scratch(&format!("{tag}-store"))));
@@ -61,6 +58,7 @@ impl Executor for LocalExec {
     type Conn = LocalConn;
     fn connect(&self) -> LocalConn {
         LocalConn {
+            rt: runtime(),
             s: self.engine.session(),
             probe: self.probe.clone(),
         }
@@ -68,35 +66,12 @@ impl Executor for LocalExec {
 }
 
 impl Conn for LocalConn {
-    fn apply_schema(
-        &mut self,
-        t: &str,
-        sp: &str,
-        s: &Schema,
-        expected: Option<i64>,
-    ) -> Result<Applied> {
-        self.s.apply_schema(t, sp, s, expected)
-    }
-    fn get_schema(&mut self, t: &str, sp: &str) -> Result<Option<Schema>> {
-        self.s.get_schema(t, sp)
-    }
-    fn execute(&mut self, t: &str, sp: &str, p: &Program) -> Result<Response> {
-        self.s.execute(t, sp, p)
-    }
-    fn execute_batch(
-        &mut self,
-        t: &str,
-        sp: &str,
-        ps: &[Program],
-    ) -> Result<Vec<Result<Response>>> {
-        self.s.execute_batch(t, sp, ps)
+    type Engine = Session;
+    fn engine(&mut self) -> (&tokio::runtime::Runtime, &mut Session) {
+        (&self.rt, &mut self.s)
     }
     fn sweep(&mut self, t: &str, sp: &str, batch: u32) -> Result<Swept> {
-        let s = self.s.sweep(t, sp, batch)?;
-        Ok(Swept {
-            expired_leases: s.expired_leases,
-            deleted: s.deleted,
-        })
+        self.s.sweep(t, sp, batch)
     }
     fn now(&mut self) -> String {
         self.s.now_text()
@@ -112,17 +87,12 @@ impl Conn for LocalConn {
     }
 }
 
-mod sqlite {
-    use super::*;
-    suite!(make(Backend::Sqlite, false));
-}
-
 mod turso {
     use super::*;
-    suite!(make(Backend::TursoMvcc, false));
+    suite!(make(false));
 }
 
 mod turso_ship {
     use super::*;
-    suite!(make(Backend::TursoMvcc, true));
+    suite!(make(true));
 }

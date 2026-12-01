@@ -16,20 +16,16 @@ use fireweed_dsl::check::{
     Agg, Column, Expr, Kind, Obj as DslObj, Operand, Output, QueueRow, RPatch, RPred, RSelect,
     RStatement, Resolved, Selection,
 };
+use fireweed_dsl::exec::{StatementOutcome as Outcome, unmet, with_met};
 use fireweed_dsl::{
-    Error, Expect, FieldType, LeasedPolicy, OnConflict, OnLimit, OnUnmet, Outcome as Settle,
-    PriorityOrder, RejectReason, Response, Result, Schema,
+    Error, Expect, FieldType, LeasedPolicy, OnConflict, OnLimit, Outcome as Settle, PriorityOrder,
+    RejectReason, Response, Result, Schema, Swept,
 };
 use serde_json::{Value, json};
 
 use crate::ddl::claim_index;
 use crate::lower::{ACTIVE, Obj, Q, canon, decode, json_path, merge_ok, timestamp, to_val};
-use crate::sql::{Sql, V, Val};
-
-pub enum Outcome {
-    Done(Value),
-    Rejected(RejectReason),
-}
+use crate::sql::{Db, V, Val};
 
 /// Ids and versions handed out in one transaction. Ids come from a counter
 /// per object, so they are never reused, and versions from one counter per
@@ -44,7 +40,7 @@ pub struct Counters {
 
 impl Counters {
     /// Takes `n` values; returns the first.
-    pub fn take(&mut self, db: &mut dyn Sql, name: &str, n: i64) -> Result<i64> {
+    pub fn take(&mut self, db: &mut Db, name: &str, n: i64) -> Result<i64> {
         let cur = match self.last.get(name) {
             Some(v) => *v,
             None => db
@@ -61,7 +57,7 @@ impl Counters {
         Ok(cur + 1)
     }
 
-    pub fn flush(&mut self, db: &mut dyn Sql) -> Result<()> {
+    pub fn flush(&mut self, db: &mut Db) -> Result<()> {
         for name in std::mem::take(&mut self.dirty) {
             db.exec(
                 "INSERT INTO fw_counters (name, last) VALUES (?1, ?2) \
@@ -75,25 +71,10 @@ impl Counters {
 
 /// A program's statements running in one transaction.
 pub struct Run<'a> {
-    pub db: &'a mut dyn Sql,
+    pub db: &'a mut Db,
     pub schema: &'a Schema,
     pub now: i64,
     pub counters: &'a mut Counters,
-}
-
-fn unmet(expect: &Option<Expect>, matched: i64) -> Option<Outcome> {
-    let e = expect.as_ref().filter(|e| !e.holds(matched as u64))?;
-    Some(match e.on_unmet {
-        OnUnmet::Reject => Outcome::Rejected(RejectReason::ExpectUnmet),
-        OnUnmet::Report => Outcome::Done(json!({"matched": matched, "met": false})),
-    })
-}
-
-fn with_met(mut out: Value, expect: &Option<Expect>) -> Value {
-    if expect.is_some() {
-        out["met"] = json!(true);
-    }
-    out
 }
 
 fn ids_json(ids: &[i64]) -> Val {
@@ -1170,15 +1151,6 @@ impl Run<'_> {
     }
 }
 
-/// What one sweep pass changed.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Swept {
-    /// Leased items whose leases expired, written back as pending or failed.
-    pub expired_leases: u64,
-    /// Finished items, expired table rows and request records deleted.
-    pub deleted: u64,
-}
-
 impl Run<'_> {
     /// Writes back expired leases and deletes what retention expired, at
     /// most `batch` rows per object (API-008 §Time).
@@ -1278,52 +1250,24 @@ impl Run<'_> {
     /// On replay, claim results are re-read: each item's current fields,
     /// with the token the claim granted.
     pub fn rehydrate_claims(&mut self, r: &Resolved, resp: &mut Response) -> Result<()> {
-        for (st, res) in r.statements.iter().zip(resp.results.iter_mut()) {
-            let (RStatement::Claim { obj: o, .. }, Value::Array(items)) = (st, res) else {
-                continue;
-            };
-            if items.is_empty() {
-                continue;
-            }
-            let ids: Vec<i64> = items.iter().filter_map(|i| i["id"].as_i64()).collect();
-            let cols = item_columns(self.schema, &o.name);
+        for (i, queue, ids) in fireweed_dsl::exec::recorded_claims(r, resp) {
+            let cols = item_columns(self.schema, queue);
             let exprs: Vec<String> = cols.iter().map(|(_, s, _)| format!("o.{s}")).collect();
             let rows = self.db.query(
                 &format!(
                     "SELECT {} FROM \"{}\" AS o WHERE o.id IN (SELECT value FROM json_each(?1))",
                     exprs.join(", "),
-                    crate::ddl::queue_table(&o.name)
+                    crate::ddl::queue_table(queue)
                 ),
                 &[ids_json(&ids)],
             )?;
-            let mut current: BTreeMap<i64, Value> = BTreeMap::new();
+            let mut current = BTreeMap::new();
             for row in rows {
                 let v = row_json(&cols, &row)?;
                 current.insert(v["id"].as_i64().unwrap_or_default(), v);
             }
-            for it in items.iter_mut() {
-                if let Some(mut v) = it["id"].as_i64().and_then(|id| current.remove(&id)) {
-                    v["token"] = it["token"].clone();
-                    *it = v;
-                }
-            }
+            fireweed_dsl::exec::rehydrate_claim(&mut resp.results[i], current);
         }
         Ok(())
     }
-}
-
-/// The response to record: claim results keep only ids and tokens, so a
-/// record never copies item bodies (ADR-027 §5).
-pub fn compact_claims(r: &Resolved, resp: &Response) -> Response {
-    let mut out = resp.clone();
-    for (st, res) in r.statements.iter().zip(out.results.iter_mut()) {
-        if matches!(st, RStatement::Claim { .. })
-            && let Value::Array(items) = res
-        {
-            for it in items.iter_mut() {
-                *it = json!({"id": it["id"], "token": it["token"]});
-            }
-        }
-    }
-    out
 }

@@ -81,23 +81,26 @@ tokio-postgres = &quot;0.7&quot;</code></pre>
 </div>
         <div class="code-block">
   <div class="label"><span>docs/site/examples/src/embed.rs</span><span>rust</span></div>
-  <pre><code>use fireweed_dsl::{Program, Schema, from_yaml};
-use fireweed_dsl_postgres::{apply_schema, execute};
+  <pre><code>use fireweed_dsl::{Engine, Program, Schema, from_yaml};
+use fireweed_dsl_postgres::Postgres;
 use tokio_postgres::NoTls;
 
 #[tokio::main]
 async fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
     let url = std::env::var(&quot;DATABASE_URL&quot;)?;
-    let (mut client, connection) = tokio_postgres::connect(&amp;url, NoTls).await?;
+    let (client, connection) = tokio_postgres::connect(&amp;url, NoTls).await?;
     tokio::spawn(connection);
+    let mut engine = Postgres::new(client);
 
     // Create the space, or leave it as it is if the schema is unchanged.
     let schema: Schema = from_yaml(&amp;std::fs::read_to_string(&quot;schema.yaml&quot;)?)?;
-    apply_schema(&amp;mut client, &quot;acme&quot;, &quot;campaign-c7&quot;, &amp;schema, None).await?;
+    engine
+        .apply_schema(&quot;acme&quot;, &quot;campaign-c7&quot;, &amp;schema, None)
+        .await?;
 
     // Run one program as one transaction.
     let program: Program = from_yaml(&amp;std::fs::read_to_string(&quot;program.yaml&quot;)?)?;
-    let response = execute(&amp;mut client, &quot;acme&quot;, &quot;campaign-c7&quot;, &amp;program).await?;
+    let response = engine.execute(&quot;acme&quot;, &quot;campaign-c7&quot;, &amp;program).await?;
     println!(&quot;{}&quot;, serde_json::to_string_pretty(&amp;response)?);
     Ok(())
 }</code></pre>

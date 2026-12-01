@@ -1,14 +1,15 @@
 //! PostgreSQL executor for Fireweed's data-plane DSL (API-008).
 //!
-//! [`apply_schema`] creates a space's tables and indexes from its schema.
-//! [`execute`] runs a program as one transaction of plain SQL statements
-//! over those tables. [`sweep`] writes back time-driven state and deletes
-//! what retention has expired.
+//! [`Postgres`] wraps a connection and is an [`Engine`]: `apply_schema`
+//! creates a space's tables and indexes from its schema, and `execute` runs
+//! a program as one transaction of plain SQL statements over those tables.
+//! [`Postgres::sweep`] writes back time-driven state and deletes what
+//! retention has expired.
 //!
-//! These are functions over a connection. They keep nothing in the process
-//! between calls: each call reads the space's schema from the database,
-//! checks the program against it, and runs it. Queries are sent unprepared
-//! with text parameters (`query_typed`), so each costs one round trip.
+//! Nothing is kept in the process between calls: each call reads the
+//! space's schema from the database, checks the program against it, and
+//! runs it. Queries are sent unprepared with text parameters
+//! (`query_typed`), so each costs one round trip.
 
 #![forbid(unsafe_code)]
 
@@ -16,13 +17,80 @@ mod ddl;
 mod lower;
 mod run;
 
+use std::future::Future;
+
 use fireweed_dsl::check;
-use fireweed_dsl::{Applied, Durability, Error, Program, Response, Result, Schema, Status};
+use fireweed_dsl::{Applied, Durability, Engine, Error, Program, Response, Result, Schema, Swept};
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Client, Row, Transaction};
 
-pub use ddl::CATALOG;
+use ddl::CATALOG;
 use lower::Q;
+
+/// A connection to PostgreSQL as an [`Engine`].
+pub struct Postgres {
+    client: Client,
+}
+
+impl Postgres {
+    pub fn new(client: Client) -> Self {
+        Self { client }
+    }
+
+    /// The connection, for the caller's own queries.
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    pub fn into_client(self) -> Client {
+        self.client
+    }
+
+    /// Writes back time-driven state and deletes what retention has
+    /// expired, at most `batch` rows per object (API-008 §Time). Rows other
+    /// transactions hold are skipped.
+    pub async fn sweep(&mut self, tenant: &str, space: &str, batch: u32) -> Result<Swept> {
+        sweep(&mut self.client, tenant, space, batch).await
+    }
+}
+
+impl Engine for Postgres {
+    fn apply_schema(
+        &mut self,
+        tenant: &str,
+        space: &str,
+        schema: &Schema,
+        expected: Option<i64>,
+    ) -> impl Future<Output = Result<Applied>> + Send {
+        apply_schema(&mut self.client, tenant, space, schema, expected)
+    }
+
+    fn get_schema(
+        &mut self,
+        tenant: &str,
+        space: &str,
+    ) -> impl Future<Output = Result<Option<Schema>>> + Send {
+        get_schema(&self.client, tenant, space)
+    }
+
+    fn execute(
+        &mut self,
+        tenant: &str,
+        space: &str,
+        program: &Program,
+    ) -> impl Future<Output = Result<Response>> + Send {
+        execute(&mut self.client, tenant, space, program)
+    }
+
+    fn execute_batch(
+        &mut self,
+        tenant: &str,
+        space: &str,
+        programs: &[Program],
+    ) -> impl Future<Output = Result<Vec<Result<Response>>>> + Send {
+        execute_batch(&mut self.client, tenant, space, programs)
+    }
+}
 
 /// How many times a program retries a deadlock or serialization failure.
 const RETRIES: usize = 5;
@@ -91,15 +159,11 @@ async fn load(c: &Client, tenant: &str, space: &str) -> Result<Option<(i64, Sche
     }
 }
 
-/// The stored schema of a space, if it exists.
-pub async fn get_schema(c: &Client, tenant: &str, space: &str) -> Result<Option<Schema>> {
+async fn get_schema(c: &Client, tenant: &str, space: &str) -> Result<Option<Schema>> {
     Ok(load(c, tenant, space).await?.map(|(_, s)| s))
 }
 
-/// Creates a space, or changes its schema (API-008 §Changing a schema).
-/// `expected` is the version the caller expects to replace: `None` for a
-/// new space.
-pub async fn apply_schema(
+async fn apply_schema(
     c: &mut Client,
     tenant: &str,
     space: &str,
@@ -184,8 +248,8 @@ pub async fn apply_schema(
     Ok(applied)
 }
 
-/// Runs a program as one transaction (API-008 §Transactions).
-pub async fn execute(c: &mut Client, tenant: &str, space: &str, p: &Program) -> Result<Response> {
+/// Runs a program, retrying a deadlock or serialization failure.
+async fn execute(c: &mut Client, tenant: &str, space: &str, p: &Program) -> Result<Response> {
     let fingerprint = check::fingerprint(p)?;
     let durability = durability(p);
     for _ in 0..RETRIES {
@@ -217,7 +281,7 @@ pub async fn execute(c: &mut Client, tenant: &str, space: &str, p: &Program) -> 
 /// commit (API-008 §Batches). Each program runs under its own savepoint, so
 /// one that fails or rejects leaves the others alone; each gets its own
 /// result, in order. A program that hits a deadlock is run again.
-pub async fn execute_batch(
+async fn execute_batch(
     c: &mut Client,
     tenant: &str,
     space: &str,
@@ -391,33 +455,14 @@ async fn program(
         resp.replayed = true;
         return Ok(resp);
     }
-    let mut results = vec![];
-    let mut rejected = None;
-    for (i, st) in r.statements.iter().enumerate() {
-        match run::statement(tx, &sp, st).await? {
-            run::Outcome::Done(v) => results.push(v),
-            run::Outcome::Rejected(reason) => {
-                rejected = Some(fireweed_dsl::Rejection {
-                    statement: i,
-                    reason,
-                });
-                break;
-            }
+    let mut results = fireweed_dsl::exec::Results::default();
+    for st in &r.statements {
+        if !results.push(run::statement(tx, &sp, st).await?) {
+            break;
         }
     }
-    let is_rejected = rejected.is_some();
-    let resp = Response {
-        request_id: p.request_id.clone(),
-        status: if is_rejected {
-            Status::Rejected
-        } else {
-            Status::Committed
-        },
-        rejected,
-        results: if is_rejected { vec![] } else { results },
-        durability,
-        replayed: false,
-    };
+    let is_rejected = results.is_rejected();
+    let resp = results.response(p.request_id.clone(), durability);
     // A rejection undoes the statements but keeps the request record.
     if is_rejected {
         tx.batch_execute("ROLLBACK TO SAVEPOINT program").await?;
@@ -426,7 +471,7 @@ async fn program(
         return Ok(resp);
     };
     // Claims are recorded as ids and tokens; a replay re-reads the items.
-    let recorded = run::compact_claims(&r, &resp);
+    let recorded = fireweed_dsl::exec::compact_claims(&r, &resp);
     let mut q = Q::default();
     let (id, doc) = (
         q.bind(Some(rid.clone())),
@@ -442,19 +487,7 @@ async fn program(
     Ok(resp)
 }
 
-/// What one sweep pass changed.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Swept {
-    /// Leased items whose leases expired, written back as pending or failed.
-    pub expired_leases: u64,
-    /// Finished items, expired table rows and request records deleted.
-    pub deleted: u64,
-}
-
-/// Writes back time-driven state and deletes what retention has expired,
-/// at most `batch` rows per object (API-008 §Time). Rows other
-/// transactions hold are skipped.
-pub async fn sweep(c: &mut Client, tenant: &str, space: &str, batch: u32) -> Result<Swept> {
+async fn sweep(c: &mut Client, tenant: &str, space: &str, batch: u32) -> Result<Swept> {
     let (id, schema) = load(c, tenant, space).await?.ok_or(Error::SpaceNotFound)?;
     let sp = Space {
         id,

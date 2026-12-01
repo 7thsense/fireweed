@@ -11,9 +11,7 @@ use std::time::Duration;
 
 use fireweed_dsl::{Durability, Error, Program, Response, Schema, from_yaml};
 use fireweed_dsl_local::ship::{DirLogStore, LogStore, Shipping};
-use fireweed_dsl_local::{
-    Backend, Config, Local, Session, SpaceKey, is_busy, is_rate_limited, is_superseded,
-};
+use fireweed_dsl_local::{Config, Local, Session, SpaceKey};
 use serde_json::json;
 
 const T0: &str = "2030-01-01T00:00:00Z";
@@ -34,7 +32,7 @@ fn key() -> SpaceKey {
 }
 
 fn engine(dir: &PathBuf, ship: Option<Shipping>) -> Session {
-    let mut cfg = Config::new(dir, Backend::TursoMvcc);
+    let mut cfg = Config::new(dir);
     cfg.shipping = ship;
     let mut s = Local::open(cfg).unwrap().session();
     s.set_now(Some(T0)).unwrap();
@@ -43,7 +41,7 @@ fn engine(dir: &PathBuf, ship: Option<Shipping>) -> Session {
 
 /// The engine behind a session, for its controls.
 fn local(dir: &PathBuf, ship: Option<Shipping>) -> (Local, Session) {
-    let mut cfg = Config::new(dir, Backend::TursoMvcc);
+    let mut cfg = Config::new(dir);
     cfg.shipping = ship;
     let l = Local::open(cfg).unwrap();
     let mut s = l.session();
@@ -63,7 +61,7 @@ fn create(s: &Session) {
         "version: 1\nrequest_retention: 10m\nqueues:\n  work: {max_attempts: unlimited}\n",
     )
     .unwrap();
-    s.apply_schema("t", "s", &schema, None).unwrap();
+    s.blocking_apply_schema("t", "s", &schema, None).unwrap();
 }
 
 fn enqueue(
@@ -84,7 +82,7 @@ fn enqueue(
     }))
     .unwrap();
     p.durability = level;
-    s.execute("t", "s", &p)
+    s.blocking_execute("t", "s", &p)
 }
 
 /// Every claimable item's key, by claiming them all.
@@ -97,7 +95,7 @@ fn drain_keys(s: &Session, tag: &str) -> BTreeSet<String> {
             "statements": [{"claim": {"from": "work", "limit": 1000, "lease": "60s", "worker": "w"}}],
         }))
         .unwrap();
-        let r = s.execute("t", "s", &p).unwrap();
+        let r = s.blocking_execute("t", "s", &p).unwrap();
         let items = r.results[0].as_array().unwrap().clone();
         if items.is_empty() {
             break;
@@ -121,34 +119,27 @@ fn second_engine_is_refused_while_the_space_is_held() {
     enqueue(&sa, "e1", keys("a", 3), None).unwrap();
     let b = engine(&dir, None);
     let e = enqueue(&b, "e2", keys("b", 1), None).unwrap_err();
-    assert!(is_busy(&e), "{e}");
+    assert_eq!(e, Error::NotOwner);
     a.crash();
     drop((a, sa));
     assert_eq!(drain_keys(&b, "d").len(), 3);
 }
 
-/// Tracked commits survive a reopen of the engine's own storage, on both
-/// backends.
+/// Tracked commits survive a reopen of the engine's own storage.
 #[test]
 fn tracked_survives_reopen() {
-    for backend in [Backend::TursoMvcc, Backend::Sqlite] {
-        let dir = scratch("reopen");
-        {
-            let mut cfg = Config::new(&dir, backend);
-            cfg.shipping = None;
-            let mut s = Local::open(cfg).unwrap().session();
-            s.set_now(Some(T0)).unwrap();
-            create(&s);
-            let r = enqueue(&s, "e1", keys("k", 50), None).unwrap();
-            assert_eq!(r.durability, Durability::Tracked);
-            // Without shipping, `durable` reaches `tracked`.
-            let r = enqueue(&s, "e2", keys("j", 1), Some(Durability::Durable)).unwrap();
-            assert_eq!(r.durability, Durability::Tracked);
-        }
-        let mut s = Local::open(Config::new(&dir, backend)).unwrap().session();
-        s.set_now(Some(T0)).unwrap();
-        assert_eq!(drain_keys(&s, "d").len(), 51, "{backend:?}");
+    let dir = scratch("reopen");
+    {
+        let s = engine(&dir, None);
+        create(&s);
+        let r = enqueue(&s, "e1", keys("k", 50), Some(Durability::Tracked)).unwrap();
+        assert_eq!(r.durability, Durability::Tracked);
+        // Without shipping, `durable` (the default) reaches `tracked`.
+        let r = enqueue(&s, "e2", keys("j", 1), None).unwrap();
+        assert_eq!(r.durability, Durability::Tracked);
     }
+    let s = engine(&dir, None);
+    assert_eq!(drain_keys(&s, "d").len(), 51);
 }
 
 /// `durable` commits survive loss of the local storage. The new owner
@@ -164,11 +155,13 @@ fn durable_survives_loss_of_local_storage() {
         create(&a);
         for b in 0..40 {
             let ks = keys(&format!("b{b:02}-"), 50);
-            let level = (b % 4 == 3).then_some(Durability::Durable);
-            let r = enqueue(&a, &format!("e{b}"), ks.clone(), level).unwrap();
-            if level.is_some() {
-                assert_eq!(r.durability, Durability::Durable);
-            }
+            let level = if b % 4 == 3 {
+                Durability::Durable
+            } else {
+                Durability::Tracked
+            };
+            let r = enqueue(&a, &format!("e{b}"), ks.clone(), Some(level)).unwrap();
+            assert_eq!(r.durability, level);
             expect.extend(ks);
         }
         // The last commit was durable, so (prefix property) every commit is
@@ -187,7 +180,7 @@ fn durable_survives_loss_of_local_storage() {
         let mut more = BTreeSet::new();
         for n in 0..20 {
             let ks = keys(&format!("m{n:02}-"), 50);
-            enqueue(&b, &format!("m{n}"), ks.clone(), None).unwrap();
+            enqueue(&b, &format!("m{n}"), ks.clone(), Some(Durability::Tracked)).unwrap();
             more.extend(ks);
         }
         enqueue(&b, "last", keys("z", 1), Some(Durability::Durable)).unwrap();
@@ -220,13 +213,13 @@ fn clean_handover_keeps_tracked_commits() {
     {
         let (a, s) = local(&scratch("a"), Some(shipping(&store, 1)));
         create(&s);
-        enqueue(&s, "e1", keys("k", 30), None).unwrap();
+        enqueue(&s, "e1", keys("k", 30), Some(Durability::Tracked)).unwrap();
         // A claim charges an attempt; the charge moves with the log.
         let p: Program = from_yaml(&format!(
             "request_id: c1\nissued_at: \"{T0}\"\nstatements:\n  - claim: {{from: work, limit: 10, lease: 60s, worker: w}}\n"
         ))
         .unwrap();
-        let r = s.execute("t", "s", &p).unwrap();
+        let r = s.blocking_execute("t", "s", &p).unwrap();
         assert_eq!(r.results[0].as_array().unwrap().len(), 10);
         a.close().unwrap();
     }
@@ -252,17 +245,17 @@ fn higher_epoch_fences_the_old_writer() {
     enqueue(&b, "e2", keys("n", 5), None).unwrap();
     // The old writer's next durable commit cannot ship.
     let e = enqueue(&sa, "e3", keys("x", 5), Some(Durability::Durable)).unwrap_err();
-    assert!(is_superseded(&e), "{e}");
+    assert_eq!(e, Error::NotOwner);
     assert!(a.is_fenced(&key()));
     let e = enqueue(&sa, "e4", keys("y", 1), None).unwrap_err();
-    assert!(is_superseded(&e), "{e}");
+    assert_eq!(e, Error::NotOwner);
     // Reads are refused too.
     let p: Program = from_yaml(
         "statements:\n  - select: {from: work, where: {eq: [key, d00000]}, fields: [id], limit: 1}\n",
     )
     .unwrap();
-    let e = sa.execute("t", "s", &p).unwrap_err();
-    assert!(is_superseded(&e), "{e}");
+    let e = sa.blocking_execute("t", "s", &p).unwrap_err();
+    assert_eq!(e, Error::NotOwner);
     let got = drain_keys(&b, "d");
     assert_eq!(got.len(), 15, "{got:?}");
     assert!(!got.iter().any(|k| k.starts_with('x')));
@@ -277,7 +270,7 @@ fn lower_epoch_open_is_superseded() {
     b.close().unwrap();
     let a = engine(&scratch("a"), Some(shipping(&store, 4)));
     let e = enqueue(&a, "e1", keys("k", 1), None).unwrap_err();
-    assert!(is_superseded(&e), "{e}");
+    assert_eq!(e, Error::NotOwner);
 }
 
 /// A store that can be paused, to hold shipping back.
@@ -323,12 +316,16 @@ fn held_shipping_reports_tracked_then_backpressure() {
     assert_eq!(r.durability, Durability::Tracked);
     let mut refused = None;
     for n in 0..200 {
-        if let Err(e) = enqueue(&sa, &format!("t{n}"), keys(&format!("t{n}-"), 20), None) {
+        let ks = keys(&format!("t{n}-"), 20);
+        if let Err(e) = enqueue(&sa, &format!("t{n}"), ks, Some(Durability::Tracked)) {
             refused = Some(e);
             break;
         }
     }
-    assert!(refused.as_ref().is_some_and(is_rate_limited), "{refused:?}");
+    assert!(
+        matches!(refused, Some(Error::RetryLater { .. })),
+        "{refused:?}"
+    );
     gate.hold.store(false, Ordering::SeqCst);
     let sh = a.shipper(&key()).unwrap();
     sh.flush().unwrap();

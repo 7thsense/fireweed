@@ -5,21 +5,24 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Local executor for Fireweed's data-plane DSL (API-008): one Turso MVCC (or SQLite) database per space on local disk, with its log shipped to object storage."
+description = "Local executor for Fireweed's data-plane DSL (API-008): one Turso MVCC database per space on local disk, with its log shipped to object storage."
 
 [dependencies]
 fireweed-dsl.workspace = true
 serde_json = "1"
 turso_core = { version = "=0.8.3" }
-rusqlite = { version = "0.41", features = ["bundled"] }
+tokio = { version = "1", features = ["rt"] }
 aws-sdk-s3 = { version = "1.122", default-features = false, features = ["default-https-client", "http-1x", "rt-tokio", "behavior-version-latest"], optional = true }
 aws-config = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest", "default-https-client"], optional = true }
 aws-credential-types = { version = "1", optional = true }
-tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
 
 [features]
-# The S3 log store (`ship::s3::S3LogStore`).
-s3 = ["dep:aws-sdk-s3", "dep:aws-config", "dep:aws-credential-types", "dep:tokio"]
+# The S3 log store (`s3::S3LogStore`).
+s3 = ["dep:aws-sdk-s3", "dep:aws-config", "dep:aws-credential-types", "tokio/rt-multi-thread"]
+# Counts statements that read a whole object table, and reads stored request
+# records: for this crate's tests, which turn it on.
+probe = []
 
 [dev-dependencies]
 fireweed-dsl-conformance = { path = "../fireweed-dsl-conformance" }
+fireweed-dsl-local = { path = ".", features = ["probe"] }

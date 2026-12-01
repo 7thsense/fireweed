@@ -4,9 +4,9 @@
 //! Needs `FIREWEED_PG_TEST_URL`; without it every test skips. Each test uses
 //! its own space.
 
-use fireweed_dsl::{Applied, Program, Response, Result, Schema, Status, from_yaml};
-use fireweed_dsl_conformance::{Conn, Executor, SCHEMA, Swept, space, suite};
-use fireweed_dsl_postgres::{apply_schema, execute, execute_batch, get_schema, sweep};
+use fireweed_dsl::{Engine, Program, Result, Schema, Status, from_yaml};
+use fireweed_dsl_conformance::{Conn, Executor, SCHEMA, Swept, runtime, space, suite};
+use fireweed_dsl_postgres::Postgres;
 use tokio_postgres::{Client, NoTls};
 
 struct Pg {
@@ -25,16 +25,13 @@ impl Pg {
 /// `block_on`, which also drives the connection task.
 struct PgConn {
     rt: tokio::runtime::Runtime,
-    c: Client,
+    pg: Postgres,
 }
 
 impl Executor for Pg {
     type Conn = PgConn;
     fn connect(&self) -> PgConn {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = runtime();
         let c = rt.block_on(async {
             let (c, conn) = tokio_postgres::connect(&self.url, NoTls)
                 .await
@@ -42,28 +39,35 @@ impl Executor for Pg {
             tokio::spawn(conn);
             c
         });
-        PgConn { rt, c }
+        PgConn {
+            rt,
+            pg: Postgres::new(c),
+        }
     }
 }
 
 impl PgConn {
+    fn c(&self) -> &Client {
+        self.pg.client()
+    }
+
     fn schema_name(&mut self, t: &str, sp: &str) -> String {
-        let c = &self.c;
         self.rt.block_on(async {
-            c.query_one(
-                "SELECT 'fws_' || id FROM fireweed.spaces WHERE tenant = $1 AND space = $2",
-                &[&t, &sp],
-            )
-            .await
-            .unwrap()
-            .get(0)
+            self.c()
+                .query_one(
+                    "SELECT 'fws_' || id FROM fireweed.spaces WHERE tenant = $1 AND space = $2",
+                    &[&t, &sp],
+                )
+                .await
+                .unwrap()
+                .get(0)
         })
     }
 
     fn stat(&mut self, t: &str, sp: &str, sql: &str) -> i64 {
         let schema = self.schema_name(t, sp);
-        let c = &self.c;
         self.rt.block_on(async {
+            let c = self.c();
             c.batch_execute("SELECT pg_stat_force_next_flush(); SELECT pg_stat_clear_snapshot();")
                 .await
                 .unwrap();
@@ -73,40 +77,16 @@ impl PgConn {
 }
 
 impl Conn for PgConn {
-    fn apply_schema(
-        &mut self,
-        t: &str,
-        sp: &str,
-        s: &Schema,
-        expected: Option<i64>,
-    ) -> Result<Applied> {
-        self.rt
-            .block_on(apply_schema(&mut self.c, t, sp, s, expected))
-    }
-    fn get_schema(&mut self, t: &str, sp: &str) -> Result<Option<Schema>> {
-        self.rt.block_on(get_schema(&self.c, t, sp))
-    }
-    fn execute(&mut self, t: &str, sp: &str, p: &Program) -> Result<Response> {
-        self.rt.block_on(execute(&mut self.c, t, sp, p))
-    }
-    fn execute_batch(
-        &mut self,
-        t: &str,
-        sp: &str,
-        ps: &[Program],
-    ) -> Result<Vec<Result<Response>>> {
-        self.rt.block_on(execute_batch(&mut self.c, t, sp, ps))
+    type Engine = Postgres;
+    fn engine(&mut self) -> (&tokio::runtime::Runtime, &mut Postgres) {
+        (&self.rt, &mut self.pg)
     }
     fn sweep(&mut self, t: &str, sp: &str, batch: u32) -> Result<Swept> {
-        let s = self.rt.block_on(sweep(&mut self.c, t, sp, batch))?;
-        Ok(Swept {
-            expired_leases: s.expired_leases,
-            deleted: s.deleted,
-        })
+        self.rt.block_on(self.pg.sweep(t, sp, batch))
     }
     fn now(&mut self) -> String {
-        let c = &self.c;
         self.rt.block_on(async {
+            let c = self.c();
             match c.query_one("SELECT fireweed.now()::text", &[]).await {
                 Ok(r) => r.get(0),
                 // No catalog yet: the server's clock.
@@ -119,21 +99,21 @@ impl Conn for PgConn {
             Some(at) => format!("SET fireweed.now = '{at}'"),
             None => "RESET fireweed.now".into(),
         };
-        self.rt.block_on(self.c.batch_execute(&sql)).unwrap();
+        self.rt.block_on(self.c().batch_execute(&sql)).unwrap();
     }
     fn stored_response(&mut self, t: &str, sp: &str, rid: &str) -> Option<String> {
         let schema = self.schema_name(t, sp);
-        let c = &self.c;
         self.rt.block_on(async {
-            c.query_opt(
-                &format!(
-                    "SELECT response::text FROM \"{schema}\".fw_requests WHERE request_id = $1"
-                ),
-                &[&rid],
-            )
-            .await
-            .unwrap()
-            .and_then(|r| r.get(0))
+            self.c()
+                .query_opt(
+                    &format!(
+                        "SELECT response::text FROM \"{schema}\".fw_requests WHERE request_id = $1"
+                    ),
+                    &[&rid],
+                )
+                .await
+                .unwrap()
+                .and_then(|r| r.get(0))
         })
     }
     fn table_scans(&mut self, t: &str, sp: &str) -> i64 {
@@ -154,7 +134,7 @@ impl Conn for PgConn {
         let schema = self.schema_name(t, sp);
         self.rt
             .block_on(
-                self.c
+                self.c()
                     .batch_execute(&format!("VACUUM ANALYZE \"{schema}\".q_work")),
             )
             .unwrap();
@@ -172,15 +152,16 @@ fn schema_creates_tables_and_indexes() {
     c.apply_schema("t", &sp, &s, None).unwrap();
     let schema_name = c.schema_name("t", &sp);
     let idx: Vec<String> = c.rt.block_on(async {
-        c.c.query(
-            "SELECT indexdef FROM pg_indexes WHERE schemaname = $1 ORDER BY indexdef",
-            &[&schema_name],
-        )
-        .await
-        .unwrap()
-        .iter()
-        .map(|r| r.get(0))
-        .collect()
+        c.c()
+            .query(
+                "SELECT indexdef FROM pg_indexes WHERE schemaname = $1 ORDER BY indexdef",
+                &[&schema_name],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect()
     });
     let has = |s: &str| idx.iter().any(|d| d.contains(s));
     assert!(
@@ -206,11 +187,12 @@ async fn insert_racing_the_same_key_reports_its_id() {
         tokio::spawn(conn);
         c
     };
-    let mut c = connect().await;
+    let mut c = Postgres::new(connect().await);
     let sp = space("race-key");
     let s: Schema = from_yaml(SCHEMA).unwrap();
-    apply_schema(&mut c, "t", &sp, &s, None).await.unwrap();
+    c.apply_schema("t", &sp, &s, None).await.unwrap();
     let schema: String = c
+        .client()
         .query_one(
             "SELECT 'fws_' || id FROM fireweed.spaces WHERE tenant = 't' AND space = $1",
             &[&sp],
@@ -218,7 +200,12 @@ async fn insert_racing_the_same_key_reports_its_id() {
         .await
         .unwrap()
         .get(0);
-    let at: String = c.query_one("SELECT now()::text", &[]).await.unwrap().get(0);
+    let at: String = c
+        .client()
+        .query_one("SELECT now()::text", &[])
+        .await
+        .unwrap()
+        .get(0);
     let doc = format!(
         "request_id: i1\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: work, rows: [{{key: k1}}]}}\n"
     );
@@ -232,8 +219,8 @@ async fn insert_racing_the_same_key_reports_its_id() {
     .await
     .unwrap();
     let (sp2, p2) = (sp.clone(), p.clone());
-    let mut c2 = connect().await;
-    let waiting = tokio::spawn(async move { execute(&mut c2, "t", &sp2, &p2).await.unwrap() });
+    let mut c2 = Postgres::new(connect().await);
+    let waiting = tokio::spawn(async move { c2.execute("t", &sp2, &p2).await.unwrap() });
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     tx.commit().await.unwrap();
     let r = waiting.await.unwrap();
@@ -241,7 +228,7 @@ async fn insert_racing_the_same_key_reports_its_id() {
     assert_eq!(e["status"], "exists");
     assert!(e["id"].is_i64(), "{e}");
     // The record replays the same id.
-    let again = execute(&mut c, "t", &sp, &p).await.unwrap();
+    let again = c.execute("t", &sp, &p).await.unwrap();
     assert!(again.replayed && again.status == Status::Committed);
     assert_eq!(again.results[0][0]["id"], e["id"]);
 }

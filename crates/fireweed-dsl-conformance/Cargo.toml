@@ -5,8 +5,19 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "The shared conformance suite for Fireweed's DSL executors (API-008 §Conformance): the same programs and checks against PostgreSQL, SQLite and Turso."
+description = "The shared conformance suite for Fireweed's DSL executors (API-008 §Conformance): the same programs and checks against PostgreSQL and Turso."
 
 [dependencies]
 fireweed-dsl.workspace = true
 serde_json = "1"
+tokio = { version = "1", features = ["rt"] }
+
+[dev-dependencies]
+fireweed-dsl-postgres.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio-postgres = "0.7"
+
+# The microsite's embedding example, compiled so it can't drift from the API.
+[[example]]
+name = "embed"
+path = "../../docs/site/examples/src/embed.rs"

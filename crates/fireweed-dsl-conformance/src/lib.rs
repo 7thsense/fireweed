@@ -1,32 +1,29 @@
 //! The shared conformance suite for Fireweed's DSL executors (API-008
 //! §Conformance). Every executor runs the same programs and must give the
-//! same results: PostgreSQL, and the local executor on SQLite and Turso.
+//! same results: PostgreSQL, and the local executor on Turso.
 //!
 //! An executor's test file implements [`Executor`] and [`Conn`] and expands
 //! [`suite!`] with an expression that makes the executor, or `None` to skip
 //! (as the PostgreSQL arm does without a database URL). Each case is its
 //! own `#[test]`, and each test uses its own space.
 //!
-//! The suite checks results through the DSL. A few checks need a view into
-//! the backend, which [`Conn`] gives: the database clock, the stored request
-//! record, and how many statements read a queue's table whole.
+//! The suite runs programs through the executor's [`Engine`], the interface
+//! callers use. A few checks need a view into the backend, which [`Conn`]
+//! gives: the database clock, the stored request record, and how many
+//! statements read a queue's table whole; and sweeping, which each executor
+//! offers on its own (ADR-027 §12).
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fireweed_dsl::{Applied, Error, Program, Response, Result, Schema, from_yaml};
+use fireweed_dsl::{Applied, Engine, Error, Program, Response, Result, Schema, from_yaml};
 use serde_json::Value;
+
+pub use fireweed_dsl::Swept;
 
 pub mod cases;
 pub mod site;
-
-/// What one sweep pass changed.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Swept {
-    pub expired_leases: u64,
-    pub deleted: u64,
-}
 
 /// An executor under test: makes connections.
 pub trait Executor: Send + Sync + 'static {
@@ -34,23 +31,40 @@ pub trait Executor: Send + Sync + 'static {
     fn connect(&self) -> Self::Conn;
 }
 
-/// A connection to an executor, with its own clock setting.
+/// A connection to an executor, with its own clock setting and its own
+/// single-threaded tokio runtime.
 pub trait Conn: Send + 'static {
+    type Engine: Engine;
+    /// The connection's runtime, and its engine.
+    fn engine(&mut self) -> (&tokio::runtime::Runtime, &mut Self::Engine);
+
     fn apply_schema(
         &mut self,
         tenant: &str,
         space: &str,
         schema: &Schema,
         expected: Option<i64>,
-    ) -> Result<Applied>;
-    fn get_schema(&mut self, tenant: &str, space: &str) -> Result<Option<Schema>>;
-    fn execute(&mut self, tenant: &str, space: &str, p: &Program) -> Result<Response>;
+    ) -> Result<Applied> {
+        let (rt, e) = self.engine();
+        rt.block_on(e.apply_schema(tenant, space, schema, expected))
+    }
+    fn get_schema(&mut self, tenant: &str, space: &str) -> Result<Option<Schema>> {
+        let (rt, e) = self.engine();
+        rt.block_on(e.get_schema(tenant, space))
+    }
+    fn execute(&mut self, tenant: &str, space: &str, p: &Program) -> Result<Response> {
+        let (rt, e) = self.engine();
+        rt.block_on(e.execute(tenant, space, p))
+    }
     fn execute_batch(
         &mut self,
         tenant: &str,
         space: &str,
         programs: &[Program],
-    ) -> Result<Vec<Result<Response>>>;
+    ) -> Result<Vec<Result<Response>>> {
+        let (rt, e) = self.engine();
+        rt.block_on(e.execute_batch(tenant, space, programs))
+    }
     fn sweep(&mut self, tenant: &str, space: &str, batch: u32) -> Result<Swept>;
     /// The database clock, as RFC 3339.
     fn now(&mut self) -> String;
@@ -69,6 +83,14 @@ pub trait Conn: Send + 'static {
     /// Refreshes planner statistics for queue `work` before a check of
     /// index use.
     fn analyze(&mut self, _tenant: &str, _space: &str) {}
+}
+
+/// A runtime for one connection.
+pub fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a tokio runtime")
 }
 
 pub const TENANT: &str = "t";

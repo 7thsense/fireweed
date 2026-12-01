@@ -1,13 +1,14 @@
-//! The local executor for Fireweed's data-plane DSL (API-008): one
-//! database per space on local disk, Turso MVCC (the engine) or SQLite
-//! (the comparison arm), with an optional log shipped to object storage
-//! (ADR-027 §4, §Durability).
+//! The local executor for Fireweed's data-plane DSL (API-008): one Turso
+//! MVCC database per space on local disk, with an optional log shipped to
+//! object storage (ADR-027 §4, §Durability).
 //!
-//! [`Local::apply_schema`] creates a space's tables and indexes from its
-//! schema; [`Local::execute`] runs a program as one transaction of SQL
-//! statements over them; [`Local::sweep`] writes back time-driven state and
-//! deletes what retention has expired. These are the PostgreSQL executor's
-//! functions, with the same results.
+//! A [`Session`] is an [`Engine`]: `apply_schema` creates a space's tables
+//! and indexes from its schema, and `execute` runs a program as one
+//! transaction of SQL statements over them, with the PostgreSQL executor's
+//! results. The `Engine` methods run on tokio's blocking pool; the
+//! same-named inherent methods block the calling thread.
+//! [`Session::sweep`] writes back time-driven state and deletes what
+//! retention has expired.
 //!
 //! **One writer per space.** An engine holds a space's files with a file
 //! lock and runs its programs one at a time. It keeps open database handles
@@ -20,62 +21,65 @@
 //! `fireweed.now` setting does in tests.
 //!
 //! **Durability** (ADR-027 §Durability): `fire_and_forget` commits without
-//! an fsync; `tracked` (the default) after an fsync; `durable` once the
-//! commit's log frames and every earlier one are in object storage, which
-//! needs [`ship::Shipping`]. The response reports the level reached.
+//! an fsync; `tracked` after an fsync; `durable` (the default) once the
+//! commit's log frames and every earlier one are in object storage. Without
+//! [`ship::Shipping`] a `durable` program reaches `tracked`. The response
+//! reports the level reached.
 
-#![deny(unsafe_op_in_unsafe_fn)]
+#![forbid(unsafe_code)]
 
-pub mod ddl;
+mod ddl;
 mod err;
 mod lower;
 mod run;
 #[cfg(feature = "s3")]
 pub mod s3;
 pub mod ship;
-pub mod sql;
-pub mod time;
+mod sql;
+mod time;
 
 use std::collections::HashMap;
 use std::fs::File;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use fireweed_dsl::check;
-use fireweed_dsl::{
-    Applied, Durability, Error, Program, Rejection, Response, Result, Schema, Status,
-};
+use fireweed_dsl::{Applied, Durability, Engine, Error, Program, Response, Result, Schema, Swept};
 
-pub use err::{DataPlaneError, SpaceKey, is_busy, is_rate_limited, is_superseded};
-pub use run::Swept;
-pub use sql::{Backend, ScanProbe};
+pub use err::SpaceKey;
+#[cfg(feature = "probe")]
+pub use sql::ScanProbe;
 
-use run::{Counters, Outcome, Run};
-use sql::{Sql, Val};
+use err::DataPlaneError;
+use run::{Counters, Run};
+use sql::{Db, Val};
 
 #[derive(Clone)]
 pub struct Config {
+    /// Where the spaces' databases go.
     pub dir: PathBuf,
-    pub backend: Backend,
+    /// Ships each space's log to object storage, for `durable` commits.
     pub shipping: Option<ship::Shipping>,
-    /// Counts statements that read a whole object table (tests).
+    /// Counts statements that read a whole object table (the crate's tests).
+    #[cfg(feature = "probe")]
     pub probe: Option<Arc<ScanProbe>>,
 }
 
 impl Config {
-    pub fn new(dir: impl Into<PathBuf>, backend: Backend) -> Self {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self {
             dir: dir.into(),
-            backend,
             shipping: None,
+            #[cfg(feature = "probe")]
             probe: None,
         }
     }
 }
 
 struct OpenSpace {
-    db: Box<dyn Sql>,
+    db: Db,
     /// The latest request time used, so the clock never goes back.
     floor: i64,
     shipper: Option<Arc<ship::SpaceShipper>>,
@@ -114,11 +118,6 @@ fn io(e: std::io::Error) -> Error {
 impl Local {
     pub fn open(cfg: Config) -> Result<Self> {
         std::fs::create_dir_all(&cfg.dir).map_err(io)?;
-        if cfg.shipping.is_some() && cfg.backend != Backend::TursoMvcc {
-            return Err(Error::Unavailable(
-                "log shipping needs the Turso MVCC backend".into(),
-            ));
-        }
         Ok(Self {
             shared: Arc::new(Shared {
                 cfg,
@@ -134,37 +133,6 @@ impl Local {
             shared: self.shared.clone(),
             now: None,
         }
-    }
-
-    pub fn apply_schema(
-        &self,
-        tenant: &str,
-        space: &str,
-        schema: &Schema,
-        expected: Option<i64>,
-    ) -> Result<Applied> {
-        self.session().apply_schema(tenant, space, schema, expected)
-    }
-
-    pub fn get_schema(&self, tenant: &str, space: &str) -> Result<Option<Schema>> {
-        self.session().get_schema(tenant, space)
-    }
-
-    pub fn execute(&self, tenant: &str, space: &str, p: &Program) -> Result<Response> {
-        self.session().execute(tenant, space, p)
-    }
-
-    pub fn execute_batch(
-        &self,
-        tenant: &str,
-        space: &str,
-        programs: &[Program],
-    ) -> Result<Vec<Result<Response>>> {
-        self.session().execute_batch(tenant, space, programs)
-    }
-
-    pub fn sweep(&self, tenant: &str, space: &str, batch: u32) -> Result<Swept> {
-        self.session().sweep(tenant, space, batch)
     }
 
     /// Abandons the engine in process, as a crash would: nothing more ships,
@@ -290,8 +258,16 @@ impl Session {
             Err(std::fs::TryLockError::Error(e)) => return Err(io(e)),
         }
         let cfg = &self.shared.cfg;
+        let open_db = || -> Result<Db> {
+            let db = Db::open(
+                db_path,
+                #[cfg(feature = "probe")]
+                cfg.probe.clone(),
+            )?;
+            Ok(db)
+        };
         let Some(ship_cfg) = &cfg.shipping else {
-            let mut db = sql::open(cfg.backend, db_path, cfg.probe.clone())?;
+            let mut db = open_db()?;
             for s in ddl::CATALOG {
                 db.batch(&if_not_exists(s))?;
             }
@@ -307,13 +283,13 @@ impl Session {
             .uploader
             .get_or_init(|| ship::Uploader::start(ship_cfg.interval));
         let opened = ship::SpaceShipper::open(ship_cfg, key, db_path, uploader)?;
-        let mut db = sql::TursoSql::open(db_path, None, cfg.probe.clone())?;
+        let mut db = open_db()?;
         db.batch("PRAGMA mvcc_checkpoint_threshold = -1")?;
         for s in ddl::CATALOG {
             db.batch(&if_not_exists(s))?;
         }
         let mut sp = OpenSpace {
-            db: Box::new(db),
+            db,
             floor: i64::MIN,
             shipper: Some(opened.shipper.clone()),
             _lock: lock_file,
@@ -359,7 +335,7 @@ impl Session {
         create: bool,
         write: bool,
         fsync: bool,
-        f: impl FnOnce(&mut dyn Sql, i64, &mut Counters) -> Result<(T, bool)>,
+        f: impl FnOnce(&mut Db, i64, &mut Counters) -> Result<(T, bool)>,
     ) -> Result<(T, Wait)> {
         let h = self.space(key, create)?.ok_or(Error::SpaceNotFound)?;
         let mut g = lock(&h);
@@ -373,8 +349,8 @@ impl Session {
             sp.db.begin()?;
         }
         let mut counters = Counters::default();
-        let out = f(sp.db.as_mut(), now, &mut counters)
-            .and_then(|out| counters.flush(sp.db.as_mut()).map(|()| out))
+        let out = f(&mut sp.db, now, &mut counters)
+            .and_then(|out| counters.flush(&mut sp.db).map(|()| out))
             .and_then(|out| sp.db.batch("COMMIT").map(|()| out).map_err(Error::from));
         let (out, replay) = match out {
             Ok(x) => x,
@@ -402,7 +378,8 @@ impl Session {
         }
     }
 
-    pub fn apply_schema(
+    /// [`Engine::apply_schema`], on the calling thread.
+    pub fn blocking_apply_schema(
         &self,
         tenant: &str,
         space: &str,
@@ -473,7 +450,8 @@ impl Session {
         Ok(applied)
     }
 
-    pub fn get_schema(&self, tenant: &str, space: &str) -> Result<Option<Schema>> {
+    /// [`Engine::get_schema`], on the calling thread.
+    pub fn blocking_get_schema(&self, tenant: &str, space: &str) -> Result<Option<Schema>> {
         let key = SpaceKey::new(tenant, space);
         let Some(h) = self.space(&key, false)? else {
             return Ok(None);
@@ -490,8 +468,9 @@ impl Session {
         }
     }
 
-    /// Runs a program as one transaction (API-008 §Transactions).
-    pub fn execute(&self, tenant: &str, space: &str, p: &Program) -> Result<Response> {
+    /// [`Engine::execute`], on the calling thread: runs a program as one
+    /// transaction (API-008 §Transactions).
+    pub fn blocking_execute(&self, tenant: &str, space: &str, p: &Program) -> Result<Response> {
         let fp = check::fingerprint(p)?;
         let asked = asked(p);
         let key = SpaceKey::new(tenant, space);
@@ -507,10 +486,11 @@ impl Session {
         Ok(resp)
     }
 
-    /// Runs independent programs in one space as one transaction with one
-    /// commit (API-008 §Batches). Each runs under its own savepoint, so one
-    /// that fails or rejects leaves the others alone.
-    pub fn execute_batch(
+    /// [`Engine::execute_batch`], on the calling thread: runs independent
+    /// programs in one space as one transaction with one commit (API-008
+    /// §Batches). Each runs under its own savepoint, so one that fails or
+    /// rejects leaves the others alone.
+    pub fn blocking_execute_batch(
         &self,
         tenant: &str,
         space: &str,
@@ -563,7 +543,8 @@ impl Session {
     }
 
     /// Writes back time-driven state and deletes what retention has
-    /// expired, at most `batch` rows per object (API-008 §Time).
+    /// expired, at most `batch` rows per object (API-008 §Time). Blocks the
+    /// calling thread.
     pub fn sweep(&self, tenant: &str, space: &str, batch: u32) -> Result<Swept> {
         let key = SpaceKey::new(tenant, space);
         let (out, _) = self.transaction(&key, false, true, true, |db, now, counters| {
@@ -579,7 +560,8 @@ impl Session {
         Ok(out)
     }
 
-    /// A request's stored response record, as JSON text (tests).
+    /// A request's stored response record, as JSON text (the crate's tests).
+    #[cfg(feature = "probe")]
     pub fn stored_response(
         &self,
         tenant: &str,
@@ -599,6 +581,72 @@ impl Session {
     }
 }
 
+/// Runs a session call on tokio's blocking pool.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| Error::Unavailable(format!("executor task: {e}")))?
+}
+
+/// Each call runs the blocking method of the same name on tokio's blocking
+/// pool, so it needs a tokio runtime.
+impl Engine for Session {
+    fn apply_schema(
+        &mut self,
+        tenant: &str,
+        space: &str,
+        schema: &Schema,
+        expected: Option<i64>,
+    ) -> impl Future<Output = Result<Applied>> + Send {
+        let (s, t, sp, schema) = (
+            self.clone(),
+            tenant.to_owned(),
+            space.to_owned(),
+            schema.clone(),
+        );
+        blocking(move || s.blocking_apply_schema(&t, &sp, &schema, expected))
+    }
+
+    fn get_schema(
+        &mut self,
+        tenant: &str,
+        space: &str,
+    ) -> impl Future<Output = Result<Option<Schema>>> + Send {
+        let (s, t, sp) = (self.clone(), tenant.to_owned(), space.to_owned());
+        blocking(move || s.blocking_get_schema(&t, &sp))
+    }
+
+    fn execute(
+        &mut self,
+        tenant: &str,
+        space: &str,
+        program: &Program,
+    ) -> impl Future<Output = Result<Response>> + Send {
+        let (s, t, sp, p) = (
+            self.clone(),
+            tenant.to_owned(),
+            space.to_owned(),
+            program.clone(),
+        );
+        blocking(move || s.blocking_execute(&t, &sp, &p))
+    }
+
+    fn execute_batch(
+        &mut self,
+        tenant: &str,
+        space: &str,
+        programs: &[Program],
+    ) -> impl Future<Output = Result<Vec<Result<Response>>>> + Send {
+        let (s, t, sp, ps) = (
+            self.clone(),
+            tenant.to_owned(),
+            space.to_owned(),
+            programs.to_vec(),
+        );
+        blocking(move || s.blocking_execute_batch(&t, &sp, &ps))
+    }
+}
+
 /// `CREATE TABLE` / `CREATE INDEX` with `IF NOT EXISTS`, so opening a space
 /// can create its catalog every time.
 fn if_not_exists(s: &str) -> String {
@@ -606,13 +654,14 @@ fn if_not_exists(s: &str) -> String {
         .replacen("CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ", 1)
 }
 
-/// The level a program asks for; `tracked` by default.
+/// The level a program asks for; `durable` by default (API-008
+/// §Durability).
 fn asked(p: &Program) -> Durability {
-    p.durability.unwrap_or(Durability::Tracked)
+    p.durability.unwrap_or(Durability::Durable)
 }
 
 /// The space's schema and request horizon.
-fn load_schema(db: &mut dyn Sql) -> Result<(Schema, Option<i64>)> {
+fn load_schema(db: &mut Db) -> Result<(Schema, Option<i64>)> {
     let row = db
         .query_opt("SELECT schema_doc, horizon FROM fw_space", &[])?
         .ok_or(Error::SpaceNotFound)?;
@@ -625,7 +674,7 @@ fn load_schema(db: &mut dyn Sql) -> Result<(Schema, Option<i64>)> {
 /// whether it was a replay. A rejection rolls back its statements but keeps
 /// the request record (API-008 §Transactions).
 fn program(
-    db: &mut dyn Sql,
+    db: &mut Db,
     now: i64,
     p: &Program,
     fp: &str,
@@ -678,8 +727,7 @@ fn program(
         return Ok((resp, true));
     }
     db.batch("SAVEPOINT program")?;
-    let mut results = vec![];
-    let mut rejected = None;
+    let mut results = fireweed_dsl::exec::Results::default();
     {
         let mut run = Run {
             db: &mut *db,
@@ -687,39 +735,20 @@ fn program(
             now,
             counters: &mut *counters,
         };
-        for (i, st) in r.statements.iter().enumerate() {
-            match run.statement(st)? {
-                Outcome::Done(v) => results.push(v),
-                Outcome::Rejected(reason) => {
-                    rejected = Some(Rejection {
-                        statement: i,
-                        reason,
-                    });
-                    break;
-                }
+        for st in &r.statements {
+            if !results.push(run.statement(st)?) {
+                break;
             }
         }
     }
-    let is_rejected = rejected.is_some();
-    if is_rejected {
+    if results.is_rejected() {
         db.batch("ROLLBACK TO SAVEPOINT program")?;
     }
     db.batch("RELEASE SAVEPOINT program")?;
-    let resp = Response {
-        request_id: p.request_id.clone(),
-        status: if is_rejected {
-            Status::Rejected
-        } else {
-            Status::Committed
-        },
-        rejected,
-        results: if is_rejected { vec![] } else { results },
-        durability: asked,
-        replayed: false,
-    };
+    let resp = results.response(p.request_id.clone(), asked);
     if let Some(rid) = &p.request_id {
         // Claims are recorded as ids and tokens; a replay re-reads the items.
-        let rec = run::compact_claims(&r, &resp);
+        let rec = fireweed_dsl::exec::compact_claims(&r, &resp);
         db.exec(
             "UPDATE fw_requests SET response = ?1 WHERE request_id = ?2",
             &[

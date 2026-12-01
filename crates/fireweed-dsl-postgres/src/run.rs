@@ -6,9 +6,10 @@ use fireweed_dsl::check::{
     Agg, Column, Expr, Kind, Obj as DslObj, Output, QueueRow, RPatch, RSelect, RStatement,
     Selection,
 };
+use fireweed_dsl::exec::{StatementOutcome as Outcome, unmet, with_met};
 use fireweed_dsl::{
-    Expect, FieldType, LeasedPolicy, MergeRule, OnConflict, OnLimit, OnUnmet, Outcome as Settle,
-    RejectReason,
+    Expect, FieldType, LeasedPolicy, MergeRule, OnConflict, OnLimit, Outcome as Settle,
+    RejectReason, Swept,
 };
 use serde_json::{Value, json};
 use tokio_postgres::types::Type;
@@ -16,12 +17,7 @@ use tokio_postgres::{Row, Transaction};
 
 use crate::ddl::{queue_table, table_table};
 use crate::lower::{NOW, Obj, Q, cast, merge_ok};
-use crate::{Attempt, Space, Swept, rows};
-
-pub enum Outcome {
-    Done(Value),
-    Rejected(RejectReason),
-}
+use crate::{Attempt, Space, rows};
 
 type R = std::result::Result<Outcome, Attempt>;
 
@@ -36,25 +32,6 @@ async fn query(tx: &Transaction<'_>, q: &Q) -> std::result::Result<Vec<Row>, Att
 fn parse(text: &str) -> std::result::Result<Value, Attempt> {
     serde_json::from_str(text)
         .map_err(|e| Attempt::Failed(fireweed_dsl::Error::Unavailable(e.to_string())))
-}
-
-/// The outcome of an unmet `expect`, if it is unmet: a rejection, or with
-/// `on_unmet: report` a result saying so. A guarded write's SQL already
-/// skipped its changes when the count missed.
-fn unmet(expect: &Option<Expect>, matched: i64) -> Option<Outcome> {
-    let e = expect.as_ref().filter(|e| !e.holds(matched as u64))?;
-    Some(match e.on_unmet {
-        OnUnmet::Reject => Outcome::Rejected(RejectReason::ExpectUnmet),
-        OnUnmet::Report => Outcome::Done(json!({"matched": matched, "met": false})),
-    })
-}
-
-/// Adds `met: true` to a result when the statement had an `expect`.
-fn with_met(mut out: Value, expect: &Option<Expect>) -> Value {
-    if expect.is_some() {
-        out["met"] = json!(true);
-    }
-    out
 }
 
 /// `min <= count <= max` in SQL, for a count expression.
@@ -1037,25 +1014,6 @@ pub async fn sweep(
     Ok(out)
 }
 
-/// The response to record: claim results keep only ids and tokens, so a
-/// record never copies item bodies (ADR-027 §5).
-pub fn compact_claims(
-    r: &fireweed_dsl::check::Resolved,
-    resp: &fireweed_dsl::Response,
-) -> fireweed_dsl::Response {
-    let mut out = resp.clone();
-    for (st, res) in r.statements.iter().zip(out.results.iter_mut()) {
-        if matches!(st, RStatement::Claim { .. })
-            && let Value::Array(items) = res
-        {
-            for it in items.iter_mut() {
-                *it = json!({"id": it["id"], "token": it["token"]});
-            }
-        }
-    }
-    out
-}
-
 /// On replay, claim results are re-read: each item's current fields, with
 /// the token the claim granted.
 pub async fn rehydrate_claims(
@@ -1064,15 +1022,12 @@ pub async fn rehydrate_claims(
     r: &fireweed_dsl::check::Resolved,
     resp: &mut fireweed_dsl::Response,
 ) -> std::result::Result<(), Attempt> {
-    for (st, res) in r.statements.iter().zip(resp.results.iter_mut()) {
-        let (RStatement::Claim { obj: o, .. }, Value::Array(items)) = (st, res) else {
-            continue;
+    for (i, queue, ids) in fireweed_dsl::exec::recorded_claims(r, resp) {
+        let o = DslObj {
+            name: queue.to_owned(),
+            kind: Kind::Queue,
         };
-        if items.is_empty() {
-            continue;
-        }
-        let ob = obj(sp, o);
-        let ids: Vec<i64> = items.iter().filter_map(|i| i["id"].as_i64()).collect();
+        let ob = obj(sp, &o);
         let mut q = Q::default();
         let p = q.bind_ids(&ids);
         let mut cols: Vec<(String, String)> =
@@ -1080,7 +1035,7 @@ pub async fn rehydrate_claims(
                 .iter()
                 .map(|c| (c.to_string(), format!("o.{c}")))
                 .collect();
-        for f in sp.schema.queues[&o.name].fields.keys() {
+        for f in sp.schema.queues[queue].fields.keys() {
             cols.push((f.clone(), format!("o.\"f_{f}\"")));
         }
         q.sql = format!(
@@ -1088,17 +1043,12 @@ pub async fn rehydrate_claims(
             ob.json_of(&cols),
             ob.table
         );
-        let mut current: BTreeMap<i64, Value> = BTreeMap::new();
+        let mut current = BTreeMap::new();
         for row in query(tx, &q).await? {
             let v = parse(row.get(0))?;
             current.insert(v["id"].as_i64().unwrap_or_default(), v);
         }
-        for it in items.iter_mut() {
-            if let Some(mut v) = it["id"].as_i64().and_then(|id| current.remove(&id)) {
-                v["token"] = it["token"].clone();
-                *it = v;
-            }
-        }
+        fireweed_dsl::exec::rehydrate_claim(&mut resp.results[i], current);
     }
     Ok(())
 }
