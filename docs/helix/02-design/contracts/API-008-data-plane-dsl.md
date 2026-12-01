@@ -388,6 +388,11 @@ renew: {queue: <queue>, items: [{id, token}, …], lease: 30s, require_all: fals
 Extends unexpired leases to now + `lease`, and increases the version
 (ADR-027 D18). Result as above.
 
+To change a leased item only while its lease holds, put an `update` of
+the item with `leased: preserve` and a `renew` of it with
+`require_all: true` in one program. A wrong token or an expired lease
+rejects the program with `stale_lease`, so the update rolls back.
+
 ### `update`
 
 ```yaml
