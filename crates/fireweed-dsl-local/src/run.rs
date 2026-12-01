@@ -13,12 +13,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use fireweed_dsl::check::{
-    Agg, Column, Expr, Kind, Obj as DslObj, Operand, Output, QueueRow, RPatch, RPred, RSelect,
-    RStatement, Resolved, Selection,
+    Agg, Column, Expr, Keys, Kind, Obj as DslObj, Operand, Output, QueueObj, RClaim, RInsertQueue,
+    RInsertTable, RPatch, RPred, RSelect, RStatement, RUpdate, Resolved, Selection, TableObj,
 };
 use fireweed_dsl::exec::{StatementOutcome as Outcome, unmet, with_met};
 use fireweed_dsl::{
-    Error, Expect, FieldType, LeasedPolicy, OnConflict, OnLimit, Outcome as Settle, PriorityOrder,
+    Error, FieldType, LeasedPolicy, OnConflict, OnLimit, Outcome as Settle, PriorityOrder,
     RejectReason, Response, Result, Schema, Swept,
 };
 use serde_json::{Value, json};
@@ -91,7 +91,7 @@ fn exclusion_only(p: &RPred) -> bool {
 }
 
 /// The columns a claim returns, besides its token.
-fn item_columns(schema: &Schema, queue: &str) -> Vec<(String, String, FieldType)> {
+fn item_columns(queue: &QueueObj) -> Vec<(String, String, FieldType)> {
     let mut cols: Vec<(String, String, FieldType)> = [
         ("id", FieldType::Int),
         ("key", FieldType::Text),
@@ -103,7 +103,7 @@ fn item_columns(schema: &Schema, queue: &str) -> Vec<(String, String, FieldType)
     .iter()
     .map(|(c, t)| (c.to_string(), c.to_string(), *t))
     .collect();
-    for (f, d) in &schema.queues[queue].fields {
+    for (f, d) in &queue.decl.fields {
         cols.push((f.clone(), format!("\"f_{f}\""), d.ty));
     }
     cols
@@ -128,39 +128,16 @@ impl Run<'_> {
 
     pub fn statement(&mut self, st: &RStatement) -> Result<Outcome> {
         match st {
-            RStatement::InsertQueue {
-                obj,
-                rows,
-                on_conflict,
-            } => self.insert_queue(obj, rows, *on_conflict),
-            RStatement::InsertTable {
-                obj,
-                rows,
-                on_conflict,
-            } => self.insert_table(obj, rows, *on_conflict),
-            RStatement::Claim {
-                obj,
-                limit,
-                lease_ms,
-                worker,
-                filter,
-                eligible_at,
-            } => self.claim(obj, *limit, *lease_ms, worker, filter, eligible_at),
-            RStatement::Settle {
-                obj,
-                outcome,
-                items,
-                after_ms,
-                set,
-                body,
-                require_all,
-            } => {
-                let ob = Obj::for_write(self.schema, obj);
+            RStatement::InsertQueue(i) => self.insert_queue(i),
+            RStatement::InsertTable(i) => self.insert_table(i),
+            RStatement::Claim(c) => self.claim(c),
+            RStatement::Settle(st) => {
+                let ob = Obj::queue(&st.queue, "").for_write();
                 let mut q = Q::new(self.now);
                 let now = q.now();
                 let exh = ob.exhausted();
-                let after = format!("({now} + {})", q.int(after_ms.saturating_mul(1000)));
-                let mut sets: Vec<String> = match outcome {
+                let after = format!("({now} + {})", q.int(st.after_ms.saturating_mul(1000)));
+                let mut sets: Vec<String> = match st.outcome {
                     Settle::Complete => vec![
                         "state = 'complete'".into(),
                         format!("finished_at = {now}"),
@@ -186,61 +163,37 @@ impl Run<'_> {
                 };
                 sets.push("lease_token = NULL".into());
                 sets.push("lease_owner = NULL".into());
-                self.lease_update(&ob, q, sets, set, body, items, *require_all)
+                let ids = self.lease_update(&ob, q, sets, &st.set, &st.items)?;
+                self.leased(&ob, &st.body, &st.set, &st.items, st.require_all, ids)
             }
-            RStatement::Renew {
-                obj,
-                items,
-                lease_ms,
-                require_all,
-            } => {
-                let ob = Obj::for_write(self.schema, obj);
+            RStatement::Renew(r) => {
+                let ob = Obj::queue(&r.queue, "").for_write();
                 let mut q = Q::new(self.now);
                 let now = q.now();
-                let until = format!("({now} + {})", q.int(lease_ms.saturating_mul(1000)));
+                let until = format!("({now} + {})", q.int(r.lease_ms.saturating_mul(1000)));
                 let sets = vec![format!("due_at = {until}"), format!("claim_at = {until}")];
-                self.lease_update(&ob, q, sets, &[], &[], items, *require_all)
+                let ids = self.lease_update(&ob, q, sets, &[], &r.items)?;
+                self.leased(&ob, &[], &[], &r.items, r.require_all, ids)
             }
-            RStatement::Update {
-                obj,
-                sel,
-                set,
-                body,
-                leased,
-                limit,
-                on_limit,
-                expect,
-                override_merge,
-            } => self.update(
-                obj,
-                sel,
-                set,
-                body,
-                *leased,
-                *limit,
-                *on_limit,
-                expect,
-                *override_merge,
-            ),
-            RStatement::Delete {
-                obj,
-                sel,
-                limit,
-                expect,
-            } => {
-                let ids = self.matching(obj, sel, None, *limit as i64 + 1)?;
+            RStatement::Update(u) => self.update(u),
+            RStatement::Delete(d) => {
+                let ids = self.matching(&d.obj, &d.sel, None, d.limit as i64 + 1)?;
                 let total = ids.len() as i64;
-                if total > *limit as i64 {
+                if total > d.limit as i64 {
                     return Ok(Outcome::Rejected(RejectReason::LimitExceeded));
                 }
-                if let Some(u) = unmet(expect, total) {
+                if let Some(u) = unmet(&d.expect, total) {
                     return Ok(u);
                 }
-                self.delete_rows(obj, &ids)?;
-                Ok(Outcome::Done(with_met(json!({"matched": total}), expect)))
+                self.delete_rows(&Obj::new(&d.obj, "o"), &ids)?;
+                Ok(Outcome::Done(with_met(
+                    json!({"matched": total}),
+                    &d.expect,
+                )))
             }
-            RStatement::Assert { obj, sel, expect } => {
-                let ob = Obj::new(self.schema, obj, "o");
+            RStatement::Assert(a) => {
+                let (sel, expect) = (&a.sel, &a.expect);
+                let ob = Obj::new(&a.obj, "o");
                 let mut q = Q::new(self.now);
                 let cond = self.selection(&ob, &mut q, sel)?;
                 // Count only as far as the expectation needs.
@@ -258,11 +211,11 @@ impl Run<'_> {
                 Ok(Outcome::Done(with_met(json!({"matched": n}), &expect)))
             }
             RStatement::Select(s) => self.select(s),
-            RStatement::SetPaused { obj, paused } => {
+            RStatement::SetPaused(p) => {
                 self.db.exec(
                     "INSERT INTO fw_queue_state (queue, paused) VALUES (?1, ?2) \
                      ON CONFLICT (queue) DO UPDATE SET paused = excluded.paused",
-                    &[Val::T(obj.name.clone()), Val::I(i64::from(*paused))],
+                    &[Val::T(p.queue.name.clone()), Val::I(i64::from(p.paused))],
                 )?;
                 Ok(Outcome::Done(json!({})))
             }
@@ -279,11 +232,11 @@ impl Run<'_> {
             let p = q.bind(ids_json(ids));
             conds.push(format!("o.id IN (SELECT value FROM json_each({p}))"));
         }
-        if let Some(keys) = &sel.queue_keys {
+        if let Some(Keys::Queue(keys)) = &sel.keys {
             let p = q.list(keys.iter().map(|k| json!(k)).collect());
             conds.push(format!("o.key IN (SELECT value FROM json_each({p}))"));
         }
-        if let Some(keys) = &sel.table_keys {
+        if let Some(Keys::Table(keys)) = &sel.keys {
             if keys.is_empty() {
                 conds.push("0".into());
             } else {
@@ -309,7 +262,7 @@ impl Run<'_> {
         extra: Option<&dyn Fn(&mut Q) -> String>,
         cap: i64,
     ) -> Result<Vec<i64>> {
-        let ob = Obj::new(self.schema, o, "o");
+        let ob = Obj::new(o, "o");
         let mut q = Q::new(self.now);
         let mut cond = self.selection(&ob, &mut q, sel)?;
         if let Some(f) = extra {
@@ -318,9 +271,9 @@ impl Run<'_> {
         let n = q.int(cap);
         // Ordered by id, Turso may read the table in id order instead of
         // through the access term's index: name the index.
-        let hint = if sel.ids.is_some() || sel.table_keys.is_some() {
+        let hint = if sel.ids.is_some() || matches!(sel.keys, Some(Keys::Table(_))) {
             None
-        } else if sel.queue_keys.is_some() {
+        } else if sel.keys.is_some() {
             Some(format!("{}_key", ob.table))
         } else {
             sel.filter.as_ref().and_then(|f| ob.access_index(f))
@@ -336,11 +289,10 @@ impl Run<'_> {
     }
 
     /// Deletes rows by id, with their set-index entries.
-    fn delete_rows(&mut self, o: &DslObj, ids: &[i64]) -> Result<u64> {
+    fn delete_rows(&mut self, ob: &Obj<'_>, ids: &[i64]) -> Result<u64> {
         if ids.is_empty() {
             return Ok(0);
         }
-        let ob = Obj::new(self.schema, o, "o");
         let p = [ids_json(ids)];
         for f in ob.indexed_sets() {
             self.db.exec(
@@ -481,16 +433,16 @@ impl Run<'_> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn claim(
-        &mut self,
-        o: &DslObj,
-        limit: u32,
-        lease_ms: i64,
-        worker: &str,
-        filter: &Option<RPred>,
-        eligible_at: &Option<Operand>,
-    ) -> Result<Outcome> {
+    fn claim(&mut self, c: &RClaim) -> Result<Outcome> {
+        let RClaim {
+            queue: o,
+            limit,
+            lease_ms,
+            worker,
+            filter,
+            eligible_at,
+        } = c;
+        let (limit, lease_ms) = (*limit, *lease_ms);
         let paused = self
             .db
             .query_opt(
@@ -503,7 +455,7 @@ impl Run<'_> {
         if paused != 0 {
             return Ok(Outcome::Done(json!([])));
         }
-        let ob = Obj::new(self.schema, o, "o");
+        let ob = Obj::queue(o, "o");
         let mut q = Q::new(self.now);
         let now = q.now();
         let (elig, bound) = match eligible_at {
@@ -525,7 +477,7 @@ impl Run<'_> {
         let hint = hint
             .map(|h| format!(" INDEXED BY \"{h}\""))
             .unwrap_or_default();
-        let desc = if self.schema.queues[&o.name].priority == PriorityOrder::Desc {
+        let desc = if o.decl.priority == PriorityOrder::Desc {
             " DESC"
         } else {
             ""
@@ -551,7 +503,7 @@ impl Run<'_> {
             return Ok(Outcome::Done(json!([])));
         }
         let version = self.version()?;
-        let cols = item_columns(self.schema, &o.name);
+        let cols = item_columns(o);
         let returning: Vec<&str> = cols.iter().map(|(_, s, _)| s.as_str()).collect();
         let until = self.now + lease_ms.saturating_mul(1000);
         // One statement leases the batch, each item with its own random
@@ -584,18 +536,15 @@ impl Run<'_> {
     }
 
     /// Settle and renew: one `UPDATE` of the items whose token matches an
-    /// unexpired lease. Other items are reported `stale` (ADR-027 D6).
-    #[allow(clippy::too_many_arguments)]
+    /// unexpired lease. Returns the ids updated.
     fn lease_update(
         &mut self,
         ob: &Obj<'_>,
         mut q: Q,
         mut sets: Vec<String>,
         set: &[(Column, Expr)],
-        body: &[RPatch],
         items: &[(i64, String)],
-        require_all: bool,
-    ) -> Result<Outcome> {
+    ) -> Result<BTreeSet<i64>> {
         for (c, e) in set {
             let v = ob.assign(&mut q, c, e)?;
             sets.push(format!("{} = {v}", Obj::col_name(c)));
@@ -616,11 +565,25 @@ impl Run<'_> {
              AND \"{t}\".state = 'leased' AND \"{t}\".due_at > {now} RETURNING \"{t}\".id",
             sets = sets.join(", ")
         );
-        let done: BTreeSet<i64> = self
+        Ok(self
             .query(&q)?
             .iter()
             .map(|r| r[0].int())
-            .collect::<std::result::Result<_, _>>()?;
+            .collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// After a settle or renew updated `done`: a stale item rejects with
+    /// `require_all`; otherwise bodies are patched and each item reported
+    /// `ok` or `stale` (ADR-027 D6).
+    fn leased(
+        &mut self,
+        ob: &Obj<'_>,
+        body: &[RPatch],
+        set: &[(Column, Expr)],
+        items: &[(i64, String)],
+        require_all: bool,
+        done: BTreeSet<i64>,
+    ) -> Result<Outcome> {
         if require_all && items.iter().any(|(id, _)| !done.contains(id)) {
             return Ok(Outcome::Rejected(RejectReason::StaleLease));
         }
@@ -638,25 +601,26 @@ impl Run<'_> {
         )))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn update(
-        &mut self,
-        o: &DslObj,
-        sel: &Selection,
-        set: &[(Column, Expr)],
-        body: &[RPatch],
-        leased: LeasedPolicy,
-        limit: u32,
-        on_limit: OnLimit,
-        expect: &Option<Expect>,
-        override_merge: bool,
-    ) -> Result<Outcome> {
+    fn update(&mut self, u: &RUpdate) -> Result<Outcome> {
+        let RUpdate {
+            obj: o,
+            sel,
+            set,
+            body,
+            leased,
+            limit,
+            on_limit,
+            expect,
+            override_merge,
+        } = u;
+        let (leased, limit, on_limit, override_merge) =
+            (*leased, *limit, *on_limit, *override_merge);
         let skip_leased = |q: &mut Q| {
             let now = q.now();
             format!(" AND NOT (o.state = 'leased' AND o.due_at > {now})")
         };
         let extra: Option<&dyn Fn(&mut Q) -> String> =
-            if o.kind == Kind::Queue && leased == LeasedPolicy::Skip {
+            if o.kind() == Kind::Queue && leased == LeasedPolicy::Skip {
                 Some(&skip_leased)
             } else {
                 None
@@ -671,7 +635,7 @@ impl Run<'_> {
             return Ok(u);
         }
         let take: Vec<i64> = ids.iter().copied().take(limit as usize).collect();
-        let ob = Obj::for_write(self.schema, o);
+        let ob = Obj::new(o, "").for_write();
         let a = ob.alias.clone();
         let mut q = Q::new(self.now);
         let now = q.now();
@@ -681,8 +645,9 @@ impl Run<'_> {
             assigned.push((c.clone(), ob.assign(&mut q, c, e)?));
         }
         // Merge rules: no row may break one (ADR-027 D20).
-        if o.kind == Kind::Table && !override_merge && !take.is_empty() {
-            let decl = &self.schema.tables[&o.name];
+        if let (Some(TableObj { decl, .. }), false, false) =
+            (o.table(), override_merge, take.is_empty())
+        {
             let mut cq = Q::new(self.now);
             let mut rules = vec![];
             for (c, e) in set {
@@ -722,7 +687,7 @@ impl Run<'_> {
         let version = self.version()?;
         sets.push(format!("version = {}", q.int(version)));
         sets.push(format!("updated_at = {now}"));
-        if o.kind == Kind::Queue {
+        if o.kind() == Kind::Queue {
             if sets_state {
                 // The new state decides finished_at.
                 let pending = matches!(
@@ -770,9 +735,7 @@ impl Run<'_> {
                 "claim_at = CASE WHEN ({state_expr}) IN {ACTIVE} THEN ({due_expr}) END"
             ));
         }
-        if o.kind == Kind::Table
-            && let Some(ttl) = self.schema.tables[&o.name].expire_after_write
-        {
+        if let Some(ttl) = o.table().and_then(|t| t.decl.expire_after_write) {
             sets.push(format!(
                 "expires_at = ({now} + {})",
                 q.int(ttl.0.saturating_mul(1000))
@@ -801,7 +764,7 @@ impl Run<'_> {
     }
 
     fn select(&mut self, s: &RSelect) -> Result<Outcome> {
-        let ob = Obj::new(self.schema, &s.obj, "o");
+        let ob = Obj::new(&s.obj, "o");
         let mut q = Q::new(self.now);
         let mut cond = vec![ob.live(&mut q)];
         if let Some(p) = &s.filter {
@@ -877,8 +840,8 @@ impl Run<'_> {
         c: &Column,
         p: f64,
     ) -> Result<String> {
-        let outer = Obj::new(self.schema, &s.obj, "o");
-        let inner = Obj::new(self.schema, &s.obj, "o_p");
+        let outer = Obj::new(&s.obj, "o");
+        let inner = Obj::new(&s.obj, "o_p");
         let v = inner.col(q, c);
         let mut cond = vec![inner.live(q), format!("{v} IS NOT NULL")];
         if let Some(f) = &s.filter {
@@ -896,14 +859,10 @@ impl Run<'_> {
         ))
     }
 
-    fn insert_queue(
-        &mut self,
-        o: &DslObj,
-        rows: &[QueueRow],
-        on_conflict: OnConflict,
-    ) -> Result<Outcome> {
-        let decl = &self.schema.queues[&o.name];
-        let ob = Obj::new(self.schema, o, "o");
+    fn insert_queue(&mut self, i: &RInsertQueue) -> Result<Outcome> {
+        let (o, rows, on_conflict) = (&i.queue, &i.rows, i.on_conflict);
+        let decl = &o.decl;
+        let ob = Obj::queue(o, "o");
         let retention_us = decl.retention.0.saturating_mul(1000);
         let version = self.version()?;
         let fields: Vec<(&String, FieldType)> =
@@ -936,7 +895,7 @@ impl Run<'_> {
                     out.push(json!({"id": id, "key": k, "status": "exists"}));
                     continue;
                 }
-                self.delete_rows(o, &[id])?;
+                self.delete_rows(&ob, &[id])?;
             }
             let id = self
                 .counters
@@ -964,19 +923,15 @@ impl Run<'_> {
             new_ids.push(id);
             out.push(json!({"id": id, "key": r.key, "status": "inserted"}));
         }
-        let wob = Obj::for_write(self.schema, o);
+        let wob = Obj::queue(o, "").for_write();
         self.reindex_sets(&wob, &sets, &new_ids)?;
         Ok(Outcome::Done(Value::Array(out)))
     }
 
-    fn insert_table(
-        &mut self,
-        o: &DslObj,
-        rows: &[BTreeMap<String, Value>],
-        on_conflict: OnConflict,
-    ) -> Result<Outcome> {
-        let decl = &self.schema.tables[&o.name];
-        let ob = Obj::new(self.schema, o, "o");
+    fn insert_table(&mut self, i: &RInsertTable) -> Result<Outcome> {
+        let (o, rows, on_conflict) = (&i.table, &i.rows, i.on_conflict);
+        let decl = &o.decl;
+        let ob = Obj::table(o, "o");
         let version = self.version()?;
         let expires = decl
             .expire_after_write
@@ -1006,7 +961,7 @@ impl Run<'_> {
             Ok(p)
         };
         let sets = ob.indexed_sets();
-        let wob = Obj::for_write(self.schema, o);
+        let wob = Obj::table(o, "").for_write();
         if decl.sequenced {
             // The counter row is written in this transaction, so ids are
             // gapless and in commit order; the checker puts these inserts
@@ -1134,7 +1089,7 @@ impl Run<'_> {
                 }
                 _ if expired => {
                     // A row past its expiry gives up its key.
-                    self.delete_rows(o, &[id])?;
+                    self.delete_rows(&ob, &[id])?;
                     let id = self
                         .counters
                         .take(self.db, &format!("id:{}", ob.table), 1)?;
@@ -1158,11 +1113,11 @@ impl Run<'_> {
         let mut out = Swept::default();
         let schema = self.schema;
         for (name, decl) in &schema.queues {
-            let o = DslObj {
+            let o = DslObj::Queue(QueueObj {
                 name: name.clone(),
-                kind: Kind::Queue,
-            };
-            let ob = Obj::for_write(schema, &o);
+                decl: decl.clone(),
+            });
+            let ob = Obj::new(&o, "").for_write();
             let a = &ob.alias;
             let ids: Vec<i64> = self
                 .db
@@ -1205,17 +1160,17 @@ impl Run<'_> {
                 .iter()
                 .map(|r| r[0].int())
                 .collect::<std::result::Result<_, _>>()?;
-            out.deleted += self.delete_rows(&o, &ids)?;
+            out.deleted += self.delete_rows(&ob, &ids)?;
         }
         for (name, decl) in &schema.tables {
             if decl.expire_after_write.is_none() {
                 continue;
             }
-            let o = DslObj {
+            let o = DslObj::Table(TableObj {
                 name: name.clone(),
-                kind: Kind::Table,
-            };
-            let ob = Obj::for_write(schema, &o);
+                decl: decl.clone(),
+            });
+            let ob = Obj::new(&o, "").for_write();
             let ids: Vec<i64> = self
                 .db
                 .query(
@@ -1228,7 +1183,7 @@ impl Run<'_> {
                 .iter()
                 .map(|r| r[0].int())
                 .collect::<std::result::Result<_, _>>()?;
-            out.deleted += self.delete_rows(&o, &ids)?;
+            out.deleted += self.delete_rows(&ob, &ids)?;
         }
         // Request records go once the space's horizon passes their issue
         // time. The horizon only moves forward, and a request issued before
@@ -1251,13 +1206,13 @@ impl Run<'_> {
     /// with the token the claim granted.
     pub fn rehydrate_claims(&mut self, r: &Resolved, resp: &mut Response) -> Result<()> {
         for (i, queue, ids) in fireweed_dsl::exec::recorded_claims(r, resp) {
-            let cols = item_columns(self.schema, queue);
+            let cols = item_columns(queue);
             let exprs: Vec<String> = cols.iter().map(|(_, s, _)| format!("o.{s}")).collect();
             let rows = self.db.query(
                 &format!(
                     "SELECT {} FROM \"{}\" AS o WHERE o.id IN (SELECT value FROM json_each(?1))",
                     exprs.join(", "),
-                    crate::ddl::queue_table(queue)
+                    crate::ddl::queue_table(&queue.name)
                 ),
                 &[ids_json(&ids)],
             )?;

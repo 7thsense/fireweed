@@ -127,7 +127,7 @@ pub(crate) async fn rows(
 pub(crate) struct Space {
     pub id: i64,
     pub schema_name: String,
-    pub schema: std::sync::Arc<Schema>,
+    pub schema: Schema,
 }
 
 async fn load(c: &Client, tenant: &str, space: &str) -> Result<Option<(i64, Schema)>> {
@@ -440,7 +440,7 @@ async fn program(
     let sp = Space {
         id,
         schema_name: ddl::schema_name(id),
-        schema: schema.into(),
+        schema,
     };
     let r = check::resolve(&sp.schema, p)?;
     if !row.get::<_, bool>(4) {
@@ -492,7 +492,7 @@ async fn sweep(c: &mut Client, tenant: &str, space: &str, batch: u32) -> Result<
     let sp = Space {
         id,
         schema_name: ddl::schema_name(id),
-        schema: schema.into(),
+        schema,
     };
     let tx = c.transaction().await.map_err(db)?;
     let out = run::sweep(&tx, &sp, batch as i64).await.map_err(db)?;

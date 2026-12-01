@@ -2,7 +2,9 @@
 //! fragments with bound parameters. Every value is bound as text and cast in
 //! SQL; names are validated DSL names.
 
-use fireweed_dsl::check::{CmpOp, Column, Expr, Kind, Obj as DslObj, Operand, RPatch, RPred};
+use fireweed_dsl::check::{
+    CmpOp, Column, Expr, Kind, Obj as DslObj, Operand, QueueObj, RPatch, RPred, TableObj,
+};
 use fireweed_dsl::{FieldType, MaxAttempts, MergeRule};
 use serde_json::Value;
 
@@ -91,44 +93,39 @@ pub struct Obj {
     /// A table that declares `expire_after_write`.
     pub expires: bool,
     pub alias: String,
-    /// The space, for lookups into its other objects.
+    /// The space's PostgreSQL schema, for lookups into its other objects.
     pub schema_name: String,
-    pub schema: std::sync::Arc<fireweed_dsl::Schema>,
 }
 
 impl Obj {
-    pub fn new(
-        schema_name: &str,
-        schema: &std::sync::Arc<fireweed_dsl::Schema>,
-        o: &DslObj,
-        alias: &str,
-    ) -> Obj {
-        let (table, max_attempts, key, expires) = match o.kind {
-            Kind::Queue => (
-                crate::ddl::queue_table(schema_name, &o.name),
-                schema.queues[&o.name].max_attempts,
-                vec![],
-                false,
-            ),
-            Kind::Table => {
-                let t = &schema.tables[&o.name];
-                (
-                    crate::ddl::table_table(schema_name, &o.name),
-                    MaxAttempts::Unlimited,
-                    t.key.clone(),
-                    t.expire_after_write.is_some(),
-                )
-            }
-        };
+    pub fn new(schema_name: &str, o: &DslObj, alias: &str) -> Obj {
+        match o {
+            DslObj::Queue(q) => Obj::queue(schema_name, q, alias),
+            DslObj::Table(t) => Obj::table(schema_name, t, alias),
+        }
+    }
+
+    pub fn queue(schema_name: &str, q: &QueueObj, alias: &str) -> Obj {
         Obj {
-            table,
-            kind: o.kind,
-            max_attempts,
-            key,
-            expires,
+            table: crate::ddl::queue_table(schema_name, &q.name),
+            kind: Kind::Queue,
+            max_attempts: q.decl.max_attempts,
+            key: vec![],
+            expires: false,
             alias: alias.into(),
             schema_name: schema_name.into(),
-            schema: schema.clone(),
+        }
+    }
+
+    pub fn table(schema_name: &str, t: &TableObj, alias: &str) -> Obj {
+        Obj {
+            table: crate::ddl::table_table(schema_name, &t.name),
+            kind: Kind::Table,
+            max_attempts: MaxAttempts::Unlimited,
+            key: t.decl.key.clone(),
+            expires: t.decl.expire_after_write.is_some(),
+            alias: alias.into(),
+            schema_name: schema_name.into(),
         }
     }
 }
@@ -262,12 +259,7 @@ impl Obj {
                 filter,
             } => {
                 // An indexed lookup into another object of the same space.
-                let inner = Obj::new(
-                    &self.schema_name,
-                    &self.schema,
-                    obj,
-                    &format!("{}_x", self.alias),
-                );
+                let inner = Obj::new(&self.schema_name, obj, &format!("{}_x", self.alias));
                 let mut conds = vec![inner.live()];
                 for (c, v) in matches {
                     conds.push(format!("{} = {}", inner.col(c), self.operand(q, v)));

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-use crate::check::{RStatement, Resolved};
+use crate::check::{QueueObj, RStatement, Resolved};
 use crate::{Durability, Expect, OnUnmet, RejectReason, Rejection, Response, Status};
 
 /// What one statement did.
@@ -90,7 +90,7 @@ impl Results {
 pub fn compact_claims(r: &Resolved, resp: &Response) -> Response {
     let mut out = resp.clone();
     for (st, res) in r.statements.iter().zip(out.results.iter_mut()) {
-        if matches!(st, RStatement::Claim { .. })
+        if matches!(st, RStatement::Claim(_))
             && let Value::Array(items) = res
         {
             for it in items.iter_mut() {
@@ -102,16 +102,19 @@ pub fn compact_claims(r: &Resolved, resp: &Response) -> Response {
 }
 
 /// The claims in a recorded response that a replay re-reads: for each claim
-/// statement with items, its queue and the item ids.
-pub fn recorded_claims<'r>(r: &'r Resolved, resp: &Response) -> Vec<(usize, &'r str, Vec<i64>)> {
+/// statement with items, its index, its queue and the item ids.
+pub fn recorded_claims<'r>(
+    r: &'r Resolved,
+    resp: &Response,
+) -> Vec<(usize, &'r QueueObj, Vec<i64>)> {
     r.statements
         .iter()
         .zip(&resp.results)
         .enumerate()
         .filter_map(|(i, (st, res))| match (st, res) {
-            (RStatement::Claim { obj, .. }, Value::Array(items)) if !items.is_empty() => Some((
+            (RStatement::Claim(c), Value::Array(items)) if !items.is_empty() => Some((
                 i,
-                obj.name.as_str(),
+                &c.queue,
                 items.iter().filter_map(|it| it["id"].as_i64()).collect(),
             )),
             _ => None,

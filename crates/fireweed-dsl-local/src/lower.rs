@@ -1,11 +1,13 @@
-//! Lowering resolved operands, predicates and assignments to SQLite and
-//! Turso SQL with bound parameters. Values are bound, never spliced into
+//! Lowering resolved operands, predicates and assignments to Turso SQL with
+//! bound parameters. Values are bound, never spliced into
 //! SQL; names in SQL are validated DSL names.
 
 use std::collections::BTreeMap;
 
-use fireweed_dsl::check::{CmpOp, Column, Expr, Kind, Obj as DslObj, Operand, RPred};
-use fireweed_dsl::{Error, FieldDecl, FieldType, MaxAttempts, MergeRule, Result, Schema};
+use fireweed_dsl::check::{
+    CmpOp, Column, Expr, Kind, Obj as DslObj, Operand, QueueObj, RPred, TableObj,
+};
+use fireweed_dsl::{Error, FieldDecl, FieldType, MaxAttempts, MergeRule, Result};
 use serde_json::Value;
 
 use crate::ddl::{field_index, queue_table, set_table, table_table};
@@ -160,7 +162,6 @@ pub fn json_path(p: &[String]) -> String {
 /// by its table name in an `UPDATE`; a lookup into another object of the
 /// space gets the alias `<alias>_x`.
 pub struct Obj<'a> {
-    pub name: String,
     pub table: String,
     pub kind: Kind,
     pub max_attempts: MaxAttempts,
@@ -168,56 +169,51 @@ pub struct Obj<'a> {
     pub key: Vec<String>,
     pub expires: bool,
     pub alias: String,
-    pub schema: &'a Schema,
+    fields: &'a BTreeMap<String, FieldDecl>,
 }
 
 pub const ACTIVE: &str = "('pending', 'leased')";
 
 impl<'a> Obj<'a> {
-    pub fn new(schema: &'a Schema, o: &DslObj, alias: &str) -> Obj<'a> {
-        let (table, max_attempts, key, expires) = match o.kind {
-            Kind::Queue => (
-                queue_table(&o.name),
-                schema.queues[&o.name].max_attempts,
-                vec![],
-                false,
-            ),
-            Kind::Table => {
-                let t = &schema.tables[&o.name];
-                (
-                    table_table(&o.name),
-                    MaxAttempts::Unlimited,
-                    t.key.clone(),
-                    t.expire_after_write.is_some(),
-                )
-            }
-        };
+    pub fn new(o: &'a DslObj, alias: &str) -> Obj<'a> {
+        match o {
+            DslObj::Queue(q) => Obj::queue(q, alias),
+            DslObj::Table(t) => Obj::table(t, alias),
+        }
+    }
+
+    pub fn queue(q: &'a QueueObj, alias: &str) -> Obj<'a> {
         Obj {
-            name: o.name.clone(),
-            table,
-            kind: o.kind,
-            max_attempts,
-            key,
-            expires,
+            table: queue_table(&q.name),
+            kind: Kind::Queue,
+            max_attempts: q.decl.max_attempts,
+            key: vec![],
+            expires: false,
             alias: alias.into(),
-            schema,
+            fields: &q.decl.fields,
+        }
+    }
+
+    pub fn table(t: &'a TableObj, alias: &str) -> Obj<'a> {
+        Obj {
+            table: table_table(&t.name),
+            kind: Kind::Table,
+            max_attempts: MaxAttempts::Unlimited,
+            key: t.decl.key.clone(),
+            expires: t.decl.expire_after_write.is_some(),
+            alias: alias.into(),
+            fields: &t.decl.fields,
         }
     }
 
     /// The object as used by an `UPDATE` or `DELETE`, named by its table.
-    pub fn for_write(schema: &'a Schema, o: &DslObj) -> Obj<'a> {
-        let t = match o.kind {
-            Kind::Queue => queue_table(&o.name),
-            Kind::Table => table_table(&o.name),
-        };
-        Obj::new(schema, o, &t)
+    pub fn for_write(mut self) -> Obj<'a> {
+        self.alias = self.table.clone();
+        self
     }
 
     pub fn fields(&self) -> &'a BTreeMap<String, FieldDecl> {
-        match self.kind {
-            Kind::Queue => &self.schema.queues[&self.name].fields,
-            Kind::Table => &self.schema.tables[&self.name].fields,
-        }
+        self.fields
     }
 
     /// Declared `text_set` fields with an index, which have side tables.
@@ -396,7 +392,7 @@ impl<'a> Obj<'a> {
                 filter,
             } => {
                 // An indexed lookup into another object of the same space.
-                let inner = Obj::new(self.schema, obj, &format!("{}_x", self.alias));
+                let inner = Obj::new(obj, &format!("{}_x", self.alias));
                 let mut conds = vec![inner.live(q)];
                 for (c, v) in matches {
                     conds.push(format!("{} = {}", inner.col(q, c), self.operand(q, v)?));
