@@ -3,14 +3,18 @@
 //! A [`Schema`] declares a space's queues, tables and reads. A [`Program`]
 //! is a list of [`Statement`]s run as one transaction. Both are read from
 //! YAML or JSON. [`check::resolve`] checks a program against a schema and
-//! returns the resolved statements an executor lowers to SQL.
+//! returns the resolved statements an executor lowers to SQL. [`Executor`]
+//! is the interface every backend implements, so a consumer can run against
+//! PostgreSQL or Turso without depending on either.
 
 #![forbid(unsafe_code)]
 
 pub mod check;
 mod doc;
+mod executor;
 
 pub use doc::*;
+pub use executor::{BoxFuture, Executor, Swept};
 
 /// Errors that change nothing and are not recorded (API-008 §Transactions).
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -49,6 +49,8 @@ use fireweed_dsl::{
 
 pub use err::{DataPlaneError, SpaceKey, is_busy, is_rate_limited, is_superseded};
 pub use run::Swept;
+
+mod executor;
 pub use sql::{Backend, ScanProbe};
 
 use run::{Counters, Outcome, Run};

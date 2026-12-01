@@ -125,6 +125,7 @@ The owner's statements of intent, in order:
 | D64 | Asked when ADR-027 takes effect: "Accept now, scrub docs" | Owner, 2026-11-16 | Adopted. ADR-027 is accepted. |
 | D65 | Asked whether to remove the pre-DSL implementation and its documents now or at the cutover: "Remove it now" | Owner, 2026-11-16 | Adopted. The repository holds the DSL and its PostgreSQL executor only. The earlier queue crates, their documents, formal models, CI lanes and release tooling are removed. |
 | D66 | Told the crates could be consumed by git revision: "Both of those are supposed to be released. Do not use vendoring or git pins, get the release cut." | Owner, 2026-11-30 | Adopted. `fireweed-dsl`, `fireweed-dsl-postgres` and `fireweed-umf` are published to crates.io from a `vX.Y.Z` tag on main by `release.yml`, with Trusted Publishing only ("we need to set up trusted publishing"). crates.io can't use Trusted Publishing for a crate's first version, so the owner publishes each crate's first version (0.33.0) once from their machine, then sets each crate to trusted publishing only; `fireweed-umf` depends on UMF 0.10.15 from crates.io. Consumers depend on versions, never on git revisions or vendored copies. On 2026-12-01 the owner asked for "a new release with all the necessary crates", so `fireweed-dsl-local` is published too from 0.35.0, its first version published once by the owner like the others; `fireweed-dsl-conformance` stays unpublished (test-only, and it includes the microsite's examples). |
+| D67 | "Snorri should not be dependent on a specific fireweed backend" and "It should be able to operate against postgres or the turso+s3 backend" | Owner, 2026-12-01 | Adopted. `fireweed-dsl` defines `Executor`, the five functions as one trait. `fireweed_dsl_postgres::PgExecutor` (a pool of connections) and `fireweed_dsl_local::Local` (SQLite, or Turso MVCC with its log in S3) implement it. A consumer depends on `fireweed-dsl` only and holds an `Arc<dyn Executor>`; the host chooses the backend at startup. The conformance suite runs the same programs through the trait on every backend (API-008 §Executors). |
 
 ## Decision
 
@@ -262,9 +263,9 @@ A field updated with `{add: …}` holds a count within a space.
 
 | Crate | Role |
 |-------|------|
-| `fireweed-dsl` | The schema and program types, YAML and JSON reading, and the checker. No I/O. |
-| `fireweed-dsl-postgres` | The PostgreSQL executor: DDL from a schema, SQL for each statement, and the functions `apply_schema`, `get_schema`, `execute`, `execute_batch` and `sweep`. |
-| `fireweed-dsl-local` | The SQLite and Turso executor: the same functions over one database per space, with the log shipped to object storage (§Durability). Published from 0.35.0 (D66). |
+| `fireweed-dsl` | The schema and program types, YAML and JSON reading, the checker, and the `Executor` trait every backend implements (D67). No I/O. |
+| `fireweed-dsl-postgres` | The PostgreSQL executor: DDL from a schema, SQL for each statement, and the functions `apply_schema`, `get_schema`, `execute`, `execute_batch` and `sweep`; `PgExecutor` implements `Executor` over a pool of connections. |
+| `fireweed-dsl-local` | The SQLite and Turso executor: the same functions over one database per space, with the log shipped to object storage (§Durability); `Local` implements `Executor`. Published from 0.35.0 (D66). |
 | `fireweed-dsl-conformance` | The conformance cases every executor runs. Not published. |
 
 The SQLite and Turso executor keeps the same statement shapes

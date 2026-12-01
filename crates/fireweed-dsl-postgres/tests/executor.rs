@@ -245,3 +245,11 @@ async fn insert_racing_the_same_key_reports_its_id() {
     assert!(again.replayed && again.status == Status::Committed);
     assert_eq!(again.results[0][0]["id"], e["id"]);
 }
+
+/// A consumer's view: the shared programs through `Arc<dyn Executor>`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn through_the_executor_trait() {
+    let Some(pg) = Pg::from_env() else { return };
+    let e = fireweed_dsl_postgres::PgExecutor::new(pg.url.parse().unwrap());
+    fireweed_dsl_conformance::interface::through_executor(std::sync::Arc::new(e)).await;
+}

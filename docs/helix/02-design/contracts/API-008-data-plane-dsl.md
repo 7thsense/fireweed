@@ -606,6 +606,44 @@ engine's levels.
 | Programs per `execute_batch` | 64 |
 | Statement timeout | 5 s |
 
+## Executors
+
+A consumer depends on `fireweed-dsl` only and calls the five functions
+through its `Executor` trait, so the same code runs on any backend
+(ADR-027 D67):
+
+```rust
+pub trait Executor: Send + Sync {
+    fn apply_schema<'a>(&'a self, tenant: &'a str, space: &'a str,
+        schema: &'a Schema, expected: Option<i64>) -> BoxFuture<'a, Result<Applied>>;
+    fn get_schema<'a>(&'a self, tenant: &'a str, space: &'a str)
+        -> BoxFuture<'a, Result<Option<Schema>>>;
+    fn execute<'a>(&'a self, tenant: &'a str, space: &'a str,
+        program: &'a Program) -> BoxFuture<'a, Result<Response>>;
+    fn execute_batch<'a>(&'a self, tenant: &'a str, space: &'a str,
+        programs: &'a [Program]) -> BoxFuture<'a, Result<Vec<Result<Response>>>>;
+    fn sweep<'a>(&'a self, tenant: &'a str, space: &'a str, batch: u32)
+        -> BoxFuture<'a, Result<Swept>>;
+}
+```
+
+The consumer holds an `Arc<dyn Executor>`. The host picks the backend when
+it starts:
+
+| Backend | Crate and type | Constructed from |
+|---------|----------------|------------------|
+| PostgreSQL 18 | `fireweed_dsl_postgres::PgExecutor` | `PgExecutor::new(config)` (no TLS), or `with_connector` for TLS. Calls share a pool of connections. |
+| Turso MVCC, log in S3 | `fireweed_dsl_local::Local` | `Local::open(Config)` with `Backend::TursoMvcc` and `Shipping` over `S3LogStore` (feature `s3`) |
+| SQLite | `fireweed_dsl_local::Local` | `Local::open(Config)` with `Backend::Sqlite` |
+
+Calls may run concurrently from many tasks; each is its own transaction.
+The implementations need a Tokio runtime. The local executor runs each call
+on Tokio's blocking pool, because it waits on fsync and, for `durable`, on
+shipping. A call dropped part way never hands back a PostgreSQL connection
+with an open transaction. Errors are the same on both backends. The local
+executor's ownership and shipping errors arrive as `unavailable` with fixed
+prefixes (`instance superseded`, `space busy`, `rate limited`).
+
 ## The PostgreSQL executor
 
 The target is PostgreSQL 18 (ADR-027 D44).
@@ -761,3 +799,6 @@ schema creates and an insert racing a same-key insert. They cover:
 - that the sweep deletes finished items past retention and expired rows,
   and an insert takes over such a key before it runs;
 - descending priority, a relative `eligible_at`, and a renew in time.
+- the same programs through `Arc<dyn Executor>` on every backend: a
+  schema, an insert, claims from four concurrent tasks that never lease an
+  item twice, a settle, a batch and a sweep (§Executors).

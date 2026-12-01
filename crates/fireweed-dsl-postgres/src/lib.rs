@@ -9,10 +9,14 @@
 //! between calls: each call reads the space's schema from the database,
 //! checks the program against it, and runs it. Queries are sent unprepared
 //! with text parameters (`query_typed`), so each costs one round trip.
+//!
+//! [`PgExecutor`] wraps these functions in [`fireweed_dsl::Executor`] over a
+//! pool of connections, so a consumer can hold it as a `dyn Executor`.
 
 #![forbid(unsafe_code)]
 
 mod ddl;
+mod executor;
 mod lower;
 mod run;
 
@@ -22,6 +26,7 @@ use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Client, Row, Transaction};
 
 pub use ddl::CATALOG;
+pub use executor::PgExecutor;
 use lower::Q;
 
 /// How many times a program retries a deadlock or serialization failure.
@@ -442,14 +447,8 @@ async fn program(
     Ok(resp)
 }
 
-/// What one sweep pass changed.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Swept {
-    /// Leased items whose leases expired, written back as pending or failed.
-    pub expired_leases: u64,
-    /// Finished items, expired table rows and request records deleted.
-    pub deleted: u64,
-}
+/// What one sweep pass changed (the shared type).
+pub use fireweed_dsl::Swept;
 
 /// Writes back time-driven state and deletes what retention has expired,
 /// at most `batch` rows per object (API-008 §Time). Rows other

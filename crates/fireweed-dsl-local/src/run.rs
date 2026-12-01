@@ -1170,14 +1170,7 @@ impl Run<'_> {
     }
 }
 
-/// What one sweep pass changed.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Swept {
-    /// Leased items whose leases expired, written back as pending or failed.
-    pub expired_leases: u64,
-    /// Finished items, expired table rows and request records deleted.
-    pub deleted: u64,
-}
+pub use fireweed_dsl::Swept;
 
 impl Run<'_> {
     /// Writes back expired leases and deletes what retention expired, at

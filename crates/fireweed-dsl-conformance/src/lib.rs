@@ -19,14 +19,10 @@ use fireweed_dsl::{Applied, Error, Program, Response, Result, Schema, from_yaml}
 use serde_json::Value;
 
 pub mod cases;
+pub mod interface;
 pub mod site;
 
-/// What one sweep pass changed.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Swept {
-    pub expired_leases: u64,
-    pub deleted: u64,
-}
+pub use fireweed_dsl::Swept;
 
 /// An executor under test: makes connections.
 pub trait Executor: Send + Sync + 'static {

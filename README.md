@@ -24,10 +24,10 @@ is due. The executor keeps nothing in the process between calls.
 
 | Crate | What it is |
 |-------|------------|
-| `fireweed-dsl` | Schema and program documents, and the checker that resolves a program against a schema. |
-| `fireweed-dsl-postgres` | The PostgreSQL 18 executor: `apply_schema`, `get_schema`, `execute`, `execute_batch` and `sweep`. |
+| `fireweed-dsl` | Schema and program documents, the checker that resolves a program against a schema, and the `Executor` trait every backend implements. |
+| `fireweed-dsl-postgres` | The PostgreSQL 18 executor: `apply_schema`, `get_schema`, `execute`, `execute_batch` and `sweep`; `PgExecutor` implements `Executor`. |
 | `fireweed-umf` | Space schemas as UMF core 0.10 documents with the `fireweed.space` extension (API-009). |
-| `fireweed-dsl-local` | The SQLite and Turso executor: the same functions over one database per space on local disk, with the log optionally shipped to S3 (feature `s3`). |
+| `fireweed-dsl-local` | The SQLite and Turso executor: the same functions over one database per space on local disk, with the log optionally shipped to S3 (feature `s3`); `Local` implements `Executor`. |
 
 All four are on crates.io:
 
@@ -37,6 +37,20 @@ fireweed-dsl = "0.35"
 fireweed-dsl-postgres = "0.35"
 fireweed-umf = "0.35"   # only for UMF schema documents
 fireweed-dsl-local = "0.35"   # only for the in-process SQLite/Turso executor
+```
+
+Application code depends on `fireweed-dsl` alone and takes an
+`Arc<dyn fireweed_dsl::Executor>`; only the binary that starts it names a
+backend:
+
+```rust
+use std::sync::Arc;
+use fireweed_dsl::Executor;
+
+let exec: Arc<dyn Executor> = match backend {
+    "postgres" => Arc::new(fireweed_dsl_postgres::PgExecutor::new(url.parse()?)),
+    _ => Arc::new(fireweed_dsl_local::Local::open(local_config)?),
+};
 ```
 
 Releases are cut by pushing a tag `vX.Y.Z` from `main`; see

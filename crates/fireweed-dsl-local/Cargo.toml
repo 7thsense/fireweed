@@ -19,11 +19,13 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 aws-sdk-s3 = { version = "1.122", default-features = false, features = ["default-https-client", "http-1x", "rt-tokio", "behavior-version-latest"], optional = true }
 aws-config = { version = "1", default-features = false, features = ["rt-tokio", "behavior-version-latest", "default-https-client"], optional = true }
 aws-credential-types = { version = "1", optional = true }
-tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
+# The `Executor` impl runs calls on Tokio's blocking pool.
+tokio = { version = "1", features = ["rt"] }
 
 [features]
 # The S3 log store (`ship::s3::S3LogStore`).
-s3 = ["dep:aws-sdk-s3", "dep:aws-config", "dep:aws-credential-types", "dep:tokio"]
+s3 = ["dep:aws-sdk-s3", "dep:aws-config", "dep:aws-credential-types", "tokio/rt-multi-thread"]
 
 [dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 fireweed-dsl-conformance = { path = "../fireweed-dsl-conformance" }

@@ -115,14 +115,32 @@ impl Conn for LocalConn {
 mod sqlite {
     use super::*;
     suite!(make(Backend::Sqlite, false));
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn through_the_executor_trait() {
+        let e = make(Backend::Sqlite, false).unwrap();
+        fireweed_dsl_conformance::interface::through_executor(Arc::new(e.engine)).await;
+    }
 }
 
 mod turso {
     use super::*;
     suite!(make(Backend::TursoMvcc, false));
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn through_the_executor_trait() {
+        let e = make(Backend::TursoMvcc, false).unwrap();
+        fireweed_dsl_conformance::interface::through_executor(Arc::new(e.engine)).await;
+    }
 }
 
 mod turso_ship {
     use super::*;
     suite!(make(Backend::TursoMvcc, true));
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn through_the_executor_trait() {
+        let e = make(Backend::TursoMvcc, true).unwrap();
+        fireweed_dsl_conformance::interface::through_executor(Arc::new(e.engine)).await;
+    }
 }
