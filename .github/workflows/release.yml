@@ -69,8 +69,10 @@ jobs:
       - name: Test against PostgreSQL 18
         run: cargo test --workspace --locked
 
-      - name: Package every crate
-        run: cargo package --workspace --locked
+      # Only the published crates; fireweed-dsl-local and
+      # fireweed-dsl-conformance are `publish = false`.
+      - name: Package the published crates
+        run: cargo package --locked -p fireweed-dsl -p fireweed-dsl-postgres -p fireweed-umf
 
   publish:
     needs: verify

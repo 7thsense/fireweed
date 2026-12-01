@@ -32,9 +32,9 @@ All three are on crates.io:
 
 ```toml
 [dependencies]
-fireweed-dsl = "0.33"
-fireweed-dsl-postgres = "0.33"
-fireweed-umf = "0.33"   # only for UMF schema documents
+fireweed-dsl = "0.34"
+fireweed-dsl-postgres = "0.34"
+fireweed-umf = "0.34"   # only for UMF schema documents
 ```
 
 Releases are cut by pushing a tag `vX.Y.Z` from `main`; see

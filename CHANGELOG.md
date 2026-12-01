@@ -5,6 +5,24 @@ tests the crates against PostgreSQL 18, publishes `fireweed-dsl`, `fireweed-dsl-
 and `fireweed-umf` to crates.io with Trusted Publishing, and creates the GitHub Release. All three share one
 version.
 
+## [0.34.0] - 2026-12-01
+
+The local executor and a conformance suite shared by every executor (ADR-027 §4, API-008
+§Conformance). The published crates' code is unchanged from 0.33.0.
+
+- `fireweed-dsl-local` (not published to crates.io): the DSL executor for one
+  SQLite or Turso MVCC database per space on local disk, with the same five functions as
+  the PostgreSQL executor. Each statement compiles to indexed SQL; nothing is held in
+  memory between calls. Turso's log can ship to a directory or S3 (feature `s3`), with
+  restore, takeover and an epoch fence.
+- `fireweed-dsl-conformance` (not published): the executor tests, rewritten so any
+  executor can run them, plus the microsite's examples. PostgreSQL, SQLite, Turso, and
+  Turso with log shipping each pass all 25 cases. On the local executor, a case fails if a
+  statement's query plan scans a whole table.
+- `deny.toml` waives RUSTSEC-2026-0543 (`chrono` unmaintained), which reaches the build
+  only through `turso_core` 0.8.3.
+- The release packages only the three published crates.
+
 ## [0.33.0] - 2026-11-30
 
 First release of the data-plane DSL (ADR-027, API-008).
