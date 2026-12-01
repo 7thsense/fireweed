@@ -1,9 +1,16 @@
 # Changelog
 
 Releases are cut by pushing a tag `vX.Y.Z` from `main`; `.github/workflows/release.yml`
-tests the crates against PostgreSQL 18, publishes `fireweed-dsl`, `fireweed-dsl-postgres`
-and `fireweed-umf` to crates.io with Trusted Publishing, and creates the GitHub Release. All three share one
-version.
+tests the crates against PostgreSQL 18, publishes `fireweed-dsl`, `fireweed-dsl-postgres`,
+`fireweed-umf` and `fireweed-dsl-local` to crates.io with Trusted Publishing, and creates the GitHub
+Release. All four share one version.
+
+## [0.35.0] - 2026-12-01
+
+- `fireweed-dsl-local` is published to crates.io for the first time: the in-process
+  SQLite and Turso MVCC executor described under 0.34.0, with feature `s3` for the S3 log
+  store. Its code is unchanged from 0.34.0. The other three crates are unchanged.
+- `fireweed-dsl-conformance` stays unpublished; it is the executors' test suite.
 
 ## [0.34.0] - 2026-12-01
 

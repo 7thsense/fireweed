@@ -27,14 +27,16 @@ is due. The executor keeps nothing in the process between calls.
 | `fireweed-dsl` | Schema and program documents, and the checker that resolves a program against a schema. |
 | `fireweed-dsl-postgres` | The PostgreSQL 18 executor: `apply_schema`, `get_schema`, `execute`, `execute_batch` and `sweep`. |
 | `fireweed-umf` | Space schemas as UMF core 0.10 documents with the `fireweed.space` extension (API-009). |
+| `fireweed-dsl-local` | The SQLite and Turso executor: the same functions over one database per space on local disk, with the log optionally shipped to S3 (feature `s3`). |
 
-All three are on crates.io:
+All four are on crates.io:
 
 ```toml
 [dependencies]
-fireweed-dsl = "0.34"
-fireweed-dsl-postgres = "0.34"
-fireweed-umf = "0.34"   # only for UMF schema documents
+fireweed-dsl = "0.35"
+fireweed-dsl-postgres = "0.35"
+fireweed-umf = "0.35"   # only for UMF schema documents
+fireweed-dsl-local = "0.35"   # only for the in-process SQLite/Turso executor
 ```
 
 Releases are cut by pushing a tag `vX.Y.Z` from `main`; see

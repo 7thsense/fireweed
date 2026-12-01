@@ -4,7 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish = false
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+keywords = ["queue", "dsl", "sqlite", "turso", "workflow"]
+categories.workspace = true
 description = "Local executor for Fireweed's data-plane DSL (API-008): one Turso MVCC (or SQLite) database per space on local disk, with its log shipped to object storage."
 
 [dependencies]
