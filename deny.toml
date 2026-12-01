@@ -1,6 +1,13 @@
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+    # chrono is unmaintained (not a vulnerability). It reaches the build only
+    # through turso_core 0.8.3 / turso_ext 0.8.4 in fireweed-dsl-local, the
+    # latest stable Turso. Drop this when Turso stops depending on chrono.
+    # Waived by the project owner on 2026-12-01.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained chrono via turso_core; no fixed Turso release yet" },
+]
 
 [bans]
 multiple-versions = "warn"
