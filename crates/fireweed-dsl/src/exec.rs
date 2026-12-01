@@ -8,7 +8,18 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use crate::check::{QueueObj, RStatement, Resolved};
-use crate::{Durability, Expect, OnUnmet, RejectReason, Rejection, Response, Status};
+use crate::{Durability, Expect, FieldType, OnUnmet, RejectReason, Rejection, Response, Status};
+
+/// The system columns a claimed item reports (API-008 §claim), besides its
+/// lease token and its declared fields.
+pub const CLAIMED_COLUMNS: &[(&str, FieldType)] = &[
+    ("id", FieldType::Int),
+    ("key", FieldType::Text),
+    ("attempts", FieldType::Int),
+    ("priority", FieldType::Int),
+    ("version", FieldType::Int),
+    ("body", FieldType::Json),
+];
 
 /// What one statement did.
 #[derive(Clone, Debug, PartialEq)]

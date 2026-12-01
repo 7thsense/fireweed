@@ -92,17 +92,10 @@ fn exclusion_only(p: &RPred) -> bool {
 
 /// The columns a claim returns, besides its token.
 fn item_columns(queue: &QueueObj) -> Vec<(String, String, FieldType)> {
-    let mut cols: Vec<(String, String, FieldType)> = [
-        ("id", FieldType::Int),
-        ("key", FieldType::Text),
-        ("attempts", FieldType::Int),
-        ("priority", FieldType::Int),
-        ("version", FieldType::Int),
-        ("body", FieldType::Json),
-    ]
-    .iter()
-    .map(|(c, t)| (c.to_string(), c.to_string(), *t))
-    .collect();
+    let mut cols: Vec<(String, String, FieldType)> = fireweed_dsl::exec::CLAIMED_COLUMNS
+        .iter()
+        .map(|(c, t)| (c.to_string(), c.to_string(), *t))
+        .collect();
     for (f, d) in &queue.decl.fields {
         cols.push((f.clone(), format!("\"f_{f}\""), d.ty));
     }

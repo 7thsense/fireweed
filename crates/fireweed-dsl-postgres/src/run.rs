@@ -427,16 +427,22 @@ async fn update(tx: &Transaction<'_>, sp: &Space, u: &RUpdate) -> R {
     Ok(Outcome::Done(out))
 }
 
-/// The JSON a claim returns for a queue item, with its lease token.
-fn item_json(queue: &QueueObj, ob: &Obj) -> String {
-    let mut cols: Vec<(String, String)> = ["id", "key", "attempts", "priority", "version", "body"]
+/// A claimed item's columns (API-008 §claim), as (name, SQL) over `o`.
+fn item_columns(queue: &QueueObj) -> Vec<(String, String)> {
+    let mut cols: Vec<(String, String)> = fireweed_dsl::exec::CLAIMED_COLUMNS
         .iter()
-        .map(|c| (c.to_string(), format!("o.{c}")))
+        .map(|(c, _)| (c.to_string(), format!("o.{c}")))
         .collect();
-    cols.push(("token".into(), "o.lease_token".into()));
     for f in queue.decl.fields.keys() {
         cols.push((f.clone(), format!("o.\"f_{f}\"")));
     }
+    cols
+}
+
+/// The JSON a claim returns for a queue item, with its lease token.
+fn item_json(queue: &QueueObj, ob: &Obj) -> String {
+    let mut cols = item_columns(queue);
+    cols.push(("token".into(), "o.lease_token".into()));
     ob.json_of(&cols)
 }
 
@@ -962,17 +968,9 @@ pub async fn rehydrate_claims(
         let ob = queue_obj(sp, queue);
         let mut q = Q::default();
         let p = q.bind_ids(&ids);
-        let mut cols: Vec<(String, String)> =
-            ["id", "key", "attempts", "priority", "version", "body"]
-                .iter()
-                .map(|c| (c.to_string(), format!("o.{c}")))
-                .collect();
-        for f in queue.decl.fields.keys() {
-            cols.push((f.clone(), format!("o.\"f_{f}\"")));
-        }
         q.sql = format!(
             "SELECT {}::text FROM {} o WHERE o.id = ANY({p})",
-            ob.json_of(&cols),
+            ob.json_of(&item_columns(queue)),
             ob.table
         );
         let mut current = BTreeMap::new();
