@@ -33,10 +33,10 @@ All four are on crates.io:
 
 ```toml
 [dependencies]
-fireweed-dsl = "0.35"
-fireweed-dsl-postgres = "0.35"
-fireweed-umf = "0.35"   # only for UMF schema documents
-fireweed-dsl-local = "0.35"   # only for the in-process SQLite/Turso executor
+fireweed-dsl = "0.36"
+fireweed-dsl-postgres = "0.36"
+fireweed-umf = "0.36"   # only for UMF schema documents
+fireweed-dsl-local = "0.36"   # only for the in-process SQLite/Turso executor
 ```
 
 Application code depends on `fireweed-dsl` alone and takes an

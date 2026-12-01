@@ -5,6 +5,21 @@ tests the crates against PostgreSQL 18, publishes `fireweed-dsl`, `fireweed-dsl-
 `fireweed-umf` and `fireweed-dsl-local` to crates.io with Trusted Publishing, and creates the GitHub
 Release. All four share one version.
 
+## [0.36.0] - 2026-12-01
+
+One interface for every backend (ADR-027 D67): a consumer depends on `fireweed-dsl`
+alone and runs against PostgreSQL or Turso with its log in S3, chosen at startup.
+
+- `fireweed-dsl`: the `Executor` trait (`apply_schema`, `get_schema`, `execute`,
+  `execute_batch`, `sweep` as boxed `Send` futures) and the shared `Swept` type.
+- `fireweed-dsl-postgres`: `PgExecutor` implements `Executor` over a pool of connections
+  (`new` without TLS, `with_connector` for TLS). `Swept` is now the shared type.
+- `fireweed-dsl-local`: `Local` implements `Executor`, running each call on Tokio's
+  blocking pool. `tokio` (feature `rt`) is now a regular dependency. `Swept` is now the
+  shared type.
+- The conformance suite runs the same programs through `Arc<dyn Executor>` on
+  PostgreSQL, SQLite, Turso and Turso with shipping, and adds a fenced renew case.
+
 ## [0.35.0] - 2026-12-01
 
 - `fireweed-dsl-local` is published to crates.io for the first time: the in-process
