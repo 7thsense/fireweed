@@ -19,10 +19,12 @@ A consumer works with Fireweed in two kinds of documents:
 - a **program** is a list of typed statements that run against those tables
   as one transaction.
 
-The PostgreSQL executor turns each statement into plain SQL. It keeps no
-state in the process: everything it needs to run a program is in the
-database. The Rust types are in the crate `fireweed-dsl`, and the executor
-is `fireweed-dsl-postgres`.
+Each executor turns each statement into plain SQL. The Rust types are in
+the crate `fireweed-dsl`, with the `Engine` trait every executor implements
+(§Executors). The PostgreSQL executor is `fireweed-dsl-postgres`; it keeps
+no state in the process: everything it needs to run a program is in the
+database. The local executor (`fireweed-dsl-local`, ADR-027 §4) runs the
+same programs on Turso.
 
 ## Documents
 
@@ -542,7 +544,15 @@ Errors are not recorded and change nothing:
   reason);
 - `space_not_found`, `schema_conflict`, `request_id_conflict`,
   `request_expired` and `contention`;
+- `not_owner`: this process doesn't hold the space, because another owner
+  does or a later one fenced it; the caller rechecks placement (ADR-027
+  §10);
+- `retry_later` (carries `after_ms`): the backend can't take writes now,
+  because its log is behind;
 - `unavailable` (database errors).
+
+Only the local executor returns `not_owner` and `retry_later`. Callers
+handle every error above whatever the backend.
 
 ### Batches
 
@@ -585,13 +595,16 @@ clock (ADR-027 D1):
 
 ## Durability
 
+A program that names no level asks for `durable`, on every backend.
+
 | Level | PostgreSQL |
 |-------|------------|
 | `durable` (default) | A normal commit. The server is assumed fully replicated (ADR-027 D14). |
 | `fire_and_forget` | `SET LOCAL synchronous_commit = off`. |
 
-The response reports the level. ADR-027 §Durability gives the local
-engine's levels.
+The response reports the level reached. On the local engine a `durable`
+commit waits for its log to reach object storage, and reaches `tracked`
+when no log is shipped or the wait runs out (ADR-027 §Durability).
 
 ## Limits
 
@@ -606,19 +619,28 @@ engine's levels.
 | Programs per `execute_batch` | 64 |
 | Statement timeout | 5 s |
 
+## Executors
+
+Every executor implements `fireweed_dsl::Engine`, async methods on a
+connection (ADR-027 D39):
+- `apply_schema(tenant, space, schema, expected_version)`;
+- `get_schema(tenant, space)`;
+- `execute(tenant, space, program)`;
+- `execute_batch(tenant, space, programs)`.
+
+Maintenance is each executor's own (ADR-027 §12): both offer
+`sweep(tenant, space, batch)`, and the local executor also manages
+ownership and log shipping. `fireweed_dsl::exec` holds what this document
+defines once for every executor: statement outcomes, `expect` handling,
+the response, and how a request record keeps claims.
+
 ## The PostgreSQL executor
 
 The target is PostgreSQL 18 (ADR-027 D44).
 
-The executor is a set of functions over a PostgreSQL connection:
-- `apply_schema(tenant, space, schema, expected_version)`;
-- `get_schema(tenant, space)`;
-- `execute(tenant, space, program)`;
-- `execute_batch(tenant, space, programs)`;
-- `sweep(tenant, space, batch)`.
-
-They hold no state between calls. Each call reads what it needs from the
-database.
+`fireweed_dsl_postgres::Postgres` wraps a connection and is an `Engine`;
+`Postgres::sweep` is its maintenance. It holds no state between calls.
+Each call reads what it needs from the database.
 
 **Layout.**
 - **Catalog.** `fireweed.spaces` maps (tenant, space) to the PostgreSQL
@@ -725,10 +747,10 @@ it.
 
 The conformance cases (crate `fireweed-dsl-conformance`) run programs
 against every executor and check results and the resulting rows: PostgreSQL,
-and the local executor on SQLite, Turso and Turso with its log shipped
-(ADR-027 §4). A check that reads backend counters (sequential scans, index
-entries read) uses PostgreSQL's statistics there and each statement's query
-plan on SQLite and Turso. The PostgreSQL tests also check the indexes each
+and the local executor on Turso and on Turso with its log shipped (ADR-027
+§4). Every program goes through the executor's `Engine`. A check that reads
+backend counters (sequential scans, index entries read) uses PostgreSQL's
+statistics there and each statement's query plan on Turso. The PostgreSQL tests also check the indexes each
 schema creates and an insert racing a same-key insert. They cover:
 - the DDL each schema creates, its indexes, and additive changes;
 - every statement;

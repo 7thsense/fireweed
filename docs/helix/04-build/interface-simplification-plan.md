@@ -7,7 +7,7 @@ ddx:
   links:
     - {kind: informed_by, to: adr-data-plane-interface-implementation-boundary}
     - {kind: informed_by, to: api-data-plane-dsl}
-  status: draft
+  status: complete
 ---
 
 # Build Plan: One Engine Interface, No Backend Leaks
@@ -107,6 +107,28 @@ Each phase is one commit with `cargo fmt`, `cargo clippy --workspace
 - The site example `embed.rs` uses `Engine` and is compiled by
   `cargo clippy --all-targets` as an example of the conformance crate.
 - CHANGELOG: an unreleased 0.35.0 section listing the breaking changes.
+
+## Outcome (2026-12-01)
+
+All seven phases landed on `claude/fireweed-interface-simplification-e084a6`.
+`cargo test --workspace` passes against PostgreSQL 18: 25 conformance cases
+on PostgreSQL and 50 on Turso (with and without a shipped log), 7 local
+engine checks, 2 PostgreSQL-only checks and 8 UMF checks. Where the work
+departed from the plan:
+
+- `unsafe impl Send for TursoSql` was removed outright: `turso_core` 0.8.3's
+  connection, statement and database are `Send`. Every crate now forbids
+  `unsafe` code.
+- The checker's `Ctx` holds one `Obj` enum (queue or table, each with its
+  declaration) rather than becoming an enum itself. `Selection` stays a
+  struct, because a filter, ids and keys combine; its two exclusive key
+  lists became the `Keys` enum.
+- The PostgreSQL DDL that `fireweed-umf` repeats (fillfactor, indexes) stays
+  repeated. `fireweed-umf` uses the PostgreSQL executor only in its tests,
+  where a check compares the two catalogs; sharing the layout would publish
+  PostgreSQL's physical layout.
+- The workspace version stays 0.34.0. The 0.35.0 bump, with the site's
+  dependency lines, goes in the release commit.
 
 ## Not in scope
 

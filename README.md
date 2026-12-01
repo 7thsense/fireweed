@@ -24,8 +24,8 @@ is due. The executor keeps nothing in the process between calls.
 
 | Crate | What it is |
 |-------|------------|
-| `fireweed-dsl` | Schema and program documents, and the checker that resolves a program against a schema. |
-| `fireweed-dsl-postgres` | The PostgreSQL 18 executor: `apply_schema`, `get_schema`, `execute`, `execute_batch` and `sweep`. |
+| `fireweed-dsl` | Schema and program documents, the checker that resolves a program against a schema, and the `Engine` trait every executor implements. |
+| `fireweed-dsl-postgres` | The PostgreSQL 18 executor: `Postgres`, an `Engine` over a connection, and its `sweep`. |
 | `fireweed-umf` | Space schemas as UMF core 0.10 documents with the `fireweed.space` extension (API-009). |
 
 All three are on crates.io:
@@ -82,10 +82,13 @@ statements:
 From Rust:
 
 ```rust
+use fireweed_dsl::Engine;
+
+let mut engine = fireweed_dsl_postgres::Postgres::new(client);
 let schema: fireweed_dsl::Schema = fireweed_dsl::from_yaml(SCHEMA)?;
-fireweed_dsl_postgres::apply_schema(&mut client, "tenant", "space", &schema, None).await?;
+engine.apply_schema("tenant", "space", &schema, None).await?;
 let program: fireweed_dsl::Program = fireweed_dsl::from_yaml(ENQUEUE)?;
-let response = fireweed_dsl_postgres::execute(&mut client, "tenant", "space", &program).await?;
+let response = engine.execute("tenant", "space", &program).await?;
 ```
 
 ## Development

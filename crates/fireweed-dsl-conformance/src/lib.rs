@@ -13,6 +13,8 @@
 //! statements read a queue's table whole; and sweeping, which each executor
 //! offers on its own (ADR-027 §12).
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};

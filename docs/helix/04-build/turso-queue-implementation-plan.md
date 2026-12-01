@@ -12,6 +12,13 @@ ddx:
 
 # Build Plan: The Local Engine (Turso MVCC with an S3 Log) behind Fireweed's Data-Plane Interface
 
+> **Update (2026-12-01): Turso only.** The owner dropped the SQLite arm
+> (ADR-027 D67): the local executor runs on Turso, a `Session` implements
+> `fireweed_dsl::Engine`, a program that names no durability asks for
+> `durable`, and refusals are `NotOwner` and `RetryLater`. The SQLite figures
+> below are the comparison that arm gave. See
+> [the interface simplification plan](interface-simplification-plan.md).
+>
 > **Status (2026-11-30): ported to API-008.** `crates/fireweed-dsl-local` is the
 > local executor for the data-plane DSL (API-008): the PostgreSQL executor's
 > functions (`apply_schema`, `get_schema`, `execute`, `execute_batch`,

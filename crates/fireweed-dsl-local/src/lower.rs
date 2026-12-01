@@ -435,7 +435,7 @@ impl<'a> Obj<'a> {
     }
 
     /// The index an access term in `filter` reads (API-008 §Index rule), if
-    /// it is one SQLite and Turso should be told to use: a key or an
+    /// it is one Turso should be told to use: a key or an
     /// indexed field. Without the hint, a statement ordered by id or by
     /// claim order may read the table in that order instead.
     pub fn access_index(&self, filter: &RPred) -> Option<String> {

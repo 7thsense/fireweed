@@ -5,6 +5,32 @@ tests the crates against PostgreSQL 18, publishes `fireweed-dsl`, `fireweed-dsl-
 and `fireweed-umf` to crates.io with Trusted Publishing, and creates the GitHub Release. All three share one
 version.
 
+## [Unreleased]
+
+Breaking: one `Engine` interface for every executor, with nothing of a backend's storage
+in it (ADR-027 D67).
+
+- `fireweed-dsl`: `Engine`, an async trait with `apply_schema`, `get_schema`, `execute`
+  and `execute_batch`, which every executor implements. `Swept` moves here. `exec` holds
+  what API-008 defines once for every executor: statement outcomes, `expect` handling,
+  the response, the claimed-item columns, and how a request record keeps claims.
+- `fireweed-dsl`: `Error` gains `NotOwner` and `RetryLater { after_ms }`, and is
+  `#[non_exhaustive]`.
+- `fireweed-dsl`: each `check::RStatement` variant is a named struct (`RClaim`,
+  `RUpdate`, …) and names a `QueueObj` or `TableObj` carrying its declaration.
+  `Selection`'s key lists are one `Keys` enum. `Resolved` no longer has a
+  `fingerprint`; take it from `check::fingerprint`.
+- `fireweed-dsl-postgres`: `Postgres::new(client)` is an `Engine`; `sweep` is its
+  method. The free functions and `CATALOG` are no longer public.
+- `fireweed-dsl-local` (not published): Turso only. SQLite and `rusqlite`, `Backend`, the
+  `sql`, `ddl` and `time` modules, `DataPlaneError` and the `is_busy`, `is_superseded` and
+  `is_rate_limited` matchers are gone; refusals are `NotOwner` and `RetryLater`. A
+  `Session` is an `Engine` (on tokio's blocking pool); its `blocking_*` methods run on the
+  caller's thread. A program that names no durability asks for `durable`, as on
+  PostgreSQL. The crate forbids `unsafe` code.
+- `fireweed-dsl-conformance` (not published): every case runs through the executor's
+  `Engine`. The microsite's `embed.rs` is compiled as one of its examples.
+
 ## [0.34.0] - 2026-12-01
 
 The local executor and a conformance suite shared by every executor (ADR-027 §4, API-008
