@@ -12,6 +12,10 @@ alone and runs against PostgreSQL or Turso with its log in S3, chosen at startup
 
 - `fireweed-dsl`: the `Executor` trait (`apply_schema`, `get_schema`, `execute`,
   `execute_batch`, `sweep` as boxed `Send` futures) and the shared `Swept` type.
+- `fireweed-dsl`: `Error::is_retryable`, `is_rate_limited`, `is_busy` and `is_superseded`
+  classify errors the same on every backend; the prefixes are in
+  `fireweed_dsl::unavailable`. `fireweed-dsl-local`'s free functions of the same names
+  call them.
 - `fireweed-dsl-postgres`: `PgExecutor` implements `Executor` over a pool of connections
   (`new` without TLS, `with_connector` for TLS). `Swept` is now the shared type.
 - `fireweed-dsl-local`: `Local` implements `Executor`, running each call on Tokio's

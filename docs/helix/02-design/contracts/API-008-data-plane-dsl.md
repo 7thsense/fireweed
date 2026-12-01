@@ -645,9 +645,22 @@ Calls may run concurrently from many tasks; each is its own transaction.
 The implementations need a Tokio runtime. The local executor runs each call
 on Tokio's blocking pool, because it waits on fsync and, for `durable`, on
 shipping. A call dropped part way never hands back a PostgreSQL connection
-with an open transaction. Errors are the same on both backends. The local
-executor's ownership and shipping errors arrive as `unavailable` with fixed
-prefixes (`instance superseded`, `space busy`, `rate limited`).
+with an open transaction.
+
+Errors are `fireweed_dsl::Error` on every backend; connection and pool
+failures are `unavailable`. Ownership and backpressure are `unavailable`
+with fixed prefixes (`fireweed_dsl::unavailable`), which `Error` recognises
+without naming a backend:
+
+| Method | True for | What the caller does |
+|--------|----------|----------------------|
+| `is_retryable` | `contention`, and `unavailable` unless superseded | Sends the same program again, with the same request id and `issued_at`; a replay never runs a committed program twice |
+| `is_rate_limited` | `unavailable: rate limited…` (shipping is behind) | Retries after a pause |
+| `is_busy` | `unavailable: space busy…` (another engine holds the files) | Retries, or routes to the space's owner |
+| `is_superseded` | `unavailable: instance superseded…` (the epoch fence) | Stops serving the space |
+
+The other errors (`invalid`, `space_not_found`, `schema_conflict`,
+`request_id_conflict`, `request_expired`) don't succeed on a retry.
 
 ## The PostgreSQL executor
 

@@ -1,7 +1,8 @@
 //! The engine's own failures, and how they reach a caller of the DSL
 //! functions. API-008's errors have no variants for ownership or shipping,
-//! so those arrive as `unavailable` with a fixed prefix
-//! ([`is_superseded`], [`is_busy`], [`is_rate_limited`]).
+//! so those arrive as `unavailable` with a fixed prefix, which
+//! [`Error::is_superseded`], [`Error::is_busy`] and
+//! [`Error::is_rate_limited`] recognise on any backend.
 
 use fireweed_dsl::Error;
 
@@ -45,9 +46,7 @@ pub enum DataPlaneError {
     Dsl(Error),
 }
 
-pub const SUPERSEDED: &str = "instance superseded";
-pub const BUSY: &str = "space busy";
-pub const RATE_LIMITED: &str = "rate limited";
+pub use fireweed_dsl::unavailable::{BUSY, RATE_LIMITED, SUPERSEDED};
 
 impl From<DataPlaneError> for Error {
     fn from(e: DataPlaneError) -> Error {
@@ -79,21 +78,19 @@ impl From<Error> for DataPlaneError {
     }
 }
 
-fn prefixed(e: &Error, p: &str) -> bool {
-    matches!(e, Error::Unavailable(m) if m.starts_with(p))
-}
-
 /// The space moved to a later owner; this engine must stop serving it.
+/// Same as [`Error::is_superseded`].
 pub fn is_superseded(e: &Error) -> bool {
-    prefixed(e, SUPERSEDED)
+    e.is_superseded()
 }
 
-/// Another engine holds the space's files.
+/// Another engine holds the space's files. Same as [`Error::is_busy`].
 pub fn is_busy(e: &Error) -> bool {
-    prefixed(e, BUSY)
+    e.is_busy()
 }
 
-/// Shipping is behind; the caller retries later.
+/// Shipping is behind; the caller retries later. Same as
+/// [`Error::is_rate_limited`].
 pub fn is_rate_limited(e: &Error) -> bool {
-    prefixed(e, RATE_LIMITED)
+    e.is_rate_limited()
 }

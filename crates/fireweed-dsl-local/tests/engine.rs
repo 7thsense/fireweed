@@ -252,17 +252,26 @@ fn higher_epoch_fences_the_old_writer() {
     enqueue(&b, "e2", keys("n", 5), None).unwrap();
     // The old writer's next durable commit cannot ship.
     let e = enqueue(&sa, "e3", keys("x", 5), Some(Durability::Durable)).unwrap_err();
-    assert!(is_superseded(&e), "{e}");
+    assert!(
+        is_superseded(&e) && e.is_superseded() && !e.is_retryable(),
+        "{e}"
+    );
     assert!(a.is_fenced(&key()));
     let e = enqueue(&sa, "e4", keys("y", 1), None).unwrap_err();
-    assert!(is_superseded(&e), "{e}");
+    assert!(
+        is_superseded(&e) && e.is_superseded() && !e.is_retryable(),
+        "{e}"
+    );
     // Reads are refused too.
     let p: Program = from_yaml(
         "statements:\n  - select: {from: work, where: {eq: [key, d00000]}, fields: [id], limit: 1}\n",
     )
     .unwrap();
     let e = sa.execute("t", "s", &p).unwrap_err();
-    assert!(is_superseded(&e), "{e}");
+    assert!(
+        is_superseded(&e) && e.is_superseded() && !e.is_retryable(),
+        "{e}"
+    );
     let got = drain_keys(&b, "d");
     assert_eq!(got.len(), 15, "{got:?}");
     assert!(!got.iter().any(|k| k.starts_with('x')));
@@ -277,7 +286,10 @@ fn lower_epoch_open_is_superseded() {
     b.close().unwrap();
     let a = engine(&scratch("a"), Some(shipping(&store, 4)));
     let e = enqueue(&a, "e1", keys("k", 1), None).unwrap_err();
-    assert!(is_superseded(&e), "{e}");
+    assert!(
+        is_superseded(&e) && e.is_superseded() && !e.is_retryable(),
+        "{e}"
+    );
 }
 
 /// A store that can be paused, to hold shipping back.
@@ -328,7 +340,12 @@ fn held_shipping_reports_tracked_then_backpressure() {
             break;
         }
     }
-    assert!(refused.as_ref().is_some_and(is_rate_limited), "{refused:?}");
+    assert!(
+        refused
+            .as_ref()
+            .is_some_and(|e| is_rate_limited(e) && e.is_retryable()),
+        "{refused:?}"
+    );
     gate.hold.store(false, Ordering::SeqCst);
     let sh = a.shipper(&key()).unwrap();
     sh.flush().unwrap();
