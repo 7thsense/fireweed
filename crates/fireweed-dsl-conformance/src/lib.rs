@@ -199,6 +199,7 @@ macro_rules! suite {
             body_paths_and_patches,
             sweep_deletes_what_retention_expired,
             priority_desc_and_eligible_at,
+            fenced_renew_updates_only_under_a_live_lease,
             site_examples_run_as_their_pages_describe
         );
     };

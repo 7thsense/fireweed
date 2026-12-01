@@ -1300,6 +1300,80 @@ statements:
     assert_eq!(rows(&r, 0), vec![json!({"state": "leased", "attempts": 1})]);
 }
 
+/// A worker changes a leased item's fields and body only while it holds the
+/// lease: one program updates the item, keeping the lease, and renews it
+/// with `require_all: true`. A wrong token, an expired lease or a lease
+/// another worker now holds rejects the program with `stale_lease`, and the
+/// update rolls back with it.
+pub fn fenced_renew_updates_only_under_a_live_lease<E: Executor>(e: &E) {
+    let (mut c, sp) = setup(e, "fence");
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+    run(
+        &mut c,
+        &sp,
+        "request_id: i\nstatements:\n  - insert: {into: work, rows: [{key: x, step: 0, body: {n: 0}}]}\n",
+    );
+    let claim = |n: u32, w: &str| {
+        format!(
+            "request_id: c{n}\nstatements:\n  - claim: {{from: work, limit: 1, lease: 10s, worker: {w}}}\n"
+        )
+    };
+    let it = rows(&run(&mut c, &sp, &claim(1, "w1")), 0)[0].clone();
+    let id = it["id"].clone();
+    let token = it["token"].as_str().unwrap().to_owned();
+    let fenced = |rid: &str, step: i64, token: &str| {
+        format!(
+            "request_id: {rid}\nstatements:\n  - update: {{target: work, ids: [{id}], set: {{step: {step}}}, body: [{{set: /n, value: {step}}}], leased: preserve, expect: {{min: 1, max: 1}}}}\n  - renew: {{queue: work, items: [{{id: {id}, token: \"{token}\"}}], lease: 30s, require_all: true}}\n"
+        )
+    };
+    let state = "statements:\n  - select: {from: work, where: {eq: [key, x]}, fields: [state, step, body, attempts], limit: 1}\n";
+    let stale = |r: &Response| {
+        assert_eq!(r.status, Status::Rejected);
+        let x = r.rejected.as_ref().unwrap();
+        assert_eq!((x.statement, x.reason), (1, RejectReason::StaleLease));
+        assert!(r.results.is_empty());
+    };
+
+    // The lease is live: the update and the renew commit together.
+    c.set_now(Some("2030-01-01T00:00:05Z"));
+    let r = run(&mut c, &sp, &fenced("u1", 1, &token));
+    assert_eq!(r.status, Status::Committed);
+    assert_eq!(r.results[0]["matched"], json!(1));
+    assert_eq!(rows(&r, 1)[0]["status"], "ok");
+    // Past the first lease, inside the renewed one: still leased, changed.
+    c.set_now(Some("2030-01-01T00:00:20Z"));
+    assert_eq!(
+        rows(&run(&mut c, &sp, state), 0),
+        vec![json!({"state": "leased", "step": 1, "body": {"n": 1}, "attempts": 1})]
+    );
+
+    // A wrong token: rejected, and the update is rolled back.
+    stale(&run(&mut c, &sp, &fenced("u2", 2, "not-the-token")));
+    assert_eq!(rows(&run(&mut c, &sp, state), 0)[0]["step"], json!(1));
+
+    // The renewed lease has expired: the token no longer fences anything.
+    c.set_now(Some("2030-01-01T00:00:40Z"));
+    stale(&run(&mut c, &sp, &fenced("u3", 3, &token)));
+    assert_eq!(
+        rows(&run(&mut c, &sp, state), 0)[0]["body"],
+        json!({"n": 1})
+    );
+
+    // Another worker claims the item: the first worker's token is stale,
+    // and the new holder's token works.
+    let it2 = rows(&run(&mut c, &sp, &claim(2, "w2")), 0)[0].clone();
+    assert_eq!(it2["id"], id);
+    let token2 = it2["token"].as_str().unwrap().to_owned();
+    assert_ne!(token2, token);
+    stale(&run(&mut c, &sp, &fenced("u4", 4, &token)));
+    let r = run(&mut c, &sp, &fenced("u5", 5, &token2));
+    assert_eq!(r.status, Status::Committed);
+    assert_eq!(
+        rows(&run(&mut c, &sp, state), 0),
+        vec![json!({"state": "leased", "step": 5, "body": {"n": 5}, "attempts": 2})]
+    );
+}
+
 /// The microsite's example documents run as their pages describe.
 pub fn site_examples_run_as_their_pages_describe<E: Executor>(e: &E) {
     use crate::site::*;
