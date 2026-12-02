@@ -24,17 +24,33 @@ is due. The executor keeps nothing in the process between calls.
 
 | Crate | What it is |
 |-------|------------|
-| `fireweed-dsl` | Schema and program documents, the checker that resolves a program against a schema, and the `Engine` trait every executor implements. |
-| `fireweed-dsl-postgres` | The PostgreSQL 18 executor: `Postgres`, an `Engine` over a connection, and its `sweep`. |
+| `fireweed-dsl` | Schema and program documents, the checker that resolves a program against a schema, and the `Executor` trait every backend implements. |
+| `fireweed-dsl-postgres` | The PostgreSQL 18 executor: `PgExecutor` implements `Executor` over a pool of connections; the same operations are functions over one connection. |
 | `fireweed-umf` | Space schemas as UMF core 0.10 documents with the `fireweed.space` extension (API-009). |
+| `fireweed-dsl-local` | The Turso executor: one database per space on local disk, with the log optionally shipped to S3 (feature `s3`); `Local` implements `Executor`. |
 
-All three are on crates.io:
+All four are on crates.io:
 
 ```toml
 [dependencies]
-fireweed-dsl = "0.34"
-fireweed-dsl-postgres = "0.34"
-fireweed-umf = "0.34"   # only for UMF schema documents
+fireweed-dsl = "0.36"
+fireweed-dsl-postgres = "0.36"
+fireweed-umf = "0.36"   # only for UMF schema documents
+fireweed-dsl-local = "0.36"   # only for the in-process Turso executor
+```
+
+Application code depends on `fireweed-dsl` alone and takes an
+`Arc<dyn fireweed_dsl::Executor>`; only the binary that starts it names a
+backend:
+
+```rust
+use std::sync::Arc;
+use fireweed_dsl::Executor;
+
+let exec: Arc<dyn Executor> = match backend {
+    "postgres" => Arc::new(fireweed_dsl_postgres::PgExecutor::new(url.parse()?)),
+    _ => Arc::new(fireweed_dsl_local::Local::open(local_config)?),
+};
 ```
 
 Releases are cut by pushing a tag `vX.Y.Z` from `main`; see
@@ -82,9 +98,9 @@ statements:
 From Rust:
 
 ```rust
-use fireweed_dsl::Engine;
+use fireweed_dsl::Executor;
 
-let mut engine = fireweed_dsl_postgres::Postgres::new(client);
+let engine = fireweed_dsl_postgres::PgExecutor::new(url.parse()?);
 let schema: fireweed_dsl::Schema = fireweed_dsl::from_yaml(SCHEMA)?;
 engine.apply_schema("tenant", "space", &schema, None).await?;
 let program: fireweed_dsl::Program = fireweed_dsl::from_yaml(ENQUEUE)?;

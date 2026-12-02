@@ -497,11 +497,10 @@ docker run --rm -d --name fireweed-pg -e POSTGRES_PASSWORD=fireweed \\
 FIREWEED_PG_TEST_URL=postgres://postgres:fireweed@127.0.0.1:5432/postgres \\
   cargo test --workspace"""
     deps = """[dependencies]
-fireweed-dsl = "0.34"
-fireweed-dsl-postgres = "0.34"
+fireweed-dsl = "0.36"
+fireweed-dsl-postgres = "0.36"
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
-tokio-postgres = "0.7\""""
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }"""
     snippet = manifest["snippets"][0]
     schema = manifest["schema"]
     body = f"""
@@ -879,14 +878,17 @@ def page_api_rust(meta: dict) -> str:
           </p>
         </div>
         <div class="prose">
-          <h2>The <code>Engine</code> trait</h2>
+          <h2>The <code>Executor</code> trait</h2>
           <p>
-            Every executor implements <code>fireweed_dsl::Engine</code>: async
-            methods on a connection, each returning <code>fireweed_dsl::Result</code>.
-            <code>fireweed_dsl_postgres::Postgres::new(client)</code> wraps a
-            <code>tokio_postgres::Client</code>. It holds no state between calls:
-            each reads the space's schema from the database, checks the program
-            against it, and runs it.
+            Every backend implements <code>fireweed_dsl::Executor</code>, so
+            application code holds an <code>Arc&lt;dyn Executor&gt;</code> and
+            names no backend. Each method returns a boxed <code>Send</code>
+            future of <code>fireweed_dsl::Result</code>, and calls may run
+            concurrently. <code>fireweed_dsl_postgres::PgExecutor::new(config)</code>
+            runs over a pool of PostgreSQL connections;
+            <code>fireweed_dsl_local::Local</code> runs on Turso with its log in
+            S3. Neither holds rows or schemas between calls: each reads the
+            space's schema, checks the program against it, and runs it.
           </p>
         </div>
         <table class="data">
@@ -896,14 +898,14 @@ def page_api_rust(meta: dict) -> str:
             <tr><td><code>get_schema(tenant, space) -&gt; Option&lt;Schema&gt;</code></td><td>The stored schema of a space.</td></tr>
             <tr><td><code>execute(tenant, space, &amp;Program) -&gt; Response</code></td><td>Runs a program as one transaction. On PostgreSQL, retries a deadlock up to 5 times, then fails with <code>Contention</code>.</td></tr>
             <tr><td><code>execute_batch(tenant, space, &amp;[Program]) -&gt; Vec&lt;Result&lt;Response&gt;&gt;</code></td><td>Runs up to 64 independent programs in one transaction with one commit, each under its own savepoint. Results come back in order.</td></tr>
+            <tr><td><code>sweep(tenant, space, batch: u32) -&gt; Swept</code></td><td>Writes back lapsed leases and deletes what retention has expired, at most <code>batch</code> rows per object.</td></tr>
           </tbody>
         </table>
         <div class="prose">
           <p>
-            Maintenance is each executor's own:
-            <code>Postgres::sweep(tenant, space, batch: u32) -&gt; Swept</code>
-            writes back lapsed leases and deletes what retention has expired,
-            at most <code>batch</code> rows per object.
+            <code>fireweed_dsl_postgres</code> also offers the same five
+            operations as functions over one <code>tokio_postgres::Client</code>,
+            for a caller that keeps its own connection.
           </p>
         </div>
         <div class="prose">
@@ -916,7 +918,7 @@ def page_api_rust(meta: dict) -> str:
             <tr><td><code>Schema</code>, <code>Program</code>, <code>Statement</code></td><td>The documents, with serde names matching the YAML keys.</td></tr>
             <tr><td><code>Response</code></td><td><code>request_id</code>, <code>status</code> (<code>Committed</code> or <code>Rejected</code>), <code>rejected</code>, <code>results</code>, <code>durability</code>, <code>replayed</code>.</td></tr>
             <tr><td><code>Applied</code></td><td><code>version</code> and whether the schema <code>changed</code>.</td></tr>
-            <tr><td><code>Error</code></td><td><code>Invalid</code>, <code>SpaceNotFound</code>, <code>SchemaConflict</code>, <code>RequestIdConflict</code>, <code>RequestExpired</code>, <code>Contention</code>, <code>NotOwner</code>, <code>RetryLater</code>, <code>Unavailable</code>. Non-exhaustive.</td></tr>
+            <tr><td><code>Error</code></td><td><code>Invalid</code>, <code>SpaceNotFound</code>, <code>SchemaConflict</code>, <code>RequestIdConflict</code>, <code>RequestExpired</code>, <code>Contention</code>, <code>NotOwner</code>, <code>RetryLater</code>, <code>Unavailable</code>. Non-exhaustive. <code>is_retryable()</code> says whether sending the same program again may succeed.</td></tr>
             <tr><td><code>check::resolve(&amp;Schema, &amp;Program)</code></td><td>Checks a program against a schema without a database.</td></tr>
           </tbody>
         </table>
@@ -934,7 +936,7 @@ def page_api_rust(meta: dict) -> str:
         title="Rust crates — Fireweed",
         body=body,
         meta=meta,
-        description="The PostgreSQL executor's functions and the DSL crate's types.",
+        description="The Executor trait every backend implements, and the DSL crate's types.",
     )
 
 

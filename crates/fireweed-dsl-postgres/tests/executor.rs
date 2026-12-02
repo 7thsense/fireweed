@@ -4,9 +4,9 @@
 //! Needs `FIREWEED_PG_TEST_URL`; without it every test skips. Each test uses
 //! its own space.
 
-use fireweed_dsl::{Engine, Program, Result, Schema, Status, from_yaml};
-use fireweed_dsl_conformance::{Conn, Executor, SCHEMA, Swept, runtime, space, suite};
-use fireweed_dsl_postgres::Postgres;
+use fireweed_dsl::{Applied, BoxFuture, Program, Response, Result, Schema, Status, from_yaml};
+use fireweed_dsl_conformance::{Conn, Harness, SCHEMA, runtime, space, suite};
+use tokio::sync::Mutex;
 use tokio_postgres::{Client, NoTls};
 
 struct Pg {
@@ -21,14 +21,76 @@ impl Pg {
     }
 }
 
+/// One connection as an executor, over the crate's functions, so a
+/// connection setting such as `fireweed.now` holds for every call.
+struct OneConn(Mutex<Client>);
+
+impl fireweed_dsl::Executor for OneConn {
+    fn apply_schema<'a>(
+        &'a self,
+        tenant: &'a str,
+        space: &'a str,
+        schema: &'a Schema,
+        expected: Option<i64>,
+    ) -> BoxFuture<'a, Result<Applied>> {
+        Box::pin(async move {
+            let mut c = self.0.lock().await;
+            fireweed_dsl_postgres::apply_schema(&mut c, tenant, space, schema, expected).await
+        })
+    }
+    fn get_schema<'a>(
+        &'a self,
+        tenant: &'a str,
+        space: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Schema>>> {
+        Box::pin(async move {
+            let c = self.0.lock().await;
+            fireweed_dsl_postgres::get_schema(&c, tenant, space).await
+        })
+    }
+    fn execute<'a>(
+        &'a self,
+        tenant: &'a str,
+        space: &'a str,
+        program: &'a Program,
+    ) -> BoxFuture<'a, Result<Response>> {
+        Box::pin(async move {
+            let mut c = self.0.lock().await;
+            fireweed_dsl_postgres::execute(&mut c, tenant, space, program).await
+        })
+    }
+    fn execute_batch<'a>(
+        &'a self,
+        tenant: &'a str,
+        space: &'a str,
+        programs: &'a [Program],
+    ) -> BoxFuture<'a, Result<Vec<Result<Response>>>> {
+        Box::pin(async move {
+            let mut c = self.0.lock().await;
+            fireweed_dsl_postgres::execute_batch(&mut c, tenant, space, programs).await
+        })
+    }
+    fn sweep<'a>(
+        &'a self,
+        tenant: &'a str,
+        space: &'a str,
+        batch: u32,
+    ) -> BoxFuture<'a, Result<fireweed_dsl::Swept>> {
+        Box::pin(async move {
+            let mut c = self.0.lock().await;
+            fireweed_dsl_postgres::sweep(&mut c, tenant, space, batch).await
+        })
+    }
+}
+
 /// A connection with its own single-threaded runtime: every call runs inside
 /// `block_on`, which also drives the connection task.
 struct PgConn {
     rt: tokio::runtime::Runtime,
-    pg: Postgres,
+    pg: OneConn,
 }
 
-impl Executor for Pg {
+impl Harness for Pg {
     type Conn = PgConn;
     fn connect(&self) -> PgConn {
         let rt = runtime();
@@ -41,14 +103,15 @@ impl Executor for Pg {
         });
         PgConn {
             rt,
-            pg: Postgres::new(c),
+            pg: OneConn(Mutex::new(c)),
         }
     }
 }
 
 impl PgConn {
-    fn c(&self) -> &Client {
-        self.pg.client()
+    /// The connection, for a probe's own query. Calls run one at a time.
+    fn c(&self) -> tokio::sync::MutexGuard<'_, Client> {
+        self.pg.0.try_lock().expect("no call in flight")
     }
 
     fn schema_name(&mut self, t: &str, sp: &str) -> String {
@@ -77,12 +140,9 @@ impl PgConn {
 }
 
 impl Conn for PgConn {
-    type Engine = Postgres;
-    fn engine(&mut self) -> (&tokio::runtime::Runtime, &mut Postgres) {
-        (&self.rt, &mut self.pg)
-    }
-    fn sweep(&mut self, t: &str, sp: &str, batch: u32) -> Result<Swept> {
-        self.rt.block_on(self.pg.sweep(t, sp, batch))
+    type Executor = OneConn;
+    fn executor(&self) -> (&tokio::runtime::Runtime, &OneConn) {
+        (&self.rt, &self.pg)
     }
     fn now(&mut self) -> String {
         self.rt.block_on(async {
@@ -187,12 +247,13 @@ async fn insert_racing_the_same_key_reports_its_id() {
         tokio::spawn(conn);
         c
     };
-    let mut c = Postgres::new(connect().await);
+    let mut c = connect().await;
     let sp = space("race-key");
     let s: Schema = from_yaml(SCHEMA).unwrap();
-    c.apply_schema("t", &sp, &s, None).await.unwrap();
+    fireweed_dsl_postgres::apply_schema(&mut c, "t", &sp, &s, None)
+        .await
+        .unwrap();
     let schema: String = c
-        .client()
         .query_one(
             "SELECT 'fws_' || id FROM fireweed.spaces WHERE tenant = 't' AND space = $1",
             &[&sp],
@@ -200,12 +261,7 @@ async fn insert_racing_the_same_key_reports_its_id() {
         .await
         .unwrap()
         .get(0);
-    let at: String = c
-        .client()
-        .query_one("SELECT now()::text", &[])
-        .await
-        .unwrap()
-        .get(0);
+    let at: String = c.query_one("SELECT now()::text", &[]).await.unwrap().get(0);
     let doc = format!(
         "request_id: i1\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: work, rows: [{{key: k1}}]}}\n"
     );
@@ -219,8 +275,12 @@ async fn insert_racing_the_same_key_reports_its_id() {
     .await
     .unwrap();
     let (sp2, p2) = (sp.clone(), p.clone());
-    let mut c2 = Postgres::new(connect().await);
-    let waiting = tokio::spawn(async move { c2.execute("t", &sp2, &p2).await.unwrap() });
+    let mut c2 = connect().await;
+    let waiting = tokio::spawn(async move {
+        fireweed_dsl_postgres::execute(&mut c2, "t", &sp2, &p2)
+            .await
+            .unwrap()
+    });
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     tx.commit().await.unwrap();
     let r = waiting.await.unwrap();
@@ -228,7 +288,17 @@ async fn insert_racing_the_same_key_reports_its_id() {
     assert_eq!(e["status"], "exists");
     assert!(e["id"].is_i64(), "{e}");
     // The record replays the same id.
-    let again = c.execute("t", &sp, &p).await.unwrap();
+    let again = fireweed_dsl_postgres::execute(&mut c, "t", &sp, &p)
+        .await
+        .unwrap();
     assert!(again.replayed && again.status == Status::Committed);
     assert_eq!(again.results[0][0]["id"], e["id"]);
+}
+
+/// A consumer's view: the shared programs through `Arc<dyn Executor>`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn through_the_executor_trait() {
+    let Some(pg) = Pg::from_env() else { return };
+    let e = fireweed_dsl_postgres::PgExecutor::new(pg.url.parse().unwrap());
+    fireweed_dsl_conformance::interface::through_executor(std::sync::Arc::new(e)).await;
 }

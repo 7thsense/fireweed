@@ -28,7 +28,7 @@ fn fill<C: Conn>(c: &mut C, sp: &str, tag: &str, items: impl Iterator<Item = Str
     }
 }
 
-pub fn schema_changes_only_add<E: Executor>(e: &E) {
+pub fn schema_changes_only_add<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "ddl");
     let mut s: Schema = from_yaml(SCHEMA).unwrap();
     assert!(!c.apply_schema(TENANT, &sp, &s, Some(1)).unwrap().changed);
@@ -89,7 +89,7 @@ statements:
     assert_eq!(c.get_schema(TENANT, &space("ddl-none")).unwrap(), None);
 }
 
-pub fn enqueue_claim_settle<E: Executor>(e: &E) {
+pub fn enqueue_claim_settle<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "queue");
     let r = run(
         &mut c,
@@ -209,7 +209,7 @@ statements:
     assert_eq!(keys(&r, 0), ["c"]);
 }
 
-pub fn concurrent_claims_never_lease_an_item_twice<E: Executor>(e: &E) {
+pub fn concurrent_claims_never_lease_an_item_twice<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "race");
     fill(
         &mut c,
@@ -239,7 +239,7 @@ pub fn concurrent_claims_never_lease_an_item_twice<E: Executor>(e: &E) {
     assert_eq!(distinct.len(), 200, "an item was leased twice");
 }
 
-pub fn lease_expiry_reclaims_then_fails_at_max_attempts<E: Executor>(e: &E) {
+pub fn lease_expiry_reclaims_then_fails_at_max_attempts<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "expiry");
     c.set_now(Some("2030-01-01T00:00:00Z"));
     run(
@@ -287,7 +287,7 @@ pub fn lease_expiry_reclaims_then_fails_at_max_attempts<E: Executor>(e: &E) {
     );
 }
 
-pub fn replay_conflict_and_recorded_rejection<E: Executor>(e: &E) {
+pub fn replay_conflict_and_recorded_rejection<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "replay");
     let doc = "request_id: r1\nstatements:\n  - insert: {into: work, rows: [{key: a}]}\n";
     let first = run(&mut c, &sp, doc);
@@ -321,7 +321,7 @@ statements:
     assert_eq!(rows(&n, 0), vec![json!({"n": 0})]);
 }
 
-pub fn counters_merge_rules_and_steps<E: Executor>(e: &E) {
+pub fn counters_merge_rules_and_steps<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "tables");
     let bump = |n: u32| {
         format!(
@@ -465,7 +465,7 @@ statements:
     assert_eq!(rows(&r, 1), vec![json!({"n": 0})]);
 }
 
-pub fn sequenced_ids_body_patches_and_reads<E: Executor>(e: &E) {
+pub fn sequenced_ids_body_patches_and_reads<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "misc");
     let r = run(
         &mut c,
@@ -535,7 +535,7 @@ statements:
     assert!(rows(&r, 2).is_empty());
 }
 
-pub fn programs_that_break_the_rules_are_refused<E: Executor>(e: &E) {
+pub fn programs_that_break_the_rules_are_refused<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "refuse");
     let bad = [
         // No index on step.
@@ -584,7 +584,7 @@ pub fn programs_that_break_the_rules_are_refused<E: Executor>(e: &E) {
 /// Claims, indexed selects and keyed updates never scan a whole table
 /// (ADR-027 D41): the count of statements that read the queue table whole
 /// doesn't move while they run over 5,000 items.
-pub fn statements_use_indexes_not_table_scans<E: Executor>(e: &E) {
+pub fn statements_use_indexes_not_table_scans<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "index");
     fill(
         &mut c,
@@ -631,7 +631,7 @@ statements:
 /// A claim reads only a handful of claim-index entries, whether the queue is
 /// mostly sleeping or mostly due: the scan stops after `limit` claimable
 /// items.
-pub fn claims_read_few_index_entries<E: Executor>(e: &E) {
+pub fn claims_read_few_index_entries<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "sleepy");
     // 5,000 sleeping items, then 3 due ones.
     fill(
@@ -668,7 +668,7 @@ pub fn claims_read_few_index_entries<E: Executor>(e: &E) {
 }
 
 /// An update reschedules and reprioritises unleased items in bulk.
-pub fn update_reschedules_unleased_items<E: Executor>(e: &E) {
+pub fn update_reschedules_unleased_items<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "resched");
     run(
         &mut c,
@@ -725,7 +725,7 @@ statements:
 
 /// An update never leaves a matched item holding a lapsed lease: the old
 /// token can't settle afterwards (ADR-027 D6).
-pub fn update_retires_lapsed_leases<E: Executor>(e: &E) {
+pub fn update_retires_lapsed_leases<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "lapsed");
     c.set_now(Some("2030-01-01T00:00:00Z"));
     run(
@@ -766,7 +766,7 @@ statements:
 
 /// A replayed claim returns the items with the tokens it granted, re-read:
 /// the record keeps only ids and tokens.
-pub fn replayed_claims_reread_their_items<E: Executor>(e: &E) {
+pub fn replayed_claims_reread_their_items<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "replay-claim");
     run(
         &mut c,
@@ -785,7 +785,7 @@ pub fn replayed_claims_reread_their_items<E: Executor>(e: &E) {
 
 /// `on_unmet: report`: an unmet expectation changes nothing for that
 /// statement and reports `met: false`; the rest of the program commits.
-pub fn unmet_expectations_can_report_instead_of_rejecting<E: Executor>(e: &E) {
+pub fn unmet_expectations_can_report_instead_of_rejecting<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "report");
     let r = run(
         &mut c,
@@ -826,7 +826,7 @@ statements:
 /// Guards read other objects of the space through indexed lookups:
 /// a claim skips suppressed contacts and contacts whose resolved entity
 /// already has a completed item, and an assert checks one address.
-pub fn guards_look_up_other_objects_in_the_space<E: Executor>(e: &E) {
+pub fn guards_look_up_other_objects_in_the_space<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "lookups");
     run(
         &mut c,
@@ -886,7 +886,7 @@ statements:
 
 /// Counts need no equality term when one index holds every column they read,
 /// and they count every row: no cap. Expired leases count as pending.
-pub fn counts_read_an_index<E: Executor>(e: &E) {
+pub fn counts_read_an_index<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "counts");
     fill(
         &mut c,
@@ -938,7 +938,7 @@ statements:
 /// A request issued before the horizon is refused, not run again, even
 /// after its record is swept and the clock goes back; one issued far ahead
 /// of the clock is invalid (ADR-027 D61).
-pub fn expired_requests_are_refused_not_rerun<E: Executor>(e: &E) {
+pub fn expired_requests_are_refused_not_rerun<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "expiry");
     c.set_now(Some("2030-01-01T00:00:00Z"));
     let insert = |rid: &str, at: &str| {
@@ -978,7 +978,7 @@ pub fn expired_requests_are_refused_not_rerun<E: Executor>(e: &E) {
 
 /// Versions never repeat for a key, even after a delete and a reinsert, so a
 /// stale compare-and-set can't match the new row (ADR-027 D61).
-pub fn versions_never_repeat_after_reinsert<E: Executor>(e: &E) {
+pub fn versions_never_repeat_after_reinsert<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "versions");
     let version = |r: &Response| rows(r, 1)[0]["version"].as_i64().unwrap();
     let get = "  - select: {from: work, where: {eq: [key, v]}, fields: [version], limit: 1}\n";
@@ -1016,7 +1016,7 @@ pub fn versions_never_repeat_after_reinsert<E: Executor>(e: &E) {
 
 /// A batch commits once; each program succeeds, rejects or fails on its own
 /// (ADR-027 D62).
-pub fn batch_programs_are_independent<E: Executor>(e: &E) {
+pub fn batch_programs_are_independent<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "batch");
     let docs = [
         "request_id: b1\nstatements:\n  - insert: {into: work, rows: [{key: k1}]}\n",
@@ -1048,7 +1048,7 @@ pub fn batch_programs_are_independent<E: Executor>(e: &E) {
 
 /// Every type comes back as written: text, ints, floats, sets (sorted and
 /// without duplicates), JSON bodies, and timestamps in UTC.
-pub fn values_round_trip_by_type<E: Executor>(e: &E) {
+pub fn values_round_trip_by_type<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "types");
     let r = run(
         &mut c,
@@ -1081,7 +1081,7 @@ statements:
 }
 
 /// Aggregates by group: count, sum, min, max, avg and exact percentiles.
-pub fn aggregates_and_percentiles<E: Executor>(e: &E) {
+pub fn aggregates_and_percentiles<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "aggs");
     run(
         &mut c,
@@ -1134,7 +1134,7 @@ statements:
 }
 
 /// Body paths read values by type, and patches build what they address.
-pub fn body_paths_and_patches<E: Executor>(e: &E) {
+pub fn body_paths_and_patches<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "paths");
     let r = run(
         &mut c,
@@ -1172,7 +1172,7 @@ statements:
 
 /// The sweep deletes finished items past retention and expired table rows;
 /// before it runs, an insert already takes over such a key.
-pub fn sweep_deletes_what_retention_expired<E: Executor>(e: &E) {
+pub fn sweep_deletes_what_retention_expired<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "sweep");
     c.set_now(Some("2030-01-01T00:00:00Z"));
     let r = run(
@@ -1249,7 +1249,7 @@ statements:
 /// A queue with `priority: desc` claims high priorities first among items
 /// due together; `eligible_at` may be relative to now; a renew in time
 /// extends the lease.
-pub fn priority_desc_and_eligible_at<E: Executor>(e: &E) {
+pub fn priority_desc_and_eligible_at<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "desc");
     let mut s: Schema = from_yaml(SCHEMA).unwrap();
     s.version = 2;
@@ -1300,8 +1300,82 @@ statements:
     assert_eq!(rows(&r, 0), vec![json!({"state": "leased", "attempts": 1})]);
 }
 
+/// A worker changes a leased item's fields and body only while it holds the
+/// lease: one program updates the item, keeping the lease, and renews it
+/// with `require_all: true`. A wrong token, an expired lease or a lease
+/// another worker now holds rejects the program with `stale_lease`, and the
+/// update rolls back with it.
+pub fn fenced_renew_updates_only_under_a_live_lease<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "fence");
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+    run(
+        &mut c,
+        &sp,
+        "request_id: i\nstatements:\n  - insert: {into: work, rows: [{key: x, step: 0, body: {n: 0}}]}\n",
+    );
+    let claim = |n: u32, w: &str| {
+        format!(
+            "request_id: c{n}\nstatements:\n  - claim: {{from: work, limit: 1, lease: 10s, worker: {w}}}\n"
+        )
+    };
+    let it = rows(&run(&mut c, &sp, &claim(1, "w1")), 0)[0].clone();
+    let id = it["id"].clone();
+    let token = it["token"].as_str().unwrap().to_owned();
+    let fenced = |rid: &str, step: i64, token: &str| {
+        format!(
+            "request_id: {rid}\nstatements:\n  - update: {{target: work, ids: [{id}], set: {{step: {step}}}, body: [{{set: /n, value: {step}}}], leased: preserve, expect: {{min: 1, max: 1}}}}\n  - renew: {{queue: work, items: [{{id: {id}, token: \"{token}\"}}], lease: 30s, require_all: true}}\n"
+        )
+    };
+    let state = "statements:\n  - select: {from: work, where: {eq: [key, x]}, fields: [state, step, body, attempts], limit: 1}\n";
+    let stale = |r: &Response| {
+        assert_eq!(r.status, Status::Rejected);
+        let x = r.rejected.as_ref().unwrap();
+        assert_eq!((x.statement, x.reason), (1, RejectReason::StaleLease));
+        assert!(r.results.is_empty());
+    };
+
+    // The lease is live: the update and the renew commit together.
+    c.set_now(Some("2030-01-01T00:00:05Z"));
+    let r = run(&mut c, &sp, &fenced("u1", 1, &token));
+    assert_eq!(r.status, Status::Committed);
+    assert_eq!(r.results[0]["matched"], json!(1));
+    assert_eq!(rows(&r, 1)[0]["status"], "ok");
+    // Past the first lease, inside the renewed one: still leased, changed.
+    c.set_now(Some("2030-01-01T00:00:20Z"));
+    assert_eq!(
+        rows(&run(&mut c, &sp, state), 0),
+        vec![json!({"state": "leased", "step": 1, "body": {"n": 1}, "attempts": 1})]
+    );
+
+    // A wrong token: rejected, and the update is rolled back.
+    stale(&run(&mut c, &sp, &fenced("u2", 2, "not-the-token")));
+    assert_eq!(rows(&run(&mut c, &sp, state), 0)[0]["step"], json!(1));
+
+    // The renewed lease has expired: the token no longer fences anything.
+    c.set_now(Some("2030-01-01T00:00:40Z"));
+    stale(&run(&mut c, &sp, &fenced("u3", 3, &token)));
+    assert_eq!(
+        rows(&run(&mut c, &sp, state), 0)[0]["body"],
+        json!({"n": 1})
+    );
+
+    // Another worker claims the item: the first worker's token is stale,
+    // and the new holder's token works.
+    let it2 = rows(&run(&mut c, &sp, &claim(2, "w2")), 0)[0].clone();
+    assert_eq!(it2["id"], id);
+    let token2 = it2["token"].as_str().unwrap().to_owned();
+    assert_ne!(token2, token);
+    stale(&run(&mut c, &sp, &fenced("u4", 4, &token)));
+    let r = run(&mut c, &sp, &fenced("u5", 5, &token2));
+    assert_eq!(r.status, Status::Committed);
+    assert_eq!(
+        rows(&run(&mut c, &sp, state), 0),
+        vec![json!({"state": "leased", "step": 5, "body": {"n": 5}, "attempts": 2})]
+    );
+}
+
 /// The microsite's example documents run as their pages describe.
-pub fn site_examples_run_as_their_pages_describe<E: Executor>(e: &E) {
+pub fn site_examples_run_as_their_pages_describe<E: Harness>(e: &E) {
     use crate::site::*;
     use fireweed_dsl::Program;
 

@@ -20,13 +20,13 @@ reachable.
 **Baseline.** 0.34.0 is on crates.io (`fireweed-dsl`,
 `fireweed-dsl-postgres`, `fireweed-umf`). `fireweed-dsl-local` and
 `fireweed-dsl-conformance` are not published. Every breaking change below
-ships in 0.35.0.
+ships in 0.37.0 (see Outcome).
 
 ## Owner decisions (2026-12-01)
 
 | # | Question | Decision |
 |---|----------|----------|
-| 1 | Engine trait | Published and async, in `fireweed-dsl`. |
+| 1 | Engine trait | Published and async, in `fireweed-dsl`. Superseded at merge: D67's `Executor`, already on main, is the one trait. |
 | 2 | Backend refusals | Two new errors, `NotOwner` and `RetryLater { after_ms }`. `Error` becomes `#[non_exhaustive]`. |
 | 3 | Default durability | `durable` on every backend. |
 | 4 | SQLite | Dropped. Turso is the only local backend; consumers' tests use Turso in a temporary directory. |
@@ -127,8 +127,20 @@ departed from the plan:
   repeated. `fireweed-umf` uses the PostgreSQL executor only in its tests,
   where a check compares the two catalogs; sharing the layout would publish
   PostgreSQL's physical layout.
-- The workspace version stays 0.34.0. The 0.35.0 bump, with the site's
-  dependency lines, goes in the release commit.
+- On merging, main had released 0.35.0 (`fireweed-dsl-local` published)
+  and 0.36.0, whose `fireweed_dsl::Executor` (ADR-027 D67: `&self`,
+  dyn-compatible, `sweep` included, `PgExecutor` over a pool) did what
+  phase 1's `Engine` did. The owner chose "Keep Executor, drop Engine":
+  `Engine` and `fireweed_dsl_postgres::Postgres` were removed, `Local` and
+  `Session` implement `Executor`, the PostgreSQL free functions stay public
+  for a caller with its own connection, and the conformance suite runs
+  through `Executor` (its own harness trait is renamed `Harness`).
+- 0.36.0's string-prefix classification met phase 1's typed errors; the
+  owner chose "Typed variants + keep is_*": `NotOwner` and `RetryLater`
+  replace the prefixes, and `is_retryable`, `is_rate_limited`, `is_busy`
+  and `is_superseded` match the variants.
+- SQLite, released in 0.35.0 and 0.36.0, is dropped in 0.37.0 ("Drop it in
+  0.37.0"). These decisions are ADR-027 D68.
 
 ## Not in scope
 

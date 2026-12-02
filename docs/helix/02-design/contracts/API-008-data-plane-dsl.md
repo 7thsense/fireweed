@@ -20,7 +20,7 @@ A consumer works with Fireweed in two kinds of documents:
   as one transaction.
 
 Each executor turns each statement into plain SQL. The Rust types are in
-the crate `fireweed-dsl`, with the `Engine` trait every executor implements
+the crate `fireweed-dsl`, with the `Executor` trait every executor implements
 (§Executors). The PostgreSQL executor is `fireweed-dsl-postgres`; it keeps
 no state in the process: everything it needs to run a program is in the
 database. The local executor (`fireweed-dsl-local`, ADR-027 §4) runs the
@@ -390,6 +390,11 @@ renew: {queue: <queue>, items: [{id, token}, …], lease: 30s, require_all: fals
 Extends unexpired leases to now + `lease`, and increases the version
 (ADR-027 D18). Result as above.
 
+To change a leased item only while its lease holds, put an `update` of
+the item with `leased: preserve` and a `renew` of it with
+`require_all: true` in one program. A wrong token or an expired lease
+rejects the program with `stale_lease`, so the update rolls back.
+
 ### `update`
 
 ```yaml
@@ -621,26 +626,66 @@ when no log is shipped or the wait runs out (ADR-027 §Durability).
 
 ## Executors
 
-Every executor implements `fireweed_dsl::Engine`, async methods on a
-connection (ADR-027 D39):
-- `apply_schema(tenant, space, schema, expected_version)`;
-- `get_schema(tenant, space)`;
-- `execute(tenant, space, program)`;
-- `execute_batch(tenant, space, programs)`.
+A consumer depends on `fireweed-dsl` only and calls the five functions
+through its `Executor` trait, so the same code runs on any backend
+(ADR-027 D67):
 
-Maintenance is each executor's own (ADR-027 §12): both offer
-`sweep(tenant, space, batch)`, and the local executor also manages
-ownership and log shipping. `fireweed_dsl::exec` holds what this document
-defines once for every executor: statement outcomes, `expect` handling,
-the response, and how a request record keeps claims.
+```rust
+pub trait Executor: Send + Sync {
+    fn apply_schema<'a>(&'a self, tenant: &'a str, space: &'a str,
+        schema: &'a Schema, expected: Option<i64>) -> BoxFuture<'a, Result<Applied>>;
+    fn get_schema<'a>(&'a self, tenant: &'a str, space: &'a str)
+        -> BoxFuture<'a, Result<Option<Schema>>>;
+    fn execute<'a>(&'a self, tenant: &'a str, space: &'a str,
+        program: &'a Program) -> BoxFuture<'a, Result<Response>>;
+    fn execute_batch<'a>(&'a self, tenant: &'a str, space: &'a str,
+        programs: &'a [Program]) -> BoxFuture<'a, Result<Vec<Result<Response>>>>;
+    fn sweep<'a>(&'a self, tenant: &'a str, space: &'a str, batch: u32)
+        -> BoxFuture<'a, Result<Swept>>;
+}
+```
+
+The consumer holds an `Arc<dyn Executor>`. The host picks the backend when
+it starts:
+
+| Backend | Crate and type | Constructed from |
+|---------|----------------|------------------|
+| PostgreSQL 18 | `fireweed_dsl_postgres::PgExecutor` | `PgExecutor::new(config)` (no TLS), or `with_connector` for TLS. Calls share a pool of connections. |
+| Turso MVCC, log in S3 | `fireweed_dsl_local::Local` | `Local::open(Config::new(dir))` with `Shipping` over `S3LogStore` (feature `s3`); without shipping, for tests, in a temporary directory |
+
+Calls may run concurrently from many tasks; each is its own transaction.
+The implementations need a Tokio runtime. The local executor runs each call
+on Tokio's blocking pool, because it waits on fsync and, for `durable`, on
+shipping. A call dropped part way never hands back a PostgreSQL connection
+with an open transaction.
+
+Errors are `fireweed_dsl::Error` on every backend (§Responses); connection
+and pool failures are `unavailable`. `Error` classifies them without naming
+a backend:
+
+| Method | True for | What the caller does |
+|--------|----------|----------------------|
+| `is_retryable` | `contention`, `retry_later` and `unavailable` | Sends the same program again, with the same request id and `issued_at`; a replay never runs a committed program twice |
+| `is_rate_limited` | `retry_later` (shipping is behind) | Retries after `after_ms` |
+| `is_busy`, `is_superseded` | `not_owner` (another engine holds the space, or a later owner fenced it) | Stops serving the space and rechecks placement |
+
+The other errors (`invalid`, `space_not_found`, `schema_conflict`,
+`request_id_conflict`, `request_expired`) don't succeed on a retry.
+
+Maintenance beyond `sweep` is each executor's own (ADR-027 §12): the local
+executor also manages ownership and log shipping. `fireweed_dsl::exec`
+holds what this document defines once for every executor: statement
+outcomes, `expect` handling, the response, and how a request record keeps
+claims (ADR-027 D68).
 
 ## The PostgreSQL executor
 
 The target is PostgreSQL 18 (ADR-027 D44).
 
-`fireweed_dsl_postgres::Postgres` wraps a connection and is an `Engine`;
-`Postgres::sweep` is its maintenance. It holds no state between calls.
-Each call reads what it needs from the database.
+`fireweed_dsl_postgres::PgExecutor` is its `Executor`, over a pool of
+connections; the same five operations are free functions over one
+`tokio_postgres::Client`. It holds no state between calls. Each call reads
+what it needs from the database.
 
 **Layout.**
 - **Catalog.** `fireweed.spaces` maps (tenant, space) to the PostgreSQL
@@ -748,7 +793,7 @@ it.
 The conformance cases (crate `fireweed-dsl-conformance`) run programs
 against every executor and check results and the resulting rows: PostgreSQL,
 and the local executor on Turso and on Turso with its log shipped (ADR-027
-§4). Every program goes through the executor's `Engine`. A check that reads
+§4). Every program goes through the backend's `Executor`. A check that reads
 backend counters (sequential scans, index entries read) uses PostgreSQL's
 statistics there and each statement's query plan on Turso. The PostgreSQL tests also check the indexes each
 schema creates and an insert racing a same-key insert. They cover:
@@ -783,3 +828,6 @@ schema creates and an insert racing a same-key insert. They cover:
 - that the sweep deletes finished items past retention and expired rows,
   and an insert takes over such a key before it runs;
 - descending priority, a relative `eligible_at`, and a renew in time.
+- the same programs through `Arc<dyn Executor>` on every backend: a
+  schema, an insert, claims from four concurrent tasks that never lease an
+  item twice, a settle, a batch and a sweep (§Executors).

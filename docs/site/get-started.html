@@ -73,24 +73,23 @@ FIREWEED_PG_TEST_URL=postgres://postgres:fireweed@127.0.0.1:5432/postgres \
         <div class="code-block">
   <div class="label"><span>Cargo.toml</span><span>toml</span></div>
   <pre><code>[dependencies]
-fireweed-dsl = &quot;0.34&quot;
-fireweed-dsl-postgres = &quot;0.34&quot;
+fireweed-dsl = &quot;0.36&quot;
+fireweed-dsl-postgres = &quot;0.36&quot;
 serde_json = &quot;1&quot;
-tokio = { version = &quot;1&quot;, features = [&quot;rt-multi-thread&quot;, &quot;macros&quot;] }
-tokio-postgres = &quot;0.7&quot;</code></pre>
+tokio = { version = &quot;1&quot;, features = [&quot;rt-multi-thread&quot;, &quot;macros&quot;] }</code></pre>
 </div>
         <div class="code-block">
   <div class="label"><span>docs/site/examples/src/embed.rs</span><span>rust</span></div>
-  <pre><code>use fireweed_dsl::{Engine, Program, Schema, from_yaml};
-use fireweed_dsl_postgres::Postgres;
-use tokio_postgres::NoTls;
+  <pre><code>use std::sync::Arc;
+
+use fireweed_dsl::{Executor, Program, Schema, from_yaml};
+use fireweed_dsl_postgres::PgExecutor;
 
 #[tokio::main]
 async fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+    // The host picks the backend; the rest of the code sees only `Executor`.
     let url = std::env::var(&quot;DATABASE_URL&quot;)?;
-    let (client, connection) = tokio_postgres::connect(&amp;url, NoTls).await?;
-    tokio::spawn(connection);
-    let mut engine = Postgres::new(client);
+    let engine: Arc&lt;dyn Executor&gt; = Arc::new(PgExecutor::new(url.parse()?));
 
     // Create the space, or leave it as it is if the schema is unchanged.
     let schema: Schema = from_yaml(&amp;std::fs::read_to_string(&quot;schema.yaml&quot;)?)?;

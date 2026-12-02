@@ -997,7 +997,7 @@ checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
 name = "fireweed-dsl"
-version = "0.34.0"
+version = "0.36.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1007,7 +1007,7 @@ dependencies = [
 
 [[package]]
 name = "fireweed-dsl-conformance"
-version = "0.34.0"
+version = "0.36.0"
 dependencies = [
  "fireweed-dsl",
  "fireweed-dsl-postgres",
@@ -1018,7 +1018,7 @@ dependencies = [
 
 [[package]]
 name = "fireweed-dsl-local"
-version = "0.34.0"
+version = "0.36.0"
 dependencies = [
  "aws-config",
  "aws-credential-types",
@@ -1033,7 +1033,7 @@ dependencies = [
 
 [[package]]
 name = "fireweed-dsl-postgres"
-version = "0.34.0"
+version = "0.36.0"
 dependencies = [
  "fireweed-dsl",
  "fireweed-dsl-conformance",
@@ -1045,7 +1045,7 @@ dependencies = [
 
 [[package]]
 name = "fireweed-umf"
-version = "0.34.0"
+version = "0.36.0"
 dependencies = [
  "fireweed-dsl",
  "fireweed-dsl-postgres",

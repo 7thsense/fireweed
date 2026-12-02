@@ -2,13 +2,13 @@
 //! MVCC database per space on local disk, with an optional log shipped to
 //! object storage (ADR-027 §4, §Durability).
 //!
-//! A [`Session`] is an [`Engine`]: `apply_schema` creates a space's tables
-//! and indexes from its schema, and `execute` runs a program as one
-//! transaction of SQL statements over them, with the PostgreSQL executor's
-//! results. The `Engine` methods run on tokio's blocking pool; the
-//! same-named inherent methods block the calling thread.
-//! [`Session::sweep`] writes back time-driven state and deletes what
-//! retention has expired.
+//! [`Local`] and [`Session`] implement [`fireweed_dsl::Executor`]:
+//! `apply_schema` creates a space's tables and indexes from its schema,
+//! `execute` runs a program as one transaction of SQL statements over them,
+//! with the PostgreSQL executor's results, and `sweep` writes back
+//! time-driven state and deletes what retention has expired. The trait's
+//! calls run on tokio's blocking pool; a [`Session`]'s `blocking_*` methods
+//! do the same work on the calling thread.
 //!
 //! **One writer per space.** An engine holds a space's files with a file
 //! lock and runs its programs one at a time. It keeps open database handles
@@ -30,6 +30,7 @@
 
 mod ddl;
 mod err;
+mod executor;
 mod lower;
 mod run;
 #[cfg(feature = "s3")]
@@ -40,13 +41,12 @@ mod time;
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use fireweed_dsl::check;
-use fireweed_dsl::{Applied, Durability, Engine, Error, Program, Response, Result, Schema, Swept};
+use fireweed_dsl::{Applied, Durability, Error, Program, Response, Result, Schema, Swept};
 
 pub use err::SpaceKey;
 #[cfg(feature = "probe")]
@@ -378,7 +378,8 @@ impl Session {
         }
     }
 
-    /// [`Engine::apply_schema`], on the calling thread.
+    /// [`Executor::apply_schema`](fireweed_dsl::Executor::apply_schema), on the
+    /// calling thread.
     pub fn blocking_apply_schema(
         &self,
         tenant: &str,
@@ -450,7 +451,8 @@ impl Session {
         Ok(applied)
     }
 
-    /// [`Engine::get_schema`], on the calling thread.
+    /// [`Executor::get_schema`](fireweed_dsl::Executor::get_schema), on the
+    /// calling thread.
     pub fn blocking_get_schema(&self, tenant: &str, space: &str) -> Result<Option<Schema>> {
         let key = SpaceKey::new(tenant, space);
         let Some(h) = self.space(&key, false)? else {
@@ -468,8 +470,8 @@ impl Session {
         }
     }
 
-    /// [`Engine::execute`], on the calling thread: runs a program as one
-    /// transaction (API-008 §Transactions).
+    /// [`Executor::execute`](fireweed_dsl::Executor::execute), on the calling
+    /// thread: runs a program as one transaction (API-008 §Transactions).
     pub fn blocking_execute(&self, tenant: &str, space: &str, p: &Program) -> Result<Response> {
         let fp = check::fingerprint(p)?;
         let asked = asked(p);
@@ -486,10 +488,10 @@ impl Session {
         Ok(resp)
     }
 
-    /// [`Engine::execute_batch`], on the calling thread: runs independent
-    /// programs in one space as one transaction with one commit (API-008
-    /// §Batches). Each runs under its own savepoint, so one that fails or
-    /// rejects leaves the others alone.
+    /// [`Executor::execute_batch`](fireweed_dsl::Executor::execute_batch), on
+    /// the calling thread: runs independent programs in one space as one
+    /// transaction with one commit (API-008 §Batches). Each runs under its own
+    /// savepoint, so one that fails or rejects leaves the others alone.
     pub fn blocking_execute_batch(
         &self,
         tenant: &str,
@@ -545,7 +547,7 @@ impl Session {
     /// Writes back time-driven state and deletes what retention has
     /// expired, at most `batch` rows per object (API-008 §Time). Blocks the
     /// calling thread.
-    pub fn sweep(&self, tenant: &str, space: &str, batch: u32) -> Result<Swept> {
+    pub fn blocking_sweep(&self, tenant: &str, space: &str, batch: u32) -> Result<Swept> {
         let key = SpaceKey::new(tenant, space);
         let (out, _) = self.transaction(&key, false, true, true, |db, now, counters| {
             let schema = load_schema(db)?.0;
@@ -578,72 +580,6 @@ impl Session {
             &[Val::T(request_id.into())],
         )?;
         Ok(r.and_then(|r| r[0].opt_text().ok().flatten().map(str::to_owned)))
-    }
-}
-
-/// Runs a session call on tokio's blocking pool.
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|e| Error::Unavailable(format!("executor task: {e}")))?
-}
-
-/// Each call runs the blocking method of the same name on tokio's blocking
-/// pool, so it needs a tokio runtime.
-impl Engine for Session {
-    fn apply_schema(
-        &mut self,
-        tenant: &str,
-        space: &str,
-        schema: &Schema,
-        expected: Option<i64>,
-    ) -> impl Future<Output = Result<Applied>> + Send {
-        let (s, t, sp, schema) = (
-            self.clone(),
-            tenant.to_owned(),
-            space.to_owned(),
-            schema.clone(),
-        );
-        blocking(move || s.blocking_apply_schema(&t, &sp, &schema, expected))
-    }
-
-    fn get_schema(
-        &mut self,
-        tenant: &str,
-        space: &str,
-    ) -> impl Future<Output = Result<Option<Schema>>> + Send {
-        let (s, t, sp) = (self.clone(), tenant.to_owned(), space.to_owned());
-        blocking(move || s.blocking_get_schema(&t, &sp))
-    }
-
-    fn execute(
-        &mut self,
-        tenant: &str,
-        space: &str,
-        program: &Program,
-    ) -> impl Future<Output = Result<Response>> + Send {
-        let (s, t, sp, p) = (
-            self.clone(),
-            tenant.to_owned(),
-            space.to_owned(),
-            program.clone(),
-        );
-        blocking(move || s.blocking_execute(&t, &sp, &p))
-    }
-
-    fn execute_batch(
-        &mut self,
-        tenant: &str,
-        space: &str,
-        programs: &[Program],
-    ) -> impl Future<Output = Result<Vec<Result<Response>>>> + Send {
-        let (s, t, sp, ps) = (
-            self.clone(),
-            tenant.to_owned(),
-            space.to_owned(),
-            programs.to_vec(),
-        );
-        blocking(move || s.blocking_execute_batch(&t, &sp, &ps))
     }
 }
 

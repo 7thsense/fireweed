@@ -3,9 +3,9 @@
 //! A [`Schema`] declares a space's queues, tables and reads. A [`Program`]
 //! is a list of [`Statement`]s run as one transaction. Both are read from
 //! YAML or JSON. [`check::resolve`] checks a program against a schema and
-//! returns the resolved statements an executor lowers to SQL.
-//!
-//! [`Engine`] is what every executor offers its callers; [`exec`] holds what
+//! returns the resolved statements an executor lowers to SQL. [`Executor`]
+//! is the interface every backend implements, so a consumer can run against
+//! PostgreSQL or Turso without depending on either; [`exec`] holds what
 //! API-008 defines once for every executor.
 
 #![forbid(unsafe_code)]
@@ -13,10 +13,10 @@
 pub mod check;
 mod doc;
 pub mod exec;
-
-use std::future::Future;
+mod executor;
 
 pub use doc::*;
+pub use executor::{BoxFuture, Executor, Swept};
 
 /// Errors that change nothing and are not recorded (API-008 §Transactions).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,57 +68,36 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl Error {
+    /// This process doesn't hold the space: [`Error::NotOwner`]. Stop
+    /// serving it and recheck placement.
+    pub fn is_superseded(&self) -> bool {
+        matches!(self, Error::NotOwner)
+    }
+
+    /// Another engine holds the space's files: [`Error::NotOwner`], the same
+    /// as [`Error::is_superseded`].
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Error::NotOwner)
+    }
+
+    /// The backend is behind: [`Error::RetryLater`].
+    pub fn is_rate_limited(&self) -> bool {
+        matches!(self, Error::RetryLater { .. })
+    }
+
+    /// Whether sending the same program again, with the same request id and
+    /// `issued_at`, may succeed: contention, `retry_later` and
+    /// `unavailable`. A replay never runs a committed program twice.
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            Error::Contention | Error::RetryLater { .. } | Error::Unavailable(_)
+        )
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
-
-/// A connection to an executor: the four operations every backend offers
-/// (API-008, ADR-027 D39). Spaces are named by tenant and space id.
-/// Maintenance (sweeps, shipping, ownership) belongs to each executor
-/// (ADR-027 §12).
-pub trait Engine {
-    /// Creates a space, or changes its schema (API-008 §Changing a schema).
-    /// `expected` is the version the caller expects to replace: `None` for
-    /// a new space.
-    fn apply_schema(
-        &mut self,
-        tenant: &str,
-        space: &str,
-        schema: &Schema,
-        expected: Option<i64>,
-    ) -> impl Future<Output = Result<Applied>> + Send;
-
-    /// The stored schema of a space, if it exists.
-    fn get_schema(
-        &mut self,
-        tenant: &str,
-        space: &str,
-    ) -> impl Future<Output = Result<Option<Schema>>> + Send;
-
-    /// Runs a program as one transaction (API-008 §Transactions).
-    fn execute(
-        &mut self,
-        tenant: &str,
-        space: &str,
-        program: &Program,
-    ) -> impl Future<Output = Result<Response>> + Send;
-
-    /// Runs independent programs in one space as one transaction with one
-    /// commit (API-008 §Batches): each gets its own result, in order.
-    fn execute_batch(
-        &mut self,
-        tenant: &str,
-        space: &str,
-        programs: &[Program],
-    ) -> impl Future<Output = Result<Vec<Result<Response>>>> + Send;
-}
-
-/// What one sweep pass changed (API-008 §Time).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Swept {
-    /// Leased items whose leases expired, written back as pending or failed.
-    pub expired_leases: u64,
-    /// Finished items, expired table rows and request records deleted.
-    pub deleted: u64,
-}
 
 pub(crate) fn invalid<T>(msg: impl Into<String>) -> Result<T> {
     Err(Error::Invalid(msg.into()))
@@ -130,4 +109,29 @@ pub fn from_yaml<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
     let v: serde_json::Value =
         serde_norway::from_str(text).map_err(|e| Error::Invalid(e.to_string()))?;
     serde_json::from_value(v).map_err(|e| Error::Invalid(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_classify_the_same_on_every_backend() {
+        let limited = Error::RetryLater { after_ms: 50 };
+        let db = Error::Unavailable("08006: connection failure".into());
+        assert!(Error::NotOwner.is_superseded() && Error::NotOwner.is_busy());
+        assert!(!Error::NotOwner.is_retryable());
+        assert!(limited.is_rate_limited() && limited.is_retryable());
+        assert!(db.is_retryable() && !db.is_superseded() && !db.is_rate_limited());
+        assert!(Error::Contention.is_retryable());
+        for e in [
+            Error::Invalid("x".into()),
+            Error::SpaceNotFound,
+            Error::SchemaConflict { current: None },
+            Error::RequestIdConflict,
+            Error::RequestExpired,
+        ] {
+            assert!(!e.is_retryable(), "{e}");
+        }
+    }
 }

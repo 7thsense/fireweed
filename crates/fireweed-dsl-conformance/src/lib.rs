@@ -2,16 +2,15 @@
 //! §Conformance). Every executor runs the same programs and must give the
 //! same results: PostgreSQL, and the local executor on Turso.
 //!
-//! An executor's test file implements [`Executor`] and [`Conn`] and expands
+//! An executor's test file implements [`Harness`] and [`Conn`] and expands
 //! [`suite!`] with an expression that makes the executor, or `None` to skip
 //! (as the PostgreSQL arm does without a database URL). Each case is its
 //! own `#[test]`, and each test uses its own space.
 //!
-//! The suite runs programs through the executor's [`Engine`], the interface
-//! callers use. A few checks need a view into the backend, which [`Conn`]
-//! gives: the database clock, the stored request record, and how many
-//! statements read a queue's table whole; and sweeping, which each executor
-//! offers on its own (ADR-027 §12).
+//! The suite runs programs through the backend's [`fireweed_dsl::Executor`],
+//! the interface callers use. A few checks need a view into the backend,
+//! which [`Conn`] gives: the database clock, the stored request record, and
+//! how many statements read a queue's table whole.
 
 #![forbid(unsafe_code)]
 
@@ -19,16 +18,17 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fireweed_dsl::{Applied, Engine, Error, Program, Response, Result, Schema, from_yaml};
+use fireweed_dsl::{Applied, Error, Executor, Program, Response, Result, Schema, from_yaml};
 use serde_json::Value;
 
 pub use fireweed_dsl::Swept;
 
 pub mod cases;
+pub mod interface;
 pub mod site;
 
 /// An executor under test: makes connections.
-pub trait Executor: Send + Sync + 'static {
+pub trait Harness: Send + Sync + 'static {
     type Conn: Conn;
     fn connect(&self) -> Self::Conn;
 }
@@ -36,9 +36,9 @@ pub trait Executor: Send + Sync + 'static {
 /// A connection to an executor, with its own clock setting and its own
 /// single-threaded tokio runtime.
 pub trait Conn: Send + 'static {
-    type Engine: Engine;
-    /// The connection's runtime, and its engine.
-    fn engine(&mut self) -> (&tokio::runtime::Runtime, &mut Self::Engine);
+    type Executor: Executor;
+    /// The connection's runtime, and the executor its programs run through.
+    fn executor(&self) -> (&tokio::runtime::Runtime, &Self::Executor);
 
     fn apply_schema(
         &mut self,
@@ -47,15 +47,15 @@ pub trait Conn: Send + 'static {
         schema: &Schema,
         expected: Option<i64>,
     ) -> Result<Applied> {
-        let (rt, e) = self.engine();
+        let (rt, e) = self.executor();
         rt.block_on(e.apply_schema(tenant, space, schema, expected))
     }
     fn get_schema(&mut self, tenant: &str, space: &str) -> Result<Option<Schema>> {
-        let (rt, e) = self.engine();
+        let (rt, e) = self.executor();
         rt.block_on(e.get_schema(tenant, space))
     }
     fn execute(&mut self, tenant: &str, space: &str, p: &Program) -> Result<Response> {
-        let (rt, e) = self.engine();
+        let (rt, e) = self.executor();
         rt.block_on(e.execute(tenant, space, p))
     }
     fn execute_batch(
@@ -64,10 +64,13 @@ pub trait Conn: Send + 'static {
         space: &str,
         programs: &[Program],
     ) -> Result<Vec<Result<Response>>> {
-        let (rt, e) = self.engine();
+        let (rt, e) = self.executor();
         rt.block_on(e.execute_batch(tenant, space, programs))
     }
-    fn sweep(&mut self, tenant: &str, space: &str, batch: u32) -> Result<Swept>;
+    fn sweep(&mut self, tenant: &str, space: &str, batch: u32) -> Result<Swept> {
+        let (rt, e) = self.executor();
+        rt.block_on(e.sweep(tenant, space, batch))
+    }
     /// The database clock, as RFC 3339.
     fn now(&mut self) -> String;
     /// Fixes the request time for this connection (`None`: the clock).
@@ -154,7 +157,7 @@ reads:
 "#;
 
 /// A connection and a new space with [`SCHEMA`].
-pub fn setup<E: Executor>(e: &E, tag: &str) -> (E::Conn, String) {
+pub fn setup<E: Harness>(e: &E, tag: &str) -> (E::Conn, String) {
     let mut c = e.connect();
     let sp = space(tag);
     let s: Schema = from_yaml(SCHEMA).unwrap();
@@ -198,7 +201,7 @@ pub fn rows(r: &Response, i: usize) -> Vec<Value> {
 }
 
 /// Expands to one `#[test]` per conformance case. `$make` is an expression
-/// of type `Option<E>` for an [`Executor`] `E`; `None` skips every case.
+/// of type `Option<E>` for a [`Harness`] `E`; `None` skips every case.
 #[macro_export]
 macro_rules! suite {
     ($make:expr) => {
@@ -227,6 +230,7 @@ macro_rules! suite {
             body_paths_and_patches,
             sweep_deletes_what_retention_expired,
             priority_desc_and_eligible_at,
+            fenced_renew_updates_only_under_a_live_lease,
             site_examples_run_as_their_pages_describe
         );
     };

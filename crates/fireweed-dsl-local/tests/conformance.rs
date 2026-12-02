@@ -8,8 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use fireweed_dsl::Result;
-use fireweed_dsl_conformance::{Conn, Executor, Swept, runtime, suite};
+use fireweed_dsl_conformance::{Conn, Harness, runtime, suite};
 use fireweed_dsl_local::ship::{DirLogStore, Shipping};
 use fireweed_dsl_local::{Config, Local, ScanProbe, Session};
 
@@ -54,7 +53,7 @@ pub fn make(shipping: bool) -> Option<LocalExec> {
     })
 }
 
-impl Executor for LocalExec {
+impl Harness for LocalExec {
     type Conn = LocalConn;
     fn connect(&self) -> LocalConn {
         LocalConn {
@@ -66,12 +65,9 @@ impl Executor for LocalExec {
 }
 
 impl Conn for LocalConn {
-    type Engine = Session;
-    fn engine(&mut self) -> (&tokio::runtime::Runtime, &mut Session) {
-        (&self.rt, &mut self.s)
-    }
-    fn sweep(&mut self, t: &str, sp: &str, batch: u32) -> Result<Swept> {
-        self.s.sweep(t, sp, batch)
+    type Executor = Session;
+    fn executor(&self) -> (&tokio::runtime::Runtime, &Session) {
+        (&self.rt, &self.s)
     }
     fn now(&mut self) -> String {
         self.s.now_text()
@@ -90,9 +86,21 @@ impl Conn for LocalConn {
 mod turso {
     use super::*;
     suite!(make(false));
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn through_the_executor_trait() {
+        let e = make(false).unwrap();
+        fireweed_dsl_conformance::interface::through_executor(Arc::new(e.engine)).await;
+    }
 }
 
 mod turso_ship {
     use super::*;
     suite!(make(true));
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn through_the_executor_trait() {
+        let e = make(true).unwrap();
+        fireweed_dsl_conformance::interface::through_executor(Arc::new(e.engine)).await;
+    }
 }

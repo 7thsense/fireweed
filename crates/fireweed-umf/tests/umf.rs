@@ -436,14 +436,13 @@ mod pg {
 
     #[tokio::test]
     async fn umf_ddl_creates_the_executor_catalog() {
-        let (Some(mut c), Some(engine)) = (connect().await, connect().await) else {
+        let (Some(mut c), Some(mut pg)) = (connect().await, connect().await) else {
             return;
         };
         // The executor on its own connection; `c` reads the catalogs.
-        let mut pg = fireweed_dsl_postgres::Postgres::new(engine);
         for (i, (name, s)) in schemas().into_iter().enumerate() {
             let space = format!("umf-conformance-{name}-{}", std::process::id());
-            fireweed_dsl::Engine::apply_schema(&mut pg, "umf", &space, &s, None)
+            fireweed_dsl_postgres::apply_schema(&mut pg, "umf", &space, &s, None)
                 .await
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
             let id: i64 = c
