@@ -5,6 +5,17 @@ tests the crates against PostgreSQL 18, publishes `fireweed-dsl`, `fireweed-dsl-
 `fireweed-umf` and `fireweed-dsl-local` to crates.io with Trusted Publishing, and creates the GitHub
 Release. All four share one version.
 
+## Unreleased
+
+- `fireweed-cli` (not published): the `fireweed --config FILE` command runs `Executor`
+  requests read as JSON lines from stdin against SQLite, Turso (optionally shipping its
+  log) or PostgreSQL, and writes each response, with the executor's time, to stdout.
+- `scripts/perf/run.sh` builds `fireweed` once and runs `scripts/perf/queue.py` (fill,
+  then claim and settle; gates B1, B2 and B5) over backend configs, item counts, worker
+  counts and claim durability. It replaces `fireweed-dsl-local`'s `throughput` example
+  and the standalone `spikes/turso-mvcc-s3` and `scripts/pg-layout-spike` harnesses,
+  which remain at commit 41a6adf4.
+
 ## [0.36.0] - 2026-12-01
 
 One interface for every backend (ADR-027 D67): a consumer depends on `fireweed-dsl`

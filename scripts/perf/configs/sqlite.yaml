@@ -1,0 +1,2 @@
+backend: sqlite
+dir: $dir/db

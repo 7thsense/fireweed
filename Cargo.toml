@@ -1,6 +1,7 @@
 [workspace]
 # The data-plane DSL (API-008), its PostgreSQL and local (SQLite/Turso)
-# executors, and space schemas as UMF documents (API-009). The PostgreSQL tests need FIREWEED_PG_TEST_URL
+# executors, space schemas as UMF documents (API-009), and the `fireweed`
+# command that runs DSL requests from stdin. The PostgreSQL tests need FIREWEED_PG_TEST_URL
 # pointing at PostgreSQL 18; without it they skip.
 members = [
     "crates/fireweed-dsl",
@@ -8,6 +9,7 @@ members = [
     "crates/fireweed-umf",
     "crates/fireweed-dsl-local",
     "crates/fireweed-dsl-conformance",
+    "crates/fireweed-cli",
 ]
 resolver = "3"
 
