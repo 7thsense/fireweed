@@ -21,6 +21,6 @@ umf-core = { version = "0.10.15", default-features = false, features = ["full-co
 umf-codegen = { version = "0.10.15", default-features = false }
 
 [dev-dependencies]
-fireweed-dsl-postgres.workspace = true
+fireweed-postgres.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 tokio-postgres = "0.7"

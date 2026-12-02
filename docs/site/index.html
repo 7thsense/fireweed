@@ -37,15 +37,18 @@
           <div class="badge-row">
             <span class="badge warn">data-plane DSL</span>
             <span class="badge neutral">PostgreSQL 18</span>
-            <span class="badge neutral">source only</span>
+            <span class="badge neutral">Turso + S3</span>
+            <span class="badge neutral">pre-1.0, on crates.io</span>
           </div>
           <h2>Queues and tables for durable workflow data, changed by typed programs that run as plain SQL.</h2>
           <p class="lede">
             Declare a space's queues, tables and reads in a schema document.
             Change them with programs: lists of typed statements, such as claim,
             settle, update and select, that run in order as one transaction.
-            The PostgreSQL executor turns each statement into one SQL statement
-            and keeps nothing in the process between calls.
+            Two executors run the same programs with the same results:
+            PostgreSQL 18, and Turso with its log shipped to S3. Each turns
+            every statement into indexed SQL and keeps no rows in the process
+            between calls.
           </p>
           <div class="hero-actions">
             <a class="btn" href="get-started.html">Get started</a>
@@ -91,8 +94,8 @@
             <h3>Checked, then lowered</h3>
             <p>
               A program is checked against the schema: names resolve, types match
-              with no implicit casts, and every selection uses an index. Then each
-              statement becomes one SQL statement with bound parameters.
+              with no implicit casts, and every selection uses an index. Then the
+              executor turns each statement into SQL with bound parameters.
             </p>
           </article>
         </div>
@@ -108,52 +111,70 @@
             </p>
           </article>
           <article class="card card-body">
-            <h3>Row locks order writers</h3>
+            <h3>Writers are ordered</h3>
             <p>
-              Claims skip rows other transactions hold. Guards lock the rows they
-              count, so a counted row can't change before the program commits.
+              A claim never leases an item twice, and a counted row can't change
+              before the program commits. PostgreSQL does it with row locks;
+              Turso runs one writer per space.
             </p>
           </article>
           <article class="card card-body">
             <h3>Its clock decides what is due</h3>
             <p>
               Due items, lapsed leases and retention are conditions on stored
-              times, read against the database's clock. No caller drives a tick.
+              times, read against one clock per space. No caller drives a tick.
             </p>
           </article>
         </div>
 
         <div class="callout">
           <p>
-            PostgreSQL 18 is the first and currently only executor. The crates
-            <code>fireweed-dsl</code> and <code>fireweed-dsl-postgres</code> are on
-            crates.io. See <a href="support.html">support</a>.
+            <code>fireweed-dsl</code> is the language. Two executors run it and
+            pass the same conformance suite: <code>fireweed-postgres</code> for
+            PostgreSQL 18 and <code>fireweed-turso</code> for Turso with its log
+            in S3. All are on crates.io. See <a href="support.html">support</a>.
           </p>
         </div>
 
         <div class="section-title"><h2>Examples</h2></div>
         <div class="grid-3">
           <article class="card card-body">
+            <h3>Create a queue</h3>
+            <p>Declare a queue in a schema document, create the space with <code>apply_schema</code>, then insert the first item and read it back.</p>
+            <p><a href="examples/create-queue.html">Read the example →</a></p>
+          </article>
+          <article class="card card-body">
             <h3>Enqueue, claim, settle</h3>
             <p>Insert three sends, lease the due ones in claim order, then complete one and retry the other in the same program.</p>
             <p><a href="examples/queue-lifecycle.html">Read the example →</a></p>
           </article>
           <article class="card card-body">
-            <h3>Guarded updates with expect</h3>
-            <p>Create a keyed row once, advance it with compare-and-set on its version, and enqueue a send only when a guard finds no suppression row.</p>
-            <p><a href="examples/guarded-update.html">Read the example →</a></p>
+            <h3>Enqueue exactly once</h3>
+            <p>Client keys skip duplicates, <code>on_conflict: reject</code> turns a duplicate into a rejection, and a request id makes a resent program a replay.</p>
+            <p><a href="examples/enqueue-once.html">Read the example →</a></p>
           </article>
           <article class="card card-body">
-            <h3>Indexed counts</h3>
-            <p>Count a queue by state and by campaign with no where clause, and run the same count for one campaign through a declared read.</p>
-            <p><a href="examples/indexed-count.html">Read the example →</a></p>
+            <h3>Schedule work for later</h3>
+            <p>Enqueue items due now, after a delay and at a fixed time, and see claims take them in due order, with priority breaking ties.</p>
+            <p><a href="examples/scheduling.html">Read the example →</a></p>
+          </article>
+          <article class="card card-body">
+            <h3>Keep a lease while working</h3>
+            <p>Renew a lease during long work, record progress only while the lease holds, and complete the item.</p>
+            <p><a href="examples/long-work.html">Read the example →</a></p>
+          </article>
+          <article class="card card-body">
+            <h3>Retry, fail and release</h3>
+            <p>End three leases three ways: retry after a delay, fail for good, and release for an hour without charging an attempt.</p>
+            <p><a href="examples/retries.html">Read the example →</a></p>
           </article>
         </div>
+        <p><a href="examples/index.html">All 11 examples →</a></p>
 
       </main>
       <footer class="site-footer">
         <p>
-          Fireweed · source only ·
+          Fireweed · pre-1.0, on crates.io ·
           issues welcome · code contributions not accepted ·
           MIT OR Apache-2.0.
         </p>

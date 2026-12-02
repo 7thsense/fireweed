@@ -1,0 +1,9 @@
+# Two sends, each with a client key.
+request_id: c8-enqueue-1
+issued_at: 2026-11-16T09:33:00Z
+statements:
+  - insert:
+      into: sends
+      rows:
+        - {key: c8-ana, campaign: c8, address: ana@example.com}
+        - {key: c8-bo,  campaign: c8, address: bo@example.com}

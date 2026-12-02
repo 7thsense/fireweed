@@ -1,0 +1,5 @@
+# A worker leases it for 30 seconds.
+request_id: w3-claim-1
+issued_at: 2026-11-16T10:00:01Z
+statements:
+  - claim: {from: sends, where: {eq: [campaign, c10]}, limit: 1, lease: 30s, worker: w3}

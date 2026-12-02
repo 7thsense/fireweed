@@ -442,7 +442,7 @@ mod pg {
         // The executor on its own connection; `c` reads the catalogs.
         for (i, (name, s)) in schemas().into_iter().enumerate() {
             let space = format!("umf-conformance-{name}-{}", std::process::id());
-            fireweed_dsl_postgres::apply_schema(&mut pg, "umf", &space, &s, None)
+            fireweed_postgres::apply_schema(&mut pg, "umf", &space, &s, None)
                 .await
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
             let id: i64 = c

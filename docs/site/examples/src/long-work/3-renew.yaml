@@ -1,0 +1,11 @@
+# Still working after 20 seconds: extend the lease by another 30.
+request_id: w3-renew-1
+issued_at: 2026-11-16T10:00:20Z
+params:
+  export: 1
+  export_token: "<token from the claim>"
+statements:
+  - renew:
+      queue: sends
+      items: [{id: {param: export}, token: {param: export_token}}]
+      lease: 30s

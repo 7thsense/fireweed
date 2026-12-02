@@ -3,8 +3,8 @@
 //!
 //! A consumer depends on this crate and holds an `Arc<dyn Executor>`. Which
 //! backend it gets is the host's choice at startup:
-//! `fireweed_dsl_postgres::PgExecutor` for PostgreSQL, or
-//! `fireweed_dsl_local::Local` for Turso MVCC with the log shipped to S3. Both pass the same conformance suite, so a program gives the same
+//! `fireweed_postgres::PgExecutor` for PostgreSQL, or
+//! `fireweed_turso::TursoExecutor` for Turso MVCC with the log shipped to S3. Both pass the same conformance suite, so a program gives the same
 //! result on either.
 
 use std::future::Future;

@@ -98,11 +98,13 @@
             runs under a 5 s statement timeout.
           </p>
 
-          <h2>Time is the database's clock</h2>
+          <h2>One clock per space</h2>
           <p>
-            Every statement reads the time from <code>fireweed.now()</code>, the
-            transaction's start time. Tests set the session setting
-            <code>fireweed.now</code> to fix an instant. Time-driven changes are
+            Every statement reads the request time from one clock. On PostgreSQL
+            it is <code>fireweed.now()</code>, the transaction's start time; tests
+            set the session setting <code>fireweed.now</code> to fix an instant.
+            On Turso it is the engine's clock, which never goes back within a
+            space. Time-driven changes are
             conditions on stored times: a pending item is claimable once
             <code>due_at &lt;= now</code>, and every statement that reads
             <code>state</code> sees the effective state. <code>sweep</code> writes
@@ -118,8 +120,9 @@
             <code>stale_lease</code>, <code>limit_exceeded</code>,
             <code>expect_unmet</code> or <code>merge_violation</code>. Then every
             statement rolls back and the response names the statement and reason.
-            Programs run at <code>READ COMMITTED</code>; guards lock the rows they
-            count.
+            On PostgreSQL, programs run at <code>READ COMMITTED</code> and guards
+            lock the rows they count. On Turso, one writer per space runs its
+            programs one at a time.
           </p>
           <p>
             A program that writes carries a <code>request_id</code> and the
@@ -132,17 +135,35 @@
 
           <h2>Durability</h2>
           <p>
-            On PostgreSQL, <code>durable</code> (the default) is a normal commit to
-            a server assumed fully replicated. <code>fire_and_forget</code> commits
-            with <code>synchronous_commit = off</code>. The response reports the
-            level.
+            A program asks for <code>durable</code> (the default) or
+            <code>fire_and_forget</code>, and the response reports the level it
+            reached. On PostgreSQL, <code>durable</code> is a normal commit to a
+            server assumed fully replicated, and <code>fire_and_forget</code>
+            commits with <code>synchronous_commit = off</code>. On Turso,
+            <code>durable</code> waits until the commit's log reaches S3; without
+            a shipped log, or when the wait runs out, the response reports
+            <code>tracked</code>.
+          </p>
+
+          <h2>Executors</h2>
+          <p>
+            Every executor implements <code>fireweed_dsl::Executor</code>:
+            <code>apply_schema</code>, <code>get_schema</code>,
+            <code>execute</code>, <code>execute_batch</code> and
+            <code>sweep</code>. Application code holds an
+            <code>Arc&lt;dyn Executor&gt;</code>; only the host that starts it
+            chooses <code>fireweed_postgres::PgExecutor</code> or
+            <code>fireweed_turso::TursoExecutor</code>. Only Turso returns
+            <code>not_owner</code> (another engine holds the space) and
+            <code>retry_later</code> (its log is behind), but callers handle
+            every error on either.
           </p>
         </div>
 
       </main>
       <footer class="site-footer">
         <p>
-          Fireweed · source only ·
+          Fireweed · pre-1.0, on crates.io ·
           issues welcome · code contributions not accepted ·
           MIT OR Apache-2.0.
         </p>

@@ -1,0 +1,12 @@
+# The next step starts after the last id the previous one changed.
+request_id: ops-cancel-c14-2
+issued_at: 2026-11-16T10:30:21Z
+params:
+  last: 2
+statements:
+  - update:
+      target: sends
+      where: {and: [{eq: [campaign, c14]}, {gt: [id, {param: last}]}]}
+      set: {state: failed}
+      limit: 2
+      on_limit: step

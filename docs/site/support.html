@@ -35,29 +35,36 @@
         <div class="page-intro">
           <h2>Status and support</h2>
           <p>
-            Fireweed is two crates in one repository. PostgreSQL 18 is the first and
-            currently only executor.
+            Fireweed is four published crates in one repository: the DSL, two
+            executors and the UMF schema mapping. All four share one version.
           </p>
         </div>
         <div class="table-wrap"><table class="data">
           <thead><tr><th>Component</th><th>Status</th><th>Notes</th></tr></thead>
           <tbody>
-            <tr><td><code>fireweed-dsl</code></td><td><span class="badge ok">on crates.io</span></td><td>Schema and program types, YAML and JSON reading, and the checker. No I/O.</td></tr>
-            <tr><td><code>fireweed-dsl-postgres</code></td><td><span class="badge ok">on crates.io</span></td><td>The executor for PostgreSQL 18: DDL from a schema, and one SQL statement per DSL statement. Its tests run on PostgreSQL 18.</td></tr>
+            <tr><td><code>fireweed-dsl</code></td><td><span class="badge ok">on crates.io</span></td><td>The language: schema and program types, YAML and JSON reading, the checker, and the <code>Executor</code> trait. No I/O.</td></tr>
+            <tr><td><code>fireweed-postgres</code></td><td><span class="badge ok">on crates.io</span></td><td>The executor for PostgreSQL 18: DDL from a schema, and one SQL statement per DSL statement. <code>PgExecutor</code> runs over a pool of connections.</td></tr>
+            <tr><td><code>fireweed-turso</code></td><td><span class="badge ok">on crates.io</span></td><td>The executor for Turso MVCC: one database per space on local disk, one writer per space, and the log shipped to S3 with feature <code>s3</code>. <code>TursoExecutor</code>.</td></tr>
             <tr><td><code>fireweed-umf</code></td><td><span class="badge ok">on crates.io</span></td><td>Space schemas as UMF core 0.10 documents with the <code>fireweed.space</code> extension (API-009).</td></tr>
           </tbody>
         </table></div>
         <div class="prose">
-          <h2>What the executor's tests cover</h2>
+          <h2>What the conformance suite covers</h2>
+          <p>
+            Every case runs on PostgreSQL 18, Turso, and Turso with its log
+            shipped, through the <code>Executor</code> trait, and must give the
+            same results on each.
+          </p>
           <ul>
             <li>The DDL and indexes each schema creates, and additive changes.</li>
             <li>Every statement, rejections rolling back while keeping the request record, replay and fingerprint conflicts.</li>
-            <li>Concurrent claims from several connections never leasing an item twice.</li>
-            <li>Lease expiry, reclaim and attempt exhaustion under a fixed <code>fireweed.now</code>.</li>
+            <li>Concurrent claims from several tasks never leasing an item twice.</li>
+            <li>Lease expiry, reclaim and attempt exhaustion under a fixed request time.</li>
             <li>Merge rules, expectations and stepped updates.</li>
-            <li>That claims, indexed selects, keyed updates, grouped counts and sweeps over 5,000 items do no sequential scans of the table.</li>
+            <li>That claims, indexed selects, keyed updates, grouped counts and sweeps over 5,000 items never read a whole table.</li>
             <li>That requests issued before the space's horizon are refused, also after their records are swept.</li>
             <li>That programs in a batch commit, reject or fail independently.</li>
+            <li>Every document on the <a href="examples/index.html">examples</a> pages, with the results its page describes.</li>
           </ul>
           <h2>Not in v1</h2>
           <ul>
@@ -78,7 +85,7 @@
       </main>
       <footer class="site-footer">
         <p>
-          Fireweed · source only ·
+          Fireweed · pre-1.0, on crates.io ·
           issues welcome · code contributions not accepted ·
           MIT OR Apache-2.0.
         </p>

@@ -996,8 +996,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
+name = "fireweed-conformance"
+version = "0.38.0"
+dependencies = [
+ "fireweed-dsl",
+ "fireweed-postgres",
+ "fireweed-turso",
+ "serde_json",
+ "tokio",
+ "tokio-postgres",
+]
+
+[[package]]
 name = "fireweed-dsl"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1006,37 +1018,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "fireweed-dsl-conformance"
-version = "0.37.0"
+name = "fireweed-postgres"
+version = "0.38.0"
 dependencies = [
+ "fireweed-conformance",
  "fireweed-dsl",
- "fireweed-dsl-postgres",
- "serde_json",
- "tokio",
- "tokio-postgres",
-]
-
-[[package]]
-name = "fireweed-dsl-local"
-version = "0.37.0"
-dependencies = [
- "aws-config",
- "aws-credential-types",
- "aws-sdk-s3",
- "fireweed-dsl",
- "fireweed-dsl-conformance",
- "fireweed-dsl-local",
- "serde_json",
- "tokio",
- "turso_core",
-]
-
-[[package]]
-name = "fireweed-dsl-postgres"
-version = "0.37.0"
-dependencies = [
- "fireweed-dsl",
- "fireweed-dsl-conformance",
  "futures",
  "serde_json",
  "tokio",
@@ -1044,11 +1030,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "fireweed-turso"
+version = "0.38.0"
+dependencies = [
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-s3",
+ "fireweed-conformance",
+ "fireweed-dsl",
+ "fireweed-turso",
+ "serde_json",
+ "tokio",
+ "turso_core",
+]
+
+[[package]]
 name = "fireweed-umf"
-version = "0.37.0"
+version = "0.38.0"
 dependencies = [
  "fireweed-dsl",
- "fireweed-dsl-postgres",
+ "fireweed-postgres",
  "serde_json",
  "sha2 0.11.1",
  "tokio",

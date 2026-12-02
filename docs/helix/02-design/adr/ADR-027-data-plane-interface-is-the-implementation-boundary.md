@@ -127,6 +127,7 @@ The owner's statements of intent, in order:
 | D66 | Told the crates could be consumed by git revision: "Both of those are supposed to be released. Do not use vendoring or git pins, get the release cut." | Owner, 2026-11-30 | Adopted. `fireweed-dsl`, `fireweed-dsl-postgres` and `fireweed-umf` are published to crates.io from a `vX.Y.Z` tag on main by `release.yml`, with Trusted Publishing only ("we need to set up trusted publishing"). crates.io can't use Trusted Publishing for a crate's first version, so the owner publishes each crate's first version (0.33.0) once from their machine, then sets each crate to trusted publishing only; `fireweed-umf` depends on UMF 0.10.15 from crates.io. Consumers depend on versions, never on git revisions or vendored copies. On 2026-12-01 the owner asked for "a new release with all the necessary crates", so `fireweed-dsl-local` is published too from 0.35.0, its first version published once by the owner like the others; `fireweed-dsl-conformance` stays unpublished (test-only, and it includes the microsite's examples). |
 | D67 | "Snorri should not be dependent on a specific fireweed backend" and "It should be able to operate against postgres or the turso+s3 backend" | Owner, 2026-12-01 | Adopted. `fireweed-dsl` defines `Executor`, the five functions as one trait. `fireweed_dsl_postgres::PgExecutor` (a pool of connections) and `fireweed_dsl_local::Local` (Turso MVCC with its log in S3; SQLite until D68) implement it. A consumer depends on `fireweed-dsl` only and holds an `Arc<dyn Executor>`; the host chooses the backend at startup. The conformance suite runs the same programs through the trait on every backend (API-008 §Executors). |
 | D68 | Asked how executors share an interface without leaking their storage: the trait "Async, published"; refusals as "NotOwner + RetryLater"; "Durable everywhere" as the default; and of the SQLite backend, "Drop sqlite in favor of turso. Do we really need it?" When this met D67 on main: "Keep Executor, drop Engine", "Typed variants + keep is_*", and SQLite "Drop it in 0.37.0". | Owner, 2026-12-01 | Adopted in 0.37.0 (§4, §6, §10). D67's `Executor` is the one interface; no second trait. `Error` gains `NotOwner` (another engine holds the space, or a later owner fenced it) and `RetryLater { after_ms }` (shipping is behind), replacing `unavailable` messages with fixed prefixes; `is_retryable`, `is_rate_limited`, `is_busy` and `is_superseded` stay as methods over the variants. A program that names no level asks for `durable` on every backend. The local executor runs on Turso only; consumers' tests use Turso in a temporary directory. Executors expose nothing of their storage: the local executor's SQL, DDL and error types are private. |
+| D69 | Asked why the DSL looked different for the local engine: "There's a dsl, and there are engines that run the dsl." Of the proposed names, "Yes, do it" for `fireweed-postgres` and `fireweed-turso`; and "scrub the microsite and align it with the dsl, crate names", with "a bunch of worked examples showing actual usage of the dsl to create a queue and operate on it." | Owner, 2026-12-01 | Adopted in 0.38.0 (§4). `fireweed-dsl` is the only crate that defines the language; executors are named for their database. `fireweed-dsl-postgres` becomes `fireweed-postgres`, `fireweed-dsl-local` becomes `fireweed-turso` (its `Local` becomes `TursoExecutor`), and the unpublished `fireweed-dsl-conformance` becomes `fireweed-conformance`. The old crates stay on crates.io at their last versions and get no new ones. The microsite's worked examples run in the conformance suite on every executor (API-008 §Conformance). |
 
 ## Decision
 
@@ -265,9 +266,9 @@ A field updated with `{add: …}` holds a count within a space.
 | Crate | Role |
 |-------|------|
 | `fireweed-dsl` | The schema and program types, YAML and JSON reading, the checker, the `Executor` trait every backend implements (D67), and what API-008 defines once for every executor (`exec`, D68). No I/O. |
-| `fireweed-dsl-postgres` | The PostgreSQL executor: DDL from a schema, SQL for each statement, and the functions `apply_schema`, `get_schema`, `execute`, `execute_batch` and `sweep` over a connection; `PgExecutor` implements `Executor` over a pool of connections. |
-| `fireweed-dsl-local` | The Turso executor: the same functions over one database per space, with the log shipped to object storage (§Durability), plus ownership and shipping; `Local` implements `Executor`. Published from 0.35.0 (D66). |
-| `fireweed-dsl-conformance` | The conformance cases every executor runs. Not published. |
+| `fireweed-postgres` | The PostgreSQL executor: DDL from a schema, SQL for each statement, and the functions `apply_schema`, `get_schema`, `execute`, `execute_batch` and `sweep` over a connection; `PgExecutor` implements `Executor` over a pool of connections. Published as `fireweed-dsl-postgres` until 0.37.0; renamed in 0.38.0 (D69). |
+| `fireweed-turso` | The Turso executor: the same functions over one database per space, with the log shipped to object storage (§Durability), plus ownership and shipping; `TursoExecutor` implements `Executor`. Published from 0.35.0 (D66) as `fireweed-dsl-local`; renamed in 0.38.0 (D69). |
+| `fireweed-conformance` | The conformance cases every executor runs. Not published. Was `fireweed-dsl-conformance` until 0.37.0. |
 
 The Turso executor keeps the same statement shapes
 without `FOR UPDATE SKIP LOCKED`, since one writer holds a space's
@@ -659,7 +660,7 @@ ordinary programs; Fireweed needs nothing new.
 
 ### Migration order
 
-1. `fireweed-dsl` and the PostgreSQL executor `fireweed-dsl-postgres`, with
+1. `fireweed-dsl` and the PostgreSQL executor `fireweed-postgres`, with
    tests against PostgreSQL 18. Done.
 2. Snorri and Cayce adopt the DSL on PostgreSQL.
 3. The Turso executor, running the same test documents, and gates B1 to

@@ -1,9 +1,32 @@
 # Changelog
 
 Releases are cut by pushing a tag `vX.Y.Z` from `main`; `.github/workflows/release.yml`
-tests the crates against PostgreSQL 18, publishes `fireweed-dsl`, `fireweed-dsl-postgres`,
-`fireweed-umf` and `fireweed-dsl-local` to crates.io with Trusted Publishing, and creates the GitHub
-Release. All four share one version.
+tests the crates against PostgreSQL 18, publishes `fireweed-dsl`, `fireweed-postgres`,
+`fireweed-umf` and `fireweed-turso` to crates.io with Trusted Publishing, and creates the
+GitHub Release. All four share one version. Before 0.38.0, `fireweed-postgres` was
+`fireweed-dsl-postgres` and `fireweed-turso` was `fireweed-dsl-local`.
+
+## [0.38.0] - 2026-12-01
+
+Breaking: the executor crates are named for their database (ADR-027 D69). There is one
+DSL, `fireweed-dsl`; the executors run it. The published crates' code is otherwise
+unchanged from 0.37.0.
+
+- `fireweed-dsl-postgres` is now `fireweed-postgres`; `fireweed_dsl_postgres::PgExecutor`
+  is `fireweed_postgres::PgExecutor`.
+- `fireweed-dsl-local` is now `fireweed-turso`; `fireweed_dsl_local::Local` is
+  `fireweed_turso::TursoExecutor`.
+- `fireweed-dsl-conformance` (not published) is now `fireweed-conformance`.
+- The old crates stay on crates.io at 0.37.0 and get no new versions. To move, change
+  the dependency and the `use` paths; nothing else changes.
+- The microsite has worked examples from creating a queue to operating it: create a
+  queue, enqueue exactly once, schedule work, keep a lease while working, retry, fail
+  and release, filtered claims, pause, reschedule and cancel, and a schema change,
+  besides the three it had. Every page names both executors, the new crate names and
+  0.38, and `embed.rs` runs on PostgreSQL or Turso.
+- `fireweed-conformance` (not published) runs each worked example as its own case
+  (`site_*`) on PostgreSQL 18, Turso, and Turso with its log shipped, and checks what
+  its page says.
 
 ## [0.37.0] - 2026-12-01
 

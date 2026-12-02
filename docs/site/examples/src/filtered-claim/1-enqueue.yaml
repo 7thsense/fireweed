@@ -1,0 +1,10 @@
+# Two sends in campaign c12 and one in c13.
+request_id: c12-enqueue-1
+issued_at: 2026-11-16T10:20:00Z
+statements:
+  - insert:
+      into: sends
+      rows:
+        - {key: c12-ana, campaign: c12, address: ana@example.com}
+        - {key: c12-eve, campaign: c12, address: eve@example.com}
+        - {key: c13-fay, campaign: c13, address: fay@example.com}

@@ -1,0 +1,29 @@
+# Ana's provider timed out: retry in 5 minutes. Bo's address bounced: fail.
+# Cy hit a rate limit that isn't the send's fault: release for an hour,
+# which gives the attempt back.
+request_id: w1-settle-c11-1
+issued_at: 2026-11-16T10:10:05Z
+params:
+  ana: 1
+  ana_token: "<token from the claim>"
+  bo: 2
+  bo_token: "<token from the claim>"
+  cy: 3
+  cy_token: "<token from the claim>"
+statements:
+  - settle:
+      queue: sends
+      outcome: retry
+      after: 5m
+      items: [{id: {param: ana}, token: {param: ana_token}}]
+  - settle:
+      queue: sends
+      outcome: fail
+      items: [{id: {param: bo}, token: {param: bo_token}}]
+      body:
+        - {set: /error, value: "550 mailbox unavailable"}
+  - settle:
+      queue: sends
+      outcome: release
+      after: 1h
+      items: [{id: {param: cy}, token: {param: cy_token}}]

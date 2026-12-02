@@ -38,9 +38,9 @@ runs the same programs on Turso. Both implement one `Executor` trait
 | Crate | Responsibility | Public API | Depends on | Must not depend on |
 |-------|----------------|------------|------------|--------------------|
 | `fireweed-dsl` | Schema and program documents, the checker that resolves a program against a schema, limits and fingerprints, the executor interface, and what API-008 defines once for every executor | `Schema`, `Program`, `Statement`, `Response`, `Error`, `Executor`, `Swept`, `check`, `exec`, `from_yaml` | serde, YAML and JSON parsing, SHA-256 | Any database driver, async runtime or executor |
-| `fireweed-dsl-postgres` | The PostgreSQL executor: DDL from a schema, one SQL statement per DSL statement, request records, sweep | `PgExecutor` (an `Executor` over a pool); `apply_schema`, `get_schema`, `execute`, `execute_batch`, `sweep` over one connection | `fireweed-dsl`, `tokio-postgres` | In-process state between calls |
-| `fireweed-dsl-local` | The Turso executor: one database per space, a single writer per space, the log shipped to object storage | `Local`, `Session` (each an `Executor`), `Config`, `ship`, `s3` (feature) | `fireweed-dsl`, `turso_core`, `tokio` (blocking pool); the AWS SDK with `s3` | Any other database driver; loaded rows between statements |
-| `fireweed-dsl-conformance` (not published) | The cases every executor runs, through its `Executor` | `suite!`, `Conn`, `Harness`, `interface` | `fireweed-dsl`, `tokio` | Any executor |
+| `fireweed-postgres` | The PostgreSQL executor: DDL from a schema, one SQL statement per DSL statement, request records, sweep | `PgExecutor` (an `Executor` over a pool); `apply_schema`, `get_schema`, `execute`, `execute_batch`, `sweep` over one connection | `fireweed-dsl`, `tokio-postgres` | In-process state between calls |
+| `fireweed-turso` | The Turso executor: one database per space, a single writer per space, the log shipped to object storage | `TursoExecutor`, `Session` (each an `Executor`), `Config`, `ship`, `s3` (feature) | `fireweed-dsl`, `turso_core`, `tokio` (blocking pool); the AWS SDK with `s3` | Any other database driver; loaded rows between statements |
+| `fireweed-conformance` (not published) | The cases every executor runs, through its `Executor` | `suite!`, `Conn`, `Harness`, `interface` | `fireweed-dsl`, `tokio` | Any executor |
 | `fireweed-umf` | Space schemas as UMF documents (API-009) | `resources`, `export`, `load`, `derive`, `deployment`, `Semantics` | `fireweed-dsl`, UMF | Any executor |
 
 ## Running a program

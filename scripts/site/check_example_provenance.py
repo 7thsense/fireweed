@@ -6,13 +6,14 @@ listed in docs/site/_meta/example-manifest.yaml. This check fails when:
 
 - a listed file is missing, or a file under examples/src/ is not listed;
 - a document doesn't parse, or breaks API-008's grammar: unknown keys,
-  unknown statements, objects or reads the shared schema doesn't declare,
+  unknown statements, objects or reads the shared schema (or a schema
+  document earlier on the same page) doesn't declare,
   a write without request_id and issued_at, names that aren't valid;
 - a committed page differs from what render_site.py renders from the
   sources, so every page shows each document unchanged.
 
-It doesn't run documents against PostgreSQL. The executor's own tests do
-that for the statements these examples use.
+It doesn't run documents. The conformance suite (crates/fireweed-conformance,
+the site_* cases) runs every one on PostgreSQL 18 and Turso.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ FIELD_KEYS = {"type", "index", "merge"}
 READ_KEYS = {"name", "version", "params", "select"}
 PROGRAM_KEYS = {"request_id", "issued_at", "durability", "params", "statements"}
 EXPECT_KEYS = {"on_unmet", "min", "max"}
+DOC_KEYS = {"path", "kind", "note"}
 
 # Statement name -> (allowed keys, key naming its object, object kind).
 STATEMENTS: dict[str, tuple[set[str], str | None, str | None]] = {
@@ -208,10 +210,20 @@ def main() -> int:
     errors += schema_errors
     documents = 1
     for example in manifest["examples"]:
+        # A schema document replaces the schema for the documents after it.
+        objs, rds = objects, reads
         for doc in example["documents"]:
             documents += 1
-            program = yaml.safe_load((EX_SRC / doc["path"]).read_text(encoding="utf-8"))
-            errors += check_program(doc["path"], program, objects, reads)
+            errors += unknown(f"manifest: {doc.get('path')}", doc, DOC_KEYS)
+            text = yaml.safe_load((EX_SRC / doc["path"]).read_text(encoding="utf-8"))
+            kind = doc.get("kind", "program")
+            if kind == "schema":
+                more, objs, rds = check_schema(doc["path"], text)
+                errors += more
+            elif kind == "program":
+                errors += check_program(doc["path"], text, objs, rds)
+            else:
+                errors.append(f"manifest: {doc['path']}: unknown kind {kind!r}")
 
     for page, content in render_site.render_all().items():
         path = SITE / page

@@ -1,0 +1,10 @@
+# A second producer sends Bo again, and Cy. Bo's key exists, so that row is
+# skipped.
+request_id: c8-enqueue-2
+issued_at: 2026-11-16T09:33:10Z
+statements:
+  - insert:
+      into: sends
+      rows:
+        - {key: c8-bo, campaign: c8, address: bo@example.com}
+        - {key: c8-cy, campaign: c8, address: cy@example.com}

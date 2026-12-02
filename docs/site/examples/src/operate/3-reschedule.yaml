@@ -1,0 +1,9 @@
+# Push campaign c14 back two hours, then let workers claim again.
+request_id: ops-reschedule-c14
+issued_at: 2026-11-16T10:30:10Z
+statements:
+  - update:
+      target: sends
+      where: {eq: [campaign, c14]}
+      set: {due_at: {now: "2h"}}
+  - resume: {queue: sends}

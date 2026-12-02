@@ -69,7 +69,7 @@
           <tbody>
             <tr><td><code>request_id</code></td><td>Required if any statement writes. A replay returns the recorded response.</td></tr>
             <tr><td><code>issued_at</code></td><td>Required with <code>request_id</code>: when the caller created it. Resent unchanged on every retry.</td></tr>
-            <tr><td><code>durability</code></td><td><code>durable</code> (default) or <code>fire_and_forget</code>.</td></tr>
+            <tr><td><code>durability</code></td><td><code>durable</code> (default) or <code>fire_and_forget</code>. The response reports the level reached, which on Turso may be <code>tracked</code>.</td></tr>
             <tr><td><code>params</code></td><td>Values the statements refer to as <code>{param: name}</code>.</td></tr>
             <tr><td><code>statements</code></td><td>Run in order, as one transaction. The response has one result per statement.</td></tr>
           </tbody>
@@ -109,7 +109,8 @@
             nothing and are not recorded: <code>invalid</code>,
             <code>space_not_found</code>, <code>schema_conflict</code>,
             <code>request_id_conflict</code>, <code>request_expired</code>,
-            <code>contention</code>, <code>unavailable</code>.
+            <code>contention</code>, <code>not_owner</code> and
+            <code>retry_later</code> (Turso only), <code>unavailable</code>.
           </p>
           <h2>Limits</h2>
         </div>
@@ -129,7 +130,7 @@
       </main>
       <footer class="site-footer">
         <p>
-          Fireweed · source only ·
+          Fireweed · pre-1.0, on crates.io ·
           issues welcome · code contributions not accepted ·
           MIT OR Apache-2.0.
         </p>

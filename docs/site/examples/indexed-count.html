@@ -43,7 +43,7 @@
         <div class="tag-list" style="margin-bottom:16px"><span class="tag">select</span><span class="tag">aggregate</span><span class="tag">read</span></div>
         
         <div class="code-block">
-  <div class="label"><span>docs/site/examples/src/indexed-count/1-counts.yaml</span><span>yaml</span></div>
+  <div class="label"><span>docs/site/examples/src/indexed-count/1-counts.yaml</span><span>yaml · program</span></div>
   <pre><code># Queue depth by state and by campaign, then the same count for one
 # campaign through the declared read. Reads only, so no request id.
 statements:
@@ -62,25 +62,27 @@ statements:
   - read: {name: campaign_depth, version: 1, params: {campaign: c7}}</code></pre>
 </div>
         <div class="prose">
-          <p>After the other examples this returns <code>complete</code> 1 and <code>pending</code> 3, then <code>c7</code> with 4, then the per-state counts for c7. Each aggregate reads one btree index, <code>(state, due_at, attempts)</code> or <code>(campaign, id)</code>, so the rows counted are not capped. A lease that has expired counts as <code>pending</code> without a write. A count grouped by an unindexed field such as <code>step</code> has no index to read and is refused unless its <code>where</code> has an access term.</p>
+          <p>Run in the same space after Enqueue, claim, settle and Guarded updates, this returns <code>complete</code> 1 and <code>pending</code> 3, then <code>c7</code> with 4, then the per-state counts for c7. Each aggregate reads one btree index, <code>(state, due_at, attempts)</code> or <code>(campaign, id)</code>, so the rows counted are not capped. A lease that has expired counts as <code>pending</code> without a write. A count grouped by an unindexed field such as <code>step</code> has no index to read and is refused unless its <code>where</code> has an access term.</p>
         </div>
         <div class="prose">
           <p>
             Programs that write carry a fixed <code>issued_at</code> here. Set it
             to the time you create the request id, and resend it unchanged on
             every retry. Ids and tokens come from earlier responses and are passed
-            as <code>params</code>.
+            as <code>params</code>. The conformance suite runs this page's
+            documents on PostgreSQL 18 and Turso and checks the results above
+            (<a href="https://github.com/7thsense/fireweed/blob/main/crates/fireweed-conformance/src/cases.rs"><code>site_*</code> cases</a>).
           </p>
           <p>
             <a href="index.html">All examples</a> ·
-            Next: <a href="queue-lifecycle.html">Enqueue, claim, settle</a>
+            Next: <a href="schema-change.html">Add a field and a read</a>
           </p>
         </div>
 
       </main>
       <footer class="site-footer">
         <p>
-          Fireweed · source only ·
+          Fireweed · pre-1.0, on crates.io ·
           issues welcome · code contributions not accepted ·
           MIT OR Apache-2.0.
         </p>

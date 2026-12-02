@@ -1,0 +1,10 @@
+# Cancel the campaign two items at a time. Each step is its own program.
+request_id: ops-cancel-c14-1
+issued_at: 2026-11-16T10:30:20Z
+statements:
+  - update:
+      target: sends
+      where: {eq: [campaign, c14]}
+      set: {state: failed}
+      limit: 2
+      on_limit: step

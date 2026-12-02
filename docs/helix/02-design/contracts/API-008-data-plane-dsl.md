@@ -21,9 +21,9 @@ A consumer works with Fireweed in two kinds of documents:
 
 Each executor turns each statement into plain SQL. The Rust types are in
 the crate `fireweed-dsl`, with the `Executor` trait every executor implements
-(§Executors). The PostgreSQL executor is `fireweed-dsl-postgres`; it keeps
+(§Executors). The PostgreSQL executor is `fireweed-postgres`; it keeps
 no state in the process: everything it needs to run a program is in the
-database. The local executor (`fireweed-dsl-local`, ADR-027 §4) runs the
+database. The Turso executor (`fireweed-turso`, ADR-027 §4) runs the
 same programs on Turso.
 
 ## Documents
@@ -556,7 +556,7 @@ Errors are not recorded and change nothing:
   because its log is behind;
 - `unavailable` (database errors).
 
-Only the local executor returns `not_owner` and `retry_later`. Callers
+Only the Turso executor returns `not_owner` and `retry_later`. Callers
 handle every error above whatever the backend.
 
 ### Batches
@@ -650,11 +650,11 @@ it starts:
 
 | Backend | Crate and type | Constructed from |
 |---------|----------------|------------------|
-| PostgreSQL 18 | `fireweed_dsl_postgres::PgExecutor` | `PgExecutor::new(config)` (no TLS), or `with_connector` for TLS. Calls share a pool of connections. |
-| Turso MVCC, log in S3 | `fireweed_dsl_local::Local` | `Local::open(Config::new(dir))` with `Shipping` over `S3LogStore` (feature `s3`); without shipping, for tests, in a temporary directory |
+| PostgreSQL 18 | `fireweed_postgres::PgExecutor` | `PgExecutor::new(config)` (no TLS), or `with_connector` for TLS. Calls share a pool of connections. |
+| Turso MVCC, log in S3 | `fireweed_turso::TursoExecutor` | `TursoExecutor::open(Config::new(dir))` with `Shipping` over `S3LogStore` (feature `s3`); without shipping, for tests, in a temporary directory |
 
 Calls may run concurrently from many tasks; each is its own transaction.
-The implementations need a Tokio runtime. The local executor runs each call
+The implementations need a Tokio runtime. The Turso executor runs each call
 on Tokio's blocking pool, because it waits on fsync and, for `durable`, on
 shipping. A call dropped part way never hands back a PostgreSQL connection
 with an open transaction.
@@ -682,7 +682,7 @@ claims (ADR-027 D68).
 
 The target is PostgreSQL 18 (ADR-027 D44).
 
-`fireweed_dsl_postgres::PgExecutor` is its `Executor`, over a pool of
+`fireweed_postgres::PgExecutor` is its `Executor`, over a pool of
 connections; the same five operations are free functions over one
 `tokio_postgres::Client`. It holds no state between calls. Each call reads
 what it needs from the database.
@@ -790,9 +790,9 @@ it.
 
 ## Conformance
 
-The conformance cases (crate `fireweed-dsl-conformance`) run programs
+The conformance cases (crate `fireweed-conformance`) run programs
 against every executor and check results and the resulting rows: PostgreSQL,
-and the local executor on Turso and on Turso with its log shipped (ADR-027
+and the Turso executor with and without its log shipped (ADR-027
 §4). Every program goes through the backend's `Executor`. A check that reads
 backend counters (sequential scans, index entries read) uses PostgreSQL's
 statistics there and each statement's query plan on Turso. The PostgreSQL tests also check the indexes each
@@ -820,7 +820,8 @@ schema creates and an insert racing a same-key insert. They cover:
 - that a key's version after a delete and a reinsert exceeds its old one;
 - that programs in a batch commit, reject or fail independently, and
   replay;
-- that the microsite's example documents run as their pages describe;
+- that the microsite's example documents run as their pages describe, one
+  case per worked example (`site_*`), each in its own space;
 - that a replayed claim re-reads its items, and its record holds no bodies;
 - that every type reads back as written, timestamps in UTC;
 - grouped counts, sums, minimums, maximums, averages and exact percentiles;

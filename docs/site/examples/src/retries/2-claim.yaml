@@ -1,0 +1,5 @@
+# A worker leases all three.
+request_id: w1-claim-c11-1
+issued_at: 2026-11-16T10:10:01Z
+statements:
+  - claim: {from: sends, where: {eq: [campaign, c11]}, limit: 10, lease: 30s, worker: w1}

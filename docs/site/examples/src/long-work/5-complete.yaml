@@ -1,0 +1,15 @@
+# Done: end the lease and record the last step.
+request_id: w3-complete-1
+issued_at: 2026-11-16T10:01:00Z
+params:
+  export: 1
+  export_token: "<token from the claim>"
+statements:
+  - settle:
+      queue: sends
+      outcome: complete
+      items: [{id: {param: export}, token: {param: export_token}}]
+      set: {step: 2}
+      body:
+        - {set: /rows_done, value: 9120}
+      require_all: true

@@ -1,0 +1,254 @@
+//! The shared conformance suite for Fireweed's DSL executors (API-008
+//! §Conformance). Every executor runs the same programs and must give the
+//! same results: PostgreSQL, and the local executor on Turso.
+//!
+//! An executor's test file implements [`Harness`] and [`Conn`] and expands
+//! [`suite!`] with an expression that makes the executor, or `None` to skip
+//! (as the PostgreSQL arm does without a database URL). Each case is its
+//! own `#[test]`, and each test uses its own space.
+//!
+//! The suite runs programs through the backend's [`fireweed_dsl::Executor`],
+//! the interface callers use. A few checks need a view into the backend,
+//! which [`Conn`] gives: the database clock, the stored request record, and
+//! how many statements read a queue's table whole.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use fireweed_dsl::{Applied, Error, Executor, Program, Response, Result, Schema, from_yaml};
+use serde_json::Value;
+
+pub use fireweed_dsl::Swept;
+
+pub mod cases;
+pub mod interface;
+pub mod site;
+
+/// An executor under test: makes connections.
+pub trait Harness: Send + Sync + 'static {
+    type Conn: Conn;
+    fn connect(&self) -> Self::Conn;
+}
+
+/// A connection to an executor, with its own clock setting and its own
+/// single-threaded tokio runtime.
+pub trait Conn: Send + 'static {
+    type Executor: Executor;
+    /// The connection's runtime, and the executor its programs run through.
+    fn executor(&self) -> (&tokio::runtime::Runtime, &Self::Executor);
+
+    fn apply_schema(
+        &mut self,
+        tenant: &str,
+        space: &str,
+        schema: &Schema,
+        expected: Option<i64>,
+    ) -> Result<Applied> {
+        let (rt, e) = self.executor();
+        rt.block_on(e.apply_schema(tenant, space, schema, expected))
+    }
+    fn get_schema(&mut self, tenant: &str, space: &str) -> Result<Option<Schema>> {
+        let (rt, e) = self.executor();
+        rt.block_on(e.get_schema(tenant, space))
+    }
+    fn execute(&mut self, tenant: &str, space: &str, p: &Program) -> Result<Response> {
+        let (rt, e) = self.executor();
+        rt.block_on(e.execute(tenant, space, p))
+    }
+    fn execute_batch(
+        &mut self,
+        tenant: &str,
+        space: &str,
+        programs: &[Program],
+    ) -> Result<Vec<Result<Response>>> {
+        let (rt, e) = self.executor();
+        rt.block_on(e.execute_batch(tenant, space, programs))
+    }
+    fn sweep(&mut self, tenant: &str, space: &str, batch: u32) -> Result<Swept> {
+        let (rt, e) = self.executor();
+        rt.block_on(e.sweep(tenant, space, batch))
+    }
+    /// The database clock, as RFC 3339.
+    fn now(&mut self) -> String;
+    /// Fixes the request time for this connection (`None`: the clock).
+    fn set_now(&mut self, at: Option<&str>);
+    /// A request's stored record, as JSON text.
+    fn stored_response(&mut self, tenant: &str, space: &str, request_id: &str) -> Option<String>;
+    /// Statements so far that read the space's queue `work` whole, without
+    /// an index. Only differences are compared.
+    fn table_scans(&mut self, tenant: &str, space: &str) -> i64;
+    /// Index entries read from queue `work`'s indexes so far, if the backend
+    /// counts them.
+    fn index_reads(&mut self, _tenant: &str, _space: &str) -> Option<i64> {
+        None
+    }
+    /// Refreshes planner statistics for queue `work` before a check of
+    /// index use.
+    fn analyze(&mut self, _tenant: &str, _space: &str) {}
+}
+
+/// A runtime for one connection.
+pub fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a tokio runtime")
+}
+
+pub const TENANT: &str = "t";
+
+/// A fresh space id.
+pub fn space(tag: &str) -> String {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!(
+        "{tag}-{}-{nanos}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    )
+}
+
+pub const SCHEMA: &str = r#"
+version: 1
+queues:
+  work:
+    max_attempts: 2
+    fields:
+      campaign: {type: text, index: true}
+      awaits:   {type: text_set, index: true}
+      step:     {type: int}
+      email:    {type: text}
+      entity:   {type: text, index: true}
+      score:    {type: float}
+tables:
+  slots:
+    key: [contact, hour]
+    expire_after_write: 7d
+    fields:
+      contact: {type: text}
+      hour:    {type: timestamp}
+      count:   {type: int, merge: non_decreasing}
+  supp:
+    key: [address]
+    fields:
+      address: {type: text}
+      reasons: {type: text_set, merge: add_only}
+  timeline:
+    sequenced: true
+    fields:
+      instance: {type: int, index: true}
+      event:    {type: text}
+reads:
+  - name: awaiting
+    version: 1
+    params: {wait: text}
+    select:
+      from: work
+      where: {contains: [awaits, {param: wait}]}
+      fields: [id, key]
+      order_by: [{field: id}]
+      limit: 100
+"#;
+
+/// A connection and a new space with [`SCHEMA`].
+pub fn setup<E: Harness>(e: &E, tag: &str) -> (E::Conn, String) {
+    let mut c = e.connect();
+    let sp = space(tag);
+    let s: Schema = from_yaml(SCHEMA).unwrap();
+    c.apply_schema(TENANT, &sp, &s, None).unwrap();
+    (c, sp)
+}
+
+pub fn run<C: Conn>(c: &mut C, sp: &str, doc: &str) -> Response {
+    try_run(c, sp, doc).unwrap_or_else(|e| panic!("{e}\n{doc}"))
+}
+
+pub fn try_run<C: Conn>(c: &mut C, sp: &str, doc: &str) -> std::result::Result<Response, Error> {
+    let p = program(c, sp, doc);
+    c.execute(TENANT, sp, &p)
+}
+
+/// Parses a program. A request id without `issued_at` gets one the first
+/// time it is seen, from the database clock, and the same one after: the
+/// retry rule a caller follows (API-008 §Request ids).
+pub fn program<C: Conn>(c: &mut C, sp: &str, doc: &str) -> Program {
+    static ISSUED: Mutex<BTreeMap<(String, String), String>> = Mutex::new(BTreeMap::new());
+    let mut p: Program = from_yaml(doc).unwrap();
+    if let (Some(rid), None) = (&p.request_id, &p.issued_at) {
+        let k = (sp.to_owned(), rid.clone());
+        let known = ISSUED.lock().unwrap().get(&k).cloned();
+        let at = match known {
+            Some(at) => at,
+            None => {
+                let at = c.now();
+                ISSUED.lock().unwrap().insert(k, at.clone());
+                at
+            }
+        };
+        p.issued_at = Some(at);
+    }
+    p
+}
+
+pub fn rows(r: &Response, i: usize) -> Vec<Value> {
+    r.results[i].as_array().cloned().unwrap_or_default()
+}
+
+/// Expands to one `#[test]` per conformance case. `$make` is an expression
+/// of type `Option<E>` for a [`Harness`] `E`; `None` skips every case.
+#[macro_export]
+macro_rules! suite {
+    ($make:expr) => {
+        $crate::suite!(@cases $make;
+            schema_changes_only_add,
+            enqueue_claim_settle,
+            concurrent_claims_never_lease_an_item_twice,
+            lease_expiry_reclaims_then_fails_at_max_attempts,
+            replay_conflict_and_recorded_rejection,
+            counters_merge_rules_and_steps,
+            sequenced_ids_body_patches_and_reads,
+            programs_that_break_the_rules_are_refused,
+            statements_use_indexes_not_table_scans,
+            claims_read_few_index_entries,
+            update_reschedules_unleased_items,
+            update_retires_lapsed_leases,
+            replayed_claims_reread_their_items,
+            unmet_expectations_can_report_instead_of_rejecting,
+            guards_look_up_other_objects_in_the_space,
+            counts_read_an_index,
+            expired_requests_are_refused_not_rerun,
+            versions_never_repeat_after_reinsert,
+            batch_programs_are_independent,
+            values_round_trip_by_type,
+            aggregates_and_percentiles,
+            body_paths_and_patches,
+            sweep_deletes_what_retention_expired,
+            priority_desc_and_eligible_at,
+            fenced_renew_updates_only_under_a_live_lease,
+            site_examples_run_as_their_pages_describe,
+            site_create_queue,
+            site_enqueue_once,
+            site_schedule,
+            site_long_work,
+            site_retries,
+            site_filtered_claim,
+            site_operate,
+            site_schema_change
+        );
+    };
+    (@cases $make:expr; $($name:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                let Some(e) = $make else { return };
+                $crate::cases::$name(&e);
+            }
+        )*
+    };
+}

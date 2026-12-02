@@ -5,13 +5,15 @@
 # Check with:  python3 scripts/site/check_example_provenance.py
 #
 # The check parses every document, validates it against API-008's grammar and
-# the shared schema, and fails if a page doesn't match what render_site.py
-# produces from these files.
+# the shared schema (or the schema document before it on the same page), and
+# fails if a page doesn't match what render_site.py produces from these files.
 #
-# The shared conformance suite (crates/fireweed-dsl-conformance, case
-# site_examples_run_as_their_pages_describe) runs every document against
-# PostgreSQL 18, SQLite and Turso and checks the results the notes below
-# describe. Change both together.
+# The shared conformance suite (crates/fireweed-conformance, the cases named
+# site_*) runs every document against PostgreSQL 18, Turso, and Turso with its
+# log shipped, and checks the results the notes below describe. Change both
+# together.
+#
+# A document with `kind: schema` is a schema document; the rest are programs.
 
 schema: schema.yaml
 
@@ -19,6 +21,29 @@ snippets:
   - embed.rs
 
 examples:
+  - slug: create-queue
+    title: Create a queue
+    summary: >
+      Declare a queue in a schema document, create the space with
+      `apply_schema`, then insert the first item and read it back.
+    tags: [schema, apply_schema, insert, select]
+    category: queue
+    documents:
+      - path: schema.yaml
+        kind: schema
+        note: >
+          `apply_schema(tenant, space, &schema, None)` creates the space: one
+          real table per queue and table, with the claim index, the key index
+          and an index for each `index: true` field. It returns `version: 1` and
+          `changed: true`. Applying the same document again with expected
+          version `1` returns `changed: false` and touches nothing.
+      - path: create-queue/1-first-send.yaml
+        note: >
+          The insert returns `[{id, key: c6-ana, status: inserted}]`. The select
+          sees it in the same transaction: `state: pending`, `attempts: 0`, and
+          the declared fields as inserted. With no `after` or `due`, the item is
+          due now.
+
   - slug: queue-lifecycle
     title: Enqueue, claim, settle
     summary: >
@@ -45,6 +70,166 @@ examples:
           would reject the program instead. The retry keeps Bo's attempt
           charged: with `max_attempts: 5`, once five attempts are used a retry
           leaves the item `failed`.
+
+  - slug: enqueue-once
+    title: Enqueue exactly once
+    summary: >
+      Client keys skip duplicates, `on_conflict: reject` turns a duplicate into
+      a rejection, and a request id makes a resent program a replay.
+    tags: [insert, key, request_id, replay]
+    category: queue
+    documents:
+      - path: enqueue-once/1-enqueue.yaml
+        note: >
+          Both rows report `inserted`. Sending this program again returns the
+          recorded response with `replayed: true`. Sending the same request id
+          with different rows is the error `request_id_conflict`: nothing runs,
+          and nothing is recorded.
+      - path: enqueue-once/2-overlap.yaml
+        note: >
+          Returns `exists` for `c8-bo`, with the id of the item already in the
+          queue, and `inserted` for `c8-cy`. The program commits.
+      - path: enqueue-once/3-strict.yaml
+        note: >
+          `c8-cy` exists, so the program is rejected at statement 0 with
+          `key_conflict` and `c8-dee` is not inserted either. The rejection is
+          recorded: resending returns it again with `replayed: true`.
+
+  - slug: scheduling
+    title: Schedule work for later
+    summary: >
+      Enqueue items due now, after a delay and at a fixed time, and see claims
+      take them in due order, with priority breaking ties.
+    tags: [insert, after, due, priority, claim]
+    category: queue
+    documents:
+      - path: scheduling/1-schedule.yaml
+        note: >
+          `after` is a duration from the request time; `due` is a timestamp.
+          Without either, an item is due now. A lower priority comes first
+          (the queue's default `priority: asc`).
+      - path: scheduling/2-claim-now.yaml
+        note: >
+          Returns `c9-alert`, then `c9-digest`: both are due at 09:40:00, and
+          priority 1 comes before 9. `c9-followup` and `c9-reminder` aren't due,
+          so the claim doesn't see them.
+      - path: scheduling/3-claim-later.yaml
+        note: >
+          Returns `c9-followup` only. The first two are still leased for 15
+          minutes, and `c9-reminder` becomes claimable at noon. Nothing polls
+          or moves the items: each claim compares `due_at` with the request
+          time.
+
+  - slug: long-work
+    title: Keep a lease while working
+    summary: >
+      Renew a lease during long work, record progress only while the lease
+      holds, and complete the item.
+    tags: [claim, renew, update, settle, lease]
+    category: queue
+    documents:
+      - path: long-work/1-enqueue.yaml
+        note: >
+          One item with a body. A body is a JSON document that settles and
+          updates can patch.
+      - path: long-work/2-claim.yaml
+        note: >
+          Returns the item with its `id` and lease `token`. The lease runs out
+          at 10:00:31; after that another worker could claim it.
+      - path: long-work/3-renew.yaml
+        note: >
+          Returns `status: ok` and moves the lease to 30 seconds from now. A
+          wrong token or a lapsed lease reports `stale` and changes nothing.
+      - path: long-work/4-checkpoint.yaml
+        note: >
+          The update returns `matched: 1`, and the renew `status: ok`.
+          `leased: preserve` lets the update change a leased item and keep its
+          lease. With a wrong token or a lapsed lease, the renew rejects the
+          program with `stale_lease`, and the update rolls back with it.
+      - path: long-work/5-complete.yaml
+        note: >
+          The item is `complete`, with `step: 2` and `rows_done: 9120`, and is
+          deleted 7 days later by the sweep (`retention: 7d`).
+
+  - slug: retries
+    title: Retry, fail and release
+    summary: >
+      End three leases three ways: retry after a delay, fail for good, and
+      release for an hour without charging an attempt.
+    tags: [settle, retry, fail, release, attempts]
+    category: queue
+    documents:
+      - path: retries/1-enqueue.yaml
+        note: >
+          Three sends, all due now.
+      - path: retries/2-claim.yaml
+        note: >
+          Returns `c11-ana`, `c11-bo` and `c11-cy` in id order, each with
+          `attempts: 1`.
+      - path: retries/3-settle.yaml
+        note: >
+          Each settle returns `status: ok`. The fail also records the reason
+          in the body.
+      - path: retries/4-inspect.yaml
+        note: >
+          Returns `c11-ana` pending with 1 attempt, due at 10:15:05;
+          `c11-bo` failed with 1; and `c11-cy` pending with 0, because
+          `release` gave its attempt back. At 10:15:05 a claim takes Ana again
+          (attempt 2). With `max_attempts: 5`, a retry after the fifth attempt
+          leaves the item `failed`.
+
+  - slug: filtered-claim
+    title: Claim one campaign, skip suppressed addresses
+    summary: >
+      Narrow a claim with an indexed field and exclude items whose address is in
+      the suppression table.
+    tags: [claim, where, exists, suppression]
+    category: queue
+    documents:
+      - path: filtered-claim/1-enqueue.yaml
+        note: >
+          Two sends in `c12` and one in `c13`.
+      - path: filtered-claim/2-suppress.yaml
+        note: >
+          Returns `inserted`. If the address were already suppressed, the row
+          would be skipped and reported `exists`; `reasons` is `add_only`, so an
+          update can add a reason but never remove one.
+      - path: filtered-claim/3-claim.yaml
+        note: >
+          Returns `c12-ana` only. `c12-eve` stays pending, and `c13-fay` is in
+          another campaign. `campaign` is indexed, so the claim reads that index;
+          the `not exists` lookup uses the suppression table's key index.
+
+  - slug: operate
+    title: Pause, reschedule and cancel
+    summary: >
+      Stop claims from a queue, push a campaign back two hours, resume, then
+      cancel the campaign in bounded steps.
+    tags: [pause, resume, update, step, operations]
+    category: queue
+    documents:
+      - path: operate/1-enqueue.yaml
+        note: >
+          Three sends in `c14`.
+      - path: operate/2-pause.yaml
+        note: >
+          Returns `{}`. Until a resume, every claim from `sends` returns no
+          items. Inserts, settles and renews still work.
+      - path: operate/3-reschedule.yaml
+        note: >
+          The update returns `matched: 3`: each item is now due at 12:30:10.
+          By default an update skips items under a live lease (`leased: skip`).
+          After the resume, claims work again, but these items aren't due.
+      - path: operate/4-cancel.yaml
+        note: >
+          Returns `matched: 2`, `more: true` and `last`, the id of the last item
+          it changed. Without `on_limit: step`, an update matching more than its
+          `limit` is rejected with `limit_exceeded`.
+      - path: operate/5-cancel-rest.yaml
+        note: >
+          Set `last` from the previous step. Returns `matched: 1` and no `more`,
+          so the campaign is done: the declared read `campaign_depth` now
+          returns `failed` 3.
 
   - slug: guarded-update
     title: Guarded updates with expect
@@ -80,10 +265,33 @@ examples:
     documents:
       - path: indexed-count/1-counts.yaml
         note: >
-          After the other examples this returns `complete` 1 and `pending` 3, then
-          `c7` with 4, then the per-state counts for c7. Each aggregate reads one
-          btree index, `(state, due_at, attempts)` or `(campaign, id)`, so the rows
+          Run in the same space after Enqueue, claim, settle and Guarded
+          updates, this returns `complete` 1 and `pending` 3, then `c7` with 4,
+          then the per-state counts for c7. Each aggregate reads one btree
+          index, `(state, due_at, attempts)` or `(campaign, id)`, so the rows
           counted are not capped. A lease that has expired counts as `pending`
           without a write. A count grouped by an unindexed field such as `step`
           has no index to read and is refused unless its `where` has an access
           term.
+
+  - slug: schema-change
+    title: Add a field and a read
+    summary: >
+      Change a live space's schema: add an unindexed field to the queue and a
+      new declared read, then use both.
+    tags: [schema, apply_schema, read]
+    category: schema
+    documents:
+      - path: schema-change/1-schema-v2.yaml
+        kind: schema
+        note: >
+          `apply_schema(tenant, space, &schema, Some(1))` returns `version: 2`
+          and `changed: true`. Changes only add. An indexed field on a live
+          queue is refused, because building the index would block its writes;
+          so is removing or changing a field. If the stored version isn't 1, the
+          call fails with `schema_conflict` and the current version.
+      - path: schema-change/2-use.yaml
+        note: >
+          The insert sets the new field, and the read returns
+          `[{key: c15-gus, campaign: c15, state: pending, channel: sms}]`.
+          Items inserted before the change have `channel: null`.
