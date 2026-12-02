@@ -497,8 +497,8 @@ docker run --rm -d --name fireweed-pg -e POSTGRES_PASSWORD=fireweed \\
 FIREWEED_PG_TEST_URL=postgres://postgres:fireweed@127.0.0.1:5432/postgres \\
   cargo test --workspace"""
     deps = """[dependencies]
-fireweed-dsl = "0.36"
-fireweed-dsl-postgres = "0.36"
+fireweed-dsl = "0.37"
+fireweed-dsl-postgres = "0.37"
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }"""
     snippet = manifest["snippets"][0]

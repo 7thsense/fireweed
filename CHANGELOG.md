@@ -5,7 +5,7 @@ tests the crates against PostgreSQL 18, publishes `fireweed-dsl`, `fireweed-dsl-
 `fireweed-umf` and `fireweed-dsl-local` to crates.io with Trusted Publishing, and creates the GitHub
 Release. All four share one version.
 
-## [Unreleased]
+## [0.37.0] - 2026-12-01
 
 Breaking. Executors share what API-008 defines once and expose nothing of their storage;
 the local executor is Turso only; refusals are typed (ADR-027 D68). `Executor` (D67) is
