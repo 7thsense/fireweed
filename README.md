@@ -28,8 +28,9 @@ is due. The executor keeps nothing in the process between calls.
 | `fireweed-postgres` | The PostgreSQL 18 executor: `PgExecutor` implements `Executor` over a pool of connections; the same operations are functions over one connection. |
 | `fireweed-umf` | Space schemas as UMF core 0.10 documents with the `fireweed.space` extension (API-009). |
 | `fireweed-turso` | The Turso executor: one database per space on local disk, with the log optionally shipped to S3 (feature `s3`); `TursoExecutor` implements `Executor`. |
+| `fireweed` | Opens an executor from a config (`backend: postgres` or `turso`, with its log shipped to a directory or S3) as `Arc<dyn Executor>`, for the binary that starts one. |
 
-All four are on crates.io (`fireweed-postgres` and `fireweed-turso` were `fireweed-dsl-postgres` and `fireweed-dsl-local` before 0.38.0):
+The first four are on crates.io (`fireweed-postgres` and `fireweed-turso` were `fireweed-dsl-postgres` and `fireweed-dsl-local` before 0.38.0); `fireweed` is published with the next release:
 
 ```toml
 [dependencies]
@@ -41,16 +42,21 @@ fireweed-turso = "0.38"   # only for the in-process Turso executor
 
 Application code depends on `fireweed-dsl` alone and takes an
 `Arc<dyn fireweed_dsl::Executor>`; only the binary that starts it names a
-backend:
+backend, in a config it gives to `fireweed::open`:
+
+```yaml
+backend: turso              # or: backend: postgres, url: postgres://…
+dir: /var/lib/fireweed
+ship:
+  s3: {bucket: fireweed-log}   # feature `s3`; or dir: /path for tests
+```
 
 ```rust
-use std::sync::Arc;
-use fireweed_dsl::Executor;
-
-let exec: Arc<dyn Executor> = match backend {
-    "postgres" => Arc::new(fireweed_postgres::PgExecutor::new(url.parse()?)),
-    _ => Arc::new(fireweed_turso::TursoExecutor::open(turso_config)?),
-};
+let config = fireweed::Config::from_yaml(&std::fs::read_to_string(path)?)?;
+let backend = fireweed::open(&config)?;
+let exec = backend.executor();    // Arc<dyn fireweed_dsl::Executor>
+// … run, then at shutdown:
+backend.close()?;                 // Turso: ship what is left
 ```
 
 Releases are cut by pushing a tag `vX.Y.Z` from `main`; see

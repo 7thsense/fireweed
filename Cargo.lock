@@ -996,7 +996,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
-name = "fireweed-cli"
+name = "fireweed"
 version = "0.38.0"
 dependencies = [
  "fireweed-dsl",
@@ -1005,7 +1005,17 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "tokio-postgres",
+]
+
+[[package]]
+name = "fireweed-cli"
+version = "0.38.0"
+dependencies = [
+ "fireweed",
+ "fireweed-dsl",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

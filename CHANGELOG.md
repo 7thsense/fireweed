@@ -2,15 +2,21 @@
 
 Releases are cut by pushing a tag `vX.Y.Z` from `main`; `.github/workflows/release.yml`
 tests the crates against PostgreSQL 18, publishes `fireweed-dsl`, `fireweed-postgres`,
-`fireweed-umf` and `fireweed-turso` to crates.io with Trusted Publishing, and creates the
-GitHub Release. All four share one version. Before 0.38.0, `fireweed-postgres` was
+`fireweed-umf`, `fireweed-turso` and `fireweed` to crates.io with Trusted Publishing, and
+creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-postgres` was
 `fireweed-dsl-postgres` and `fireweed-turso` was `fireweed-dsl-local`.
 
 ## Unreleased
 
-- `fireweed-cli` (not published): the `fireweed --config FILE` command runs `Executor`
-  requests read as JSON lines from stdin against Turso (optionally shipping its log) or
-  PostgreSQL, and writes each response, with the executor's time, to stdout.
+- `fireweed` (new, published from the next release; ADR-027 D70): `Config` reads a
+  backend config (`backend: postgres` with `url`, or `backend: turso` with `dir` and an
+  optional `ship` to a directory or S3) and `open` returns a `Backend` whose `executor()`
+  is an `Arc<dyn Executor>` and whose `close()` ships what Turso holds. Features `turso`
+  and `postgres` (default) and `s3`. Its first version is published by the owner (D66).
+- `fireweed-cli` (not published): the `fireweed --config FILE` command opens a
+  `fireweed::Config`, runs `Executor` requests read as JSON lines from stdin (each with
+  an optional `tenant`, default `default`), and writes each response, with the
+  executor's time, to stdout. Feature `s3` enables `ship.s3`.
 - `scripts/perf/run.sh` builds `fireweed` once and runs `scripts/perf/queue.py` (fill,
   then claim and settle; gates B1, B2 and B5) over backend configs, item counts, worker
   counts and claim durability. It replaces `fireweed-turso`'s `throughput` example and

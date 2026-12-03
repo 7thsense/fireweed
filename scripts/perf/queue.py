@@ -73,7 +73,7 @@ class Fireweed:
     async def call(self, op, **args):
         i = next(self.ids)
         self.waiting[i] = asyncio.get_running_loop().create_future()
-        req = {"id": i, "op": op, "space": self.space, **args}
+        req = {"id": i, "op": op, "tenant": "perf", "space": self.space, **args}
         self.proc.stdin.write(json.dumps(req).encode() + b"\n")
         await self.proc.stdin.drain()
         r = await self.waiting[i]

@@ -1,0 +1,337 @@
+//! Opens a Fireweed executor from a config: PostgreSQL, or Turso with its
+//! log optionally shipped to S3 (ADR-027 D67, D70). Application code takes
+//! an `Arc<dyn fireweed_dsl::Executor>` and names no backend; the binary
+//! that starts it, such as a CLI or a server, reads a [`Config`] and calls
+//! [`open`].
+//!
+//! ```yaml
+//! backend: turso            # turso | postgres
+//! dir: /var/lib/fireweed    # turso: where each space's database goes
+//! ship:                     # turso, optional: ship the log
+//!   dir: /var/lib/fw-log    # a directory standing in for object storage,
+//!   s3:                     # or S3 (feature `s3`)
+//!     bucket: fireweed-log
+//!     region: us-east-1     # the default
+//!     endpoint: http://…    # optional: MinIO or another S3 API
+//!     access_key_id: …      # optional, with secret_access_key; otherwise
+//!     secret_access_key: …  #   the default AWS credential chain
+//!     path_style: false     # the default
+//!   prefix: fireweed        # the default: key prefix for every space
+//!   epoch: 1                # the default: the ownership epoch granted
+//!   interval_ms: 10         # the default: how long commits gather per put
+//!   durable_wait_ms: 10000  # the default: how long `durable` waits
+//!   put_delay_ms: 0         # the default: added before each put, to model
+//!                           #   object-storage latency in tests
+//! ```
+//!
+//! ```yaml
+//! backend: postgres
+//! url: postgres://user:pass@host/db   # without TLS
+//! max_idle: 16              # the default: idle connections kept
+//! ```
+//!
+//! ```no_run
+//! # async fn f() -> Result<(), Box<dyn std::error::Error>> {
+//! let config = fireweed::Config::from_yaml(&std::fs::read_to_string("fireweed.yaml")?)?;
+//! let backend = fireweed::open(&config)?;
+//! let exec = backend.executor();
+//! let schema = exec.get_schema("tenant", "space").await?;
+//! backend.close()?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Features: `turso` and `postgres` (both default) enable those backends;
+//! `s3` enables `ship.s3`. A config naming a backend or store whose feature
+//! is off fails to open.
+
+#![forbid(unsafe_code)]
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub use fireweed_dsl;
+use fireweed_dsl::Executor;
+use serde::Deserialize;
+
+/// Which backend to open, and its settings.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "backend", rename_all = "lowercase")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "read once at startup; unboxed variants match plainly"
+)]
+pub enum Config {
+    Turso(TursoConfig),
+    Postgres(PostgresConfig),
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TursoConfig {
+    /// Where each space's database goes.
+    pub dir: PathBuf,
+    /// Ships the log; without it `durable` programs reach `tracked`.
+    #[serde(default)]
+    pub ship: Option<ShipConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShipConfig {
+    /// A directory standing in for object storage. Exactly one of `dir`
+    /// and `s3`.
+    #[serde(default)]
+    pub dir: Option<PathBuf>,
+    #[serde(default)]
+    pub s3: Option<S3Config>,
+    #[serde(default = "default_prefix")]
+    pub prefix: String,
+    /// The ownership epoch the control plane granted (API-006 §Local
+    /// engine rule 3).
+    #[serde(default = "default_epoch")]
+    pub epoch: u64,
+    #[serde(default)]
+    pub interval_ms: Option<u64>,
+    #[serde(default)]
+    pub durable_wait_ms: Option<u64>,
+    /// Added before each put, to model object-storage latency in tests.
+    #[serde(default)]
+    pub put_delay_ms: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct S3Config {
+    pub bucket: String,
+    #[serde(default = "default_region")]
+    pub region: String,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub access_key_id: Option<String>,
+    #[serde(default)]
+    pub secret_access_key: Option<String>,
+    #[serde(default)]
+    pub path_style: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostgresConfig {
+    /// A libpq-style URL or key=value string. Connections are made
+    /// without TLS; for TLS, build `fireweed_postgres::PgExecutor` with
+    /// `with_connector`.
+    pub url: String,
+    #[serde(default)]
+    pub max_idle: Option<usize>,
+}
+
+fn default_prefix() -> String {
+    "fireweed".into()
+}
+
+fn default_epoch() -> u64 {
+    1
+}
+
+fn default_region() -> String {
+    "us-east-1".into()
+}
+
+impl Config {
+    /// Reads a config from YAML (or JSON).
+    pub fn from_yaml(text: &str) -> Result<Self, Error> {
+        fireweed_dsl::from_yaml(text).map_err(|e| Error(e.to_string()))
+    }
+}
+
+/// Why a config did not open.
+#[derive(Clone, Debug)]
+pub struct Error(String);
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Error {}
+
+fn err(e: impl std::fmt::Display) -> Error {
+    Error(e.to_string())
+}
+
+/// An open executor. Clone [`Backend::executor`] for each user; call
+/// [`Backend::close`] at shutdown so a Turso executor ships what it holds.
+pub struct Backend {
+    executor: Arc<dyn Executor>,
+    #[cfg(feature = "turso")]
+    turso: Option<fireweed_turso::TursoExecutor>,
+}
+
+impl Backend {
+    pub fn executor(&self) -> Arc<dyn Executor> {
+        self.executor.clone()
+    }
+
+    /// Ships every open space's unshipped log (Turso) and closes them.
+    /// PostgreSQL has nothing to do.
+    pub fn close(self) -> Result<(), Error> {
+        #[cfg(feature = "turso")]
+        if let Some(t) = self.turso {
+            t.close().map_err(err)?;
+        }
+        Ok(())
+    }
+}
+
+/// Opens the backend `config` names. PostgreSQL connects on first use, so
+/// a bad host shows up then, not here.
+pub fn open(config: &Config) -> Result<Backend, Error> {
+    match config {
+        Config::Turso(c) => open_turso(c),
+        Config::Postgres(c) => open_postgres(c),
+    }
+}
+
+#[cfg(feature = "postgres")]
+fn open_postgres(c: &PostgresConfig) -> Result<Backend, Error> {
+    let mut pg = fireweed_postgres::PgExecutor::new(c.url.parse().map_err(err)?);
+    if let Some(n) = c.max_idle {
+        pg = pg.max_idle(n);
+    }
+    Ok(Backend {
+        executor: Arc::new(pg),
+        #[cfg(feature = "turso")]
+        turso: None,
+    })
+}
+
+#[cfg(not(feature = "postgres"))]
+fn open_postgres(_: &PostgresConfig) -> Result<Backend, Error> {
+    Err(err(
+        "backend postgres: built without the `postgres` feature",
+    ))
+}
+
+#[cfg(not(feature = "turso"))]
+fn open_turso(_: &TursoConfig) -> Result<Backend, Error> {
+    Err(err("backend turso: built without the `turso` feature"))
+}
+
+#[cfg(feature = "turso")]
+fn open_turso(c: &TursoConfig) -> Result<Backend, Error> {
+    use fireweed_turso::ship::{DirLogStore, LogStore, Shipping};
+    use std::time::Duration;
+
+    let mut tc = fireweed_turso::Config::new(&c.dir);
+    if let Some(s) = &c.ship {
+        let store: Arc<dyn LogStore> = match (&s.dir, &s.s3) {
+            (Some(dir), None) => Arc::new(DirLogStore::new(dir)),
+            (None, Some(s3)) => s3_store(s3)?,
+            _ => return Err(err("ship: give exactly one of `dir` and `s3`")),
+        };
+        let store = if s.put_delay_ms > 0 {
+            Arc::new(turso::Delayed(store, Duration::from_millis(s.put_delay_ms)))
+        } else {
+            store
+        };
+        let mut sh = Shipping::new(store, s.prefix.clone(), s.epoch);
+        if let Some(ms) = s.interval_ms {
+            sh.interval = Duration::from_millis(ms);
+        }
+        if let Some(ms) = s.durable_wait_ms {
+            sh.durable_wait = Duration::from_millis(ms);
+        }
+        tc.shipping = Some(sh);
+    }
+    let t = fireweed_turso::TursoExecutor::open(tc).map_err(err)?;
+    Ok(Backend {
+        executor: Arc::new(t.clone()),
+        turso: Some(t),
+    })
+}
+
+#[cfg(all(feature = "turso", not(feature = "s3")))]
+fn s3_store(_: &S3Config) -> Result<Arc<dyn fireweed_turso::ship::LogStore>, Error> {
+    Err(err("ship.s3: built without the `s3` feature"))
+}
+
+#[cfg(feature = "s3")]
+fn s3_store(c: &S3Config) -> Result<Arc<dyn fireweed_turso::ship::LogStore>, Error> {
+    let credentials = match (&c.access_key_id, &c.secret_access_key) {
+        (Some(id), Some(secret)) => Some((id.clone(), secret.clone())),
+        (None, None) => None,
+        _ => {
+            return Err(err(
+                "ship.s3: give both or neither of access_key_id and secret_access_key",
+            ));
+        }
+    };
+    let cfg = fireweed_turso::s3::S3Config {
+        bucket: c.bucket.clone(),
+        region: c.region.clone(),
+        endpoint: c.endpoint.clone(),
+        credentials,
+        force_path_style: c.path_style,
+    };
+    // The store runs its own Tokio runtime, which can be neither built nor
+    // dropped inside another's async context: build it on a plain thread,
+    // and drop it on one (`turso::OffRuntime`).
+    let store = std::thread::spawn(move || fireweed_turso::s3::S3LogStore::new(cfg))
+        .join()
+        .map_err(|_| err("ship.s3: opening the store panicked"))?
+        .map_err(err)?;
+    Ok(Arc::new(turso::OffRuntime(Some(store))))
+}
+
+#[cfg(feature = "turso")]
+mod turso {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use fireweed_turso::ship::LogStore;
+
+    /// A log store with a delay before each put.
+    pub(crate) struct Delayed(pub Arc<dyn LogStore>, pub Duration);
+
+    impl LogStore for Delayed {
+        fn put_if_absent(&self, key: &str, body: &[u8]) -> Result<bool, String> {
+            std::thread::sleep(self.1);
+            self.0.put_if_absent(key, body)
+        }
+        fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+            self.0.get(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
+            self.0.list(prefix)
+        }
+    }
+
+    /// A log store dropped on a plain thread.
+    #[cfg(feature = "s3")]
+    pub(crate) struct OffRuntime<S: LogStore + 'static>(pub Option<S>);
+
+    #[cfg(feature = "s3")]
+    impl<S: LogStore + 'static> LogStore for OffRuntime<S> {
+        fn put_if_absent(&self, key: &str, body: &[u8]) -> Result<bool, String> {
+            self.0.as_ref().expect("live").put_if_absent(key, body)
+        }
+        fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+            self.0.as_ref().expect("live").get(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
+            self.0.as_ref().expect("live").list(prefix)
+        }
+    }
+
+    #[cfg(feature = "s3")]
+    impl<S: LogStore + 'static> Drop for OffRuntime<S> {
+        fn drop(&mut self) {
+            if let Some(s) = self.0.take() {
+                let _ = std::thread::spawn(move || drop(s)).join();
+            }
+        }
+    }
+}

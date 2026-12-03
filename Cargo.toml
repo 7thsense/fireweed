@@ -9,6 +9,7 @@ members = [
     "crates/fireweed-umf",
     "crates/fireweed-turso",
     "crates/fireweed-conformance",
+    "crates/fireweed",
     "crates/fireweed-cli",
 ]
 resolver = "3"
@@ -27,4 +28,5 @@ categories = ["database", "data-structures"]
 [workspace.dependencies]
 fireweed-dsl = { path = "crates/fireweed-dsl", version = "0.38.0" }
 fireweed-postgres = { path = "crates/fireweed-postgres", version = "0.38.0" }
+fireweed-turso = { path = "crates/fireweed-turso", version = "0.38.0" }
 

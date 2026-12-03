@@ -2,22 +2,21 @@
 //! config file names, one JSON request per line on stdin, and writes one
 //! JSON response per line to stdout.
 //!
-//! Config (YAML):
+//! The config is a [`fireweed::Config`] in YAML, for example:
 //!
 //! ```yaml
 //! backend: turso          # turso | postgres
 //! dir: /var/lib/fireweed  # turso: where the databases go
 //! url: postgres://…       # postgres
-//! tenant: default         # optional
 //! ship:                   # optional, turso: ship the log
-//!   dir: /var/lib/fw-log  # a directory standing in for S3
-//!   interval_ms: 10       # the default
+//!   dir: /var/lib/fw-log  # a directory standing in for S3, or `s3:` (feature `s3`)
 //!   put_delay_ms: 40      # added before each put, to model S3 latency
 //! ```
 //!
 //! Requests name an `op` (`apply_schema`, `get_schema`, `execute`,
-//! `execute_batch`, `sweep`), a `space`, the op's arguments as the
-//! [`Executor`] takes them, and an optional `id` the response repeats:
+//! `execute_batch`, `sweep`), a `space`, an optional `tenant` (default
+//! `default`), the op's arguments as the [`Executor`] takes them, and an
+//! optional `id` the response repeats:
 //!
 //! ```text
 //! {"id": 1, "op": "execute", "space": "s", "program": {"statements": […]}}
@@ -30,14 +29,9 @@
 //! response. `us` is the time the executor took. At end of input the
 //! command waits for running requests and exits.
 
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use fireweed_dsl::{Executor, Program, Schema, from_yaml};
-use fireweed_postgres::PgExecutor;
-use fireweed_turso::TursoExecutor;
-use fireweed_turso::ship::{DirLogStore, LogStore, Shipping};
+use fireweed_dsl::{Executor, Program, Schema};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -45,38 +39,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Config {
-    backend: Kind,
-    dir: Option<PathBuf>,
-    url: Option<String>,
+struct Request {
     #[serde(default = "default_tenant")]
     tenant: String,
-    ship: Option<Ship>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Kind {
-    Turso,
-    Postgres,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Ship {
-    dir: PathBuf,
-    interval_ms: Option<u64>,
-    #[serde(default)]
-    put_delay_ms: u64,
-}
-
-fn default_tenant() -> String {
-    "default".into()
-}
-
-#[derive(Deserialize)]
-struct Request {
     space: String,
     #[serde(flatten)]
     op: Op,
@@ -102,52 +67,17 @@ enum Op {
     },
 }
 
-/// A log directory with a delay before each put.
-struct Delayed(DirLogStore, Duration);
-
-impl LogStore for Delayed {
-    fn put_if_absent(&self, key: &str, body: &[u8]) -> Result<bool, String> {
-        std::thread::sleep(self.1);
-        self.0.put_if_absent(key, body)
-    }
-    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
-        self.0.get(key)
-    }
-    fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
-        self.0.list(prefix)
-    }
-}
-
-/// Opens the configured backend. A Turso executor is returned too, to close it.
-fn open(cfg: &Config) -> R<(Arc<dyn Executor>, Option<TursoExecutor>)> {
-    if let Kind::Postgres = cfg.backend {
-        let url = cfg.url.as_deref().ok_or("postgres needs url")?;
-        return Ok((Arc::new(PgExecutor::new(url.parse()?)), None));
-    }
-    let dir = cfg.dir.clone().ok_or("turso needs dir")?;
-    let mut lc = fireweed_turso::Config::new(dir);
-    if let Some(s) = &cfg.ship {
-        let store = Delayed(
-            DirLogStore::new(&s.dir),
-            Duration::from_millis(s.put_delay_ms),
-        );
-        let mut sh = Shipping::new(Arc::new(store), "fireweed", 1);
-        if let Some(ms) = s.interval_ms {
-            sh.interval = Duration::from_millis(ms);
-        }
-        lc.shipping = Some(sh);
-    }
-    let turso = TursoExecutor::open(lc)?;
-    Ok((Arc::new(turso.clone()), Some(turso)))
+fn default_tenant() -> String {
+    "default".into()
 }
 
 /// Runs one request line and returns the response line.
-async fn handle(e: &dyn Executor, tenant: &str, line: &str) -> Value {
+async fn handle(e: &dyn Executor, line: &str) -> Value {
     let v: Value = serde_json::from_str(line).unwrap_or(Value::Null);
     let id = v.get("id").cloned().unwrap_or(Value::Null);
     let t = Instant::now();
     let r = match serde_json::from_value::<Request>(v) {
-        Ok(req) => run(e, tenant, req).await,
+        Ok(req) => run(e, req).await,
         Err(err) => Err(format!("bad request: {err}").into()),
     };
     let us = t.elapsed().as_micros() as u64;
@@ -157,8 +87,8 @@ async fn handle(e: &dyn Executor, tenant: &str, line: &str) -> Value {
     }
 }
 
-async fn run(e: &dyn Executor, t: &str, req: Request) -> R<Value> {
-    let s = req.space.as_str();
+async fn run(e: &dyn Executor, req: Request) -> R<Value> {
+    let (t, s) = (req.tenant.as_str(), req.space.as_str());
     Ok(match req.op {
         Op::ApplySchema { schema, expected } => {
             let a = e.apply_schema(t, s, &schema, expected).await?;
@@ -182,9 +112,9 @@ async fn run(e: &dyn Executor, t: &str, req: Request) -> R<Value> {
     })
 }
 
-async fn serve(cfg: Config) -> R<()> {
-    let (exec, turso) = open(&cfg)?;
-    let tenant: Arc<str> = cfg.tenant.into();
+async fn serve(cfg: fireweed::Config) -> R<()> {
+    let backend = fireweed::open(&cfg)?;
+    let exec = backend.executor();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
     let writer = tokio::spawn(async move {
         let mut out = tokio::io::stdout();
@@ -201,17 +131,16 @@ async fn serve(cfg: Config) -> R<()> {
         if line.trim().is_empty() {
             continue;
         }
-        let (e, t, tx) = (exec.clone(), tenant.clone(), tx.clone());
+        let (e, tx) = (exec.clone(), tx.clone());
         tokio::spawn(async move {
-            let _ = tx.send(handle(&*e, &t, &line).await);
+            let _ = tx.send(handle(&*e, &line).await);
         });
     }
     // Each request task holds a sender; the writer ends when the last ends.
     drop(tx);
     writer.await??;
-    if let Some(t) = turso {
-        t.close()?;
-    }
+    drop(exec);
+    backend.close()?;
     Ok(())
 }
 
@@ -227,7 +156,7 @@ async fn main() {
     };
     let config = std::fs::read_to_string(path)
         .map_err(|e| e.to_string())
-        .and_then(|text| from_yaml::<Config>(&text).map_err(|e| e.to_string()));
+        .and_then(|text| fireweed::Config::from_yaml(&text).map_err(|e| e.to_string()));
     let r = match config {
         Ok(cfg) => serve(cfg).await,
         Err(e) => Err(format!("{path}: {e}").into()),
