@@ -35,16 +35,17 @@
         <div class="page-intro">
           <h2>Get started</h2>
           <p>
-            Clone the repository, run the executor's tests against PostgreSQL 18,
-            then run your own schema and programs from Rust.
+            Clone the repository and run the executors' tests, then run your own
+            schema and programs from Rust on PostgreSQL 18 or Turso.
           </p>
         </div>
         <div class="callout warn">
           <p>
-            Prerequisites: Git, <a href="https://rustup.rs/">rustup</a> (the
-            repository selects Rust 1.99.0 in <code>rust-toolchain.toml</code>) and
-            a PostgreSQL 18 server. Without <code>FIREWEED_PG_TEST_URL</code> the
-            executor's tests skip.
+            Prerequisites: Git and <a href="https://rustup.rs/">rustup</a> (the
+            repository selects Rust 1.99.0 in <code>rust-toolchain.toml</code>).
+            For PostgreSQL, a PostgreSQL 18 server; without
+            <code>FIREWEED_PG_TEST_URL</code> its tests skip. Turso needs only a
+            directory.
           </p>
         </div>
         <div class="section-title"><h2>1. Run the tests</h2></div>
@@ -52,7 +53,8 @@
   <div class="label"><span>clone and test</span><span>sh</span></div>
   <pre><code>git clone https://github.com/7thsense/fireweed.git
 cd fireweed
-# A PostgreSQL 18 server for the executor&#x27;s tests; any reachable one works.
+# The Turso tests need nothing else. For the PostgreSQL tests, start a
+# PostgreSQL 18 server; any reachable one works.
 docker run --rm -d --name fireweed-pg -e POSTGRES_PASSWORD=fireweed \
   -p 127.0.0.1:5432:5432 postgres:18
 FIREWEED_PG_TEST_URL=postgres://postgres:fireweed@127.0.0.1:5432/postgres \
@@ -60,58 +62,77 @@ FIREWEED_PG_TEST_URL=postgres://postgres:fireweed@127.0.0.1:5432/postgres \
 </div>
         <div class="prose">
           <p>
-            The tests in
-            <a href="https://github.com/7thsense/fireweed/blob/main/crates/fireweed-dsl-postgres/tests/executor.rs"><code>crates/fireweed-dsl-postgres/tests/executor.rs</code></a>
-            run schema and program documents against PostgreSQL and check the
-            responses and the rows left behind. Each test uses its own space.
+            The conformance suite in
+            <a href="https://github.com/7thsense/fireweed/blob/main/crates/fireweed-conformance/src/cases.rs"><code>crates/fireweed-conformance/src/cases.rs</code></a>
+            runs the same schema and program documents on PostgreSQL 18, Turso,
+            and Turso with its log shipped, and checks the responses and the rows
+            left behind. Each case uses its own space. The documents on the
+            <a href="examples/index.html">examples</a> pages are among them.
           </p>
         </div>
         <div class="section-title"><h2>2. Run a program from Rust</h2></div>
         <div class="prose">
-          <p>Depend on the crates from crates.io.</p>
+          <p>
+            Depend on the crates from crates.io. Code that runs programs needs
+            only <code>fireweed-dsl</code>; the binary that starts it adds the
+            executor it uses.
+          </p>
         </div>
         <div class="code-block">
   <div class="label"><span>Cargo.toml</span><span>toml</span></div>
   <pre><code>[dependencies]
-fireweed-dsl = &quot;0.36&quot;
-fireweed-dsl-postgres = &quot;0.36&quot;
+fireweed-dsl = &quot;0.38&quot;
+fireweed-postgres = &quot;0.38&quot;  # PostgreSQL 18
+fireweed-turso = &quot;0.38&quot;     # Turso; features = [&quot;s3&quot;] ships its log to S3
 serde_json = &quot;1&quot;
-tokio = { version = &quot;1&quot;, features = [&quot;rt-multi-thread&quot;, &quot;macros&quot;] }
-tokio-postgres = &quot;0.7&quot;</code></pre>
+tokio = { version = &quot;1&quot;, features = [&quot;rt-multi-thread&quot;, &quot;macros&quot;] }</code></pre>
 </div>
         <div class="code-block">
   <div class="label"><span>docs/site/examples/src/embed.rs</span><span>rust</span></div>
-  <pre><code>use fireweed_dsl::{Program, Schema, from_yaml};
-use fireweed_dsl_postgres::{apply_schema, execute};
-use tokio_postgres::NoTls;
+  <pre><code>use std::sync::Arc;
+
+use fireweed_dsl::{Executor, Program, Schema, from_yaml};
+use fireweed_postgres::PgExecutor;
+use fireweed_turso::{Config, TursoExecutor};
 
 #[tokio::main]
 async fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
-    let url = std::env::var(&quot;DATABASE_URL&quot;)?;
-    let (mut client, connection) = tokio_postgres::connect(&amp;url, NoTls).await?;
-    tokio::spawn(connection);
+    // The host picks the executor; the rest of the code sees only `Executor`.
+    let engine: Arc&lt;dyn Executor&gt; = match std::env::var(&quot;DATABASE_URL&quot;) {
+        // PostgreSQL 18.
+        Ok(url) =&gt; Arc::new(PgExecutor::new(url.parse()?)),
+        // Turso: one database per space under ./fireweed-data. Set
+        // `Config::shipping` to ship each space&#x27;s log to S3 (feature `s3`).
+        Err(_) =&gt; Arc::new(TursoExecutor::open(Config::new(&quot;fireweed-data&quot;))?),
+    };
 
-    // Create the space, or leave it as it is if the schema is unchanged.
+    // Create the space, apply a newer version, or leave it as it is.
     let schema: Schema = from_yaml(&amp;std::fs::read_to_string(&quot;schema.yaml&quot;)?)?;
-    apply_schema(&amp;mut client, &quot;acme&quot;, &quot;campaign-c7&quot;, &amp;schema, None).await?;
+    let current = engine.get_schema(&quot;acme&quot;, &quot;campaign-c7&quot;).await?;
+    engine
+        .apply_schema(&quot;acme&quot;, &quot;campaign-c7&quot;, &amp;schema, current.map(|s| s.version))
+        .await?;
 
     // Run one program as one transaction.
     let program: Program = from_yaml(&amp;std::fs::read_to_string(&quot;program.yaml&quot;)?)?;
-    let response = execute(&amp;mut client, &quot;acme&quot;, &quot;campaign-c7&quot;, &amp;program).await?;
+    let response = engine.execute(&quot;acme&quot;, &quot;campaign-c7&quot;, &amp;program).await?;
     println!(&quot;{}&quot;, serde_json::to_string_pretty(&amp;response)?);
     Ok(())
 }</code></pre>
 </div>
         <div class="prose">
           <p>
-            For <code>schema.yaml</code>, use the examples'
+            With <code>DATABASE_URL</code> set, the program runs on PostgreSQL;
+            without it, on Turso in <code>./fireweed-data</code>. For
+            <code>schema.yaml</code>, use the examples'
             <a href="examples/src/schema.yaml">shared schema</a>; for
             <code>program.yaml</code>, any program from the
-            <a href="examples/index.html">examples</a>. Set <code>issued_at</code>
+            <a href="examples/index.html">examples</a>, starting with
+            <a href="examples/create-queue.html">Create a queue</a>. Set <code>issued_at</code>
             to the current time: a request issued more than
             <code>request_retention</code> (default one day) ago fails with
             <code>request_expired</code>, and one more than 5 minutes ahead of the
-            database clock is <code>invalid</code>.
+            executor's clock is <code>invalid</code>.
           </p>
           <h2>Next</h2>
           <ul>
@@ -124,7 +145,7 @@ async fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
       </main>
       <footer class="site-footer">
         <p>
-          Fireweed · source only ·
+          Fireweed · pre-1.0, on crates.io ·
           issues welcome · code contributions not accepted ·
           MIT OR Apache-2.0.
         </p>

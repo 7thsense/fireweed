@@ -5,12 +5,14 @@
 //! YAML or JSON. [`check::resolve`] checks a program against a schema and
 //! returns the resolved statements an executor lowers to SQL. [`Executor`]
 //! is the interface every backend implements, so a consumer can run against
-//! PostgreSQL or Turso without depending on either.
+//! PostgreSQL or Turso without depending on either; [`exec`] holds what
+//! API-008 defines once for every executor.
 
 #![forbid(unsafe_code)]
 
 pub mod check;
 mod doc;
+pub mod exec;
 mod executor;
 
 pub use doc::*;
@@ -18,6 +20,7 @@ pub use executor::{BoxFuture, Executor, Swept};
 
 /// Errors that change nothing and are not recorded (API-008 §Transactions).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     /// The document doesn't parse, or the program doesn't check against the schema.
     Invalid(String),
@@ -33,6 +36,14 @@ pub enum Error {
     RequestExpired,
     /// A guarded program kept failing to serialize.
     Contention,
+    /// This process doesn't hold the space: another owner does, or a later
+    /// one fenced it. The caller rechecks placement (ADR-027 §10).
+    NotOwner,
+    /// The backend can't take writes now (its log is behind); the caller
+    /// retries after `after_ms`.
+    RetryLater {
+        after_ms: u64,
+    },
     /// A database error.
     Unavailable(String),
 }
@@ -48,6 +59,8 @@ impl std::fmt::Display for Error {
             Error::RequestIdConflict => write!(f, "request id reused with a different program"),
             Error::RequestExpired => write!(f, "request expired"),
             Error::Contention => write!(f, "contention"),
+            Error::NotOwner => write!(f, "not owner: this process does not hold the space"),
+            Error::RetryLater { after_ms } => write!(f, "retry later: after {after_ms} ms"),
             Error::Unavailable(m) => write!(f, "unavailable: {m}"),
         }
     }
@@ -55,48 +68,32 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Fixed prefixes of [`Error::Unavailable`] messages for ownership and
-/// backpressure, the same on every backend (API-008 §Executors). Only the
-/// local executor produces them today.
-pub mod unavailable {
-    /// A later owner holds the space (the epoch fence).
-    pub const SUPERSEDED: &str = "instance superseded";
-    /// Another engine holds the space's files.
-    pub const BUSY: &str = "space busy";
-    /// Shipping to object storage is behind; writes wait.
-    pub const RATE_LIMITED: &str = "rate limited";
-}
-
 impl Error {
-    fn unavailable_with(&self, prefix: &str) -> bool {
-        matches!(self, Error::Unavailable(m) if m.starts_with(prefix))
-    }
-
-    /// The space moved to a later owner: this process must stop serving it
-    /// and leave it to the new owner.
+    /// This process doesn't hold the space: [`Error::NotOwner`]. Stop
+    /// serving it and recheck placement.
     pub fn is_superseded(&self) -> bool {
-        self.unavailable_with(unavailable::SUPERSEDED)
+        matches!(self, Error::NotOwner)
     }
 
-    /// Another engine holds the space's files.
+    /// Another engine holds the space's files: [`Error::NotOwner`], the same
+    /// as [`Error::is_superseded`].
     pub fn is_busy(&self) -> bool {
-        self.unavailable_with(unavailable::BUSY)
+        matches!(self, Error::NotOwner)
     }
 
-    /// The backend is behind; send again after a pause.
+    /// The backend is behind: [`Error::RetryLater`].
     pub fn is_rate_limited(&self) -> bool {
-        self.unavailable_with(unavailable::RATE_LIMITED)
+        matches!(self, Error::RetryLater { .. })
     }
 
     /// Whether sending the same program again, with the same request id and
-    /// `issued_at`, may succeed: contention, and any unavailability except a
-    /// superseded space. A replay never runs a committed program twice.
+    /// `issued_at`, may succeed: contention, `retry_later` and
+    /// `unavailable`. A replay never runs a committed program twice.
     pub fn is_retryable(&self) -> bool {
-        match self {
-            Error::Contention => true,
-            Error::Unavailable(_) => !self.is_superseded(),
-            _ => false,
-        }
+        matches!(
+            self,
+            Error::Contention | Error::RetryLater { .. } | Error::Unavailable(_)
+        )
     }
 }
 
@@ -120,14 +117,12 @@ mod tests {
 
     #[test]
     fn errors_classify_the_same_on_every_backend() {
-        let superseded = Error::Unavailable(format!("{}: x", unavailable::SUPERSEDED));
-        let limited = Error::Unavailable(format!("{}: x", unavailable::RATE_LIMITED));
-        let busy = Error::Unavailable(format!("{}: x", unavailable::BUSY));
+        let limited = Error::RetryLater { after_ms: 50 };
         let db = Error::Unavailable("08006: connection failure".into());
-        assert!(superseded.is_superseded() && !superseded.is_retryable());
+        assert!(Error::NotOwner.is_superseded() && Error::NotOwner.is_busy());
+        assert!(!Error::NotOwner.is_retryable());
         assert!(limited.is_rate_limited() && limited.is_retryable());
-        assert!(busy.is_busy() && busy.is_retryable());
-        assert!(db.is_retryable() && !db.is_superseded());
+        assert!(db.is_retryable() && !db.is_superseded() && !db.is_rate_limited());
         assert!(Error::Contention.is_retryable());
         for e in [
             Error::Invalid("x".into()),

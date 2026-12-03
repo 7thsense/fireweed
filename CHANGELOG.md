@@ -1,20 +1,76 @@
 # Changelog
 
 Releases are cut by pushing a tag `vX.Y.Z` from `main`; `.github/workflows/release.yml`
-tests the crates against PostgreSQL 18, publishes `fireweed-dsl`, `fireweed-dsl-postgres`,
-`fireweed-umf` and `fireweed-dsl-local` to crates.io with Trusted Publishing, and creates the GitHub
-Release. All four share one version.
+tests the crates against PostgreSQL 18, publishes `fireweed-dsl`, `fireweed-postgres`,
+`fireweed-umf` and `fireweed-turso` to crates.io with Trusted Publishing, and creates the
+GitHub Release. All four share one version. Before 0.38.0, `fireweed-postgres` was
+`fireweed-dsl-postgres` and `fireweed-turso` was `fireweed-dsl-local`.
 
 ## Unreleased
 
 - `fireweed-cli` (not published): the `fireweed --config FILE` command runs `Executor`
-  requests read as JSON lines from stdin against SQLite, Turso (optionally shipping its
-  log) or PostgreSQL, and writes each response, with the executor's time, to stdout.
+  requests read as JSON lines from stdin against Turso (optionally shipping its log) or
+  PostgreSQL, and writes each response, with the executor's time, to stdout.
 - `scripts/perf/run.sh` builds `fireweed` once and runs `scripts/perf/queue.py` (fill,
   then claim and settle; gates B1, B2 and B5) over backend configs, item counts, worker
-  counts and claim durability. It replaces `fireweed-dsl-local`'s `throughput` example
-  and the standalone `spikes/turso-mvcc-s3` and `scripts/pg-layout-spike` harnesses,
-  which remain at commit 41a6adf4.
+  counts and claim durability. It replaces `fireweed-turso`'s `throughput` example and
+  the standalone `spikes/turso-mvcc-s3` and `scripts/pg-layout-spike` harnesses, which
+  remain at commit 41a6adf4.
+
+## [0.38.0] - 2026-12-01
+
+Breaking: the executor crates are named for their database (ADR-027 D69). There is one
+DSL, `fireweed-dsl`; the executors run it. The published crates' code is otherwise
+unchanged from 0.37.0.
+
+- `fireweed-dsl-postgres` is now `fireweed-postgres`; `fireweed_dsl_postgres::PgExecutor`
+  is `fireweed_postgres::PgExecutor`.
+- `fireweed-dsl-local` is now `fireweed-turso`; `fireweed_dsl_local::Local` is
+  `fireweed_turso::TursoExecutor`.
+- `fireweed-dsl-conformance` (not published) is now `fireweed-conformance`.
+- The old crates stay on crates.io at 0.37.0 and get no new versions. To move, change
+  the dependency and the `use` paths; nothing else changes.
+- The microsite has worked examples from creating a queue to operating it: create a
+  queue, enqueue exactly once, schedule work, keep a lease while working, retry, fail
+  and release, filtered claims, pause, reschedule and cancel, and a schema change,
+  besides the three it had. Every page names both executors, the new crate names and
+  0.38, and `embed.rs` runs on PostgreSQL or Turso.
+- `fireweed-conformance` (not published) runs each worked example as its own case
+  (`site_*`) on PostgreSQL 18, Turso, and Turso with its log shipped, and checks what
+  its page says.
+
+## [0.37.0] - 2026-12-01
+
+Breaking. Executors share what API-008 defines once and expose nothing of their storage;
+the local executor is Turso only; refusals are typed (ADR-027 D68). `Executor` (D67) is
+unchanged.
+
+- `fireweed-dsl`: `Error` gains `NotOwner` (another engine holds the space, or a later
+  owner fenced it) and `RetryLater { after_ms }` (shipping is behind), and is
+  `#[non_exhaustive]`. They replace `unavailable` messages with fixed prefixes, and the
+  `fireweed_dsl::unavailable` module is gone. `is_superseded` and `is_busy` are true for
+  `NotOwner`, `is_rate_limited` for `RetryLater`; `is_retryable` is true for
+  `contention`, `retry_later` and `unavailable`.
+- `fireweed-dsl`: `exec` holds what API-008 defines once for every executor: statement
+  outcomes, `expect` handling, the response, the claimed-item columns, and how a request
+  record keeps claims.
+- `fireweed-dsl`: each `check::RStatement` variant is a named struct (`RClaim`,
+  `RUpdate`, …) and names a `QueueObj` or `TableObj` carrying its declaration.
+  `Selection`'s key lists are one `Keys` enum. `Resolved` no longer has a
+  `fingerprint`; take it from `check::fingerprint`.
+- `fireweed-dsl-postgres`: `CATALOG` and the `Swept` re-export are no longer public
+  (`Swept` is `fireweed_dsl::Swept`).
+- `fireweed-dsl-local`: Turso only. SQLite, `rusqlite` and `Backend` are gone;
+  `Config::new(dir)`. The `sql`, `ddl` and `time` modules, `DataPlaneError`, the
+  `is_busy`, `is_superseded` and `is_rate_limited` functions and the `Swept` re-export
+  are no longer public. `Session` implements `Executor` too, with its own clock setting;
+  its `blocking_*` methods (`blocking_execute`, `blocking_sweep`, …) run on the calling
+  thread, and `Local`'s inherent DSL methods are gone. A program that names no
+  durability asks for `durable`, as on PostgreSQL. The scan probe is behind feature
+  `probe`. The crate forbids `unsafe` code.
+- `fireweed-dsl-conformance` (not published): every case runs through the backend's
+  `Executor`; the suite's own harness trait is `Harness`. The microsite's `embed.rs` is
+  compiled as one of its examples.
 
 ## [0.36.0] - 2026-12-01
 

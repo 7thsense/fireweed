@@ -70,7 +70,7 @@ The owner's statements of intent, in order:
 | D2 | One time authority per storage. | Owner, 2026-11-13 | Kept: the database's clock (§7). Claims take an optional eligibility time; lease time always comes from the authority. |
 | D6 | Core leases are token-fenced, with per-item outcomes. | Owner, 2026-11-13 | Kept (§8). |
 | D8 | Snorri owns no tables. Its workflow state lives in Fireweed items; Fireweed provides group commit. | Owner via Cayce, 2026-11-15 | Kept (§5). |
-| D9 | PostgreSQL is first-class, not only an oracle. A local engine (Turso MVCC on NVMe, S3 in the commit path; SQLite as comparison arm) follows and passes the same suite. Speed gates B1 to B4 apply to the local engine only. | Owner via Cayce, 2026-11-15 | Kept (§10). |
+| D9 | PostgreSQL is first-class, not only an oracle. A local engine (Turso MVCC on NVMe, S3 in the commit path; SQLite as comparison arm) follows and passes the same suite. Speed gates B1 to B4 apply to the local engine only. | Owner via Cayce, 2026-11-15 | Kept (§10), except the SQLite comparison arm, which D68 drops. |
 | D10 | Cayce reads queue data only through versioned, named, declared reads, never engine tables. | Owner via Cayce, 2026-11-15 | Kept (§4). |
 | D11 | All high-volume, fast-changing durable workflow data goes through Fireweed. The control plane is separate. Exhaust goes to Niflheim. | Owner via Cayce, 2026-11-15 | Kept (§1). |
 | D12 | Requests are typed data with a selector, an action and a limit; a group commit is a list of them. No SQL from consumers. Small expression language. Every write capped. Durability reported per commit. | Owner via Cayce, 2026-11-15 | Kept (§4, §9). D33 replaces its fixed verbs with statements. |
@@ -98,7 +98,7 @@ The owner's statements of intent, in order:
 | D35 | "If there is a machinery we can share with weft, we shuold do so." The missing types are "obvious additions to weft". | Owner, 2026-11-16 | Kept. v1 needs none of weft's machinery: statements become SQL directly (§4). The shared crates serve a UMF loader (question 39). |
 | D36 | "we need to measure. i'm worried deletes and indices will become problematic if we don't use indpendent tables" | Owner, 2026-11-16 | Open question 31. |
 | D37 | "yaml (json) syntax is ok for now." | Owner, 2026-11-16 | Kept (§4). |
-| D39 | No UMF declarative actions in v1; a narrow engine trait; claim indexes lead with due time; no combined-action statement; `Rearm` for non-charging waits. | Owner, 2026-11-16 | Kept: one claim index, `(due_at, priority, id)`, and claims in that order (D42). `Rearm` is a `release` settle with `after`. |
+| D39 | No UMF declarative actions in v1; a narrow engine trait; claim indexes lead with due time; no combined-action statement; `Rearm` for non-charging waits. | Owner, 2026-11-16 | Kept: the engine trait is `fireweed_dsl::Executor` (D67); one claim index, `(due_at, priority, id)`, and claims in that order (D42). `Rearm` is a `release` settle with `after`. |
 | D40 | Extract shared crates from weft and evolve weft's tooling with them. | Owner, 2026-11-16 | Done: DocumentDrivenDX/weft#70, merged. |
 | D41 | "This really shouldn't be much more than some sql to manipulate groups of rows in the database. If there are a bunch of in memory stores, caches, memos, or full table scans, the design is broken." | Owner, 2026-11-16 | Adopted (§4). |
 | D42 | "Fix them all", on the review findings, with claims ordered by due time and priority breaking ties, as recommended. | Owner, 2026-11-16 | Adopted (§3, §4, §5, §9). |
@@ -125,7 +125,9 @@ The owner's statements of intent, in order:
 | D64 | Asked when ADR-027 takes effect: "Accept now, scrub docs" | Owner, 2026-11-16 | Adopted. ADR-027 is accepted. |
 | D65 | Asked whether to remove the pre-DSL implementation and its documents now or at the cutover: "Remove it now" | Owner, 2026-11-16 | Adopted. The repository holds the DSL and its PostgreSQL executor only. The earlier queue crates, their documents, formal models, CI lanes and release tooling are removed. |
 | D66 | Told the crates could be consumed by git revision: "Both of those are supposed to be released. Do not use vendoring or git pins, get the release cut." | Owner, 2026-11-30 | Adopted. `fireweed-dsl`, `fireweed-dsl-postgres` and `fireweed-umf` are published to crates.io from a `vX.Y.Z` tag on main by `release.yml`, with Trusted Publishing only ("we need to set up trusted publishing"). crates.io can't use Trusted Publishing for a crate's first version, so the owner publishes each crate's first version (0.33.0) once from their machine, then sets each crate to trusted publishing only; `fireweed-umf` depends on UMF 0.10.15 from crates.io. Consumers depend on versions, never on git revisions or vendored copies. On 2026-12-01 the owner asked for "a new release with all the necessary crates", so `fireweed-dsl-local` is published too from 0.35.0, its first version published once by the owner like the others; `fireweed-dsl-conformance` stays unpublished (test-only, and it includes the microsite's examples). |
-| D67 | "Snorri should not be dependent on a specific fireweed backend" and "It should be able to operate against postgres or the turso+s3 backend" | Owner, 2026-12-01 | Adopted. `fireweed-dsl` defines `Executor`, the five functions as one trait. `fireweed_dsl_postgres::PgExecutor` (a pool of connections) and `fireweed_dsl_local::Local` (SQLite, or Turso MVCC with its log in S3) implement it. A consumer depends on `fireweed-dsl` only and holds an `Arc<dyn Executor>`; the host chooses the backend at startup. The conformance suite runs the same programs through the trait on every backend (API-008 §Executors). |
+| D67 | "Snorri should not be dependent on a specific fireweed backend" and "It should be able to operate against postgres or the turso+s3 backend" | Owner, 2026-12-01 | Adopted. `fireweed-dsl` defines `Executor`, the five functions as one trait. `fireweed_dsl_postgres::PgExecutor` (a pool of connections) and `fireweed_dsl_local::Local` (Turso MVCC with its log in S3; SQLite until D68) implement it. A consumer depends on `fireweed-dsl` only and holds an `Arc<dyn Executor>`; the host chooses the backend at startup. The conformance suite runs the same programs through the trait on every backend (API-008 §Executors). |
+| D68 | Asked how executors share an interface without leaking their storage: the trait "Async, published"; refusals as "NotOwner + RetryLater"; "Durable everywhere" as the default; and of the SQLite backend, "Drop sqlite in favor of turso. Do we really need it?" When this met D67 on main: "Keep Executor, drop Engine", "Typed variants + keep is_*", and SQLite "Drop it in 0.37.0". | Owner, 2026-12-01 | Adopted in 0.37.0 (§4, §6, §10). D67's `Executor` is the one interface; no second trait. `Error` gains `NotOwner` (another engine holds the space, or a later owner fenced it) and `RetryLater { after_ms }` (shipping is behind), replacing `unavailable` messages with fixed prefixes; `is_retryable`, `is_rate_limited`, `is_busy` and `is_superseded` stay as methods over the variants. A program that names no level asks for `durable` on every backend. The local executor runs on Turso only; consumers' tests use Turso in a temporary directory. Executors expose nothing of their storage: the local executor's SQL, DDL and error types are private. |
+| D69 | Asked why the DSL looked different for the local engine: "There's a dsl, and there are engines that run the dsl." Of the proposed names, "Yes, do it" for `fireweed-postgres` and `fireweed-turso`; and "scrub the microsite and align it with the dsl, crate names", with "a bunch of worked examples showing actual usage of the dsl to create a queue and operate on it." | Owner, 2026-12-01 | Adopted in 0.38.0 (§4). `fireweed-dsl` is the only crate that defines the language; executors are named for their database. `fireweed-dsl-postgres` becomes `fireweed-postgres`, `fireweed-dsl-local` becomes `fireweed-turso` (its `Local` becomes `TursoExecutor`), and the unpublished `fireweed-dsl-conformance` becomes `fireweed-conformance`. The old crates stay on crates.io at their last versions and get no new ones. The microsite's worked examples run in the conformance suite on every executor (API-008 §Conformance). |
 
 ## Decision
 
@@ -263,24 +265,31 @@ A field updated with `{add: …}` holds a count within a space.
 
 | Crate | Role |
 |-------|------|
-| `fireweed-dsl` | The schema and program types, YAML and JSON reading, the checker, and the `Executor` trait every backend implements (D67). No I/O. |
-| `fireweed-dsl-postgres` | The PostgreSQL executor: DDL from a schema, SQL for each statement, and the functions `apply_schema`, `get_schema`, `execute`, `execute_batch` and `sweep`; `PgExecutor` implements `Executor` over a pool of connections. |
-| `fireweed-dsl-local` | The SQLite and Turso executor: the same functions over one database per space, with the log shipped to object storage (§Durability); `Local` implements `Executor`. Published from 0.35.0 (D66). |
-| `fireweed-dsl-conformance` | The conformance cases every executor runs. Not published. |
+| `fireweed-dsl` | The schema and program types, YAML and JSON reading, the checker, the `Executor` trait every backend implements (D67), and what API-008 defines once for every executor (`exec`, D68). No I/O. |
+| `fireweed-postgres` | The PostgreSQL executor: DDL from a schema, SQL for each statement, and the functions `apply_schema`, `get_schema`, `execute`, `execute_batch` and `sweep` over a connection; `PgExecutor` implements `Executor` over a pool of connections. Published as `fireweed-dsl-postgres` until 0.37.0; renamed in 0.38.0 (D69). |
+| `fireweed-turso` | The Turso executor: the same functions over one database per space, with the log shipped to object storage (§Durability), plus ownership and shipping; `TursoExecutor` implements `Executor`. Published from 0.35.0 (D66) as `fireweed-dsl-local`; renamed in 0.38.0 (D69). |
+| `fireweed-conformance` | The conformance cases every executor runs. Not published. Was `fireweed-dsl-conformance` until 0.37.0. |
 
-The SQLite and Turso executor keeps the same statement shapes
+The Turso executor keeps the same statement shapes
 without `FOR UPDATE SKIP LOCKED`, since one writer holds a space's
 database (§10). A statement may run as a few SQL statements in that
 writer's transaction: a claim selects through the claim index and leases
 the batch; a guarded update selects up to `limit + 1` ids, counts them and
 updates the first `limit`.
 
-The executor's functions take a database connection and hold nothing
+The PostgreSQL executor takes a database connection and holds nothing
 between calls:
 - no loaded copies of queues or tables;
 - no caches;
 - no in-process locks;
 - no stored "last time".
+
+The Turso executor is its space's single writer (§10), so it holds what
+being that writer takes: each open space's database handle with its
+prepared statements, a lock that runs the space's programs one at a time,
+the clock floor that keeps request time from going back, and the space's
+log-shipping state. It holds no loaded copies of queues or tables and no
+cached schemas.
 
 Each call reads the space's schema row, checks the program, and runs it.
 
@@ -384,7 +393,10 @@ needs, and the response reports the level it reached.
 | Backend | Levels | Default | How |
 |---------|--------|---------|-----|
 | PostgreSQL | `fire_and_forget`, `durable` | `durable` | The server is assumed fully replicated, so a commit is `durable`. `fire_and_forget` uses `SET LOCAL synchronous_commit = off`. |
-| Local engine (Turso, S3 log) | All three | `tracked` | `tracked` after the fsync; `durable` once the commit's log frame and every earlier one is in S3. |
+| Local engine (Turso, S3 log) | All three | `durable` | `tracked` after the fsync; `durable` once the commit's log frame and every earlier one is in S3. Without a shipped log, or when the wait runs out, a `durable` program reaches `tracked`. |
+
+A program that names no level asks for `durable` on every backend (D68), so
+moving a space between backends never weakens what a program gets.
 
 ### 7. Time is the database's clock
 
@@ -457,7 +469,6 @@ timer that charges nothing is a `release` settle with `after` (D39).
 |---------|--------|---------|
 | PostgreSQL 18 | First, and production-supported (D44). Snorri and Cayce build against it. | Many processes per space; row locks order writers. |
 | Turso on NVMe with an S3 log | The local engine. Gates B1 to B4 (D9) apply here, and need re-checking now that one writer serves a whole workflow (D50). One database per space. | One writer per space. |
-| SQLite | The local engine's comparison arm; in memory for consumers' tests. | One writer per space. |
 
 **Local-engine ownership.** The embedder's control plane decides which node
 writes a space and fences old writers (D15, D28). The engine opens a space
@@ -482,7 +493,8 @@ the results and the rows left behind. They cover:
   entries, and that claims, selections and keyed updates over thousands of
   items do no sequential scans.
 
-The SQLite and Turso executors run the same documents.
+The Turso executor runs the same documents, with and without a shipped
+log, through the same `Executor` trait.
 
 ### 12. Consumer helpers
 
@@ -627,7 +639,8 @@ ordinary programs; Fireweed needs nothing new.
 | Run requests in Rust over rows loaded from storage | Rejected (D41): it loads whole objects, cannot use indexes or `SKIP LOCKED`, and serializes each space behind one lock. |
 | A logical plan, plan cache, reference interpreter and differential test | Rejected (D41): fixed statement templates make them unnecessary. |
 | weft's backend pipeline (manifest, assess, lower, emit) under Fireweed's IR | Not used in v1: each statement has one SQL shape per dialect, built directly. weft's shared crates stay available if UMF loading (question 39) or shared emission needs them. |
-| A separate in-memory backend | Rejected: SQLite in memory runs the same SQL. |
+| A separate in-memory backend | Rejected: Turso in a temporary directory runs the same SQL. |
+| SQLite as a second local backend | Dropped (D68): Turso covers consumers' tests, and the comparison it gave is recorded in the local engine's build plan. |
 | **A DSL of schema and program documents, checked against the schema and run as plain SQL over generated tables, PostgreSQL first** | **Accepted (D64).** |
 
 ## Consequences
@@ -638,7 +651,7 @@ ordinary programs; Fireweed needs nothing new.
 | Positive | Many processes can claim from one PostgreSQL queue at once, with `SKIP LOCKED`. |
 | Positive | Bulk changes, claims and live queries need no new methods, only DSL statements over declared fields. |
 | Positive | One SQL path per dialect. Nothing in memory has to agree with the database. |
-| Negative | Behaviour follows each database's SQL semantics. When the SQLite executor lands, API-008 must pin where it differs from PostgreSQL. |
+| Negative | Behaviour follows each database's SQL semantics. API-008 pins where Turso differs from PostgreSQL. |
 | Negative | Request time isn't ordered across conflicting programs. Tokens keep leases safe. |
 | Negative | Large payloads need a store outside Fireweed. |
 | Negative | Records scoped to an account can't be checked in the same transaction as a campaign's effects (question 25). |
@@ -647,11 +660,11 @@ ordinary programs; Fireweed needs nothing new.
 
 ### Migration order
 
-1. `fireweed-dsl` and the PostgreSQL executor `fireweed-dsl-postgres`, with
+1. `fireweed-dsl` and the PostgreSQL executor `fireweed-postgres`, with
    tests against PostgreSQL 18. Done.
 2. Snorri and Cayce adopt the DSL on PostgreSQL.
-3. The SQLite and Turso executor, running the same test documents, and
-   gates B1 to B4 (D9).
+3. The Turso executor, running the same test documents, and gates B1 to
+   B4 (D9).
 
 ## Open questions for the owner
 
@@ -739,7 +752,7 @@ contact-keyed inbound events) is resolved by D59: they go to Niflheim.
 
 | Risk | Prob | Impact | Mitigation |
 |------|------|--------|------------|
-| PostgreSQL and SQLite disagree on an expression result | M | H | API-008 pins each difference and the SQL that removes it; the suite runs on both. |
+| PostgreSQL and Turso disagree on an expression result | M | H | API-008 pins each difference and the SQL that removes it; the suite runs on both. |
 | Every transition in a space waits on its sequenced table's counter row | M | M | Sequenced inserts come last in a program, so the row is held only for the final round trips. Question 31 measures it. |
 | An absence `assert` misses a concurrent insert of the same key | L | M | The two order as if the guard ran first. Copying suppression into each campaign space (question 25) keeps checks keyed. |
 | The interface grows into a general database | M | H | No joins, capped statements, index-backed selections, live data only. |

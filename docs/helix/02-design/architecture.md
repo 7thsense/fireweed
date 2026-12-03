@@ -20,7 +20,8 @@ document and change them with programs of typed statements, one transaction
 each. A schema can also be a UMF document with Fireweed's extension
 (API-009). An executor creates real tables and indexes and runs each statement as
 one SQL statement. PostgreSQL 18 is the first executor; the local engine
-follows.
+runs the same programs on Turso. Both implement one `Executor` trait
+(ADR-027 D67).
 
 ## System context
 
@@ -36,8 +37,11 @@ follows.
 
 | Crate | Responsibility | Public API | Depends on | Must not depend on |
 |-------|----------------|------------|------------|--------------------|
-| `fireweed-dsl` | Schema and program documents, the checker that resolves a program against a schema, limits and fingerprints | `Schema`, `Program`, `Statement`, `Response`, `check`, `from_yaml` | serde, YAML and JSON parsing, SHA-256 | Any database driver or executor |
-| `fireweed-dsl-postgres` | The PostgreSQL executor: DDL from a schema, one SQL statement per DSL statement, request records, sweep | `apply_schema`, `get_schema`, `execute`, `execute_batch`, `sweep` | `fireweed-dsl`, `tokio-postgres` | In-process state between calls |
+| `fireweed-dsl` | Schema and program documents, the checker that resolves a program against a schema, limits and fingerprints, the executor interface, and what API-008 defines once for every executor | `Schema`, `Program`, `Statement`, `Response`, `Error`, `Executor`, `Swept`, `check`, `exec`, `from_yaml` | serde, YAML and JSON parsing, SHA-256 | Any database driver, async runtime or executor |
+| `fireweed-postgres` | The PostgreSQL executor: DDL from a schema, one SQL statement per DSL statement, request records, sweep | `PgExecutor` (an `Executor` over a pool); `apply_schema`, `get_schema`, `execute`, `execute_batch`, `sweep` over one connection | `fireweed-dsl`, `tokio-postgres` | In-process state between calls |
+| `fireweed-turso` | The Turso executor: one database per space, a single writer per space, the log shipped to object storage | `TursoExecutor`, `Session` (each an `Executor`), `Config`, `ship`, `s3` (feature) | `fireweed-dsl`, `turso_core`, `tokio` (blocking pool); the AWS SDK with `s3` | Any other database driver; loaded rows between statements |
+| `fireweed-conformance` (not published) | The cases every executor runs, through its `Executor` | `suite!`, `Conn`, `Harness`, `interface` | `fireweed-dsl`, `tokio` | Any executor |
+| `fireweed-umf` | Space schemas as UMF documents (API-009) | `resources`, `export`, `load`, `derive`, `deployment`, `Semantics` | `fireweed-dsl`, UMF | Any executor |
 
 ## Running a program
 
@@ -56,7 +60,7 @@ space, one table per queue and table) and each statement's SQL.
 | Attribute | How it is met | How it is checked |
 |-----------|---------------|-------------------|
 | Work bounded by indexes | The index rule; sequential scans off in program transactions | Tests assert no sequential scan and few index reads over thousands of items |
-| No in-process state | Every call reads the schema and request record from the database | Code review; the crates hold no statics or caches |
+| No in-process state | Every call reads the schema and request record from the database. The Turso executor holds only what its space's single writer needs (ADR-027 §4) | Code review; no crate holds loaded rows, cached schemas or statics |
 | Exact replay | Request records written in the program's transaction; horizon refusal | Replay, conflict and expiry tests |
 | Concurrency | Row locks, `SKIP LOCKED` claims, deadlock retries | Several connections claiming one queue without leasing an item twice |
 

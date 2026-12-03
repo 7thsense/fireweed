@@ -25,18 +25,18 @@ is due. The executor keeps nothing in the process between calls.
 | Crate | What it is |
 |-------|------------|
 | `fireweed-dsl` | Schema and program documents, the checker that resolves a program against a schema, and the `Executor` trait every backend implements. |
-| `fireweed-dsl-postgres` | The PostgreSQL 18 executor: `apply_schema`, `get_schema`, `execute`, `execute_batch` and `sweep`; `PgExecutor` implements `Executor`. |
+| `fireweed-postgres` | The PostgreSQL 18 executor: `PgExecutor` implements `Executor` over a pool of connections; the same operations are functions over one connection. |
 | `fireweed-umf` | Space schemas as UMF core 0.10 documents with the `fireweed.space` extension (API-009). |
-| `fireweed-dsl-local` | The SQLite and Turso executor: the same functions over one database per space on local disk, with the log optionally shipped to S3 (feature `s3`); `Local` implements `Executor`. |
+| `fireweed-turso` | The Turso executor: one database per space on local disk, with the log optionally shipped to S3 (feature `s3`); `TursoExecutor` implements `Executor`. |
 
-All four are on crates.io:
+All four are on crates.io (`fireweed-postgres` and `fireweed-turso` were `fireweed-dsl-postgres` and `fireweed-dsl-local` before 0.38.0):
 
 ```toml
 [dependencies]
-fireweed-dsl = "0.36"
-fireweed-dsl-postgres = "0.36"
-fireweed-umf = "0.36"   # only for UMF schema documents
-fireweed-dsl-local = "0.36"   # only for the in-process SQLite/Turso executor
+fireweed-dsl = "0.38"
+fireweed-postgres = "0.38"
+fireweed-umf = "0.38"   # only for UMF schema documents
+fireweed-turso = "0.38"   # only for the in-process Turso executor
 ```
 
 Application code depends on `fireweed-dsl` alone and takes an
@@ -48,8 +48,8 @@ use std::sync::Arc;
 use fireweed_dsl::Executor;
 
 let exec: Arc<dyn Executor> = match backend {
-    "postgres" => Arc::new(fireweed_dsl_postgres::PgExecutor::new(url.parse()?)),
-    _ => Arc::new(fireweed_dsl_local::Local::open(local_config)?),
+    "postgres" => Arc::new(fireweed_postgres::PgExecutor::new(url.parse()?)),
+    _ => Arc::new(fireweed_turso::TursoExecutor::open(turso_config)?),
 };
 ```
 
@@ -98,10 +98,13 @@ statements:
 From Rust:
 
 ```rust
+use fireweed_dsl::Executor;
+
+let engine = fireweed_postgres::PgExecutor::new(url.parse()?);
 let schema: fireweed_dsl::Schema = fireweed_dsl::from_yaml(SCHEMA)?;
-fireweed_dsl_postgres::apply_schema(&mut client, "tenant", "space", &schema, None).await?;
+engine.apply_schema("tenant", "space", &schema, None).await?;
 let program: fireweed_dsl::Program = fireweed_dsl::from_yaml(ENQUEUE)?;
-let response = fireweed_dsl_postgres::execute(&mut client, "tenant", "space", &program).await?;
+let response = engine.execute("tenant", "space", &program).await?;
 ```
 
 ## Development

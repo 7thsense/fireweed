@@ -1,0 +1,10 @@
+# With on_conflict: reject, an existing key rejects the whole program.
+request_id: c8-enqueue-3
+issued_at: 2026-11-16T09:33:20Z
+statements:
+  - insert:
+      into: sends
+      rows:
+        - {key: c8-cy,  campaign: c8, address: cy@example.com}
+        - {key: c8-dee, campaign: c8, address: dee@example.com}
+      on_conflict: reject

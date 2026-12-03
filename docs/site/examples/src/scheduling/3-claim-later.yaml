@@ -1,0 +1,5 @@
+# The same claim ten minutes later.
+request_id: w1-claim-c9-2
+issued_at: 2026-11-16T09:50:05Z
+statements:
+  - claim: {from: sends, where: {eq: [campaign, c9]}, limit: 10, lease: 15m, worker: w1}

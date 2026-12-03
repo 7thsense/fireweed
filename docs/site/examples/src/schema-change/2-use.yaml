@@ -1,0 +1,8 @@
+# A send that names its channel, then the new read.
+request_id: c15-enqueue-1
+issued_at: 2026-11-16T10:40:00Z
+statements:
+  - insert:
+      into: sends
+      rows: [{key: c15-gus, campaign: c15, address: gus@example.com, channel: sms}]
+  - read: {name: sends_to, version: 1, params: {address: gus@example.com}}

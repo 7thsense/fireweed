@@ -43,7 +43,7 @@
         <div class="tag-list" style="margin-bottom:16px"><span class="tag">queue</span><span class="tag">claim</span><span class="tag">settle</span><span class="tag">retry</span></div>
         
         <div class="code-block">
-  <div class="label"><span>docs/site/examples/src/queue-lifecycle/1-enqueue.yaml</span><span>yaml</span></div>
+  <div class="label"><span>docs/site/examples/src/queue-lifecycle/1-enqueue.yaml</span><span>yaml · program</span></div>
   <pre><code># Three sends. The third is due in an hour.
 request_id: c7-enqueue-1
 issued_at: 2026-11-16T09:30:00Z
@@ -59,7 +59,7 @@ statements:
           <p>The result has one entry per row: id, key and status <code>inserted</code>. Sending the same program again returns the recorded response with <code>replayed: true</code>, and inserts nothing.</p>
         </div>
         <div class="code-block">
-  <div class="label"><span>docs/site/examples/src/queue-lifecycle/2-claim.yaml</span><span>yaml</span></div>
+  <div class="label"><span>docs/site/examples/src/queue-lifecycle/2-claim.yaml</span><span>yaml · program</span></div>
   <pre><code># Lease up to 10 due sends for 30 seconds.
 request_id: w1-claim-1
 issued_at: 2026-11-16T09:30:01Z
@@ -70,7 +70,7 @@ statements:
           <p>Returns <code>c7-ana</code>, then <code>c7-bo</code>. Both became due at the same instant, so priority 1 comes first; <code>c7-cy</code> is not due for an hour. Each item comes back with its lease token, attempts (1), version, body and declared fields.</p>
         </div>
         <div class="code-block">
-  <div class="label"><span>docs/site/examples/src/queue-lifecycle/3-settle.yaml</span><span>yaml</span></div>
+  <div class="label"><span>docs/site/examples/src/queue-lifecycle/3-settle.yaml</span><span>yaml · program</span></div>
   <pre><code># Ana&#x27;s send went out; Bo&#x27;s provider timed out, so retry in 5 minutes.
 # The ids and tokens are the ones the claim returned.
 request_id: w1-settle-1
@@ -102,18 +102,20 @@ statements:
             Programs that write carry a fixed <code>issued_at</code> here. Set it
             to the time you create the request id, and resend it unchanged on
             every retry. Ids and tokens come from earlier responses and are passed
-            as <code>params</code>.
+            as <code>params</code>. The conformance suite runs this page's
+            documents on PostgreSQL 18 and Turso and checks the results above
+            (<a href="https://github.com/7thsense/fireweed/blob/main/crates/fireweed-conformance/src/cases.rs"><code>site_*</code> cases</a>).
           </p>
           <p>
             <a href="index.html">All examples</a> ·
-            Next: <a href="guarded-update.html">Guarded updates with expect</a>
+            Next: <a href="enqueue-once.html">Enqueue exactly once</a>
           </p>
         </div>
 
       </main>
       <footer class="site-footer">
         <p>
-          Fireweed · source only ·
+          Fireweed · pre-1.0, on crates.io ·
           issues welcome · code contributions not accepted ·
           MIT OR Apache-2.0.
         </p>

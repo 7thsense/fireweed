@@ -5,7 +5,8 @@ gates B1, B2 and B5). Prints one CSV row; --header prints the header.
 Fills a queue with --items items in inserts of 1,000 (B1). Then --workers
 concurrent workers each claim --batch items and settle them `complete` with
 one audit row per item in the same program, until the queue is empty (B2).
-With --claims durable, claims wait for the log to ship (B5).
+Every program is `tracked`; with --claims durable, claims are `durable` and
+wait for the log to ship (B5).
 
 --config is a backend config for `fireweed` (see scripts/perf/configs) in
 which $dir is a fresh directory for this run, removed afterwards, and other
@@ -80,15 +81,14 @@ class Fireweed:
             sys.exit(f"queue.py: {op}: {r['error']}")
         return r
 
-    async def execute(self, statements, durability=None):
+    async def execute(self, statements, durability="tracked"):
         """Runs a program; returns its results and the executor's time in µs."""
         program = {
             "request_id": f"r{next(self.ids)}",
             "issued_at": datetime.datetime.now(datetime.UTC).isoformat(),
             "statements": statements,
+            "durability": durability,
         }
-        if durability:
-            program["durability"] = durability
         r = await self.call("execute", program=program)
         if r["ok"]["status"] != "committed":
             sys.exit(f"queue.py: rejected: {r['ok'].get('rejected')}")

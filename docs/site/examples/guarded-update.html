@@ -43,7 +43,7 @@
         <div class="tag-list" style="margin-bottom:16px"><span class="tag">table</span><span class="tag">expect</span><span class="tag">assert</span><span class="tag">guard</span></div>
         
         <div class="code-block">
-  <div class="label"><span>docs/site/examples/src/guarded-update/1-create-chunk.yaml</span><span>yaml</span></div>
+  <div class="label"><span>docs/site/examples/src/guarded-update/1-create-chunk.yaml</span><span>yaml · program</span></div>
   <pre><code># Admission chunk 3 of run r1. A second admitter gets key_conflict.
 request_id: r1-chunk-3
 issued_at: 2026-11-16T09:31:00Z
@@ -57,7 +57,7 @@ statements:
           <p>The first program inserts the row. Another program inserting the same key is rejected with <code>key_conflict</code>, and none of its statements commit.</p>
         </div>
         <div class="code-block">
-  <div class="label"><span>docs/site/examples/src/guarded-update/2-advance-cursor.yaml</span><span>yaml</span></div>
+  <div class="label"><span>docs/site/examples/src/guarded-update/2-advance-cursor.yaml</span><span>yaml · program</span></div>
   <pre><code># Compare-and-set: move the cursor only if the row still has the version
 # this admitter read. Anything else rejects with expect_unmet.
 request_id: r1-chunk-3-advance-1
@@ -76,7 +76,7 @@ statements:
           <p>Returns <code>matched: 1</code> and <code>met: true</code>. If another writer changed the row first, its version differs, nothing matches, and the program is rejected with <code>expect_unmet</code>. The cursor is <code>non_decreasing</code>, so setting it lower is rejected with <code>merge_violation</code>.</p>
         </div>
         <div class="code-block">
-  <div class="label"><span>docs/site/examples/src/guarded-update/3-guarded-send.yaml</span><span>yaml</span></div>
+  <div class="label"><span>docs/site/examples/src/guarded-update/3-guarded-send.yaml</span><span>yaml · program</span></div>
   <pre><code># Enqueue a send only if the address is not suppressed. The assert and the
 # insert commit together, or neither does.
 request_id: c7-enqueue-dee
@@ -98,7 +98,9 @@ statements:
             Programs that write carry a fixed <code>issued_at</code> here. Set it
             to the time you create the request id, and resend it unchanged on
             every retry. Ids and tokens come from earlier responses and are passed
-            as <code>params</code>.
+            as <code>params</code>. The conformance suite runs this page's
+            documents on PostgreSQL 18 and Turso and checks the results above
+            (<a href="https://github.com/7thsense/fireweed/blob/main/crates/fireweed-conformance/src/cases.rs"><code>site_*</code> cases</a>).
           </p>
           <p>
             <a href="index.html">All examples</a> ·
@@ -109,7 +111,7 @@ statements:
       </main>
       <footer class="site-footer">
         <p>
-          Fireweed · source only ·
+          Fireweed · pre-1.0, on crates.io ·
           issues welcome · code contributions not accepted ·
           MIT OR Apache-2.0.
         </p>

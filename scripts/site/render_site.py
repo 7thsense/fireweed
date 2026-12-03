@@ -36,7 +36,7 @@ NAV = [
 DOC_PATHS = {
     "api008": "docs/helix/02-design/contracts/API-008-data-plane-dsl.md",
     "adr027": "docs/helix/02-design/adr/ADR-027-data-plane-interface-is-the-implementation-boundary.md",
-    "tests": "crates/fireweed-dsl-postgres/tests/executor.rs",
+    "cases": "crates/fireweed-conformance/src/cases.rs",
     "security": "SECURITY.md",
     "support": "SUPPORT.md",
     "contributing": "CONTRIBUTING.md",
@@ -167,6 +167,9 @@ def source(rel: str) -> str:
     return (EX_SRC / rel).read_text(encoding="utf-8")
 
 
+HOME_EXAMPLES = 6
+
+
 def page_home(meta: dict, examples: list[dict]) -> str:
     cards = "".join(
         f"""
@@ -175,7 +178,7 @@ def page_home(meta: dict, examples: list[dict]) -> str:
             <p>{inline(ex["summary"])}</p>
             <p><a href="examples/{html.escape(ex["slug"])}.html">Read the example →</a></p>
           </article>"""
-        for ex in examples
+        for ex in examples[:HOME_EXAMPLES]
     )
     body = f"""
         <section class="hero hero-home">
@@ -183,6 +186,7 @@ def page_home(meta: dict, examples: list[dict]) -> str:
           <div class="badge-row">
             <span class="badge warn">data-plane DSL</span>
             <span class="badge neutral">PostgreSQL 18</span>
+            <span class="badge neutral">Turso + S3</span>
             <span class="badge neutral">{html.escape(meta["status"])}</span>
           </div>
           <h2>{html.escape(meta["descriptor"])}</h2>
@@ -190,8 +194,10 @@ def page_home(meta: dict, examples: list[dict]) -> str:
             Declare a space's queues, tables and reads in a schema document.
             Change them with programs: lists of typed statements, such as claim,
             settle, update and select, that run in order as one transaction.
-            The PostgreSQL executor turns each statement into one SQL statement
-            and keeps nothing in the process between calls.
+            Two executors run the same programs with the same results:
+            PostgreSQL 18, and Turso with its log shipped to S3. Each turns
+            every statement into indexed SQL and keeps no rows in the process
+            between calls.
           </p>
           <div class="hero-actions">
             <a class="btn" href="get-started.html">Get started</a>
@@ -237,8 +243,8 @@ def page_home(meta: dict, examples: list[dict]) -> str:
             <h3>Checked, then lowered</h3>
             <p>
               A program is checked against the schema: names resolve, types match
-              with no implicit casts, and every selection uses an index. Then each
-              statement becomes one SQL statement with bound parameters.
+              with no implicit casts, and every selection uses an index. Then the
+              executor turns each statement into SQL with bound parameters.
             </p>
           </article>
         </div>
@@ -254,32 +260,35 @@ def page_home(meta: dict, examples: list[dict]) -> str:
             </p>
           </article>
           <article class="card card-body">
-            <h3>Row locks order writers</h3>
+            <h3>Writers are ordered</h3>
             <p>
-              Claims skip rows other transactions hold. Guards lock the rows they
-              count, so a counted row can't change before the program commits.
+              A claim never leases an item twice, and a counted row can't change
+              before the program commits. PostgreSQL does it with row locks;
+              Turso runs one writer per space.
             </p>
           </article>
           <article class="card card-body">
             <h3>Its clock decides what is due</h3>
             <p>
               Due items, lapsed leases and retention are conditions on stored
-              times, read against the database's clock. No caller drives a tick.
+              times, read against one clock per space. No caller drives a tick.
             </p>
           </article>
         </div>
 
         <div class="callout">
           <p>
-            PostgreSQL 18 is the first and currently only executor. The crates
-            <code>fireweed-dsl</code> and <code>fireweed-dsl-postgres</code> are on
-            crates.io. See <a href="support.html">support</a>.
+            <code>fireweed-dsl</code> is the language. Two executors run it and
+            pass the same conformance suite: <code>fireweed-postgres</code> for
+            PostgreSQL 18 and <code>fireweed-turso</code> for Turso with its log
+            in S3. All are on crates.io. See <a href="support.html">support</a>.
           </p>
         </div>
 
         <div class="section-title"><h2>Examples</h2></div>
         <div class="grid-3">{cards}
         </div>
+        <p><a href="examples/index.html">All {len(examples)} examples →</a></p>
 """
     return layout(
         page="index.html",
@@ -438,11 +447,13 @@ def page_concepts(meta: dict) -> str:
             runs under a 5 s statement timeout.
           </p>
 
-          <h2>Time is the database's clock</h2>
+          <h2>One clock per space</h2>
           <p>
-            Every statement reads the time from <code>fireweed.now()</code>, the
-            transaction's start time. Tests set the session setting
-            <code>fireweed.now</code> to fix an instant. Time-driven changes are
+            Every statement reads the request time from one clock. On PostgreSQL
+            it is <code>fireweed.now()</code>, the transaction's start time; tests
+            set the session setting <code>fireweed.now</code> to fix an instant.
+            On Turso it is the engine's clock, which never goes back within a
+            space. Time-driven changes are
             conditions on stored times: a pending item is claimable once
             <code>due_at &lt;= now</code>, and every statement that reads
             <code>state</code> sees the effective state. <code>sweep</code> writes
@@ -458,8 +469,9 @@ def page_concepts(meta: dict) -> str:
             <code>stale_lease</code>, <code>limit_exceeded</code>,
             <code>expect_unmet</code> or <code>merge_violation</code>. Then every
             statement rolls back and the response names the statement and reason.
-            Programs run at <code>READ COMMITTED</code>; guards lock the rows they
-            count.
+            On PostgreSQL, programs run at <code>READ COMMITTED</code> and guards
+            lock the rows they count. On Turso, one writer per space runs its
+            programs one at a time.
           </p>
           <p>
             A program that writes carries a <code>request_id</code> and the
@@ -472,10 +484,28 @@ def page_concepts(meta: dict) -> str:
 
           <h2>Durability</h2>
           <p>
-            On PostgreSQL, <code>durable</code> (the default) is a normal commit to
-            a server assumed fully replicated. <code>fire_and_forget</code> commits
-            with <code>synchronous_commit = off</code>. The response reports the
-            level.
+            A program asks for <code>durable</code> (the default) or
+            <code>fire_and_forget</code>, and the response reports the level it
+            reached. On PostgreSQL, <code>durable</code> is a normal commit to a
+            server assumed fully replicated, and <code>fire_and_forget</code>
+            commits with <code>synchronous_commit = off</code>. On Turso,
+            <code>durable</code> waits until the commit's log reaches S3; without
+            a shipped log, or when the wait runs out, the response reports
+            <code>tracked</code>.
+          </p>
+
+          <h2>Executors</h2>
+          <p>
+            Every executor implements <code>fireweed_dsl::Executor</code>:
+            <code>apply_schema</code>, <code>get_schema</code>,
+            <code>execute</code>, <code>execute_batch</code> and
+            <code>sweep</code>. Application code holds an
+            <code>Arc&lt;dyn Executor&gt;</code>; only the host that starts it
+            chooses <code>fireweed_postgres::PgExecutor</code> or
+            <code>fireweed_turso::TursoExecutor</code>. Only Turso returns
+            <code>not_owner</code> (another engine holds the space) and
+            <code>retry_later</code> (its log is behind), but callers handle
+            every error on either.
           </p>
         </div>
 """
@@ -491,61 +521,72 @@ def page_concepts(meta: dict) -> str:
 def page_get_started(meta: dict, manifest: dict) -> str:
     clone = """git clone https://github.com/7thsense/fireweed.git
 cd fireweed
-# A PostgreSQL 18 server for the executor's tests; any reachable one works.
+# The Turso tests need nothing else. For the PostgreSQL tests, start a
+# PostgreSQL 18 server; any reachable one works.
 docker run --rm -d --name fireweed-pg -e POSTGRES_PASSWORD=fireweed \\
   -p 127.0.0.1:5432:5432 postgres:18
 FIREWEED_PG_TEST_URL=postgres://postgres:fireweed@127.0.0.1:5432/postgres \\
   cargo test --workspace"""
     deps = """[dependencies]
-fireweed-dsl = "0.36"
-fireweed-dsl-postgres = "0.36"
+fireweed-dsl = "0.38"
+fireweed-postgres = "0.38"  # PostgreSQL 18
+fireweed-turso = "0.38"     # Turso; features = ["s3"] ships its log to S3
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
-tokio-postgres = "0.7\""""
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }"""
     snippet = manifest["snippets"][0]
     schema = manifest["schema"]
     body = f"""
         <div class="page-intro">
           <h2>Get started</h2>
           <p>
-            Clone the repository, run the executor's tests against PostgreSQL 18,
-            then run your own schema and programs from Rust.
+            Clone the repository and run the executors' tests, then run your own
+            schema and programs from Rust on PostgreSQL 18 or Turso.
           </p>
         </div>
         <div class="callout warn">
           <p>
-            Prerequisites: Git, <a href="https://rustup.rs/">rustup</a> (the
-            repository selects Rust 1.99.0 in <code>rust-toolchain.toml</code>) and
-            a PostgreSQL 18 server. Without <code>FIREWEED_PG_TEST_URL</code> the
-            executor's tests skip.
+            Prerequisites: Git and <a href="https://rustup.rs/">rustup</a> (the
+            repository selects Rust 1.99.0 in <code>rust-toolchain.toml</code>).
+            For PostgreSQL, a PostgreSQL 18 server; without
+            <code>FIREWEED_PG_TEST_URL</code> its tests skip. Turso needs only a
+            directory.
           </p>
         </div>
         <div class="section-title"><h2>1. Run the tests</h2></div>
         {code_block("clone and test", clone, "sh")}
         <div class="prose">
           <p>
-            The tests in
-            <a href="{gh(meta, "tests")}"><code>crates/fireweed-dsl-postgres/tests/executor.rs</code></a>
-            run schema and program documents against PostgreSQL and check the
-            responses and the rows left behind. Each test uses its own space.
+            The conformance suite in
+            <a href="{gh(meta, "cases")}"><code>crates/fireweed-conformance/src/cases.rs</code></a>
+            runs the same schema and program documents on PostgreSQL 18, Turso,
+            and Turso with its log shipped, and checks the responses and the rows
+            left behind. Each case uses its own space. The documents on the
+            <a href="examples/index.html">examples</a> pages are among them.
           </p>
         </div>
         <div class="section-title"><h2>2. Run a program from Rust</h2></div>
         <div class="prose">
-          <p>Depend on the crates from crates.io.</p>
+          <p>
+            Depend on the crates from crates.io. Code that runs programs needs
+            only <code>fireweed-dsl</code>; the binary that starts it adds the
+            executor it uses.
+          </p>
         </div>
         {code_block("Cargo.toml", deps, "toml")}
         {code_block(f"docs/site/examples/src/{snippet}", source(snippet), "rust")}
         <div class="prose">
           <p>
-            For <code>schema.yaml</code>, use the examples'
+            With <code>DATABASE_URL</code> set, the program runs on PostgreSQL;
+            without it, on Turso in <code>./fireweed-data</code>. For
+            <code>schema.yaml</code>, use the examples'
             <a href="examples/src/{html.escape(schema)}">shared schema</a>; for
             <code>program.yaml</code>, any program from the
-            <a href="examples/index.html">examples</a>. Set <code>issued_at</code>
+            <a href="examples/index.html">examples</a>, starting with
+            <a href="examples/create-queue.html">Create a queue</a>. Set <code>issued_at</code>
             to the current time: a request issued more than
             <code>request_retention</code> (default one day) ago fails with
             <code>request_expired</code>, and one more than 5 minutes ahead of the
-            database clock is <code>invalid</code>.
+            executor's clock is <code>invalid</code>.
           </p>
           <h2>Next</h2>
           <ul>
@@ -569,29 +610,36 @@ def page_support(meta: dict) -> str:
         <div class="page-intro">
           <h2>Status and support</h2>
           <p>
-            Fireweed is two crates in one repository. PostgreSQL 18 is the first and
-            currently only executor.
+            Fireweed is four published crates in one repository: the DSL, two
+            executors and the UMF schema mapping. All four share one version.
           </p>
         </div>
         <table class="data">
           <thead><tr><th>Component</th><th>Status</th><th>Notes</th></tr></thead>
           <tbody>
-            <tr><td><code>fireweed-dsl</code></td><td><span class="badge ok">on crates.io</span></td><td>Schema and program types, YAML and JSON reading, and the checker. No I/O.</td></tr>
-            <tr><td><code>fireweed-dsl-postgres</code></td><td><span class="badge ok">on crates.io</span></td><td>The executor for PostgreSQL 18: DDL from a schema, and one SQL statement per DSL statement. Its tests run on PostgreSQL 18.</td></tr>
+            <tr><td><code>fireweed-dsl</code></td><td><span class="badge ok">on crates.io</span></td><td>The language: schema and program types, YAML and JSON reading, the checker, and the <code>Executor</code> trait. No I/O.</td></tr>
+            <tr><td><code>fireweed-postgres</code></td><td><span class="badge ok">on crates.io</span></td><td>The executor for PostgreSQL 18: DDL from a schema, and one SQL statement per DSL statement. <code>PgExecutor</code> runs over a pool of connections.</td></tr>
+            <tr><td><code>fireweed-turso</code></td><td><span class="badge ok">on crates.io</span></td><td>The executor for Turso MVCC: one database per space on local disk, one writer per space, and the log shipped to S3 with feature <code>s3</code>. <code>TursoExecutor</code>.</td></tr>
             <tr><td><code>fireweed-umf</code></td><td><span class="badge ok">on crates.io</span></td><td>Space schemas as UMF core 0.10 documents with the <code>fireweed.space</code> extension (API-009).</td></tr>
           </tbody>
         </table>
         <div class="prose">
-          <h2>What the executor's tests cover</h2>
+          <h2>What the conformance suite covers</h2>
+          <p>
+            Every case runs on PostgreSQL 18, Turso, and Turso with its log
+            shipped, through the <code>Executor</code> trait, and must give the
+            same results on each.
+          </p>
           <ul>
             <li>The DDL and indexes each schema creates, and additive changes.</li>
             <li>Every statement, rejections rolling back while keeping the request record, replay and fingerprint conflicts.</li>
-            <li>Concurrent claims from several connections never leasing an item twice.</li>
-            <li>Lease expiry, reclaim and attempt exhaustion under a fixed <code>fireweed.now</code>.</li>
+            <li>Concurrent claims from several tasks never leasing an item twice.</li>
+            <li>Lease expiry, reclaim and attempt exhaustion under a fixed request time.</li>
             <li>Merge rules, expectations and stepped updates.</li>
-            <li>That claims, indexed selects, keyed updates, grouped counts and sweeps over 5,000 items do no sequential scans of the table.</li>
+            <li>That claims, indexed selects, keyed updates, grouped counts and sweeps over 5,000 items never read a whole table.</li>
             <li>That requests issued before the space's horizon are refused, also after their records are swept.</li>
             <li>That programs in a batch commit, reject or fail independently.</li>
+            <li>Every document on the <a href="examples/index.html">examples</a> pages, with the results its page describes.</li>
           </ul>
           <h2>Not in v1</h2>
           <ul>
@@ -632,8 +680,9 @@ def page_contribute(meta: dict) -> str:
             <h3>Issues are welcome</h3>
             <p>
               Bugs, feature requests, documentation problems and usage questions.
-              Include the schema and program documents, the PostgreSQL version, the
-              expected and actual response, and a minimal reproduction.
+              Include the schema and program documents, the executor (and the
+              PostgreSQL version), the expected and actual response, and a minimal
+              reproduction.
             </p>
             <p><a href="{html.escape(meta["repository"])}/issues">Open an issue →</a></p>
           </article>
@@ -689,10 +738,13 @@ def page_examples_index(meta: dict, manifest: dict) -> str:
         <div class="page-intro">
           <h2>Examples</h2>
           <p>
-            Every example runs against one space, declared by the shared schema
-            below. Each document on these pages is a file under
-            <code>docs/site/examples/src/</code>, shown unchanged; the site gate
-            checks it against the schema and API-008's grammar.
+            Worked examples of the DSL, in order: create a queue, then enqueue,
+            claim, settle and operate it. Every example runs in its own space,
+            declared by the shared schema below. Each document is a file under
+            <code>docs/site/examples/src/</code>, shown unchanged. The site gate
+            checks it against the schema and API-008's grammar, and the
+            conformance suite runs it on PostgreSQL 18 and Turso and checks the
+            results each page describes.
           </p>
         </div>
         <div class="grid-3">
@@ -719,9 +771,10 @@ def page_example(meta: dict, example: dict, manifest: dict) -> str:
     steps = []
     for doc in example["documents"]:
         path = doc["path"]
+        kind = doc.get("kind", "program")
         steps.append(
             f"""
-        {code_block(f"docs/site/examples/src/{path}", source(path), "yaml")}
+        {code_block(f"docs/site/examples/src/{path}", source(path), f"yaml · {kind}")}
         <div class="prose">
           <p>{inline(doc["note"])}</p>
         </div>"""
@@ -743,7 +796,9 @@ def page_example(meta: dict, example: dict, manifest: dict) -> str:
             Programs that write carry a fixed <code>issued_at</code> here. Set it
             to the time you create the request id, and resend it unchanged on
             every retry. Ids and tokens come from earlier responses and are passed
-            as <code>params</code>.
+            as <code>params</code>. The conformance suite runs this page's
+            documents on PostgreSQL 18 and Turso and checks the results above
+            (<a href="{gh(meta, "cases")}"><code>site_*</code> cases</a>).
           </p>
           <p>
             <a href="index.html">All examples</a> ·
@@ -801,7 +856,7 @@ def page_api_index(meta: dict) -> str:
           <tbody>
             <tr><td><code>request_id</code></td><td>Required if any statement writes. A replay returns the recorded response.</td></tr>
             <tr><td><code>issued_at</code></td><td>Required with <code>request_id</code>: when the caller created it. Resent unchanged on every retry.</td></tr>
-            <tr><td><code>durability</code></td><td><code>durable</code> (default) or <code>fire_and_forget</code>.</td></tr>
+            <tr><td><code>durability</code></td><td><code>durable</code> (default) or <code>fire_and_forget</code>. The response reports the level reached, which on Turso may be <code>tracked</code>.</td></tr>
             <tr><td><code>params</code></td><td>Values the statements refer to as <code>{{param: name}}</code>.</td></tr>
             <tr><td><code>statements</code></td><td>Run in order, as one transaction. The response has one result per statement.</td></tr>
           </tbody>
@@ -841,7 +896,8 @@ def page_api_index(meta: dict) -> str:
             nothing and are not recorded: <code>invalid</code>,
             <code>space_not_found</code>, <code>schema_conflict</code>,
             <code>request_id_conflict</code>, <code>request_expired</code>,
-            <code>contention</code>, <code>unavailable</code>.
+            <code>contention</code>, <code>not_owner</code> and
+            <code>retry_later</code> (Turso only), <code>unavailable</code>.
           </p>
           <h2>Limits</h2>
         </div>
@@ -873,30 +929,48 @@ def page_api_rust(meta: dict) -> str:
         <div class="page-intro">
           <h2>Rust crates</h2>
           <p>
-            <code>fireweed-dsl</code> reads and checks documents.
-            <code>fireweed-dsl-postgres</code> runs them. Generate the full docs with
-            <code>cargo doc -p fireweed-dsl -p fireweed-dsl-postgres --no-deps --open</code>.
+            <code>fireweed-dsl</code> reads and checks documents and defines the
+            <code>Executor</code> trait. <code>fireweed-postgres</code> and
+            <code>fireweed-turso</code> run them. Generate the full docs with
+            <code>cargo doc -p fireweed-dsl -p fireweed-postgres -p fireweed-turso --no-deps --open</code>.
           </p>
         </div>
         <div class="prose">
-          <h2>Executor functions</h2>
+          <h2>The <code>Executor</code> trait</h2>
           <p>
-            <code>fireweed_dsl_postgres</code> is a set of async functions over a
-            <code>tokio_postgres::Client</code>. They hold no state between calls:
-            each reads the space's schema from the database, checks the program
-            against it, and runs it. Each returns <code>fireweed_dsl::Result</code>.
+            Every executor implements <code>fireweed_dsl::Executor</code>, so
+            application code holds an <code>Arc&lt;dyn Executor&gt;</code> and
+            names no executor. Each method returns a boxed <code>Send</code>
+            future of <code>fireweed_dsl::Result</code>, and calls may run
+            concurrently. Neither executor holds rows or schemas between calls:
+            each reads the space's schema, checks the program against it, and
+            runs it.
           </p>
         </div>
         <table class="data">
-          <thead><tr><th>Function</th><th>Does</th></tr></thead>
+          <thead><tr><th>Executor</th><th>Start it with</th></tr></thead>
           <tbody>
-            <tr><td><code>apply_schema(&amp;mut Client, tenant, space, &amp;Schema, expected: Option&lt;i64&gt;) -&gt; Applied</code></td><td>Creates a space, or applies an additive change. <code>expected</code> is the version being replaced, <code>None</code> for a new space. An identical schema is accepted unchanged.</td></tr>
-            <tr><td><code>get_schema(&amp;Client, tenant, space) -&gt; Option&lt;Schema&gt;</code></td><td>The stored schema of a space.</td></tr>
-            <tr><td><code>execute(&amp;mut Client, tenant, space, &amp;Program) -&gt; Response</code></td><td>Runs a program as one transaction. Retries a deadlock up to 5 times, then fails with <code>Contention</code>.</td></tr>
-            <tr><td><code>execute_batch(&amp;mut Client, tenant, space, &amp;[Program]) -&gt; Vec&lt;Result&lt;Response&gt;&gt;</code></td><td>Runs up to 64 independent programs in one transaction with one commit, each under its own savepoint. Results come back in order.</td></tr>
-            <tr><td><code>sweep(&amp;mut Client, tenant, space, batch: u32) -&gt; Swept</code></td><td>Writes back lapsed leases and deletes what retention has expired, at most <code>batch</code> rows per object.</td></tr>
+            <tr><td><code>fireweed_postgres::PgExecutor</code></td><td><code>PgExecutor::new(config)</code> without TLS, or <code>with_connector</code> for TLS. Calls share a pool of connections.</td></tr>
+            <tr><td><code>fireweed_turso::TursoExecutor</code></td><td><code>TursoExecutor::open(Config::new(dir))</code>: one database per space under <code>dir</code>. Set <code>Config::shipping</code> to ship each space's log to S3 (<code>S3LogStore</code>, feature <code>s3</code>). Each call runs on Tokio's blocking pool; <code>session()</code> gives a <code>Session</code> whose <code>blocking_*</code> methods run on the calling thread.</td></tr>
           </tbody>
         </table>
+        <table class="data">
+          <thead><tr><th>Method</th><th>Does</th></tr></thead>
+          <tbody>
+            <tr><td><code>apply_schema(tenant, space, &amp;Schema, expected: Option&lt;i64&gt;) -&gt; Applied</code></td><td>Creates a space, or applies an additive change. <code>expected</code> is the version being replaced, <code>None</code> for a new space. An identical schema is accepted unchanged.</td></tr>
+            <tr><td><code>get_schema(tenant, space) -&gt; Option&lt;Schema&gt;</code></td><td>The stored schema of a space.</td></tr>
+            <tr><td><code>execute(tenant, space, &amp;Program) -&gt; Response</code></td><td>Runs a program as one transaction. On PostgreSQL, retries a deadlock up to 5 times, then fails with <code>Contention</code>.</td></tr>
+            <tr><td><code>execute_batch(tenant, space, &amp;[Program]) -&gt; Vec&lt;Result&lt;Response&gt;&gt;</code></td><td>Runs up to 64 independent programs in one transaction with one commit, each under its own savepoint. Results come back in order.</td></tr>
+            <tr><td><code>sweep(tenant, space, batch: u32) -&gt; Swept</code></td><td>Writes back lapsed leases and deletes what retention has expired, at most <code>batch</code> rows per object.</td></tr>
+          </tbody>
+        </table>
+        <div class="prose">
+          <p>
+            <code>fireweed_postgres</code> also offers the same five
+            operations as functions over one <code>tokio_postgres::Client</code>,
+            for a caller that keeps its own connection.
+          </p>
+        </div>
         <div class="prose">
           <h2>Types in <code>fireweed_dsl</code></h2>
         </div>
@@ -907,13 +981,13 @@ def page_api_rust(meta: dict) -> str:
             <tr><td><code>Schema</code>, <code>Program</code>, <code>Statement</code></td><td>The documents, with serde names matching the YAML keys.</td></tr>
             <tr><td><code>Response</code></td><td><code>request_id</code>, <code>status</code> (<code>Committed</code> or <code>Rejected</code>), <code>rejected</code>, <code>results</code>, <code>durability</code>, <code>replayed</code>.</td></tr>
             <tr><td><code>Applied</code></td><td><code>version</code> and whether the schema <code>changed</code>.</td></tr>
-            <tr><td><code>Error</code></td><td><code>Invalid</code>, <code>SpaceNotFound</code>, <code>SchemaConflict</code>, <code>RequestIdConflict</code>, <code>RequestExpired</code>, <code>Contention</code>, <code>Unavailable</code>.</td></tr>
+            <tr><td><code>Error</code></td><td><code>Invalid</code>, <code>SpaceNotFound</code>, <code>SchemaConflict</code>, <code>RequestIdConflict</code>, <code>RequestExpired</code>, <code>Contention</code>, <code>NotOwner</code>, <code>RetryLater</code>, <code>Unavailable</code>. Non-exhaustive. <code>is_retryable()</code> says whether sending the same program again may succeed; <code>is_rate_limited()</code>, <code>is_busy()</code> and <code>is_superseded()</code> classify the rest the same way on every executor.</td></tr>
             <tr><td><code>check::resolve(&amp;Schema, &amp;Program)</code></td><td>Checks a program against a schema without a database.</td></tr>
           </tbody>
         </table>
         <div class="prose">
           <p>
-            <code>Swept</code> (in <code>fireweed_dsl_postgres</code>) reports
+            <code>Swept</code> reports
             <code>expired_leases</code> and <code>deleted</code>. For a working
             program, see <a href="../get-started.html">get started</a>.
           </p>
@@ -925,7 +999,7 @@ def page_api_rust(meta: dict) -> str:
         title="Rust crates — Fireweed",
         body=body,
         meta=meta,
-        description="The PostgreSQL executor's functions and the DSL crate's types.",
+        description="The Executor trait every executor implements, the two executors, and the DSL crate's types.",
     )
 
 

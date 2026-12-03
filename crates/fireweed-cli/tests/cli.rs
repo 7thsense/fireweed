@@ -1,4 +1,4 @@
-//! Runs the `fireweed` command on SQLite: requests in, responses out.
+//! Runs the `fireweed` command on Turso: requests in, responses out.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -12,7 +12,7 @@ fn runs_requests_from_stdin() {
     let config = dir.join("config.yaml");
     std::fs::write(
         &config,
-        format!("backend: sqlite\ndir: {}\n", dir.join("db").display()),
+        format!("backend: turso\ndir: {}\n", dir.join("db").display()),
     )
     .unwrap();
 

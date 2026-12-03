@@ -5,7 +5,7 @@
 #   scripts/perf/run.sh ["CONFIG [NAME=VALUE]..."]...
 #
 # Each argument names a file in scripts/perf/configs (without .yaml) and
-# values for its ${NAME}s. The default is sqlite, turso, turso-ship with
+# values for its ${NAME}s. The default is turso, turso-ship with
 # SHIP_MS=10 PUT_DELAY_MS=0, and postgres when FIREWEED_PG_TEST_URL is set.
 # A B5 sweep:
 #
@@ -24,7 +24,7 @@ OUT="${OUT:-$root/target/perf/$(date +%Y%m%dT%H%M%S).csv}"
 
 configs=("$@")
 if [ ${#configs[@]} -eq 0 ]; then
-  configs=(sqlite turso "turso-ship SHIP_MS=10 PUT_DELAY_MS=0")
+  configs=(turso "turso-ship SHIP_MS=10 PUT_DELAY_MS=0")
   [ -n "${FIREWEED_PG_TEST_URL:-}" ] && configs+=(postgres)
 fi
 

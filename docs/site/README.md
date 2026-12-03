@@ -1,7 +1,8 @@
 # Fireweed microsite
 
-Static pages describing Fireweed's data-plane DSL and its PostgreSQL executor:
-overview, concepts, getting started, examples and a reference summary. The
+Static pages describing Fireweed's data-plane DSL and its two executors,
+PostgreSQL 18 and Turso: overview, concepts, getting started, worked examples
+and a reference summary. The
 full DSL reference is
 [API-008](../helix/02-design/contracts/API-008-data-plane-dsl.md).
 
@@ -55,9 +56,11 @@ The scripts need Python 3 with PyYAML. The gate runs:
 3. `stage_pages.py`: stages the Pages tree and checks that every relative link
    stays inside it.
 
-The gate doesn't run documents against PostgreSQL. When you change an example,
-run it against a PostgreSQL 18 server before committing, for example with a
-program like `examples/src/embed.rs`.
+The gate doesn't run documents. The conformance suite does: each example has
+a `site_*` case in `crates/fireweed-conformance/src/cases.rs` that runs its
+documents on PostgreSQL 18, Turso, and Turso with its log shipped, and checks
+what its notes say. When you add or change an example, change its case too,
+and run `cargo test --workspace` with `FIREWEED_PG_TEST_URL` set.
 
 ## GitHub Pages deployment
 

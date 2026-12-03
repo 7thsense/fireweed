@@ -1,0 +1,11 @@
+# Two sends due now, one in ten minutes and one at noon.
+request_id: c9-schedule-1
+issued_at: 2026-11-16T09:40:00Z
+statements:
+  - insert:
+      into: sends
+      rows:
+        - {key: c9-digest,   priority: 9, campaign: c9, address: ana@example.com}
+        - {key: c9-alert,    priority: 1, campaign: c9, address: ana@example.com}
+        - {key: c9-followup, after: 10m,  campaign: c9, address: ana@example.com}
+        - {key: c9-reminder, due: "2026-11-16T12:00:00Z", campaign: c9, address: ana@example.com}

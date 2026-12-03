@@ -12,8 +12,9 @@ What the site may say about the product comes from two documents:
 [ADR-027](../helix/02-design/adr/ADR-027-data-plane-interface-is-the-implementation-boundary.md)
 (the decision) and
 [API-008](../helix/02-design/contracts/API-008-data-plane-dsl.md) (the DSL
-reference), and from the code in `crates/fireweed-dsl` and
-`crates/fireweed-dsl-postgres`. When this file and those disagree, they win.
+reference), and from the code in `crates/fireweed-dsl`,
+`crates/fireweed-postgres` and `crates/fireweed-turso`. When this file and
+those disagree, they win.
 
 ---
 
@@ -27,8 +28,9 @@ reference), and from the code in `crates/fireweed-dsl` and
 
 - **What it is:** a data-plane language. A schema document declares a space's
   queues, tables and reads; a program document is a list of typed statements
-  that run as one transaction. The PostgreSQL 18 executor creates real tables
-  from the schema and runs each statement as one SQL statement.
+  that run as one transaction. Two executors run the same documents with the
+  same results: PostgreSQL 18, and Turso with its log shipped to S3. Each
+  creates real tables from the schema and turns each statement into SQL.
 - **Who it serves:** Snorri and Cayce, which keep their durable workflow
   data in it.
 - **What it is not:** a SQL interface for consumers, a control plane, a log
@@ -48,7 +50,7 @@ flame gradients or "blazing" puns.
 |-------|-------------|
 | **Precise** | Use the DSL's words: space, queue, table, program, statement, claim, settle, lease, token, `expect`, request id. |
 | **Contract-first** | Say what a program does and what comes back: committed, rejected with a reason, or an error that changes nothing. |
-| **Honest about status** | PostgreSQL 18 is the first and currently only executor. The crates are not on crates.io. Say so early. |
+| **Honest about status** | Pre-1.0. Two executors, PostgreSQL 18 and Turso with an S3 log; the crates are on crates.io. Say what differs between executors where it matters. |
 | **Engineer-first** | Explain why a rule exists (for example, every `where` needs an index). No motivational copy. |
 | **Short** | Tables and lists over paragraphs. One idea per sentence. |
 
@@ -81,13 +83,17 @@ flame gradients or "blazing" puns.
 - One program runs as one transaction; rejections roll back and replay.
 - Every selection uses an index; every statement has a limit.
 - Time-driven state is computed from stored times and the database clock.
-- PostgreSQL 18 is the first and currently only executor.
+- Two executors, `fireweed-postgres` (PostgreSQL 18) and `fireweed-turso`
+  (Turso MVCC, log shipped to S3), pass the same conformance suite.
+- The four crates are on crates.io: `fireweed-dsl`, `fireweed-postgres`,
+  `fireweed-turso` and `fireweed-umf`.
 
 **Must not claim:**
 
 - Executors, features or statements that API-008 doesn't define.
 - Throughput or latency numbers.
-- crates.io packages or any install path other than the repository.
+- Crates other than the four above, or the crate names used before 0.38.0
+  (`fireweed-dsl-postgres`, `fireweed-dsl-local`).
 - Joins, cohorts, group ordering or anything API-008 lists as not in v1.
 - A community code contribution program.
 
@@ -95,11 +101,13 @@ flame gradients or "blazing" puns.
 
 ## 4. Writing patterns
 
-- **Hero:** badges (data-plane DSL · PostgreSQL 18 · source only), the
+- **Hero:** badges (data-plane DSL · PostgreSQL 18 · Turso + S3 · status), the
   descriptor, a lede naming schema, program and executor, then CTAs (Get
   started · Why Fireweed · Examples).
 - **Examples:** real documents from `docs/site/examples/src/`, shown unchanged,
-  each followed by what comes back. No idealized snippets.
+  each followed by what comes back. No idealized snippets. Every example runs
+  in the conformance suite (`site_*` cases) on both executors, and its notes
+  say only what those cases check.
 - **Footers:** status, issues welcome, code contributions not accepted,
   `MIT OR Apache-2.0`, a link to API-008 and to this file.
 - **Inclusive language:** no gendered defaults; status never by color alone.
@@ -207,8 +215,8 @@ Canonical classes: `.badge`, `.card`, `.callout`, `table.data`, `.code-block`,
 | Home | Descriptor, the two documents, executor status | Unsupported claims |
 | Why | What Fireweed holds and what stays outside it | Vendor comparisons |
 | Concepts | Shapes, leases, index rule, time, transactions | A copy of API-008 |
-| Get started | Clone, test against PostgreSQL 18, run from Rust | A crates.io install |
-| Examples | Documents from `examples/src/`, shown unchanged | Hand-edited excerpts |
+| Get started | Clone and test, depend on the crates from crates.io, run from Rust on either executor | Git pins or vendored copies |
+| Examples | Worked examples from creating a queue to operating it; documents from `examples/src/`, shown unchanged | Hand-edited excerpts; results the conformance suite doesn't check |
 | Reference | Summary tables and a link to API-008 | Statements API-008 lacks |
 | Support | Status, test coverage, not-in-v1 list | Silent overclaim |
 | Contribute | Issues only; private security reports | "Open a PR" |
@@ -229,8 +237,8 @@ Canonical classes: `.badge`, `.card`, `.callout`, `table.data`, `.code-block`,
 
 1. Name is Fireweed; descriptor on the home page.
 2. Every claim traces to ADR-027, API-008 or the crates.
-3. PostgreSQL 18 named as the first and currently only executor.
-4. No crates.io install path.
+3. Both executors named, and what differs between them said where it matters.
+4. Crate names and versions match `Cargo.toml` (0.38.0 renamed the executors).
 5. Examples come from `docs/site/examples/src/` and pass the gate.
 6. Issues, not code pull requests.
 7. System tokens; labeled badges.

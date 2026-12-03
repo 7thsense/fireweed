@@ -1,0 +1,5 @@
+# Lease what is due in campaign c9, for 15 minutes.
+request_id: w1-claim-c9-1
+issued_at: 2026-11-16T09:40:05Z
+statements:
+  - claim: {from: sends, where: {eq: [campaign, c9]}, limit: 10, lease: 15m, worker: w1}

@@ -19,10 +19,12 @@ A consumer works with Fireweed in two kinds of documents:
 - a **program** is a list of typed statements that run against those tables
   as one transaction.
 
-The PostgreSQL executor turns each statement into plain SQL. It keeps no
-state in the process: everything it needs to run a program is in the
-database. The Rust types are in the crate `fireweed-dsl`, and the executor
-is `fireweed-dsl-postgres`.
+Each executor turns each statement into plain SQL. The Rust types are in
+the crate `fireweed-dsl`, with the `Executor` trait every executor implements
+(§Executors). The PostgreSQL executor is `fireweed-postgres`; it keeps
+no state in the process: everything it needs to run a program is in the
+database. The Turso executor (`fireweed-turso`, ADR-027 §4) runs the
+same programs on Turso.
 
 ## Documents
 
@@ -547,7 +549,15 @@ Errors are not recorded and change nothing:
   reason);
 - `space_not_found`, `schema_conflict`, `request_id_conflict`,
   `request_expired` and `contention`;
+- `not_owner`: this process doesn't hold the space, because another owner
+  does or a later one fenced it; the caller rechecks placement (ADR-027
+  §10);
+- `retry_later` (carries `after_ms`): the backend can't take writes now,
+  because its log is behind;
 - `unavailable` (database errors).
+
+Only the Turso executor returns `not_owner` and `retry_later`. Callers
+handle every error above whatever the backend.
 
 ### Batches
 
@@ -590,13 +600,16 @@ clock (ADR-027 D1):
 
 ## Durability
 
+A program that names no level asks for `durable`, on every backend.
+
 | Level | PostgreSQL |
 |-------|------------|
 | `durable` (default) | A normal commit. The server is assumed fully replicated (ADR-027 D14). |
 | `fire_and_forget` | `SET LOCAL synchronous_commit = off`. |
 
-The response reports the level. ADR-027 §Durability gives the local
-engine's levels.
+The response reports the level reached. On the local engine a `durable`
+commit waits for its log to reach object storage, and reaches `tracked`
+when no log is shipped or the wait runs out (ADR-027 §Durability).
 
 ## Limits
 
@@ -637,44 +650,42 @@ it starts:
 
 | Backend | Crate and type | Constructed from |
 |---------|----------------|------------------|
-| PostgreSQL 18 | `fireweed_dsl_postgres::PgExecutor` | `PgExecutor::new(config)` (no TLS), or `with_connector` for TLS. Calls share a pool of connections. |
-| Turso MVCC, log in S3 | `fireweed_dsl_local::Local` | `Local::open(Config)` with `Backend::TursoMvcc` and `Shipping` over `S3LogStore` (feature `s3`) |
-| SQLite | `fireweed_dsl_local::Local` | `Local::open(Config)` with `Backend::Sqlite` |
+| PostgreSQL 18 | `fireweed_postgres::PgExecutor` | `PgExecutor::new(config)` (no TLS), or `with_connector` for TLS. Calls share a pool of connections. |
+| Turso MVCC, log in S3 | `fireweed_turso::TursoExecutor` | `TursoExecutor::open(Config::new(dir))` with `Shipping` over `S3LogStore` (feature `s3`); without shipping, for tests, in a temporary directory |
 
 Calls may run concurrently from many tasks; each is its own transaction.
-The implementations need a Tokio runtime. The local executor runs each call
+The implementations need a Tokio runtime. The Turso executor runs each call
 on Tokio's blocking pool, because it waits on fsync and, for `durable`, on
 shipping. A call dropped part way never hands back a PostgreSQL connection
 with an open transaction.
 
-Errors are `fireweed_dsl::Error` on every backend; connection and pool
-failures are `unavailable`. Ownership and backpressure are `unavailable`
-with fixed prefixes (`fireweed_dsl::unavailable`), which `Error` recognises
-without naming a backend:
+Errors are `fireweed_dsl::Error` on every backend (§Responses); connection
+and pool failures are `unavailable`. `Error` classifies them without naming
+a backend:
 
 | Method | True for | What the caller does |
 |--------|----------|----------------------|
-| `is_retryable` | `contention`, and `unavailable` unless superseded | Sends the same program again, with the same request id and `issued_at`; a replay never runs a committed program twice |
-| `is_rate_limited` | `unavailable: rate limited…` (shipping is behind) | Retries after a pause |
-| `is_busy` | `unavailable: space busy…` (another engine holds the files) | Retries, or routes to the space's owner |
-| `is_superseded` | `unavailable: instance superseded…` (the epoch fence) | Stops serving the space |
+| `is_retryable` | `contention`, `retry_later` and `unavailable` | Sends the same program again, with the same request id and `issued_at`; a replay never runs a committed program twice |
+| `is_rate_limited` | `retry_later` (shipping is behind) | Retries after `after_ms` |
+| `is_busy`, `is_superseded` | `not_owner` (another engine holds the space, or a later owner fenced it) | Stops serving the space and rechecks placement |
 
 The other errors (`invalid`, `space_not_found`, `schema_conflict`,
 `request_id_conflict`, `request_expired`) don't succeed on a retry.
+
+Maintenance beyond `sweep` is each executor's own (ADR-027 §12): the local
+executor also manages ownership and log shipping. `fireweed_dsl::exec`
+holds what this document defines once for every executor: statement
+outcomes, `expect` handling, the response, and how a request record keeps
+claims (ADR-027 D68).
 
 ## The PostgreSQL executor
 
 The target is PostgreSQL 18 (ADR-027 D44).
 
-The executor is a set of functions over a PostgreSQL connection:
-- `apply_schema(tenant, space, schema, expected_version)`;
-- `get_schema(tenant, space)`;
-- `execute(tenant, space, program)`;
-- `execute_batch(tenant, space, programs)`;
-- `sweep(tenant, space, batch)`.
-
-They hold no state between calls. Each call reads what it needs from the
-database.
+`fireweed_postgres::PgExecutor` is its `Executor`, over a pool of
+connections; the same five operations are free functions over one
+`tokio_postgres::Client`. It holds no state between calls. Each call reads
+what it needs from the database.
 
 **Layout.**
 - **Catalog.** `fireweed.spaces` maps (tenant, space) to the PostgreSQL
@@ -779,12 +790,12 @@ it.
 
 ## Conformance
 
-The conformance cases (crate `fireweed-dsl-conformance`) run programs
+The conformance cases (crate `fireweed-conformance`) run programs
 against every executor and check results and the resulting rows: PostgreSQL,
-and the local executor on SQLite, Turso and Turso with its log shipped
-(ADR-027 §4). A check that reads backend counters (sequential scans, index
-entries read) uses PostgreSQL's statistics there and each statement's query
-plan on SQLite and Turso. The PostgreSQL tests also check the indexes each
+and the Turso executor with and without its log shipped (ADR-027
+§4). Every program goes through the backend's `Executor`. A check that reads
+backend counters (sequential scans, index entries read) uses PostgreSQL's
+statistics there and each statement's query plan on Turso. The PostgreSQL tests also check the indexes each
 schema creates and an insert racing a same-key insert. They cover:
 - the DDL each schema creates, its indexes, and additive changes;
 - every statement;
@@ -809,7 +820,8 @@ schema creates and an insert racing a same-key insert. They cover:
 - that a key's version after a delete and a reinsert exceeds its old one;
 - that programs in a batch commit, reject or fail independently, and
   replay;
-- that the microsite's example documents run as their pages describe;
+- that the microsite's example documents run as their pages describe, one
+  case per worked example (`site_*`), each in its own space;
 - that a replayed claim re-reads its items, and its record holds no bodies;
 - that every type reads back as written, timestamps in UTC;
 - grouped counts, sums, minimums, maximums, averages and exact percentiles;

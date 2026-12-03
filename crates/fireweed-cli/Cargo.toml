@@ -13,8 +13,8 @@ path = "src/main.rs"
 
 [dependencies]
 fireweed-dsl.workspace = true
-fireweed-dsl-local = { path = "../fireweed-dsl-local" }
-fireweed-dsl-postgres.workspace = true
+fireweed-postgres.workspace = true
+fireweed-turso = { path = "../fireweed-turso" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "sync"] }

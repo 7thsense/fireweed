@@ -5,11 +5,11 @@
 //! Config (YAML):
 //!
 //! ```yaml
-//! backend: turso          # sqlite | turso | postgres
-//! dir: /var/lib/fireweed  # sqlite and turso: where the databases go
+//! backend: turso          # turso | postgres
+//! dir: /var/lib/fireweed  # turso: where the databases go
 //! url: postgres://…       # postgres
 //! tenant: default         # optional
-//! ship:                   # optional, sqlite and turso: ship the log
+//! ship:                   # optional, turso: ship the log
 //!   dir: /var/lib/fw-log  # a directory standing in for S3
 //!   interval_ms: 10       # the default
 //!   put_delay_ms: 40      # added before each put, to model S3 latency
@@ -35,9 +35,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fireweed_dsl::{Executor, Program, Schema, from_yaml};
-use fireweed_dsl_local::ship::{DirLogStore, LogStore, Shipping};
-use fireweed_dsl_local::{Backend, Local};
-use fireweed_dsl_postgres::PgExecutor;
+use fireweed_postgres::PgExecutor;
+use fireweed_turso::TursoExecutor;
+use fireweed_turso::ship::{DirLogStore, LogStore, Shipping};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -58,7 +58,6 @@ struct Config {
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Kind {
-    Sqlite,
     Turso,
     Postgres,
 }
@@ -119,18 +118,14 @@ impl LogStore for Delayed {
     }
 }
 
-/// Opens the configured backend. The `Local` is returned too, to close it.
-fn open(cfg: &Config) -> R<(Arc<dyn Executor>, Option<Local>)> {
-    let backend = match cfg.backend {
-        Kind::Postgres => {
-            let url = cfg.url.as_deref().ok_or("postgres needs url")?;
-            return Ok((Arc::new(PgExecutor::new(url.parse()?)), None));
-        }
-        Kind::Sqlite => Backend::Sqlite,
-        Kind::Turso => Backend::TursoMvcc,
-    };
-    let dir = cfg.dir.clone().ok_or("sqlite and turso need dir")?;
-    let mut lc = fireweed_dsl_local::Config::new(dir, backend);
+/// Opens the configured backend. A Turso executor is returned too, to close it.
+fn open(cfg: &Config) -> R<(Arc<dyn Executor>, Option<TursoExecutor>)> {
+    if let Kind::Postgres = cfg.backend {
+        let url = cfg.url.as_deref().ok_or("postgres needs url")?;
+        return Ok((Arc::new(PgExecutor::new(url.parse()?)), None));
+    }
+    let dir = cfg.dir.clone().ok_or("turso needs dir")?;
+    let mut lc = fireweed_turso::Config::new(dir);
     if let Some(s) = &cfg.ship {
         let store = Delayed(
             DirLogStore::new(&s.dir),
@@ -142,8 +137,8 @@ fn open(cfg: &Config) -> R<(Arc<dyn Executor>, Option<Local>)> {
         }
         lc.shipping = Some(sh);
     }
-    let local = Local::open(lc)?;
-    Ok((Arc::new(local.clone()), Some(local)))
+    let turso = TursoExecutor::open(lc)?;
+    Ok((Arc::new(turso.clone()), Some(turso)))
 }
 
 /// Runs one request line and returns the response line.
@@ -188,7 +183,7 @@ async fn run(e: &dyn Executor, t: &str, req: Request) -> R<Value> {
 }
 
 async fn serve(cfg: Config) -> R<()> {
-    let (exec, local) = open(&cfg)?;
+    let (exec, turso) = open(&cfg)?;
     let tenant: Arc<str> = cfg.tenant.into();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
     let writer = tokio::spawn(async move {
@@ -214,8 +209,8 @@ async fn serve(cfg: Config) -> R<()> {
     // Each request task holds a sender; the writer ends when the last ends.
     drop(tx);
     writer.await??;
-    if let Some(l) = local {
-        l.close()?;
+    if let Some(t) = turso {
+        t.close()?;
     }
     Ok(())
 }

@@ -1,0 +1,16 @@
+# Lease campaign c12's sends whose address is not suppressed.
+request_id: w4-claim-c12-1
+issued_at: 2026-11-16T10:20:10Z
+statements:
+  - claim:
+      from: sends
+      where:
+        and:
+          - {eq: [campaign, c12]}
+          - not:
+              exists:
+                in: suppression
+                match: {address: {field: address}}
+      limit: 10
+      lease: 30s
+      worker: w4

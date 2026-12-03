@@ -2,7 +2,9 @@
 //!
 //! [`schema`] validates a schema, [`change`] checks that a new schema only
 //! adds to an old one, and [`resolve`] checks a program and returns typed
-//! statements with every parameter replaced by its value.
+//! statements with every parameter replaced by its value. Each resolved
+//! statement carries the declaration of the object it addresses, so an
+//! executor needs nothing else from the schema to lower it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -224,11 +226,63 @@ pub enum Kind {
     Table,
 }
 
+/// A queue a statement addresses, with its declaration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QueueObj {
+    pub name: String,
+    pub decl: QueueDecl,
+}
+
+/// A table a statement addresses, with its declaration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableObj {
+    pub name: String,
+    pub decl: TableDecl,
+}
+
 /// The object a statement addresses.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Obj {
-    pub name: String,
-    pub kind: Kind,
+pub enum Obj {
+    Queue(QueueObj),
+    Table(TableObj),
+}
+
+impl Obj {
+    pub fn name(&self) -> &str {
+        match self {
+            Obj::Queue(q) => &q.name,
+            Obj::Table(t) => &t.name,
+        }
+    }
+
+    pub fn kind(&self) -> Kind {
+        match self {
+            Obj::Queue(_) => Kind::Queue,
+            Obj::Table(_) => Kind::Table,
+        }
+    }
+
+    /// The object's declared fields.
+    pub fn fields(&self) -> &BTreeMap<String, FieldDecl> {
+        match self {
+            Obj::Queue(q) => &q.decl.fields,
+            Obj::Table(t) => &t.decl.fields,
+        }
+    }
+
+    pub fn queue(&self) -> Option<&QueueObj> {
+        match self {
+            Obj::Queue(q) => Some(q),
+            Obj::Table(_) => None,
+        }
+    }
+
+    pub fn table(&self) -> Option<&TableObj> {
+        match self {
+            Obj::Table(t) => Some(t),
+            Obj::Queue(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -309,15 +363,21 @@ pub enum RPatch {
     Replace(Operand),
 }
 
-/// Rows addressed by a write or guard.
+/// Rows addressed by key.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Keys {
+    /// Queue client keys.
+    Queue(Vec<String>),
+    /// Table keys: one value per key field, in key order.
+    Table(Vec<Vec<Operand>>),
+}
+
+/// Rows addressed by a write or guard: every given part must match.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Selection {
     pub filter: Option<RPred>,
     pub ids: Option<Vec<i64>>,
-    /// Queue client keys.
-    pub queue_keys: Option<Vec<String>>,
-    /// Table keys: one value per key field, in key order.
-    pub table_keys: Option<Vec<Vec<Operand>>>,
+    pub keys: Option<Keys>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -363,67 +423,94 @@ pub struct QueueRow {
 pub use crate::Outcome;
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct RInsertQueue {
+    pub queue: QueueObj,
+    pub rows: Vec<QueueRow>,
+    pub on_conflict: OnConflict,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RInsertTable {
+    pub table: TableObj,
+    pub rows: Vec<BTreeMap<String, Value>>,
+    pub on_conflict: OnConflict,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RClaim {
+    pub queue: QueueObj,
+    pub limit: u32,
+    pub lease_ms: i64,
+    pub worker: String,
+    pub filter: Option<RPred>,
+    pub eligible_at: Option<Operand>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RSettle {
+    pub queue: QueueObj,
+    pub outcome: Outcome,
+    pub items: Vec<(i64, String)>,
+    pub after_ms: i64,
+    pub set: Vec<(Column, Expr)>,
+    pub body: Vec<RPatch>,
+    pub require_all: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RRenew {
+    pub queue: QueueObj,
+    pub items: Vec<(i64, String)>,
+    pub lease_ms: i64,
+    pub require_all: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RUpdate {
+    pub obj: Obj,
+    pub sel: Selection,
+    pub set: Vec<(Column, Expr)>,
+    pub body: Vec<RPatch>,
+    pub leased: LeasedPolicy,
+    pub limit: u32,
+    pub on_limit: OnLimit,
+    pub expect: Option<Expect>,
+    pub override_merge: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RDelete {
+    pub obj: Obj,
+    pub sel: Selection,
+    pub limit: u32,
+    pub expect: Option<Expect>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RAssert {
+    pub obj: Obj,
+    pub sel: Selection,
+    pub expect: Expect,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RSetPaused {
+    pub queue: QueueObj,
+    pub paused: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum RStatement {
-    InsertQueue {
-        obj: Obj,
-        rows: Vec<QueueRow>,
-        on_conflict: OnConflict,
-    },
-    InsertTable {
-        obj: Obj,
-        rows: Vec<BTreeMap<String, Value>>,
-        on_conflict: OnConflict,
-    },
-    Claim {
-        obj: Obj,
-        limit: u32,
-        lease_ms: i64,
-        worker: String,
-        filter: Option<RPred>,
-        eligible_at: Option<Operand>,
-    },
-    Settle {
-        obj: Obj,
-        outcome: Outcome,
-        items: Vec<(i64, String)>,
-        after_ms: i64,
-        set: Vec<(Column, Expr)>,
-        body: Vec<RPatch>,
-        require_all: bool,
-    },
-    Renew {
-        obj: Obj,
-        items: Vec<(i64, String)>,
-        lease_ms: i64,
-        require_all: bool,
-    },
-    Update {
-        obj: Obj,
-        sel: Selection,
-        set: Vec<(Column, Expr)>,
-        body: Vec<RPatch>,
-        leased: LeasedPolicy,
-        limit: u32,
-        on_limit: OnLimit,
-        expect: Option<Expect>,
-        override_merge: bool,
-    },
-    Delete {
-        obj: Obj,
-        sel: Selection,
-        limit: u32,
-        expect: Option<Expect>,
-    },
-    Assert {
-        obj: Obj,
-        sel: Selection,
-        expect: Expect,
-    },
+    InsertQueue(RInsertQueue),
+    InsertTable(RInsertTable),
+    Claim(RClaim),
+    Settle(RSettle),
+    Renew(RRenew),
+    Update(RUpdate),
+    Delete(RDelete),
+    Assert(RAssert),
     Select(RSelect),
-    SetPaused {
-        obj: Obj,
-        paused: bool,
-    },
+    SetPaused(RSetPaused),
 }
 
 /// A checked program.
@@ -432,8 +519,6 @@ pub struct Resolved {
     pub statements: Vec<RStatement>,
     /// True if any statement writes.
     pub writes: bool,
-    /// SHA-256 of the program's canonical JSON, hex.
-    pub fingerprint: String,
 }
 
 // -------------------------------------------------------------- resolving
@@ -449,7 +534,8 @@ pub fn fingerprint(p: &Program) -> Result<String> {
         .collect())
 }
 
-/// Checks `p` against `s` and resolves it.
+/// Checks `p` against `s` and resolves it. The request record's
+/// fingerprint is [`fingerprint`], which the executor takes first.
 pub fn resolve(s: &Schema, p: &Program) -> Result<Resolved> {
     let canonical = serde_json::to_vec(p).map_err(|e| Error::Invalid(e.to_string()))?;
     if canonical.len() > MAX_PROGRAM_BYTES {
@@ -474,8 +560,7 @@ pub fn resolve(s: &Schema, p: &Program) -> Result<Resolved> {
         })?;
         // A sequenced insert holds its table's counter row until commit, so it
         // comes after every other write (API-008 §Tables).
-        let is_seq =
-            matches!(&r, RStatement::InsertTable { obj, .. } if s.tables[&obj.name].sequenced);
+        let is_seq = matches!(&r, RStatement::InsertTable(i) if i.table.decl.sequenced);
         if sequenced && st.writes() && !is_seq {
             return invalid(format!(
                 "statement {i}: writes after an insert into a sequenced table"
@@ -484,12 +569,7 @@ pub fn resolve(s: &Schema, p: &Program) -> Result<Resolved> {
         sequenced |= is_seq;
         statements.push(r);
     }
-    let fingerprint = fingerprint(p)?;
-    Ok(Resolved {
-        statements,
-        writes,
-        fingerprint,
-    })
+    Ok(Resolved { statements, writes })
 }
 
 type Params = BTreeMap<String, Value>;
@@ -498,50 +578,37 @@ type Params = BTreeMap<String, Value>;
 struct Ctx<'a> {
     schema: &'a Schema,
     obj: Obj,
-    queue: Option<&'a QueueDecl>,
-    table: Option<&'a TableDecl>,
     params: &'a Params,
 }
 
 fn ctx<'a>(s: &'a Schema, name: &str, params: &'a Params) -> Result<Ctx<'a>> {
-    if let Some(q) = s.queues.get(name) {
-        Ok(Ctx {
-            schema: s,
-            obj: Obj {
-                name: name.into(),
-                kind: Kind::Queue,
-            },
-            queue: Some(q),
-            table: None,
-            params,
+    let obj = if let Some(q) = s.queues.get(name) {
+        Obj::Queue(QueueObj {
+            name: name.into(),
+            decl: q.clone(),
         })
     } else if let Some(t) = s.tables.get(name) {
-        Ok(Ctx {
-            schema: s,
-            obj: Obj {
-                name: name.into(),
-                kind: Kind::Table,
-            },
-            queue: None,
-            table: Some(t),
-            params,
+        Obj::Table(TableObj {
+            name: name.into(),
+            decl: t.clone(),
         })
     } else {
-        invalid(format!("no queue or table {name:?}"))
-    }
+        return invalid(format!("no queue or table {name:?}"));
+    };
+    Ok(Ctx {
+        schema: s,
+        obj,
+        params,
+    })
 }
 
 impl Ctx<'_> {
     fn declared(&self) -> &BTreeMap<String, FieldDecl> {
-        match (self.queue, self.table) {
-            (Some(q), _) => &q.fields,
-            (_, Some(t)) => &t.fields,
-            _ => unreachable!(),
-        }
+        self.obj.fields()
     }
 
     fn column(&self, name: &str) -> Result<Column> {
-        let system = match self.obj.kind {
+        let system = match self.obj.kind() {
             Kind::Queue => QUEUE_COLUMNS,
             Kind::Table => TABLE_COLUMNS,
         };
@@ -558,24 +625,26 @@ impl Ctx<'_> {
                 system: false,
                 ty: f.ty,
             }),
-            None => invalid(format!("{} has no field {name:?}", self.obj.name)),
+            None => invalid(format!("{} has no field {name:?}", self.obj.name())),
         }
     }
 
-    fn queue(&self) -> Result<&QueueDecl> {
-        self.queue
-            .ok_or_else(|| Error::Invalid(format!("{} is not a queue", self.obj.name)))
+    /// The statement's queue, or an error if it addresses a table.
+    fn queue(&self) -> Result<QueueObj> {
+        self.obj
+            .queue()
+            .cloned()
+            .ok_or_else(|| Error::Invalid(format!("{} is not a queue", self.obj.name())))
     }
 
     /// Columns with an index (API-008 §Index rule).
     fn indexed(&self, c: &Column) -> bool {
-        match self.obj.kind {
-            Kind::Queue => {
+        match &self.obj {
+            Obj::Queue(_) => {
                 (c.system && matches!(c.name.as_str(), "id" | "key"))
                     || (!c.system && self.declared().get(&c.name).is_some_and(|f| f.index))
             }
-            Kind::Table => {
-                let t = self.table.expect("table");
+            Obj::Table(TableObj { decl: t, .. }) => {
                 (c.system && c.name == "id")
                     || t.key.first() == Some(&c.name)
                     || (!c.system && t.fields.get(&c.name).is_some_and(|f| f.index))
@@ -632,7 +701,7 @@ impl Ctx<'_> {
             return Ok(Some(Operand::Now(off)));
         }
         if let Some(p) = m.get("path") {
-            if self.obj.kind != Kind::Queue {
+            if self.obj.kind() != Kind::Queue {
                 return invalid("paths read a queue item's body");
             }
             let ty: FieldType = m
@@ -919,44 +988,39 @@ impl Ctx<'_> {
             );
         }
         if let Some(keys) = keys {
-            match (self.queue, self.table) {
-                (Some(_), _) => {
-                    sel.queue_keys = Some(
-                        keys.iter()
-                            .map(|v| match self.operand(v, FieldType::Text)? {
-                                Operand::Literal(Value::String(s), _) => Ok(s),
-                                _ => invalid("queue keys are strings"),
-                            })
-                            .collect::<Result<_>>()?,
-                    )
-                }
-                (_, Some(t)) => {
-                    sel.table_keys = Some(
-                        keys.iter()
-                            .map(|k| {
-                                let Value::Object(m) = k else {
-                                    return invalid("a table key is an object of key fields");
-                                };
-                                if m.len() != t.key.len() {
-                                    return invalid("a table key names every key field");
-                                }
-                                t.key
-                                    .iter()
-                                    .map(|f| {
-                                        let v = m.get(f).ok_or_else(|| {
-                                            Error::Invalid(format!("key field {f} missing"))
-                                        })?;
-                                        self.operand(v, t.fields[f].ty)
-                                    })
-                                    .collect()
-                            })
-                            .collect::<Result<_>>()?,
-                    )
-                }
-                _ => unreachable!(),
-            }
+            sel.keys = Some(match &self.obj {
+                Obj::Queue(_) => Keys::Queue(
+                    keys.iter()
+                        .map(|v| match self.operand(v, FieldType::Text)? {
+                            Operand::Literal(Value::String(s), _) => Ok(s),
+                            _ => invalid("queue keys are strings"),
+                        })
+                        .collect::<Result<_>>()?,
+                ),
+                Obj::Table(TableObj { decl: t, .. }) => Keys::Table(
+                    keys.iter()
+                        .map(|k| {
+                            let Value::Object(m) = k else {
+                                return invalid("a table key is an object of key fields");
+                            };
+                            if m.len() != t.key.len() {
+                                return invalid("a table key names every key field");
+                            }
+                            t.key
+                                .iter()
+                                .map(|f| {
+                                    let v = m.get(f).ok_or_else(|| {
+                                        Error::Invalid(format!("key field {f} missing"))
+                                    })?;
+                                    self.operand(v, t.fields[f].ty)
+                                })
+                                .collect()
+                        })
+                        .collect::<Result<_>>()?,
+                ),
+            });
         }
-        let addressed = sel.ids.is_some() || sel.queue_keys.is_some() || sel.table_keys.is_some();
+        let addressed = sel.ids.is_some() || sel.keys.is_some();
         if !addressed {
             match &sel.filter {
                 None => return invalid("select rows with where, ids or keys"),
@@ -994,7 +1058,7 @@ impl Ctx<'_> {
     fn covered(&self, cols: &[&Column]) -> bool {
         let mut need = BTreeSet::new();
         for c in cols {
-            match (self.obj.kind, c.system) {
+            match (self.obj.kind(), c.system) {
                 (Kind::Queue, true) if c.name == "state" => {
                     need.extend(["state", "due_at", "attempts"].map(String::from))
                 }
@@ -1016,13 +1080,13 @@ impl Ctx<'_> {
     /// rows, because every read also tests `expires_at`.
     fn btree_indexes(&self) -> Vec<Vec<String>> {
         let mut out = vec![vec!["id".to_string()]];
-        let skip = match (self.queue, self.table) {
-            (Some(_), _) => {
+        let skip = match &self.obj {
+            Obj::Queue(_) => {
                 out.push(vec!["key".into()]);
                 out.push(["state", "due_at", "attempts"].map(String::from).to_vec());
                 None
             }
-            (_, Some(t)) => {
+            Obj::Table(TableObj { decl: t, .. }) => {
                 if t.expire_after_write.is_some() {
                     return vec![];
                 }
@@ -1031,7 +1095,6 @@ impl Ctx<'_> {
                 }
                 t.key.first()
             }
-            _ => unreachable!(),
         };
         for (f, d) in self.declared() {
             if d.index && d.ty != FieldType::TextSet && Some(f) != skip {
@@ -1136,8 +1199,8 @@ fn statement(s: &Schema, st: &Statement, params: &Params) -> Result<RStatement> 
             if i.rows.is_empty() || i.rows.len() > MAX_ROWS {
                 return invalid("1 to 1000 rows");
             }
-            match c.obj.kind {
-                Kind::Queue => {
+            match &c.obj {
+                Obj::Queue(queue) => {
                     if i.on_conflict == OnConflict::Update {
                         return invalid("on_conflict: update is for tables");
                     }
@@ -1154,14 +1217,14 @@ fn statement(s: &Schema, st: &Statement, params: &Params) -> Result<RStatement> 
                     {
                         return invalid("a key appears twice in one insert");
                     }
-                    RStatement::InsertQueue {
-                        obj: c.obj,
+                    RStatement::InsertQueue(RInsertQueue {
+                        queue: queue.clone(),
                         rows,
                         on_conflict: i.on_conflict,
-                    }
+                    })
                 }
-                Kind::Table => {
-                    let t = c.table.expect("table");
+                Obj::Table(table) => {
+                    let t = &table.decl;
                     let rows = i
                         .rows
                         .iter()
@@ -1206,17 +1269,17 @@ fn statement(s: &Schema, st: &Statement, params: &Params) -> Result<RStatement> 
                             "with on_conflict: update, every row gives the same fields",
                         );
                     }
-                    RStatement::InsertTable {
-                        obj: c.obj,
+                    RStatement::InsertTable(RInsertTable {
+                        table: table.clone(),
                         rows,
                         on_conflict: i.on_conflict,
-                    }
+                    })
                 }
             }
         }
         Statement::Claim(cl) => {
             let c = ctx(s, &cl.from, params)?;
-            c.queue()?;
+            let queue = c.queue()?;
             if cl.lease.0 <= 0 {
                 return invalid("a lease is longer than 0");
             }
@@ -1225,7 +1288,7 @@ fn statement(s: &Schema, st: &Statement, params: &Params) -> Result<RStatement> 
                 .as_ref()
                 .map(|v| c.operand(v, FieldType::Timestamp))
                 .transpose()?;
-            RStatement::Claim {
+            RStatement::Claim(RClaim {
                 limit: limit(Some(cl.limit), 1, MAX_CLAIM)?,
                 lease_ms: cl.lease.0,
                 worker: cl.worker.clone(),
@@ -1244,44 +1307,44 @@ fn statement(s: &Schema, st: &Statement, params: &Params) -> Result<RStatement> 
                     }
                 },
                 eligible_at,
-                obj: c.obj,
-            }
+                queue,
+            })
         }
         Statement::Settle(x) => {
             let c = ctx(s, &x.queue, params)?;
-            c.queue()?;
+            let queue = c.queue()?;
             if x.after.is_some() && !matches!(x.outcome, Outcome::Retry | Outcome::Release) {
                 return invalid("after is for retry and release");
             }
-            RStatement::Settle {
+            RStatement::Settle(RSettle {
                 items: c.items(&x.items)?,
                 after_ms: x.after.map_or(0, |d| d.0),
                 set: c.assignments(&x.set, false)?,
                 body: c.patches(&x.body)?,
                 require_all: x.require_all,
                 outcome: x.outcome,
-                obj: c.obj,
-            }
+                queue,
+            })
         }
         Statement::Renew(r) => {
             let c = ctx(s, &r.queue, params)?;
-            c.queue()?;
+            let queue = c.queue()?;
             if r.lease.0 <= 0 {
                 return invalid("a lease is longer than 0");
             }
-            RStatement::Renew {
+            RStatement::Renew(RRenew {
                 items: c.items(&r.items)?,
                 lease_ms: r.lease.0,
                 require_all: r.require_all,
-                obj: c.obj,
-            }
+                queue,
+            })
         }
         Statement::Update(u) => {
             let c = ctx(s, &u.target, params)?;
-            if c.table.is_some_and(|t| t.sequenced) {
+            if c.obj.table().is_some_and(|t| t.decl.sequenced) {
                 return invalid("rows of a sequenced table are never updated");
             }
-            if c.obj.kind == Kind::Table && u.leased != LeasedPolicy::Skip {
+            if c.obj.kind() == Kind::Table && u.leased != LeasedPolicy::Skip {
                 return invalid("leased is for queues");
             }
             if u.set.is_empty() && u.body.is_empty() {
@@ -1290,8 +1353,8 @@ fn statement(s: &Schema, st: &Statement, params: &Params) -> Result<RStatement> 
             if u.on_limit == OnLimit::Step && u.expect.is_some() {
                 return invalid("a stepped update has no expect");
             }
-            let schedule = c.obj.kind == Kind::Queue && u.leased != LeasedPolicy::Preserve;
-            RStatement::Update {
+            let schedule = c.obj.kind() == Kind::Queue && u.leased != LeasedPolicy::Preserve;
+            RStatement::Update(RUpdate {
                 sel: c.selection(&u.filter, &u.ids, &u.keys)?,
                 set: c.assignments(&u.set, schedule)?,
                 body: c.patches(&u.body)?,
@@ -1301,27 +1364,27 @@ fn statement(s: &Schema, st: &Statement, params: &Params) -> Result<RStatement> 
                 expect: u.expect,
                 override_merge: u.override_merge,
                 obj: c.obj,
-            }
+            })
         }
         Statement::Delete(d) => {
             let c = ctx(s, &d.target, params)?;
-            RStatement::Delete {
+            RStatement::Delete(RDelete {
                 sel: c.selection(&d.filter, &d.ids, &d.keys)?,
                 limit: limit(d.limit, DEFAULT_UPDATE_LIMIT, MAX_UPDATE)?,
                 expect: d.expect,
                 obj: c.obj,
-            }
+            })
         }
         Statement::Assert(a) => {
             let c = ctx(s, &a.target, params)?;
             if a.expect.min.is_none() && a.expect.max.is_none() {
                 return invalid("expect needs min or max");
             }
-            RStatement::Assert {
+            RStatement::Assert(RAssert {
                 sel: c.selection(&a.filter, &a.ids, &a.keys)?,
                 expect: a.expect,
                 obj: c.obj,
-            }
+            })
         }
         Statement::Select(sel) => RStatement::Select(resolve_select(s, sel, params)?),
         Statement::Read(r) => {
@@ -1346,11 +1409,10 @@ fn statement(s: &Schema, st: &Statement, params: &Params) -> Result<RStatement> 
         }
         Statement::Pause(q) | Statement::Resume(q) => {
             let c = ctx(s, &q.queue, params)?;
-            c.queue()?;
-            RStatement::SetPaused {
-                obj: c.obj,
+            RStatement::SetPaused(RSetPaused {
+                queue: c.queue()?,
                 paused: matches!(st, Statement::Pause(_)),
-            }
+            })
         }
     })
 }

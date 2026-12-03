@@ -35,18 +35,56 @@
         <div class="page-intro">
           <h2>Examples</h2>
           <p>
-            Every example runs against one space, declared by the shared schema
-            below. Each document on these pages is a file under
-            <code>docs/site/examples/src/</code>, shown unchanged; the site gate
-            checks it against the schema and API-008's grammar.
+            Worked examples of the DSL, in order: create a queue, then enqueue,
+            claim, settle and operate it. Every example runs in its own space,
+            declared by the shared schema below. Each document is a file under
+            <code>docs/site/examples/src/</code>, shown unchanged. The site gate
+            checks it against the schema and API-008's grammar, and the
+            conformance suite runs it on PostgreSQL 18 and Turso and checks the
+            results each page describes.
           </p>
         </div>
         <div class="grid-3">
           
           <article class="card card-body">
+            <h3><a href="create-queue.html">Create a queue</a></h3>
+            <p>Declare a queue in a schema document, create the space with <code>apply_schema</code>, then insert the first item and read it back.</p>
+            <div class="tag-list"><span class="tag">schema</span><span class="tag">apply_schema</span><span class="tag">insert</span><span class="tag">select</span></div>
+          </article>
+          <article class="card card-body">
             <h3><a href="queue-lifecycle.html">Enqueue, claim, settle</a></h3>
             <p>Insert three sends, lease the due ones in claim order, then complete one and retry the other in the same program.</p>
             <div class="tag-list"><span class="tag">queue</span><span class="tag">claim</span><span class="tag">settle</span><span class="tag">retry</span></div>
+          </article>
+          <article class="card card-body">
+            <h3><a href="enqueue-once.html">Enqueue exactly once</a></h3>
+            <p>Client keys skip duplicates, <code>on_conflict: reject</code> turns a duplicate into a rejection, and a request id makes a resent program a replay.</p>
+            <div class="tag-list"><span class="tag">insert</span><span class="tag">key</span><span class="tag">request_id</span><span class="tag">replay</span></div>
+          </article>
+          <article class="card card-body">
+            <h3><a href="scheduling.html">Schedule work for later</a></h3>
+            <p>Enqueue items due now, after a delay and at a fixed time, and see claims take them in due order, with priority breaking ties.</p>
+            <div class="tag-list"><span class="tag">insert</span><span class="tag">after</span><span class="tag">due</span><span class="tag">priority</span><span class="tag">claim</span></div>
+          </article>
+          <article class="card card-body">
+            <h3><a href="long-work.html">Keep a lease while working</a></h3>
+            <p>Renew a lease during long work, record progress only while the lease holds, and complete the item.</p>
+            <div class="tag-list"><span class="tag">claim</span><span class="tag">renew</span><span class="tag">update</span><span class="tag">settle</span><span class="tag">lease</span></div>
+          </article>
+          <article class="card card-body">
+            <h3><a href="retries.html">Retry, fail and release</a></h3>
+            <p>End three leases three ways: retry after a delay, fail for good, and release for an hour without charging an attempt.</p>
+            <div class="tag-list"><span class="tag">settle</span><span class="tag">retry</span><span class="tag">fail</span><span class="tag">release</span><span class="tag">attempts</span></div>
+          </article>
+          <article class="card card-body">
+            <h3><a href="filtered-claim.html">Claim one campaign, skip suppressed addresses</a></h3>
+            <p>Narrow a claim with an indexed field and exclude items whose address is in the suppression table.</p>
+            <div class="tag-list"><span class="tag">claim</span><span class="tag">where</span><span class="tag">exists</span><span class="tag">suppression</span></div>
+          </article>
+          <article class="card card-body">
+            <h3><a href="operate.html">Pause, reschedule and cancel</a></h3>
+            <p>Stop claims from a queue, push a campaign back two hours, resume, then cancel the campaign in bounded steps.</p>
+            <div class="tag-list"><span class="tag">pause</span><span class="tag">resume</span><span class="tag">update</span><span class="tag">step</span><span class="tag">operations</span></div>
           </article>
           <article class="card card-body">
             <h3><a href="guarded-update.html">Guarded updates with expect</a></h3>
@@ -57,6 +95,11 @@
             <h3><a href="indexed-count.html">Indexed counts</a></h3>
             <p>Count a queue by state and by campaign with no where clause, and run the same count for one campaign through a declared read.</p>
             <div class="tag-list"><span class="tag">select</span><span class="tag">aggregate</span><span class="tag">read</span></div>
+          </article>
+          <article class="card card-body">
+            <h3><a href="schema-change.html">Add a field and a read</a></h3>
+            <p>Change a live space&#x27;s schema: add an unindexed field to the queue and a new declared read, then use both.</p>
+            <div class="tag-list"><span class="tag">schema</span><span class="tag">apply_schema</span><span class="tag">read</span></div>
           </article>
         </div>
         <div class="section-title"><h2>Shared schema</h2></div>
@@ -101,7 +144,7 @@ reads:
       </main>
       <footer class="site-footer">
         <p>
-          Fireweed · source only ·
+          Fireweed · pre-1.0, on crates.io ·
           issues welcome · code contributions not accepted ·
           MIT OR Apache-2.0.
         </p>

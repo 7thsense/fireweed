@@ -1,0 +1,7 @@
+# One long job: an export that reports progress in its body.
+request_id: c10-enqueue-1
+issued_at: 2026-11-16T10:00:00Z
+statements:
+  - insert:
+      into: sends
+      rows: [{key: c10-export, campaign: c10, step: 0, body: {rows_done: 0}}]

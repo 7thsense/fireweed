@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="description" content="The PostgreSQL executor&#x27;s functions and the DSL crate&#x27;s types." />
+    <meta name="description" content="The Executor trait every executor implements, the two executors, and the DSL crate&#x27;s types." />
     <title>Rust crates — Fireweed</title>
     <link rel="stylesheet" href="../assets/site.css" />
   </head>
@@ -35,30 +35,48 @@
         <div class="page-intro">
           <h2>Rust crates</h2>
           <p>
-            <code>fireweed-dsl</code> reads and checks documents.
-            <code>fireweed-dsl-postgres</code> runs them. Generate the full docs with
-            <code>cargo doc -p fireweed-dsl -p fireweed-dsl-postgres --no-deps --open</code>.
+            <code>fireweed-dsl</code> reads and checks documents and defines the
+            <code>Executor</code> trait. <code>fireweed-postgres</code> and
+            <code>fireweed-turso</code> run them. Generate the full docs with
+            <code>cargo doc -p fireweed-dsl -p fireweed-postgres -p fireweed-turso --no-deps --open</code>.
           </p>
         </div>
         <div class="prose">
-          <h2>Executor functions</h2>
+          <h2>The <code>Executor</code> trait</h2>
           <p>
-            <code>fireweed_dsl_postgres</code> is a set of async functions over a
-            <code>tokio_postgres::Client</code>. They hold no state between calls:
-            each reads the space's schema from the database, checks the program
-            against it, and runs it. Each returns <code>fireweed_dsl::Result</code>.
+            Every executor implements <code>fireweed_dsl::Executor</code>, so
+            application code holds an <code>Arc&lt;dyn Executor&gt;</code> and
+            names no executor. Each method returns a boxed <code>Send</code>
+            future of <code>fireweed_dsl::Result</code>, and calls may run
+            concurrently. Neither executor holds rows or schemas between calls:
+            each reads the space's schema, checks the program against it, and
+            runs it.
           </p>
         </div>
         <div class="table-wrap"><table class="data">
-          <thead><tr><th>Function</th><th>Does</th></tr></thead>
+          <thead><tr><th>Executor</th><th>Start it with</th></tr></thead>
           <tbody>
-            <tr><td><code>apply_schema(&amp;mut Client, tenant, space, &amp;Schema, expected: Option&lt;i64&gt;) -&gt; Applied</code></td><td>Creates a space, or applies an additive change. <code>expected</code> is the version being replaced, <code>None</code> for a new space. An identical schema is accepted unchanged.</td></tr>
-            <tr><td><code>get_schema(&amp;Client, tenant, space) -&gt; Option&lt;Schema&gt;</code></td><td>The stored schema of a space.</td></tr>
-            <tr><td><code>execute(&amp;mut Client, tenant, space, &amp;Program) -&gt; Response</code></td><td>Runs a program as one transaction. Retries a deadlock up to 5 times, then fails with <code>Contention</code>.</td></tr>
-            <tr><td><code>execute_batch(&amp;mut Client, tenant, space, &amp;[Program]) -&gt; Vec&lt;Result&lt;Response&gt;&gt;</code></td><td>Runs up to 64 independent programs in one transaction with one commit, each under its own savepoint. Results come back in order.</td></tr>
-            <tr><td><code>sweep(&amp;mut Client, tenant, space, batch: u32) -&gt; Swept</code></td><td>Writes back lapsed leases and deletes what retention has expired, at most <code>batch</code> rows per object.</td></tr>
+            <tr><td><code>fireweed_postgres::PgExecutor</code></td><td><code>PgExecutor::new(config)</code> without TLS, or <code>with_connector</code> for TLS. Calls share a pool of connections.</td></tr>
+            <tr><td><code>fireweed_turso::TursoExecutor</code></td><td><code>TursoExecutor::open(Config::new(dir))</code>: one database per space under <code>dir</code>. Set <code>Config::shipping</code> to ship each space's log to S3 (<code>S3LogStore</code>, feature <code>s3</code>). Each call runs on Tokio's blocking pool; <code>session()</code> gives a <code>Session</code> whose <code>blocking_*</code> methods run on the calling thread.</td></tr>
           </tbody>
         </table></div>
+        <div class="table-wrap"><table class="data">
+          <thead><tr><th>Method</th><th>Does</th></tr></thead>
+          <tbody>
+            <tr><td><code>apply_schema(tenant, space, &amp;Schema, expected: Option&lt;i64&gt;) -&gt; Applied</code></td><td>Creates a space, or applies an additive change. <code>expected</code> is the version being replaced, <code>None</code> for a new space. An identical schema is accepted unchanged.</td></tr>
+            <tr><td><code>get_schema(tenant, space) -&gt; Option&lt;Schema&gt;</code></td><td>The stored schema of a space.</td></tr>
+            <tr><td><code>execute(tenant, space, &amp;Program) -&gt; Response</code></td><td>Runs a program as one transaction. On PostgreSQL, retries a deadlock up to 5 times, then fails with <code>Contention</code>.</td></tr>
+            <tr><td><code>execute_batch(tenant, space, &amp;[Program]) -&gt; Vec&lt;Result&lt;Response&gt;&gt;</code></td><td>Runs up to 64 independent programs in one transaction with one commit, each under its own savepoint. Results come back in order.</td></tr>
+            <tr><td><code>sweep(tenant, space, batch: u32) -&gt; Swept</code></td><td>Writes back lapsed leases and deletes what retention has expired, at most <code>batch</code> rows per object.</td></tr>
+          </tbody>
+        </table></div>
+        <div class="prose">
+          <p>
+            <code>fireweed_postgres</code> also offers the same five
+            operations as functions over one <code>tokio_postgres::Client</code>,
+            for a caller that keeps its own connection.
+          </p>
+        </div>
         <div class="prose">
           <h2>Types in <code>fireweed_dsl</code></h2>
         </div>
@@ -69,13 +87,13 @@
             <tr><td><code>Schema</code>, <code>Program</code>, <code>Statement</code></td><td>The documents, with serde names matching the YAML keys.</td></tr>
             <tr><td><code>Response</code></td><td><code>request_id</code>, <code>status</code> (<code>Committed</code> or <code>Rejected</code>), <code>rejected</code>, <code>results</code>, <code>durability</code>, <code>replayed</code>.</td></tr>
             <tr><td><code>Applied</code></td><td><code>version</code> and whether the schema <code>changed</code>.</td></tr>
-            <tr><td><code>Error</code></td><td><code>Invalid</code>, <code>SpaceNotFound</code>, <code>SchemaConflict</code>, <code>RequestIdConflict</code>, <code>RequestExpired</code>, <code>Contention</code>, <code>Unavailable</code>.</td></tr>
+            <tr><td><code>Error</code></td><td><code>Invalid</code>, <code>SpaceNotFound</code>, <code>SchemaConflict</code>, <code>RequestIdConflict</code>, <code>RequestExpired</code>, <code>Contention</code>, <code>NotOwner</code>, <code>RetryLater</code>, <code>Unavailable</code>. Non-exhaustive. <code>is_retryable()</code> says whether sending the same program again may succeed; <code>is_rate_limited()</code>, <code>is_busy()</code> and <code>is_superseded()</code> classify the rest the same way on every executor.</td></tr>
             <tr><td><code>check::resolve(&amp;Schema, &amp;Program)</code></td><td>Checks a program against a schema without a database.</td></tr>
           </tbody>
         </table></div>
         <div class="prose">
           <p>
-            <code>Swept</code> (in <code>fireweed_dsl_postgres</code>) reports
+            <code>Swept</code> reports
             <code>expired_leases</code> and <code>deleted</code>. For a working
             program, see <a href="../get-started.html">get started</a>.
           </p>
@@ -84,7 +102,7 @@
       </main>
       <footer class="site-footer">
         <p>
-          Fireweed · source only ·
+          Fireweed · pre-1.0, on crates.io ·
           issues welcome · code contributions not accepted ·
           MIT OR Apache-2.0.
         </p>

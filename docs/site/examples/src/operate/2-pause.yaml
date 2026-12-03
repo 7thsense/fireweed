@@ -1,0 +1,5 @@
+# Stop all claims from the queue. Inserts still work.
+request_id: ops-pause-1
+issued_at: 2026-11-16T10:30:05Z
+statements:
+  - pause: {queue: sends}

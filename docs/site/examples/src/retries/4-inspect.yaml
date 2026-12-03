@@ -1,0 +1,8 @@
+# Where each send stands. Reads only, so no request id.
+statements:
+  - select:
+      from: sends
+      where: {eq: [campaign, c11]}
+      fields: [key, state, attempts]
+      order_by: [{field: key}]
+      limit: 10

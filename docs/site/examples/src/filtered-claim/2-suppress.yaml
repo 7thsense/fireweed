@@ -1,0 +1,7 @@
+# Eve's address bounced elsewhere: suppress it.
+request_id: suppress-eve
+issued_at: 2026-11-16T10:20:05Z
+statements:
+  - insert:
+      into: suppression
+      rows: [{address: eve@example.com, reasons: [bounce]}]
