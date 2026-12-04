@@ -181,14 +181,18 @@ impl Db {
         {
             let db = Database::open(io.clone(), p, OpenOptions::new(Arc::new(SqliteDialect)))
                 .map_err(unavailable)?;
-            let c = db.connect(ConnectOpts::new(SessionRole::Superuser)).map_err(unavailable)?;
+            let c = db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .map_err(unavailable)?;
             c.execute("PRAGMA journal_mode = 'mvcc'")
                 .map_err(unavailable)?;
             c.close().map_err(unavailable)?;
         }
         let opts = OpenOptions::new(Arc::new(SqliteDialect));
         let db = Database::open(io, p, opts).map_err(unavailable)?;
-        let conn = db.connect(ConnectOpts::new(SessionRole::Superuser)).map_err(unavailable)?;
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .map_err(unavailable)?;
         let mut s = Self {
             cache: HashMap::new(),
             conn,
