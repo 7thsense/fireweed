@@ -7,26 +7,30 @@
 //!
 //! - **Takeover**: written at the next sequence when an engine opens the
 //!   space at its ownership epoch, before it accepts writes.
-//! - **Base**: a full copy of the database file right after a checkpoint
-//!   the engine ran itself. It starts a new generation.
-//! - **Delta**: the database pages that changed since the image the log
-//!   already holds, right after a checkpoint; also a new generation. A full
+//! - **Base** / **Delta**: a full copy of the database file, or the pages
+//!   that changed since the image the log already holds, right after a
+//!   checkpoint the engine ran itself; each starts a new generation. A full
 //!   base replaces deltas once the deltas since the last base outgrow the
 //!   database, which bounds a restore to one base plus deltas of at most
-//!   the database's size.
+//!   the database's size. Current engines write the image to a side object
+//!   under `<prefix>/<tenant hex>/<space hex>/img/` and ship a **BaseRef** /
+//!   **DeltaRef** object in the sequence (with the generation's first
+//!   frames), once the image exists; restore reads both forms.
 //! - **Frames**: a contiguous byte range of the local Turso logical log
 //!   (`space.db-log`) in the current generation.
 //!
 //! Turso's automatic checkpoints are turned off: a checkpoint truncates the
 //! logical log, and a log restored across one is silently wrong (plan
 //! §1.6). The engine checkpoints when the log passes a threshold, after
-//! capturing the log bytes before it, and ships a base after it.
+//! copying to memory the log bytes not yet uploaded, and an uploader thread
+//! builds and stores the image after it, off the space lock.
 //!
-//! After every commit the engine reads the new bytes of the local log and
-//! queues them. One uploader thread per engine batches each space's queued
-//! bytes every `interval` into one object. A `Durable` request waits until
-//! its commit's bytes are stored (prefix order is the log order). Writes are
-//! refused with `RateLimited` while more than `max_unshipped_bytes` wait.
+//! After every commit the engine queues the new byte range of the local
+//! log; the uploader streams it from the file. Each space's puts are one at
+//! a time, in order, at least `interval` apart; spaces ship in parallel. A
+//! `Durable` request waits until its commit's bytes are stored (prefix
+//! order is the log order). Writes are refused with `RateLimited` while more
+//! than `max_unshipped_bytes` wait.
 //!
 //! **Fence.** If a put finds its sequence taken by a higher epoch, the space
 //! is fenced for good: every later request on it, and every request waiting
@@ -39,9 +43,9 @@
 //! at the same epoch keeps the local files and ships a fresh base, since the
 //! local log may hold commits the log never got.
 
-use std::collections::VecDeque;
+use std::collections::{BinaryHeap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::err::{DataPlaneError, DpResult, DurabilityLevel, SpaceKey};
@@ -52,9 +56,174 @@ pub trait LogStore: Send + Sync {
     /// Stores `body` at `key` unless the key exists. `Ok(true)`: stored;
     /// `Ok(false)`: the key already existed and nothing was written.
     fn put_if_absent(&self, key: &str, body: &[u8]) -> Result<bool, String>;
+    /// [`put_if_absent`](Self::put_if_absent) for a body that lives partly
+    /// in files. A store that can stream (the directory store, S3) reads it
+    /// in chunks; the default reads it whole.
+    fn put_if_absent_body(&self, key: &str, body: &Body) -> Result<bool, String> {
+        let bytes = body.to_vec().map_err(|e| e.to_string())?;
+        self.put_if_absent(key, &bytes)
+    }
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String>;
     /// Keys starting with `prefix`, sorted.
     fn list(&self, prefix: &str) -> Result<Vec<String>, String>;
+}
+
+/// The bytes a put stores: memory and byte ranges of files, read in order
+/// and only as the store consumes them.
+#[derive(Clone, Default)]
+pub struct Body {
+    segs: Vec<Seg>,
+    len: u64,
+}
+
+#[derive(Clone)]
+enum Seg {
+    Mem(Arc<Vec<u8>>),
+    /// `len` bytes of `file` at `offset`.
+    File {
+        file: Arc<std::fs::File>,
+        offset: u64,
+        len: u64,
+    },
+    /// A byte range of the local log; see [`FrameRange`].
+    Frames(Arc<FrameRange>),
+}
+
+impl Seg {
+    fn len(&self) -> u64 {
+        match self {
+            Seg::Mem(v) => v.len() as u64,
+            Seg::File { len, .. } => *len,
+            Seg::Frames(r) => r.len,
+        }
+    }
+
+    /// Reads at `at` within the segment.
+    fn read_at(&self, at: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::unix::fs::FileExt;
+        let n = (buf.len() as u64).min(self.len() - at) as usize;
+        match self {
+            Seg::Mem(v) => buf[..n].copy_from_slice(&v[at as usize..at as usize + n]),
+            Seg::File { file, offset, .. } => file.read_exact_at(&mut buf[..n], offset + at)?,
+            Seg::Frames(r) => r.read_at(at, &mut buf[..n])?,
+        }
+        Ok(n)
+    }
+}
+
+impl Body {
+    pub fn from_bytes(b: Vec<u8>) -> Self {
+        let mut me = Self::default();
+        me.push_mem(b);
+        me
+    }
+
+    fn push_mem(&mut self, b: Vec<u8>) {
+        self.len += b.len() as u64;
+        self.segs.push(Seg::Mem(Arc::new(b)));
+    }
+
+    fn push(&mut self, s: Seg) {
+        self.len += s.len();
+        self.segs.push(s);
+    }
+
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// A reader over the whole body.
+    pub fn reader(&self) -> BodyReader {
+        BodyReader {
+            body: self.clone(),
+            seg: 0,
+            at: 0,
+        }
+    }
+
+    /// The whole body in memory.
+    pub fn to_vec(&self) -> std::io::Result<Vec<u8>> {
+        use std::io::Read;
+        let mut v = Vec::with_capacity(self.len as usize);
+        self.reader().read_to_end(&mut v)?;
+        Ok(v)
+    }
+
+    /// The first `n` bytes.
+    fn head(&self, n: usize) -> std::io::Result<Vec<u8>> {
+        use std::io::Read;
+        let mut v = vec![0; n.min(self.len as usize)];
+        self.reader().read_exact(&mut v)?;
+        Ok(v)
+    }
+}
+
+/// Reads a [`Body`] in order.
+pub struct BodyReader {
+    body: Body,
+    seg: usize,
+    at: u64,
+}
+
+impl std::io::Read for BodyReader {
+    /// Fills `buf` across segments, so a body of many small ones (a delta's
+    /// page numbers and pages) costs few calls to the store.
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            let Some(s) = self.body.segs.get(self.seg) else {
+                break;
+            };
+            if self.at >= s.len() {
+                self.seg += 1;
+                self.at = 0;
+                continue;
+            }
+            let n = s.read_at(self.at, &mut buf[filled..])?;
+            self.at += n as u64;
+            filled += n;
+        }
+        Ok(filled)
+    }
+}
+
+/// A byte range of the local log, shipped straight from the file. Before
+/// the engine checkpoints (which truncates the file) the range is copied
+/// into memory ([`spill`](Self::spill)), so a range still queued or being
+/// uploaded then is read from there.
+pub(crate) struct FrameRange {
+    file: Arc<std::fs::File>,
+    start: u64,
+    len: u64,
+    spilled: Mutex<Option<Vec<u8>>>,
+}
+
+impl FrameRange {
+    fn read_at(&self, at: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        let g = self.spilled.lock().unwrap_or_else(|p| p.into_inner());
+        match &*g {
+            Some(v) => buf.copy_from_slice(&v[at as usize..at as usize + buf.len()]),
+            None => self.file.read_exact_at(buf, self.start + at)?,
+        }
+        Ok(())
+    }
+
+    fn spill(&self) -> std::io::Result<u64> {
+        use std::os::unix::fs::FileExt;
+        let mut g = self.spilled.lock().unwrap_or_else(|p| p.into_inner());
+        if g.is_some() {
+            return Ok(0);
+        }
+        let mut v = vec![0; self.len as usize];
+        self.file.read_exact_at(&mut v, self.start)?;
+        *g = Some(v);
+        Ok(self.len)
+    }
 }
 
 /// A [`LogStore`] in a local directory. A put writes a temporary file,
@@ -67,11 +236,9 @@ impl DirLogStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
     }
-}
 
-impl LogStore for DirLogStore {
-    fn put_if_absent(&self, key: &str, body: &[u8]) -> Result<bool, String> {
-        use std::io::Write;
+    fn put(&self, key: &str, body: &Body) -> Result<bool, String> {
+        use std::io::{Read, Write};
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = self.root.join(key);
         let parent = path.parent().ok_or("key has no parent")?;
@@ -81,10 +248,25 @@ impl LogStore for DirLogStore {
             std::process::id(),
             N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(body).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
-        drop(f);
+        let write = || -> std::io::Result<()> {
+            let mut f = std::fs::File::create(&tmp)?;
+            let mut r = body.reader();
+            let mut buf = vec![0; 256 << 10];
+            loop {
+                let n = r.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                f.write_all(&buf[..n])?;
+            }
+            // The name is linked only after the data is on disk; the size
+            // is part of the data.
+            f.sync_data()
+        };
+        if let Err(e) = write() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
         let r = std::fs::hard_link(&tmp, &path);
         let _ = std::fs::remove_file(&tmp);
         match r {
@@ -97,6 +279,16 @@ impl LogStore for DirLogStore {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
             Err(e) => Err(e.to_string()),
         }
+    }
+}
+
+impl LogStore for DirLogStore {
+    fn put_if_absent(&self, key: &str, body: &[u8]) -> Result<bool, String> {
+        self.put(key, &Body::from_bytes(body.to_vec()))
+    }
+
+    fn put_if_absent_body(&self, key: &str, body: &Body) -> Result<bool, String> {
+        self.put(key, body)
     }
 
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
@@ -162,6 +354,9 @@ pub struct Shipping {
     /// The engine checkpoints (and ships a delta or base) when the local log
     /// passes this size.
     pub checkpoint_bytes: u64,
+    /// Uploader threads for the engine's spaces; a space's puts are still
+    /// one at a time.
+    pub upload_threads: usize,
 }
 
 impl Shipping {
@@ -177,6 +372,7 @@ impl Shipping {
             // in-memory MVCC store, and every index operation slows with it:
             // at 16 MB a B2 pass ran at a quarter of the speed.
             checkpoint_bytes: 4 << 20,
+            upload_threads: 8,
         }
     }
 }
@@ -192,6 +388,12 @@ enum Kind {
     Frames = 1,
     Base = 2,
     Delta = 3,
+    /// A base stored as a side object (see [`image_key`]); `start` holds
+    /// the image's nonce, and the payload is the new generation's first
+    /// frames, from offset 0 (possibly none).
+    BaseRef = 4,
+    /// Like `BaseRef`, for a delta.
+    DeltaRef = 5,
 }
 
 #[derive(Clone, Debug)]
@@ -199,19 +401,25 @@ struct Obj {
     kind: Kind,
     epoch: u64,
     generation: u64,
-    /// Frames: offset of the first byte in the generation's log.
+    /// Frames: offset of the first byte in the generation's log. Image
+    /// references: the image's nonce.
     start: u64,
     payload: Vec<u8>,
 }
 
+fn header_bytes(kind: Kind, epoch: u64, generation: u64, start: u64) -> Vec<u8> {
+    let mut v = Vec::with_capacity(HEADER);
+    v.extend_from_slice(MAGIC);
+    v.push(kind as u8);
+    v.extend_from_slice(&epoch.to_le_bytes());
+    v.extend_from_slice(&generation.to_le_bytes());
+    v.extend_from_slice(&start.to_le_bytes());
+    v
+}
+
 impl Obj {
     fn encode(&self) -> Vec<u8> {
-        let mut v = Vec::with_capacity(HEADER + self.payload.len());
-        v.extend_from_slice(MAGIC);
-        v.push(self.kind as u8);
-        v.extend_from_slice(&self.epoch.to_le_bytes());
-        v.extend_from_slice(&self.generation.to_le_bytes());
-        v.extend_from_slice(&self.start.to_le_bytes());
+        let mut v = header_bytes(self.kind, self.epoch, self.generation, self.start);
         v.extend_from_slice(&self.payload);
         v
     }
@@ -227,6 +435,8 @@ impl Obj {
             1 => Kind::Frames,
             2 => Kind::Base,
             3 => Kind::Delta,
+            4 => Kind::BaseRef,
+            5 => Kind::DeltaRef,
             _ => return Err(bad()),
         };
         Ok(Self {
@@ -252,29 +462,78 @@ fn page_size(db: &[u8]) -> usize {
     }
 }
 
+/// A 64-bit hash of a page (xxHash64's rounds on four lanes), several times
+/// faster than SipHash. A collision would drop a changed page from a
+/// delta, so the hash has to mix well.
+fn page_hash(p: &[u8]) -> u64 {
+    const P1: u64 = 0x9E37_79B1_85EB_CA87;
+    const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    const P3: u64 = 0x1656_67B1_9E37_79F9;
+    const P4: u64 = 0x85EB_CA77_C2B2_AE63;
+    let round = |acc: u64, v: u64| {
+        acc.wrapping_add(v.wrapping_mul(P2))
+            .rotate_left(31)
+            .wrapping_mul(P1)
+    };
+    let mut acc = [P1.wrapping_add(P2), P2, 0, 0u64.wrapping_sub(P1)];
+    let (stripes, rest) = p.as_chunks::<32>();
+    for s in stripes {
+        for (i, a) in acc.iter_mut().enumerate() {
+            let v = u64::from_le_bytes(s[i * 8..i * 8 + 8].try_into().expect("8"));
+            *a = round(*a, v);
+        }
+    }
+    let mut h = acc[0]
+        .rotate_left(1)
+        .wrapping_add(acc[1].rotate_left(7))
+        .wrapping_add(acc[2].rotate_left(12))
+        .wrapping_add(acc[3].rotate_left(18));
+    for a in acc {
+        h = (h ^ round(0, a)).wrapping_mul(P1).wrapping_add(P4);
+    }
+    h = h.wrapping_add(p.len() as u64);
+    for w in rest.chunks(8) {
+        let mut b = [0u8; 8];
+        b[..w.len()].copy_from_slice(w);
+        h = (h ^ round(0, u64::from_le_bytes(b)))
+            .rotate_left(27)
+            .wrapping_mul(P1)
+            .wrapping_add(P4);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(P2);
+    h ^= h >> 29;
+    h = h.wrapping_mul(P3);
+    h ^ (h >> 32)
+}
+
 fn page_hashes(db: &[u8], ps: usize) -> Vec<u64> {
-    use std::hash::{Hash, Hasher};
-    db.chunks(ps)
-        .map(|p| {
-            let mut h = std::hash::DefaultHasher::new();
-            p.hash(&mut h);
-            h.finish()
-        })
-        .collect()
+    db.chunks(ps).map(page_hash).collect()
+}
+
+/// Page hashes of a file, read in chunks.
+fn file_page_hashes(f: &std::fs::File, len: u64, ps: usize) -> std::io::Result<Vec<u64>> {
+    use std::os::unix::fs::FileExt;
+    let pages_per_chunk = ((1 << 20) / ps).max(1);
+    let mut buf = vec![0u8; pages_per_chunk * ps];
+    let mut out = Vec::with_capacity((len as usize).div_ceil(ps));
+    let mut at = 0u64;
+    while at < len {
+        let n = (buf.len() as u64).min(len - at) as usize;
+        f.read_exact_at(&mut buf[..n], at)?;
+        out.extend(buf[..n].chunks(ps).map(page_hash));
+        at += n as u64;
+    }
+    Ok(out)
 }
 
 /// Delta payload: new length (u64), page size (u32), page count (u32),
 /// then each page number (u32) and its bytes.
-fn encode_delta(db: &[u8], ps: usize, pages: &[usize]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(16 + pages.len() * (4 + ps));
-    v.extend_from_slice(&(db.len() as u64).to_le_bytes());
+fn delta_header(len: u64, ps: usize, pages: usize) -> Vec<u8> {
+    let mut v = Vec::with_capacity(16);
+    v.extend_from_slice(&len.to_le_bytes());
     v.extend_from_slice(&(ps as u32).to_le_bytes());
-    v.extend_from_slice(&(pages.len() as u32).to_le_bytes());
-    for &n in pages {
-        v.extend_from_slice(&(n as u32).to_le_bytes());
-        let end = ((n + 1) * ps).min(db.len());
-        v.extend_from_slice(&db[n * ps..end]);
-    }
+    v.extend_from_slice(&(pages as u32).to_le_bytes());
     v
 }
 
@@ -304,47 +563,157 @@ fn store_err(e: String) -> DataPlaneError {
     DataPlaneError::Unavailable(format!("log store: {e}"))
 }
 
+fn io_err(e: std::io::Error) -> DataPlaneError {
+    DataPlaneError::Unavailable(e.to_string())
+}
+
 // ---------------------------------------------------------------- uploader
 
-/// One uploader thread per engine. It exits when every sender is gone.
+/// What the uploader threads run.
+enum Task {
+    /// Ship a space's queued objects.
+    Round(Arc<SpaceShipper>),
+    /// Build, then store, a space's checkpoint image.
+    Image(Arc<SpaceShipper>, ImageWork),
+}
+
+struct Timed {
+    due: Instant,
+    n: u64,
+    task: Task,
+}
+
+impl PartialEq for Timed {
+    fn eq(&self, o: &Self) -> bool {
+        (self.due, self.n) == (o.due, o.n)
+    }
+}
+impl Eq for Timed {}
+impl PartialOrd for Timed {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for Timed {
+    /// Earliest first, from a max-heap.
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        (o.due, o.n).cmp(&(self.due, self.n))
+    }
+}
+
+#[derive(Default)]
+struct PoolQueue {
+    heap: BinaryHeap<Timed>,
+    n: u64,
+    closed: bool,
+}
+
+/// The uploader threads' task queue, ordered by when each task is due.
+pub(crate) struct Pool {
+    q: Mutex<PoolQueue>,
+    cv: Condvar,
+}
+
+impl Pool {
+    fn schedule(&self, task: Task, due: Instant) {
+        let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
+        q.n += 1;
+        let n = q.n;
+        q.heap.push(Timed { due, n, task });
+        self.cv.notify_one();
+    }
+
+    fn next(&self) -> Option<Task> {
+        let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if q.closed {
+                return None;
+            }
+            let now = Instant::now();
+            match q.heap.peek().map(|t| t.due) {
+                None => q = self.cv.wait(q).unwrap_or_else(|p| p.into_inner()),
+                Some(due) if due <= now => return q.heap.pop().map(|t| t.task),
+                Some(due) => {
+                    q = self
+                        .cv
+                        .wait_timeout(q, due - now)
+                        .unwrap_or_else(|p| p.into_inner())
+                        .0
+                }
+            }
+        }
+    }
+}
+
+/// The engine's uploader threads. A space's puts are one at a time and in
+/// order, but different spaces' puts, and a space's checkpoint image, run
+/// in parallel. The threads exit when the engine drops this.
 pub(crate) struct Uploader {
-    tx: Mutex<mpsc::Sender<Arc<SpaceShipper>>>,
+    pool: Arc<Pool>,
 }
 
 impl Uploader {
-    pub(crate) fn start(interval: Duration) -> Self {
-        let (tx, rx) = mpsc::channel::<Arc<SpaceShipper>>();
-        std::thread::Builder::new()
-            .name("fireweed-local-ship".into())
-            .spawn(move || {
-                while let Ok(first) = rx.recv() {
-                    std::thread::sleep(interval);
-                    let mut batch = vec![first];
-                    while let Ok(s) = rx.try_recv() {
-                        if !batch.iter().any(|x| Arc::ptr_eq(x, &s)) {
-                            batch.push(s);
+    pub(crate) fn start(threads: usize) -> Self {
+        let pool = Arc::new(Pool {
+            q: Mutex::new(PoolQueue::default()),
+            cv: Condvar::new(),
+        });
+        for i in 0..threads.max(1) {
+            let pool = pool.clone();
+            std::thread::Builder::new()
+                .name(format!("fireweed-local-ship-{i}"))
+                .spawn(move || {
+                    while let Some(task) = pool.next() {
+                        match task {
+                            Task::Round(s) => s.run_round(),
+                            Task::Image(s, w) => s.run_image(w),
                         }
                     }
-                    for s in batch {
-                        s.upload_pending();
-                    }
-                }
-            })
-            .expect("spawn the uploader");
-        Self { tx: Mutex::new(tx) }
+                })
+                .expect("spawn an uploader");
+        }
+        Self { pool }
     }
+}
 
-    fn sender(&self) -> mpsc::Sender<Arc<SpaceShipper>> {
-        self.tx.lock().unwrap_or_else(|p| p.into_inner()).clone()
+impl Drop for Uploader {
+    fn drop(&mut self) {
+        let mut q = self.pool.q.lock().unwrap_or_else(|p| p.into_inner());
+        q.closed = true;
+        q.heap.clear();
+        self.pool.cv.notify_all();
     }
 }
 
 // ---------------------------------------------------------------- per space
 
+enum Work {
+    /// A range of the local log.
+    Frames(Arc<FrameRange>),
+    /// A checkpoint's image; the object that references it is shipped once
+    /// the image is stored.
+    Image { kind: Kind, nonce: u64, ready: bool },
+}
+
 struct Job {
-    obj: Obj,
+    work: Work,
+    generation: u64,
+    /// Frames: offset in the generation's log.
+    start: u64,
     /// The commit index this job makes durable.
     upto: u64,
+}
+
+impl Job {
+    fn ready(&self) -> bool {
+        !matches!(self.work, Work::Image { ready: false, .. })
+    }
+    fn bytes(&self) -> u64 {
+        match &self.work {
+            Work::Frames(r) => r.len,
+            Work::Image { .. } => 0,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -354,6 +723,8 @@ struct ShipState {
     /// Bytes of the current generation's local log already captured.
     read_off: u64,
     pending: VecDeque<Job>,
+    /// Ranges of the object being put, which a checkpoint must keep.
+    inflight: Vec<Arc<FrameRange>>,
     unshipped_bytes: u64,
     /// Commits captured, in order; the index of the latest.
     captured: u64,
@@ -366,6 +737,13 @@ struct ShipState {
     released: bool,
     /// Set when the uploader last failed; cleared on success.
     last_error: Option<String>,
+    /// A round is queued or running for this space.
+    scheduled: bool,
+    /// When the last put started: puts start at least `interval` apart.
+    last_put: Option<Instant>,
+    /// A checkpoint's image is being built or stored from the database
+    /// file, which the next checkpoint would change.
+    imaging: bool,
     /// Page hashes of the database image the log holds (empty: unknown, so
     /// the next checkpoint ships a full base).
     pages: Vec<u64>,
@@ -379,11 +757,14 @@ pub struct SpaceShipper {
     /// The epoch this engine holds the space at.
     epoch: u64,
     log_prefix: String,
+    img_prefix: String,
     db_path: PathBuf,
     log_path: PathBuf,
+    /// The open local log and its inode.
+    log_file: Mutex<Option<(Arc<std::fs::File>, u64)>>,
     st: Mutex<ShipState>,
     cv: Condvar,
-    notify: mpsc::Sender<Arc<SpaceShipper>>,
+    pool: Arc<Pool>,
 }
 
 /// What the engine must do after opening the database.
@@ -404,13 +785,36 @@ fn seq_of(key: &str) -> DpResult<u64> {
         .ok_or_else(|| DataPlaneError::Internal(format!("unexpected log key {key}")))
 }
 
-fn log_prefix(cfg: &Shipping, key: &SpaceKey) -> String {
+fn space_prefix(cfg: &Shipping, key: &SpaceKey) -> String {
     format!(
-        "{}/{}/{}/log/",
+        "{}/{}/{}/",
         cfg.prefix.trim_end_matches('/'),
         hex(&key.tenant),
         hex(&key.space)
     )
+}
+
+fn log_prefix(cfg: &Shipping, key: &SpaceKey) -> String {
+    format!("{}log/", space_prefix(cfg, key))
+}
+
+/// Where a checkpoint image is stored: beside the sequence of log objects,
+/// so uploading it does not hold up the frames before it, and under a key
+/// no other attempt shares.
+fn image_key(img_prefix: &str, epoch: u64, generation: u64, nonce: u64) -> String {
+    format!("{img_prefix}{epoch:020}-{generation:020}-{nonce:016x}")
+}
+
+fn nonce() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()),
+    );
+    h.write_u32(std::process::id());
+    h.finish()
 }
 
 /// Whether the space has a log (so it exists, possibly on another host).
@@ -435,7 +839,15 @@ impl SpaceShipper {
         uploader: &Uploader,
     ) -> DpResult<Opened> {
         let log_prefix = log_prefix(cfg, key);
+        let img_prefix = format!("{}img/", space_prefix(cfg, key));
         let log_path = PathBuf::from(format!("{}-log", db_path.display()));
+        let fetch_image = |o: &Obj| -> DpResult<Vec<u8>> {
+            let k = image_key(&img_prefix, o.epoch, o.generation, o.start);
+            cfg.store
+                .get(&k)
+                .map_err(store_err)?
+                .ok_or_else(|| DataPlaneError::Internal(format!("the image {k} is missing")))
+        };
         for _ in 0..16 {
             let keys = cfg.store.list(&log_prefix).map_err(store_err)?;
             let next_seq = match keys.last() {
@@ -454,7 +866,7 @@ impl SpaceShipper {
                     .ok_or_else(|| DataPlaneError::Unavailable(format!("{k} vanished")))?;
                 let o = Obj::decode(&b)?;
                 newest_epoch = newest_epoch.max(o.epoch);
-                if o.kind == Kind::Base {
+                if matches!(o.kind, Kind::Base | Kind::BaseRef) {
                     base = Some(o);
                     break;
                 }
@@ -475,17 +887,27 @@ impl SpaceShipper {
                 })?;
                 // Apply deltas in order; keep the frames of the generation
                 // the last image starts, checking they are contiguous.
-                let mut image = base.payload.clone();
+                let (mut image, mut log) = if base.kind == Kind::BaseRef {
+                    (fetch_image(&base)?, base.payload.clone())
+                } else {
+                    (base.payload.clone(), vec![])
+                };
                 let mut generation = base.generation;
                 let mut since_base = 0u64;
-                let mut log = vec![];
                 for o in &tail {
                     match o.kind {
-                        Kind::Delta => {
-                            apply_delta(&mut image, &o.payload)?;
-                            since_base += o.payload.len() as u64;
+                        Kind::Delta | Kind::DeltaRef => {
+                            if o.kind == Kind::DeltaRef {
+                                let d = fetch_image(o)?;
+                                apply_delta(&mut image, &d)?;
+                                since_base += d.len() as u64;
+                                log = o.payload.clone();
+                            } else {
+                                apply_delta(&mut image, &o.payload)?;
+                                since_base += o.payload.len() as u64;
+                                log.clear();
+                            }
                             generation = o.generation;
-                            log.clear();
                         }
                         Kind::Frames => {
                             if o.generation != generation || o.start != log.len() as u64 {
@@ -502,13 +924,13 @@ impl SpaceShipper {
                         _ => {}
                     }
                 }
-                let io = |e: std::io::Error| DataPlaneError::Unavailable(e.to_string());
                 for ext in ["", "-log", "-wal", "-shm"] {
                     let _ = std::fs::remove_file(format!("{}{ext}", db_path.display()));
                 }
-                std::fs::write(db_path, &image).map_err(io)?;
+                remove_staged(db_path);
+                std::fs::write(db_path, &image).map_err(io_err)?;
                 if !log.is_empty() {
-                    std::fs::write(&log_path, &log).map_err(io)?;
+                    std::fs::write(&log_path, &log).map_err(io_err)?;
                 }
                 st.generation = generation;
                 st.read_off = log.len() as u64;
@@ -517,6 +939,7 @@ impl SpaceShipper {
                 st.delta_since_base = since_base;
                 false
             } else {
+                remove_staged(db_path);
                 // The next generation after anything the log holds.
                 st.generation = tail
                     .iter()
@@ -544,11 +967,13 @@ impl SpaceShipper {
                     cfg: cfg.clone(),
                     epoch,
                     log_prefix,
+                    img_prefix,
                     db_path: db_path.to_owned(),
                     log_path,
+                    log_file: Mutex::new(None),
                     st: Mutex::new(st),
                     cv: Condvar::new(),
-                    notify: uploader.sender(),
+                    pool: uploader.pool.clone(),
                 });
                 return Ok(Opened {
                     shipper,
@@ -568,8 +993,22 @@ impl SpaceShipper {
         match std::fs::metadata(&self.log_path) {
             Ok(m) => Ok(m.len()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
-            Err(e) => Err(DataPlaneError::Unavailable(e.to_string())),
+            Err(e) => Err(io_err(e)),
         }
+    }
+
+    /// The local log's open file, reopened if the path now names another
+    /// file.
+    fn log_handle(&self, ino: u64) -> DpResult<Arc<std::fs::File>> {
+        let mut g = self.log_file.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((f, i)) = &*g
+            && *i == ino
+        {
+            return Ok(f.clone());
+        }
+        let f = Arc::new(std::fs::File::open(&self.log_path).map_err(io_err)?);
+        *g = Some((f.clone(), ino));
+        Ok(f)
     }
 
     /// After the database is open: whether the local log still matches what
@@ -629,23 +1068,50 @@ impl SpaceShipper {
         self.lock().shipped >= n
     }
 
-    fn enqueue(self: &Arc<Self>, st: &mut ShipState, obj: Obj) -> u64 {
+    /// Queues a round of puts for the space unless one is queued. A put
+    /// starts at least `interval` after the last one started, so a commit
+    /// on an idle space ships at once and a busy one ships about every
+    /// `interval`.
+    fn kick(self: &Arc<Self>, st: &mut ShipState) {
+        if st.scheduled || st.fenced || st.abandoned || st.released {
+            return;
+        }
+        st.scheduled = true;
+        let now = Instant::now();
+        let due = st
+            .last_put
+            .map_or(now, |t| (t + self.cfg.interval).max(now));
+        self.pool.schedule(Task::Round(self.clone()), due);
+    }
+
+    fn enqueue(self: &Arc<Self>, st: &mut ShipState, work: Work, start: u64) -> u64 {
         st.captured += 1;
-        st.unshipped_bytes += obj.payload.len() as u64;
-        st.pending.push_back(Job {
-            obj,
+        let job = Job {
+            work,
+            generation: st.generation,
+            start,
             upto: st.captured,
-        });
-        let _ = self.notify.send(self.clone());
+        };
+        st.unshipped_bytes += job.bytes();
+        let ready = job.ready();
+        st.pending.push_back(job);
+        if ready {
+            self.kick(st);
+        }
         st.captured
     }
 
-    /// After a commit: queues the new bytes of the local log. Returns the
-    /// commit index a `Durable` wait needs.
+    /// After a commit: queues the new bytes of the local log, which the
+    /// uploader reads from the file as it stores them. Returns the commit
+    /// index a `Durable` wait needs.
     pub(crate) fn after_commit(self: &Arc<Self>) -> DpResult<u64> {
-        use std::io::{Read, Seek, SeekFrom};
+        use std::os::unix::fs::MetadataExt;
         let mut st = self.lock();
-        let len = self.log_len()?;
+        let (len, ino) = match std::fs::metadata(&self.log_path) {
+            Ok(m) => (m.len(), m.ino()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, 0),
+            Err(e) => return Err(io_err(e)),
+        };
         if len < st.read_off {
             return Err(DataPlaneError::Internal(
                 "the local log shrank without an engine checkpoint".into(),
@@ -654,83 +1120,76 @@ impl SpaceShipper {
         if len == st.read_off {
             return Ok(st.captured);
         }
-        let mut f = std::fs::File::open(&self.log_path)
-            .map_err(|e| DataPlaneError::Unavailable(e.to_string()))?;
-        f.seek(SeekFrom::Start(st.read_off))
-            .map_err(|e| DataPlaneError::Unavailable(e.to_string()))?;
-        let mut bytes = vec![0; (len - st.read_off) as usize];
-        f.read_exact(&mut bytes)
-            .map_err(|e| DataPlaneError::Unavailable(e.to_string()))?;
-        let obj = Obj {
-            kind: Kind::Frames,
-            epoch: self.epoch,
-            generation: st.generation,
+        let range = Arc::new(FrameRange {
+            file: self.log_handle(ino)?,
             start: st.read_off,
-            payload: bytes,
-        };
+            len: len - st.read_off,
+            spilled: Mutex::new(None),
+        });
+        let start = st.read_off;
         st.read_off = len;
-        Ok(self.enqueue(&mut st, obj))
+        Ok(self.enqueue(&mut st, Work::Frames(range), start))
     }
 
+    /// Whether the log has passed the checkpoint threshold and the last
+    /// checkpoint's image is out of the database file.
     pub(crate) fn checkpoint_due(&self) -> bool {
-        self.lock().read_off >= self.cfg.checkpoint_bytes
+        let st = self.lock();
+        !st.imaging && st.read_off >= self.cfg.checkpoint_bytes
     }
 
-    /// After an engine checkpoint (`TRUNCATE`): queues the pages that
-    /// changed since the image the log holds (or a full base), and starts a
-    /// new generation.
+    /// Before an engine checkpoint, which truncates the local log: copies
+    /// into memory the log bytes still queued or being uploaded.
+    pub(crate) fn before_checkpoint(&self) -> DpResult<()> {
+        let st = self.lock();
+        for j in &st.pending {
+            if let Work::Frames(r) = &j.work {
+                r.spill().map_err(io_err)?;
+            }
+        }
+        for r in &st.inflight {
+            r.spill().map_err(io_err)?;
+        }
+        Ok(())
+    }
+
+    /// After an engine checkpoint (`TRUNCATE`): starts a new generation and
+    /// queues its image, which an uploader thread builds from the database
+    /// file (the pages that changed since the image the log holds, or a
+    /// full base) and stores beside the log. The next checkpoint waits for
+    /// that. The commit does no more than this.
     pub(crate) fn after_checkpoint(self: &Arc<Self>) -> DpResult<u64> {
-        let io = |e: std::io::Error| DataPlaneError::Unavailable(e.to_string());
         let wal = PathBuf::from(format!("{}-wal", self.db_path.display()));
         if std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0) {
             return Err(DataPlaneError::Internal(
                 "the WAL is not empty after a TRUNCATE checkpoint".into(),
             ));
         }
-        let db = std::fs::read(&self.db_path).map_err(io)?;
         if self.log_len()? != 0 {
             return Err(DataPlaneError::Internal(
                 "the logical log is not empty after a TRUNCATE checkpoint".into(),
             ));
         }
-        let ps = page_size(&db);
-        let hashes = page_hashes(&db, ps);
         let mut st = self.lock();
         st.generation += 1;
         st.read_off = 0;
-        let changed: Vec<usize> = hashes
-            .iter()
-            .enumerate()
-            .filter(|(i, h)| st.pages.get(*i) != Some(*h))
-            .map(|(i, _)| i)
-            .collect();
-        let delta_bytes = (changed.len() * ps) as u64;
-        let full = st.pages.is_empty()
-            || st.page_size != ps
-            || st.delta_since_base + delta_bytes > db.len() as u64;
-        let obj = if full {
-            st.delta_since_base = 0;
-            Obj {
-                kind: Kind::Base,
-                epoch: self.epoch,
-                generation: st.generation,
-                start: 0,
-                payload: db,
-            }
-        } else {
-            let payload = encode_delta(&db, ps, &changed);
-            st.delta_since_base += payload.len() as u64;
-            Obj {
-                kind: Kind::Delta,
-                epoch: self.epoch,
-                generation: st.generation,
-                start: 0,
-                payload,
-            }
-        };
-        st.pages = hashes;
-        st.page_size = ps;
-        Ok(self.enqueue(&mut st, obj))
+        st.imaging = true;
+        let generation = st.generation;
+        let nonce = nonce();
+        let n = self.enqueue(
+            &mut st,
+            Work::Image {
+                kind: Kind::BaseRef,
+                nonce,
+                ready: false,
+            },
+            0,
+        );
+        self.pool.schedule(
+            Task::Image(self.clone(), ImageWork::Prepare { generation, nonce }),
+            Instant::now(),
+        );
+        Ok(n)
     }
 
     /// Waits until commit `n` is stored. Fails with `InstanceSuperseded`
@@ -779,62 +1238,92 @@ impl SpaceShipper {
         (st.captured, st.shipped)
     }
 
-    /// Uploads everything queued, in order: consecutive frames as one
-    /// object, each base or delta on its own. Jobs are taken off the queue
-    /// under the lock and merged outside it, so the writer is never held up
-    /// by a copy; only this uploader takes jobs, so a failed put puts them
-    /// back at the front.
-    fn upload_pending(self: &Arc<Self>) {
+    /// Stores what is queued, in order, one object per put: consecutive
+    /// frames of a generation together (and with the image reference that
+    /// starts it), each streamed from the local log. Jobs are taken off the
+    /// queue under the lock and the put runs outside it; only this space's
+    /// round takes jobs, so a failed put puts them back at the front. Runs
+    /// on an uploader thread; another space's slow put does not delay it.
+    fn run_round(self: &Arc<Self>) {
         loop {
             let (seq, jobs) = {
                 let mut st = self.lock();
-                if st.fenced || st.abandoned || st.released || st.pending.is_empty() {
+                if st.fenced
+                    || st.abandoned
+                    || st.released
+                    || !st.pending.front().is_some_and(Job::ready)
+                {
+                    st.scheduled = false;
                     return;
                 }
-                let mut jobs = vec![st.pending.pop_front().expect("non-empty")];
-                if jobs[0].obj.kind == Kind::Frames {
-                    let mut end = jobs[0].obj.start + jobs[0].obj.payload.len() as u64;
-                    while let Some(j) = st.pending.front() {
-                        if j.obj.kind != Kind::Frames
-                            || j.obj.generation != jobs[0].obj.generation
-                            || j.obj.start != end
-                        {
-                            break;
-                        }
-                        end += j.obj.payload.len() as u64;
-                        jobs.push(st.pending.pop_front().expect("front"));
-                    }
+                let now = Instant::now();
+                if let Some(due) = st.last_put.map(|t| t + self.cfg.interval)
+                    && due > now
+                {
+                    // The `scheduled` mark stays: this round continues then.
+                    drop(st);
+                    self.pool.schedule(Task::Round(self.clone()), due);
+                    return;
                 }
+                st.last_put = Some(now);
+                let first = st.pending.pop_front().expect("non-empty");
+                let (generation, mut end) = (first.generation, 0);
+                if matches!(first.work, Work::Frames(_)) {
+                    end = first.start + first.bytes();
+                }
+                let mut jobs = vec![first];
+                while let Some(j) = st.pending.front() {
+                    if !matches!(j.work, Work::Frames(_))
+                        || j.generation != generation
+                        || j.start != end
+                    {
+                        break;
+                    }
+                    end += j.bytes();
+                    jobs.push(st.pending.pop_front().expect("front"));
+                }
+                st.inflight = jobs
+                    .iter()
+                    .filter_map(|j| match &j.work {
+                        Work::Frames(r) => Some(r.clone()),
+                        Work::Image { .. } => None,
+                    })
+                    .collect();
                 (st.next_seq, jobs)
             };
             let upto = jobs.last().expect("non-empty").upto;
-            let nbytes: u64 = jobs.iter().map(|j| j.obj.payload.len() as u64).sum();
-            let body = {
-                let first = &jobs[0].obj;
-                let mut v = Vec::with_capacity(HEADER + nbytes as usize);
-                v.extend_from_slice(MAGIC);
-                v.push(first.kind as u8);
-                v.extend_from_slice(&first.epoch.to_le_bytes());
-                v.extend_from_slice(&first.generation.to_le_bytes());
-                v.extend_from_slice(&first.start.to_le_bytes());
-                for j in &jobs {
-                    v.extend_from_slice(&j.obj.payload);
-                }
-                v
+            let nbytes: u64 = jobs.iter().map(Job::bytes).sum();
+            let first = &jobs[0];
+            let mut body = Body::default();
+            let (kind, start) = match &first.work {
+                Work::Frames(_) => (Kind::Frames, first.start),
+                Work::Image { kind, nonce, .. } => (*kind, *nonce),
             };
+            body.push_mem(header_bytes(kind, self.epoch, first.generation, start));
+            for j in &jobs {
+                if let Work::Frames(r) = &j.work {
+                    body.push(Seg::Frames(r.clone()));
+                }
+            }
             let key = format!("{}{seq:020}", self.log_prefix);
-            let mut stored = match self.cfg.store.put_if_absent(&key, &body) {
+            let stored = match self.cfg.store.put_if_absent_body(&key, &body) {
                 Ok(true) => Ok(()),
                 // The sequence is taken: ours (a retried put that landed)
                 // or a newer owner's.
                 Ok(false) => match self.cfg.store.get(&key) {
-                    Ok(Some(b)) if b == body => Ok(()),
+                    Ok(Some(b))
+                        if b.len() as u64 == body.len()
+                            && body.head(HEADER).is_ok_and(|h| b[..HEADER] == h[..]) =>
+                    {
+                        Ok(())
+                    }
                     Ok(Some(_)) => Err(None),
                     Ok(None) | Err(_) => Err(Some(format!("{key} taken but unreadable"))),
                 },
                 Err(e) => Err(Some(e)),
             };
             let mut st = self.lock();
+            st.inflight.clear();
             match stored {
                 Ok(()) => {
                     st.next_seq += 1;
@@ -847,27 +1336,210 @@ impl SpaceShipper {
                     // A different object at our next sequence: a takeover by
                     // another epoch. Stop for good.
                     st.fenced = true;
+                    st.scheduled = false;
                     self.cv.notify_all();
                     return;
                 }
-                Err(Some(ref mut e)) => {
-                    st.last_error = Some(std::mem::take(e));
+                Err(Some(e)) => {
+                    st.last_error = Some(e);
                     for j in jobs.into_iter().rev() {
                         st.pending.push_front(j);
                     }
                     drop(st);
-                    self.retry_later();
+                    self.pool.schedule(
+                        Task::Round(self.clone()),
+                        Instant::now() + Duration::from_millis(100),
+                    );
                     return;
                 }
             }
         }
     }
 
-    fn retry_later(self: &Arc<Self>) {
-        let me = self.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            let _ = me.notify.send(me.clone());
-        });
+    /// Builds and stores a checkpoint's image, then lets its reference
+    /// ship. The image goes to its own key, in parallel with the objects
+    /// before it, so the sequence waits only for the image to exist.
+    fn run_image(self: &Arc<Self>, work: ImageWork) {
+        let retry = |work: ImageWork, err: String| {
+            self.lock().last_error = Some(err);
+            self.pool.schedule(
+                Task::Image(self.clone(), work),
+                Instant::now() + Duration::from_millis(100),
+            );
+        };
+        let gone = {
+            let mut st = self.lock();
+            let gone = st.fenced || st.abandoned || st.released;
+            if gone {
+                st.imaging = false;
+            }
+            gone
+        };
+        if gone {
+            if let ImageWork::Upload {
+                staged: Some(p), ..
+            } = &work
+            {
+                let _ = std::fs::remove_file(p);
+            }
+            return;
+        }
+        match work {
+            ImageWork::Prepare { generation, nonce } => {
+                match self.prepare_image(generation, nonce) {
+                    Ok(up) => self.run_image(up),
+                    Err(e) => retry(ImageWork::Prepare { generation, nonce }, format!("{e:?}")),
+                }
+            }
+            ImageWork::Upload {
+                generation,
+                nonce,
+                kind,
+                body,
+                staged,
+            } => {
+                let key = image_key(&self.img_prefix, self.epoch, generation, nonce);
+                match self.cfg.store.put_if_absent_body(&key, &body) {
+                    // Existing: our own earlier attempt (the key is ours).
+                    Ok(_) => {
+                        if let Some(p) = &staged {
+                            let _ = std::fs::remove_file(p);
+                        }
+                        let mut st = self.lock();
+                        if kind == Kind::DeltaRef {
+                            // A delta was read from the database file all
+                            // along; a base from its copy.
+                            st.imaging = false;
+                        }
+                        for j in &mut st.pending {
+                            if let Work::Image {
+                                kind: k,
+                                nonce: n,
+                                ready,
+                            } = &mut j.work
+                                && *n == nonce
+                            {
+                                *k = kind;
+                                *ready = true;
+                            }
+                        }
+                        self.kick(&mut st);
+                    }
+                    Err(e) => retry(
+                        ImageWork::Upload {
+                            generation,
+                            nonce,
+                            kind,
+                            body,
+                            staged,
+                        },
+                        e,
+                    ),
+                }
+            }
+        }
+    }
+
+    /// Reads the database file after a checkpoint: hashes its pages,
+    /// compares them with the image the log holds, and describes what to
+    /// store. A delta streams from the database file, which the next
+    /// checkpoint then waits for; a full base is first copied aside.
+    fn prepare_image(&self, generation: u64, nonce: u64) -> DpResult<ImageWork> {
+        use std::os::unix::fs::FileExt;
+        let file = Arc::new(std::fs::File::open(&self.db_path).map_err(io_err)?);
+        let len = file.metadata().map_err(io_err)?.len();
+        let mut head = [0u8; 100];
+        let n = (len as usize).min(100);
+        file.read_exact_at(&mut head[..n], 0).map_err(io_err)?;
+        let ps = page_size(&head[..n]);
+        let hashes = file_page_hashes(&file, len, ps).map_err(io_err)?;
+        let mut st = self.lock();
+        let changed: Vec<usize> = hashes
+            .iter()
+            .enumerate()
+            .filter(|(i, h)| st.pages.get(*i) != Some(*h))
+            .map(|(i, _)| i)
+            .collect();
+        let delta_bytes = (changed.len() * ps) as u64;
+        let full =
+            st.pages.is_empty() || st.page_size != ps || st.delta_since_base + delta_bytes > len;
+        let mut body = Body::default();
+        if full {
+            drop(st);
+            let staged = PathBuf::from(format!("{}-img-{nonce:016x}", self.db_path.display()));
+            std::fs::copy(&self.db_path, &staged).map_err(io_err)?;
+            let f = Arc::new(std::fs::File::open(&staged).map_err(io_err)?);
+            let n = f.metadata().map_err(io_err)?.len();
+            body.push(Seg::File {
+                file: f,
+                offset: 0,
+                len: n,
+            });
+            let mut st = self.lock();
+            st.delta_since_base = 0;
+            st.pages = hashes;
+            st.page_size = ps;
+            // The copy is the image: the next checkpoint may go ahead.
+            st.imaging = false;
+            Ok(ImageWork::Upload {
+                generation,
+                nonce,
+                kind: Kind::BaseRef,
+                body,
+                staged: Some(staged),
+            })
+        } else {
+            body.push_mem(delta_header(len, ps, changed.len()));
+            for &n in &changed {
+                body.push_mem((n as u32).to_le_bytes().to_vec());
+                let at = (n * ps) as u64;
+                body.push(Seg::File {
+                    file: file.clone(),
+                    offset: at,
+                    len: (ps as u64).min(len - at),
+                });
+            }
+            st.delta_since_base += body.len();
+            st.pages = hashes;
+            st.page_size = ps;
+            Ok(ImageWork::Upload {
+                generation,
+                nonce,
+                kind: Kind::DeltaRef,
+                body,
+                staged: None,
+            })
+        }
+    }
+}
+
+/// A checkpoint image's two steps.
+enum ImageWork {
+    /// Hash the database file and decide what to store.
+    Prepare { generation: u64, nonce: u64 },
+    /// Store it.
+    Upload {
+        generation: u64,
+        nonce: u64,
+        kind: Kind,
+        body: Body,
+        /// A copy of the database file made for the upload.
+        staged: Option<PathBuf>,
+    },
+}
+
+/// Removes the copies of the database file left by a base upload that a
+/// crash cut short.
+fn remove_staged(db_path: &Path) {
+    let (Some(dir), Some(name)) = (db_path.parent(), db_path.file_name()) else {
+        return;
+    };
+    let stem = format!("{}-img-", name.to_string_lossy());
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().starts_with(&stem) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
     }
 }
