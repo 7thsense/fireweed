@@ -29,6 +29,13 @@ Breaking for `fireweed-turso` and for `fireweed` configs that ship the log.
   request id, durability and `replayed` are not stored), and a program reuses the space's
   parsed schema while `fw_space` holds the same version. Records in the earlier form still
   replay.
+- `fireweed-turso` (perf): a queue table drops its `claim_at` column. The claim index is
+  now the partial `(due_at, priority, id) WHERE state IN ('pending', 'leased')` and the
+  retention index the partial `(finished_at) WHERE finished_at IS NOT NULL`, so a state
+  change writes one fewer column and inserts, claims and renewals no longer write the
+  retention index. A space made by an earlier release is upgraded when it opens (it
+  builds the two indexes, drops the old `_claim` and `_fin`, and leaves `claim_at`
+  unused).
 
 ## [0.39.0] - 2026-12-03
 

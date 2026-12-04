@@ -47,6 +47,8 @@ pub mod s3;
 pub mod ship;
 mod sql;
 mod time;
+#[cfg(test)]
+mod upgrade_test;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -348,6 +350,7 @@ impl Session {
             for s in ddl::CATALOG {
                 db.batch(&if_not_exists(s))?;
             }
+            upgrade_layout(&mut db)?;
             return Ok(OpenSpace {
                 db,
                 floor: i64::MIN,
@@ -368,6 +371,7 @@ impl Session {
         for s in ddl::CATALOG {
             db.batch(&if_not_exists(s))?;
         }
+        upgrade_layout(&mut db)?;
         let mut sp = OpenSpace {
             db,
             floor: i64::MIN,
@@ -679,6 +683,37 @@ impl Session {
 fn if_not_exists(s: &str) -> String {
     s.replacen("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1)
         .replacen("CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ", 1)
+}
+
+/// Opening a space made by an earlier release: gives each queue table the
+/// current indexes (see [`ddl::layout_upgrade`]) in one transaction, once.
+/// A space with no schema yet has nothing to upgrade.
+fn upgrade_layout(db: &mut Db) -> Result<()> {
+    let Some(row) = db.query_opt("SELECT schema_doc FROM fw_space", &[])? else {
+        return Ok(());
+    };
+    let schema: Schema = serde_json::from_str(row[0].text()?)
+        .map_err(|e| Error::Unavailable(format!("stored schema: {e}")))?;
+    for (name, decl) in &schema.queues {
+        let (index, stmts) = ddl::layout_upgrade(name, decl);
+        let current = db.query_opt(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?1",
+            &[Val::T(index)],
+        )?;
+        if current.is_some() {
+            continue;
+        }
+        db.begin_ddl()?;
+        let done = stmts
+            .iter()
+            .try_for_each(|s| db.batch(s))
+            .and_then(|()| db.batch("COMMIT"));
+        if let Err(e) = done {
+            let _ = db.batch("ROLLBACK");
+            return Err(e.into());
+        }
+    }
+    Ok(())
 }
 
 /// The level a program asks for; `durable` by default (API-008

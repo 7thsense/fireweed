@@ -133,26 +133,18 @@ impl Run<'_> {
                 let exh = ob.exhausted();
                 let after = format!("({now} + {})", q.int(st.after_ms.saturating_mul(1000)));
                 let mut sets: Vec<String> = match st.outcome {
-                    Settle::Complete => vec![
-                        "state = 'complete'".into(),
-                        format!("finished_at = {now}"),
-                        "claim_at = NULL".into(),
-                    ],
-                    Settle::Fail => vec![
-                        "state = 'failed'".into(),
-                        format!("finished_at = {now}"),
-                        "claim_at = NULL".into(),
-                    ],
+                    Settle::Complete => {
+                        vec!["state = 'complete'".into(), format!("finished_at = {now}")]
+                    }
+                    Settle::Fail => vec!["state = 'failed'".into(), format!("finished_at = {now}")],
                     Settle::Retry => vec![
                         format!("state = CASE WHEN {exh} THEN 'failed' ELSE 'pending' END"),
                         format!("finished_at = CASE WHEN {exh} THEN {now} END"),
                         format!("due_at = {after}"),
-                        format!("claim_at = CASE WHEN {exh} THEN NULL ELSE {after} END"),
                     ],
                     Settle::Release => vec![
                         "state = 'pending'".into(),
                         format!("due_at = {after}"),
-                        format!("claim_at = {after}"),
                         format!("attempts = max({}.attempts - 1, 0)", ob.alias),
                     ],
                 };
@@ -166,7 +158,7 @@ impl Run<'_> {
                 let mut q = Q::new(self.now);
                 let now = q.now();
                 let until = format!("({now} + {})", q.int(r.lease_ms.saturating_mul(1000)));
-                let sets = vec![format!("due_at = {until}"), format!("claim_at = {until}")];
+                let sets = vec![format!("due_at = {until}")];
                 let ids = self.lease_update(&ob, q, sets, &[], &r.items)?;
                 self.leased(&ob, &[], &[], &r.items, r.require_all, ids)
             }
@@ -483,9 +475,9 @@ impl Run<'_> {
         // items are due or most are sleeping. The CASE keeps the planner off
         // the state index.
         q.sql = format!(
-            "SELECT o.id FROM \"{t}\" AS o{hint} WHERE o.claim_at <= {bound} \
+            "SELECT o.id FROM \"{t}\" AS o{hint} WHERE o.state IN {ACTIVE} AND o.due_at <= {bound} \
              AND (CASE WHEN o.state = 'pending' THEN o.due_at <= {elig} ELSE o.due_at <= {now} AND NOT ({exh}) END){filt} \
-             ORDER BY o.claim_at, o.priority{desc}, o.id LIMIT {n}",
+             ORDER BY o.due_at, o.priority{desc}, o.id LIMIT {n}",
             t = ob.table,
             exh = ob.exhausted(),
         );
@@ -505,7 +497,7 @@ impl Run<'_> {
         // token; results come back in claim order.
         let sql = format!(
             "UPDATE \"{}\" SET state = 'leased', lease_token = lower(hex(randomblob(16))), lease_owner = ?1, \
-             due_at = ?2, claim_at = ?2, attempts = attempts + 1, version = ?3, updated_at = ?4 \
+             due_at = ?2, attempts = attempts + 1, version = ?3, updated_at = ?4 \
              WHERE id IN (SELECT value FROM json_each(?5)) RETURNING {}, lease_token",
             ob.table,
             returning.join(", ")
@@ -726,9 +718,6 @@ impl Run<'_> {
             }
             sets.push(format!("state = {state_expr}"));
             sets.push(format!("due_at = {due_expr}"));
-            sets.push(format!(
-                "claim_at = CASE WHEN ({state_expr}) IN {ACTIVE} THEN ({due_expr}) END"
-            ));
         }
         if let Some(ttl) = o.table().and_then(|t| t.decl.expire_after_write) {
             sets.push(format!(
@@ -865,8 +854,8 @@ impl Run<'_> {
         let cols: String = fields.iter().map(|(f, _)| format!(", \"f_{f}\"")).collect();
         let marks: String = (0..fields.len()).map(|i| format!(", ?{}", 8 + i)).collect();
         let insert = format!(
-            "INSERT INTO \"{t}\" (id, key, state, priority, due_at, claim_at, attempts, version, created_at, updated_at, body{cols}) \
-             VALUES (?1, ?2, 'pending', ?3, ?4, ?4, 0, ?5, ?6, ?6, ?7{marks})",
+            "INSERT INTO \"{t}\" (id, key, state, priority, due_at, attempts, version, created_at, updated_at, body{cols}) \
+             VALUES (?1, ?2, 'pending', ?3, ?4, 0, ?5, ?6, ?6, ?7{marks})",
             t = ob.table
         );
         let lookup = format!(
@@ -1133,7 +1122,6 @@ impl Run<'_> {
                     &format!(
                         "UPDATE \"{t}\" SET state = CASE WHEN {exh} THEN 'failed' ELSE 'pending' END, \
                          finished_at = CASE WHEN {exh} THEN {a}.due_at END, \
-                         claim_at = CASE WHEN {exh} THEN NULL ELSE {a}.due_at END, \
                          lease_token = NULL, lease_owner = NULL, version = ?1 \
                          WHERE id IN (SELECT value FROM json_each(?2))",
                         t = ob.table
@@ -1147,7 +1135,7 @@ impl Run<'_> {
                 .db
                 .query(
                     &format!(
-                        "SELECT id FROM \"{}\" WHERE finished_at <= ?1 LIMIT ?2",
+                        "SELECT id FROM \"{}\" WHERE finished_at IS NOT NULL AND finished_at <= ?1 LIMIT ?2",
                         ob.table
                     ),
                     &[Val::I(bound), Val::I(batch)],

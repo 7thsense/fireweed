@@ -42,9 +42,10 @@ ddx:
 >   and held shipping reports `tracked` then backpressure. `tests/s3.rs` (2)
 >   passes against MinIO.
 > - **Layout differences from PostgreSQL** (`ddl.rs`): timestamps are integer
->   microseconds; a queue's claim index is `(claim_at, priority, id)` over a
->   column that is null once an item finishes, because SQLite's and Turso's
->   planners don't use the partial index; an indexed `text_set` has a side
+>   microseconds; a queue's claim index is the partial
+>   `(due_at, priority, id) WHERE state IN ('pending', 'leased')`, which
+>   Turso's planner uses when the claim names it (this first used a
+>   `claim_at` column under a full index, since dropped); an indexed `text_set` has a side
 >   table of `(value, id)`. Every row a statement writes takes that
 >   statement's version, so a key's versions still never repeat.
 > - **Throughput** (`examples/throughput.rs`, since replaced by
