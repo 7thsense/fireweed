@@ -527,7 +527,7 @@ tables:
         .map(|e| e["status"].as_str().unwrap())
         .collect();
     assert_eq!(st, ["exists", "inserted", "exists"]);
-    // Values survive the round trip through the JSON batch.
+    // Values survive the round trip.
     let big_int = 9_007_199_254_740_993_i64;
     run(
         "edge",
@@ -552,4 +552,40 @@ tables:
     assert_eq!(row["note"], "say \"hi\" 7 'x' \\ é");
     assert_eq!(row["n"], 7);
     assert_eq!(row["f"], 7.5);
+}
+
+/// Rows too wide for one statement's parameters are split across
+/// statements, none lost.
+#[test]
+fn wide_inserts_split_across_statements() {
+    let dir = scratch("wide");
+    let s = engine(&dir, None);
+    let fields: String = (0..40)
+        .map(|i| format!("      c{i}: {{type: int}}\n"))
+        .collect();
+    let schema: Schema = from_yaml(&format!(
+        "version: 1\nrequest_retention: 10m\nqueues:\n  work:\n    max_attempts: 2\n    fields:\n{fields}"
+    ))
+    .unwrap();
+    s.blocking_apply_schema("t", "s", &schema, None).unwrap();
+    let rows: Vec<_> = (0..1000)
+        .map(|i| {
+            let mut r = json!({"key": format!("w{i}")});
+            for c in 0..40 {
+                r[format!("c{c}")] = json!(i * 100 + c);
+            }
+            r
+        })
+        .collect();
+    let p: Program = serde_json::from_value(json!({
+        "request_id": "wide", "issued_at": T0,
+        "statements": [
+            {"insert": {"into": "work", "rows": rows}},
+            {"select": {"from": "work", "where": {"eq": ["key", "w999"]}, "fields": ["c0", "c39"], "limit": 1}},
+        ],
+    }))
+    .unwrap();
+    let r = s.blocking_execute("t", "s", &p).unwrap();
+    assert_eq!(r.results[0].as_array().unwrap().len(), 1000);
+    assert_eq!(r.results[1][0], json!({"c0": 99900, "c39": 99939}));
 }

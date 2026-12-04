@@ -23,10 +23,11 @@ Breaking for `fireweed-turso` and for `fireweed` configs that ship the log.
   `Backend::release` when the grant ends. Both do nothing for PostgreSQL.
 - `fireweed-cli`: `acquire` (with `epoch`) and `release` ops.
   `scripts/perf/configs/turso-ship.yaml` sets `epoch: 1`.
-- `fireweed-turso`: an insert statement writes its rows with one
-  `INSERT … SELECT … FROM json_each`, after one lookup of the batch's keys, instead of a
-  lookup and an INSERT per row. A 1,000-row insert no longer runs about 2,000 SQL
-  statements; its count doesn't grow with the rows. Results and rejections are unchanged.
+- `fireweed-turso`: an insert statement looks up its batch's keys with one query and
+  writes its rows with one multi-row `INSERT ... VALUES`, instead of a lookup and an
+  INSERT per row. A 1,000-row insert no longer runs about 2,000 SQL statements; the
+  count doesn't grow with the rows (a batch past 32,766 bound parameters is split).
+  Results and rejections are unchanged.
 
 ## [0.39.0] - 2026-12-03
 

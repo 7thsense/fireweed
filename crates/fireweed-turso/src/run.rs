@@ -77,11 +77,24 @@ pub struct Run<'a> {
     pub counters: &'a mut Counters,
 }
 
-/// Column `i` of a row array held in a `json_each` row's `value`.
-fn jx(i: usize) -> String {
-    jx_of("value", i)
+/// Most parameters one statement binds.
+const MAX_PARAMS: usize = 32_766;
+
+/// A place in a multi-row `INSERT ... VALUES` tuple.
+enum Piece {
+    /// Column `n` of the row's parameters.
+    Row(usize),
+    /// Literal SQL, or a shared parameter (`?1`...).
+    Sql(&'static str),
 }
 
+/// The `INSERT ... VALUES ` prefix and the shape of each row's tuple.
+struct Values {
+    head: String,
+    tuple: Vec<Piece>,
+}
+
+/// Element `i` of a JSON array held in `from`.
 fn jx_of(from: &str, i: usize) -> String {
     format!("json_extract({from}, '$[{i}]')")
 }
@@ -878,26 +891,46 @@ impl Run<'_> {
         ))
     }
 
-    /// Writes `rows` (each: the columns after the constants) with one
-    /// `INSERT … SELECT … FROM json_each(?1)`; `sql` takes the rows' JSON as
-    /// `?1` and `consts` from `?2`. Rows in `doomed` are deleted first, so a
-    /// key they held can be taken again.
+    /// Writes `rows` with multi-row `INSERT ... VALUES` statements: one
+    /// unless the rows carry more parameters than `MAX_PARAMS`. Each row's
+    /// parameters fill the tuple's [`Piece::Row`] places, after `consts`
+    /// (`?1`...). Rows in `doomed` are deleted first, so a key they held can
+    /// be taken again.
     fn flush_rows(
         &mut self,
         ob: &Obj<'_>,
-        sql: &str,
+        insert: &Values,
         consts: &[Val],
         doomed: &mut Vec<i64>,
         rows: &mut Vec<Vec<Val>>,
     ) -> Result<()> {
         self.delete_rows(ob, doomed)?;
         doomed.clear();
-        if rows.is_empty() {
+        let Some(width) = rows.first().map(Vec::len) else {
             return Ok(());
+        };
+        let per = (MAX_PARAMS.saturating_sub(consts.len()) / width).max(1);
+        for chunk in rows.chunks(per) {
+            let mut sql = insert.head.clone();
+            let mut p = consts.to_vec();
+            for (r, row) in chunk.iter().enumerate() {
+                sql.push_str(if r == 0 { "(" } else { ",(" });
+                for (i, piece) in insert.tuple.iter().enumerate() {
+                    if i > 0 {
+                        sql.push_str(", ");
+                    }
+                    match piece {
+                        Piece::Row(c) => {
+                            sql.push_str(&format!("?{}", consts.len() + 1 + r * width + c));
+                        }
+                        Piece::Sql(t) => sql.push_str(t),
+                    }
+                }
+                sql.push(')');
+                p.extend(row.iter().cloned());
+            }
+            self.db.exec(&sql, &p)?;
         }
-        let mut p = vec![rows_json(rows)?];
-        p.extend_from_slice(consts);
-        self.db.exec(sql, &p)?;
         rows.clear();
         Ok(())
     }
@@ -912,19 +945,27 @@ impl Run<'_> {
             decl.fields.iter().map(|(f, d)| (f, d.ty)).collect();
         let cols: String = fields.iter().map(|(f, _)| format!(", \"f_{f}\"")).collect();
         // Row columns: id, key, priority, due, body, then the fields.
-        let marks: String = (0..fields.len())
-            .map(|i| format!(", {}", jx(5 + i)))
-            .collect();
-        let insert = format!(
-            "INSERT INTO \"{t}\" (id, key, state, priority, due_at, claim_at, attempts, version, created_at, updated_at, body{cols}) \
-             SELECT {}, {}, 'pending', {}, {d}, {d}, 0, ?2, ?3, ?3, {}{marks} FROM json_each(?1)",
-            jx(0),
-            jx(1),
-            jx(2),
-            jx(4),
-            d = jx(3),
-            t = ob.table
-        );
+        let mut tuple = vec![
+            Piece::Row(0),
+            Piece::Row(1),
+            Piece::Sql("'pending'"),
+            Piece::Row(2),
+            Piece::Row(3),
+            Piece::Row(3),
+            Piece::Sql("0"),
+            Piece::Sql("?1"),
+            Piece::Sql("?2"),
+            Piece::Sql("?2"),
+            Piece::Row(4),
+        ];
+        tuple.extend((0..fields.len()).map(|i| Piece::Row(5 + i)));
+        let insert = Values {
+            head: format!(
+                "INSERT INTO \"{t}\" (id, key, state, priority, due_at, claim_at, attempts, version, created_at, updated_at, body{cols}) VALUES ",
+                t = ob.table
+            ),
+            tuple,
+        };
         let consts = [Val::I(version), Val::I(self.now)];
         // The stored items holding the batch's keys, one lookup.
         let mut known: HashMap<String, (i64, Option<i64>)> = HashMap::new();
@@ -1016,15 +1057,21 @@ impl Run<'_> {
             decl.fields.iter().map(|(f, d)| (f, d.ty)).collect();
         let cols: String = fields.iter().map(|(f, _)| format!(", \"f_{f}\"")).collect();
         // Row columns: id, then the fields.
-        let marks: String = (0..fields.len())
-            .map(|i| format!(", {}", jx(1 + i)))
-            .collect();
-        let insert = format!(
-            "INSERT INTO \"{t}\" (id, version, created_at, updated_at, expires_at{cols}) \
-             SELECT {}, ?2, ?3, ?3, ?4{marks} FROM json_each(?1)",
-            jx(0),
-            t = ob.table
-        );
+        let mut tuple = vec![
+            Piece::Row(0),
+            Piece::Sql("?1"),
+            Piece::Sql("?2"),
+            Piece::Sql("?2"),
+            Piece::Sql("?3"),
+        ];
+        tuple.extend((0..fields.len()).map(|i| Piece::Row(1 + i)));
+        let insert = Values {
+            head: format!(
+                "INSERT INTO \"{t}\" (id, version, created_at, updated_at, expires_at{cols}) VALUES ",
+                t = ob.table
+            ),
+            tuple,
+        };
         let consts = [
             Val::I(version),
             Val::I(self.now),
