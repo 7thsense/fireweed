@@ -21,6 +21,17 @@ Breaking for `fireweed-turso` and for `fireweed` configs that ship the log.
   epoch; without it (the new default, previously `epoch: 1`), call the new
   `Backend::acquire(tenant, space, epoch)` for each space the control plane grants, and
   `Backend::release` when the grant ends. Both do nothing for PostgreSQL.
+- `fireweed-turso`, shipping (performance): a commit no longer reads the log or the database
+  file. The engine queues the log's new byte range and uploads it from the file in chunks.
+  After a `TRUNCATE` checkpoint, an uploader thread hashes the database file and stores the
+  changed pages (or a full base) beside the log, and a small log object (new kinds `BaseRef`
+  and `DeltaRef`, which also carry the new generation's first frames) references them; older
+  logs restore unchanged. Uploads run on a pool of threads (`Shipping::upload_threads`,
+  default 8): a space's puts stay in order, but another space's slow put no longer delays it,
+  and a put starts as soon as `interval` has passed since the space's last one instead of
+  after a fixed wait, or at once while a `durable` request waits (so the interval gathers
+  `tracked` commits but no longer adds to a `durable` request's latency). New `LogStore::put_if_absent_body` (default: buffer and call
+  `put_if_absent`), implemented streaming for `DirLogStore` and `S3LogStore`.
 - `fireweed-cli`: `acquire` (with `epoch`) and `release` ops.
   `scripts/perf/configs/turso-ship.yaml` sets `epoch: 1`.
 - `fireweed-turso`: a program writes its request record once, with its response, instead of

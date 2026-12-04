@@ -363,7 +363,7 @@ impl Session {
         let uploader = self
             .shared
             .uploader
-            .get_or_init(|| ship::Uploader::start(ship_cfg.interval));
+            .get_or_init(|| ship::Uploader::start(ship_cfg.upload_threads));
         let epoch = epoch.expect("an epoch whenever the engine ships");
         let opened = ship::SpaceShipper::open(ship_cfg, epoch, key, db_path, uploader)?;
         let mut db = open_db()?;
@@ -381,6 +381,7 @@ impl Session {
             _lock: lock_file,
         };
         if opened.needs_base || !opened.shipper.matches_local_log()? {
+            opened.shipper.before_checkpoint()?;
             sp.db.checkpoint()?;
             opened.shipper.after_checkpoint()?;
         } else {
@@ -411,6 +412,7 @@ impl Session {
         let earlier = sh.watermarks().0;
         let mut n = sh.after_commit()?;
         if sh.checkpoint_due() {
+            sh.before_checkpoint()?;
             sp.db.checkpoint()?;
             n = sh.after_checkpoint()?;
         }
