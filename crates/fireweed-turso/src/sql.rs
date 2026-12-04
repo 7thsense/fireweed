@@ -74,12 +74,18 @@ fn unavailable(e: impl std::fmt::Display) -> DataPlaneError {
 #[derive(Debug, Default)]
 pub struct ScanProbe {
     scans: AtomicU64,
+    statements: AtomicU64,
 }
 
 #[cfg(feature = "probe")]
 impl ScanProbe {
     pub fn scans(&self) -> u64 {
         self.scans.load(Ordering::SeqCst)
+    }
+
+    /// SQL statements run so far (cache hits included).
+    pub fn statements(&self) -> u64 {
+        self.statements.load(Ordering::SeqCst)
     }
 }
 
@@ -250,6 +256,7 @@ impl Db {
     pub fn query(&mut self, sql: &str, p: &[Val]) -> DpResult<Vec<Vec<V>>> {
         #[cfg(feature = "probe")]
         if let Some(plans) = &mut self.plans {
+            plans.probe.statements.fetch_add(1, Ordering::SeqCst);
             Self::note(plans, &self.conn, sql, p)?;
         }
         Self::run(&mut self.cache, &self.conn, sql, p)
