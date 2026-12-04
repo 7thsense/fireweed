@@ -47,7 +47,8 @@ ddx:
 >   planners don't use the partial index; an indexed `text_set` has a side
 >   table of `(value, id)`. Every row a statement writes takes that
 >   statement's version, so a key's versions still never repeat.
-> - **Throughput** (`examples/throughput.rs`, tmpfs, 100,000 items, batches
+> - **Throughput** (`examples/throughput.rs`, since replaced by
+>   `scripts/perf/run.sh`; tmpfs, 100,000 items, batches
 >   of 100, claim then settle plus an audit row per item): SQLite 14,332
 >   items/s; Turso 3,648; Turso with shipping 3,421 tracked and 3,567 with
 >   durable claims. The interpreter engine below measured 5,068 (Turso), about
@@ -172,7 +173,8 @@ logical-log frame in `log_tx`, uploads it in `on_log_write_complete` (or buffers
 in `sync`), and completes the commit only after the PUT succeeds. A failed PUT fails the commit, and
 every later commit fails, so `sync` can never acknowledge an unstored prefix (issue #9512).
 
-**Harness.** Standalone crate `spikes/turso-mvcc-s3/`: the §3.4 `fw_items` schema with its three
+**Harness.** Standalone crate `spikes/turso-mvcc-s3/` (removed after commit 41a6adf4;
+`git checkout 41a6adf4 -- spikes/turso-mvcc-s3` restores it): the §3.4 `fw_items` schema with its three
 partial indexes, 200-byte payloads, B1 (enqueue in 10,000-row transactions) and B2 (claim 1,000 with
 the §3.5 statement, transition, finalize). Two B2 shapes:
 - staged: three commits per batch;
@@ -664,7 +666,9 @@ gap 1), so the engine can ship them without reading the file.
 - MinIO on the same machine;
 - the load-whole-queue engine above.
 
-Harness: `cargo run --release -p fireweed-local --features s3 --example gates -- b5|b6`.
+Harness: `cargo run --release -p fireweed-local --features s3 --example gates -- b5|b6` (removed
+with `fireweed-local`). `scripts/perf/run.sh` now measures B1, B2 and B5 on every backend; its
+header shows a B5 sweep. B6 has no harness.
 
 | Gate | Measured | Target |
 |---|---|---|

@@ -1,0 +1,31 @@
+[package]
+name = "fireweed"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+keywords = ["queue", "dsl", "postgresql", "turso", "workflow"]
+categories.workspace = true
+description = "Opens a Fireweed executor (PostgreSQL or Turso, with its log in S3) from a config file, as an Arc<dyn fireweed_dsl::Executor>."
+
+[dependencies]
+fireweed-dsl.workspace = true
+fireweed-postgres = { workspace = true, optional = true }
+fireweed-turso = { workspace = true, optional = true }
+serde = { version = "1", features = ["derive"] }
+
+[features]
+default = ["turso", "postgres"]
+# `backend: turso`.
+turso = ["dep:fireweed-turso"]
+# `backend: postgres`.
+postgres = ["dep:fireweed-postgres"]
+# `ship.s3`: the Turso executor's log in S3.
+s3 = ["turso", "fireweed-turso/s3"]
+
+[dev-dependencies]
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

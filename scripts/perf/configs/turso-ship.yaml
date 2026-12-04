@@ -1,0 +1,8 @@
+# Turso with the log shipped every ${SHIP_MS} ms to a local directory, with
+# ${PUT_DELAY_MS} ms before each put to model S3 (10: S3 Express, 40: S3 Standard).
+backend: turso
+dir: $dir/db
+ship:
+  dir: $dir/log
+  interval_ms: ${SHIP_MS}
+  put_delay_ms: ${PUT_DELAY_MS}

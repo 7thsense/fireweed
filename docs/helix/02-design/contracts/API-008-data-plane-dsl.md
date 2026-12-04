@@ -653,6 +653,10 @@ it starts:
 | PostgreSQL 18 | `fireweed_postgres::PgExecutor` | `PgExecutor::new(config)` (no TLS), or `with_connector` for TLS. Calls share a pool of connections. |
 | Turso MVCC, log in S3 | `fireweed_turso::TursoExecutor` | `TursoExecutor::open(Config::new(dir))` with `Shipping` over `S3LogStore` (feature `s3`); without shipping, for tests, in a temporary directory |
 
+A binary can instead read a config and call `fireweed::open` (ADR-027 D70),
+which builds either from `backend: postgres` with `url`, or `backend: turso`
+with `dir` and an optional `ship` to a directory or S3.
+
 Calls may run concurrently from many tasks; each is its own transaction.
 The implementations need a Tokio runtime. The Turso executor runs each call
 on Tokio's blocking pool, because it waits on fsync and, for `durable`, on

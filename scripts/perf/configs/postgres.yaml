@@ -1,0 +1,3 @@
+# Each run leaves its space (tenant "perf") behind: use a scratch database.
+backend: postgres
+url: ${FIREWEED_PG_TEST_URL}

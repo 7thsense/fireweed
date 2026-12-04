@@ -1075,7 +1075,10 @@ volume, rather than latency, becomes the limit.
 ## Reproduction
 
 The harness is `scripts/pg-layout-spike/` (a standalone Cargo project, not a
-workspace member):
+workspace member). It was removed after commit 41a6adf4, with the raw results
+below; `git checkout 41a6adf4 -- scripts/pg-layout-spike` restores both.
+PostgreSQL queue throughput through the DSL is now measured by
+`scripts/perf/run.sh`.
 
 ```bash
 cd scripts/pg-layout-spike

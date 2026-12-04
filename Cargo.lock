@@ -996,6 +996,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
 
 [[package]]
+name = "fireweed"
+version = "0.38.0"
+dependencies = [
+ "fireweed-dsl",
+ "fireweed-postgres",
+ "fireweed-turso",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "fireweed-cli"
+version = "0.38.0"
+dependencies = [
+ "fireweed",
+ "fireweed-dsl",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "fireweed-conformance"
 version = "0.38.0"
 dependencies = [
@@ -2006,9 +2029,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"
