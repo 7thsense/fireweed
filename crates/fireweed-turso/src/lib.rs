@@ -39,6 +39,7 @@
 mod ddl;
 mod err;
 mod executor;
+mod lane;
 mod lower;
 mod record;
 mod run;
@@ -109,6 +110,8 @@ struct Shared {
     /// With [`ship::Ownership::Granted`], the spaces granted and their
     /// epochs. Lock order: `spaces`, then `grants`.
     grants: Mutex<HashMap<SpaceKey, u64>>,
+    /// Each open space's thread (see [`lane`]).
+    lanes: Mutex<HashMap<SpaceKey, Arc<lane::Lane>>>,
     uploader: OnceLock<ship::Uploader>,
     abandoned: AtomicBool,
 }
@@ -143,6 +146,7 @@ impl TursoExecutor {
                 cfg,
                 spaces: Mutex::new(HashMap::new()),
                 grants: Mutex::new(HashMap::new()),
+                lanes: Mutex::new(HashMap::new()),
                 uploader: OnceLock::new(),
                 abandoned: AtomicBool::new(false),
             }),
@@ -212,6 +216,7 @@ impl TursoExecutor {
     /// (for example, a later owner fenced it); it is closed regardless.
     pub fn release(&self, key: &SpaceKey) -> Result<()> {
         lock(&self.shared.grants).remove(key);
+        lock(&self.shared.lanes).remove(key);
         let Some(h) = lock(&self.shared.spaces).remove(key) else {
             return Ok(());
         };
@@ -420,43 +425,51 @@ impl Session {
     }
 
     /// Runs `f` in a transaction on the space, commits, and ships.
-    fn transaction<T>(
+    fn transaction<T: Send + 'static>(
         &self,
         key: &SpaceKey,
         create: bool,
         write: bool,
         fsync: bool,
-        f: impl FnOnce(&mut Db, i64, &mut Counters) -> Result<(T, bool)>,
+        f: impl FnOnce(&mut Db, i64, &mut Counters) -> Result<(T, bool)> + Send + 'static,
     ) -> Result<(T, Wait)> {
         let h = self.space(key, create)?.ok_or(Error::SpaceNotFound)?;
-        let mut g = lock(&h);
-        let sp = &mut *g;
-        Self::admit(sp, write)?;
-        let now = self.now(sp);
-        sp.db.set_sync(fsync)?;
-        if create {
-            sp.db.begin_ddl()?;
-        } else {
-            sp.db.begin()?;
-        }
-        let mut counters = Counters::default();
-        if create {
-            sp.schema = None;
-        }
-        counters.schema = sp.schema.take();
-        let out = f(&mut sp.db, now, &mut counters)
-            .and_then(|out| counters.flush(&mut sp.db).map(|()| out))
-            .and_then(|out| sp.db.batch("COMMIT").map(|()| out).map_err(Error::from));
-        sp.schema = counters.schema.take();
-        let (out, replay) = match out {
-            Ok(x) => x,
-            Err(e) => {
-                let _ = sp.db.batch("ROLLBACK");
-                return Err(e);
+        let lane = lock(&self.shared.lanes)
+            .entry(key.clone())
+            .or_default()
+            .clone();
+        // On the space's own thread; this caller waits for its result.
+        let this = self.clone();
+        lane.run(move || {
+            let mut g = lock(&h);
+            let sp = &mut *g;
+            Self::admit(sp, write)?;
+            let now = this.now(sp);
+            sp.db.set_sync(fsync)?;
+            if create {
+                sp.db.begin_ddl()?;
+            } else {
+                sp.db.begin()?;
             }
-        };
-        let wait = Self::settle(sp, replay)?;
-        Ok((out, wait))
+            let mut counters = Counters::default();
+            if create {
+                sp.schema = None;
+            }
+            counters.schema = sp.schema.take();
+            let out = f(&mut sp.db, now, &mut counters)
+                .and_then(|out| counters.flush(&mut sp.db).map(|()| out))
+                .and_then(|out| sp.db.batch("COMMIT").map(|()| out).map_err(Error::from));
+            sp.schema = counters.schema.take();
+            let (out, replay) = match out {
+                Ok(x) => x,
+                Err(e) => {
+                    let _ = sp.db.batch("ROLLBACK");
+                    return Err(e);
+                }
+            };
+            let wait = Self::settle(sp, replay)?;
+            Ok((out, wait))
+        })
     }
 
     /// The level a commit reached: waits for shipping when `durable` was
@@ -486,7 +499,10 @@ impl Session {
         check::schema(schema)?;
         let key = SpaceKey::new(tenant, space);
         let doc = serde_json::to_string(schema).expect("schemas serialize");
-        let (applied, _) = self.transaction(&key, true, true, true, |db, _, _| {
+        let schema = schema.clone();
+        let (tenant, space) = (tenant.to_owned(), space.to_owned());
+        let (applied, _) = self.transaction(&key, true, true, true, move |db, _, _| {
+            let schema = &schema;
             let row = db.query_opt("SELECT version, schema_doc FROM fw_space", &[])?;
             let applied = match row {
                 None => {
@@ -500,8 +516,8 @@ impl Session {
                         "INSERT INTO fw_space (id, tenant, space, version, schema_doc, horizon) \
                          VALUES (1, ?1, ?2, ?3, ?4, NULL)",
                         &[
-                            Val::T(tenant.into()),
-                            Val::T(space.into()),
+                            Val::T(tenant.clone()),
+                            Val::T(space.clone()),
                             Val::I(schema.version),
                             Val::T(doc.clone()),
                         ],
@@ -573,12 +589,13 @@ impl Session {
         let asked = asked(p);
         let key = SpaceKey::new(tenant, space);
         let write = p.request_id.is_some() || p.statements.iter().any(|s| s.writes());
+        let p = p.clone();
         let (mut resp, wait) = self.transaction(
             &key,
             false,
             write,
             asked != Durability::FireAndForget,
-            |db, now, counters| program(db, now, p, &fp, asked, counters),
+            move |db, now, counters| program(db, now, &p, &fp, asked, counters),
         )?;
         resp.durability = Self::reached(asked, &wait)?;
         Ok(resp)
@@ -604,28 +621,30 @@ impl Session {
         let fsync = programs
             .iter()
             .any(|p| asked(p) != Durability::FireAndForget);
-        let (out, wait) = self.transaction(&key, false, true, fsync, |db, now, counters| {
-            let mut out = vec![];
-            let mut replays = true;
-            for p in programs {
-                let r = check::fingerprint(p).and_then(|fp| {
-                    db.batch("SAVEPOINT open")?;
-                    let r = program(db, now, p, &fp, asked(p), counters);
-                    let undo = if r.is_ok() {
-                        "RELEASE SAVEPOINT open"
-                    } else {
-                        "ROLLBACK TO SAVEPOINT open; RELEASE SAVEPOINT open"
-                    };
-                    for s in undo.split("; ") {
-                        db.batch(s)?;
-                    }
-                    r
-                });
-                replays &= r.as_ref().is_ok_and(|(_, replay)| *replay);
-                out.push(r.map(|(resp, _)| resp));
-            }
-            Ok((out, replays))
-        })?;
+        let owned = programs.to_vec();
+        let (out, wait) =
+            self.transaction(&key, false, true, fsync, move |db, now, counters| {
+                let mut out = vec![];
+                let mut replays = true;
+                for p in &owned {
+                    let r = check::fingerprint(p).and_then(|fp| {
+                        db.batch("SAVEPOINT open")?;
+                        let r = program(db, now, p, &fp, asked(p), counters);
+                        let undo = if r.is_ok() {
+                            "RELEASE SAVEPOINT open"
+                        } else {
+                            "ROLLBACK TO SAVEPOINT open; RELEASE SAVEPOINT open"
+                        };
+                        for s in undo.split("; ") {
+                            db.batch(s)?;
+                        }
+                        r
+                    });
+                    replays &= r.as_ref().is_ok_and(|(_, replay)| *replay);
+                    out.push(r.map(|(resp, _)| resp));
+                }
+                Ok((out, replays))
+            })?;
         out.into_iter()
             .zip(programs)
             .map(|(r, p)| {
@@ -645,7 +664,7 @@ impl Session {
     /// calling thread.
     pub fn blocking_sweep(&self, tenant: &str, space: &str, batch: u32) -> Result<Swept> {
         let key = SpaceKey::new(tenant, space);
-        let (out, _) = self.transaction(&key, false, true, true, |db, now, counters| {
+        let (out, _) = self.transaction(&key, false, true, true, move |db, now, counters| {
             let schema = load_schema(db)?.0;
             let mut run = Run {
                 db,

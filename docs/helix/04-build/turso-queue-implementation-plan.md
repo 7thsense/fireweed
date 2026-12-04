@@ -564,8 +564,9 @@ The object-log and RESP decisions are ADR-025 step 6, not this plan.
 Crate `crates/fireweed-local`, on Turso 0.8.3 from crates.io, implements `DataPlane`. Local commits only,
 not pushed.
 
-**L1.** One database per space, one writer per space under a mutex, one transaction per write
-request. The request logic is the shared `fireweed-interface-engine`. A request loads only what it
+**L1.** One database per space, one writer per space under a mutex, run on a thread dedicated to that space
+(`lane.rs`; concurrent requests queue to it, which keeps the space's MVCC structures hot in one core's
+caches), one transaction per write request. The request logic is the shared `fireweed-interface-engine`. A request loads only what it
 needs, through indexes, and writes back what changed:
 
 | Request | Loads |

@@ -47,6 +47,12 @@ Breaking for `fireweed-turso` and for `fireweed` configs that ship the log.
   retention index. A space made by an earlier release is upgraded when it opens (it
   builds the two indexes, drops the old `_claim` and `_fin`, and leaves `claim_at`
   unused).
+- `fireweed-turso` (perf): each open space runs its transactions on one thread of its own
+  (idle threads exit after 30 s), and a request still waits for its own commit and response.
+  Before, concurrent requests took the space's connection lock from different pool threads, and the
+  same single-connection work cost 1.8x the CPU with 16 workers as with one (Turso's version
+  skiplists went cold in each core's cache). Settling 100 items at a time on one space with 16
+  workers now costs the same CPU per item as with one worker.
 - `fireweed-turso`: an insert statement looks up its batch's keys with one query and
   writes its rows with one multi-row `INSERT ... VALUES`, instead of a lookup and an
   INSERT per row. A 1,000-row insert no longer runs about 2,000 SQL statements; the
