@@ -506,6 +506,7 @@ tables:
     let (small, _) = fill("s", 3);
     let (big, r) = fill("b", 300);
     assert_eq!(small, big, "statements grow with the rows");
+    assert_eq!(probe.scans(), 0, "a key lookup scanned a table");
     let ids: Vec<i64> = r.results[2]
         .as_array()
         .unwrap()

@@ -934,8 +934,10 @@ impl Run<'_> {
         if !keys.is_empty() {
             let found = self.db.query(
                 &format!(
+                    // The cast gives the key a type, so the planner seeks
+                    // the key index rather than scanning the queue.
                     "SELECT o.key, o.id, o.finished_at FROM json_each(?1) AS j \
-                     JOIN \"{}\" AS o ON o.key = j.value",
+                     JOIN \"{}\" AS o ON o.key = CAST(j.value AS TEXT)",
                     ob.table
                 ),
                 &[Val::T(
@@ -1086,8 +1088,18 @@ impl Run<'_> {
                 distinct.push(k);
             }
         }
-        let on = (0..decl.key.len())
-            .map(|i| format!("o.\"f_{}\" = {}", decl.key[i], jx_of("j.value", i)))
+        let on = decl
+            .key
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let cast = match decl.fields[k].ty {
+                    FieldType::Float => "REAL",
+                    FieldType::Text | FieldType::Json | FieldType::TextSet => "TEXT",
+                    FieldType::Int | FieldType::Bool | FieldType::Timestamp => "INTEGER",
+                };
+                format!("o.\"f_{k}\" = CAST({} AS {cast})", jx_of("j.value", i))
+            })
             .collect::<Vec<_>>()
             .join(" AND ");
         let found = self.db.query(
