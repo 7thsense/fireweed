@@ -6,7 +6,16 @@ Fills a queue with --items items in inserts of 1,000 (B1). Then --workers
 concurrent workers each claim --batch items and settle them `complete` with
 one audit row per item in the same program, until the queue is empty (B2).
 Every program is `tracked`; with --claims durable, claims are `durable` and
-wait for the log to ship (B5).
+wait for the log to ship (B5). The durability each claim reached comes back in
+the response. A durable run in which any claim reached less than `durable` or
+failed (for example `DurabilityPending` after `durable_wait_ms`) prints its row
+with status `failed` and exits 1, and so does a run that settles fewer items
+than it filled. Use 4 or more workers for durable runs (the default): one
+worker measures claim latency, not throughput.
+
+Payloads follow the §3.8 gate: an item body of --payload bytes (default 400,
+Snorri's state head) and an audit row with --audit-payload bytes of detail
+(default 1024). `--payload 200 --audit-payload 0` reproduces older runs.
 
 --config is a backend config for `fireweed` (see scripts/perf/configs) in
 which $dir is a fresh directory for this run, removed afterwards, and other
@@ -14,8 +23,8 @@ ${NAME}s come from --set NAME=VALUE or the environment. Latencies are the
 executor's time for each claim and settle program.
 
     queue.py --fireweed target/release/fireweed --config configs/turso.yaml \
-        [--set NAME=VALUE]... [--items 20000] [--batch 100] [--workers 1] \
-        [--payload 200] [--claims tracked|durable]
+        [--set NAME=VALUE]... [--items 20000] [--batch 100] [--workers 1|4] \
+        [--payload 400] [--audit-payload 1024] [--claims tracked|durable]
 """
 
 import argparse
@@ -32,10 +41,16 @@ import sys
 import tempfile
 import time
 
+# New columns are appended: a bench wrapper parses rows by position.
 HEADER = (
     "config,claims,items,batch,workers,fill_s,pass_s,items_per_s,"
-    "claim_p50_ms,claim_p99_ms,settle_p50_ms,settle_p99_ms"
+    "claim_p50_ms,claim_p99_ms,settle_p50_ms,settle_p99_ms,"
+    "claim_programs,durable_claims,downgraded_claims,claim_errors,"
+    "payload_bytes,audit_payload_bytes,status"
 )
+
+# Defaults for ${NAME}s that only some configs use, so the others needn't set them.
+KNOB_DEFAULTS = {"DURABLE_WAIT_MS": "10000"}
 
 SCHEMA = {
     "version": 1,
@@ -48,10 +63,18 @@ SCHEMA = {
     "tables": {
         "audit": {
             "sequenced": True,
-            "fields": {"item": {"type": "int"}, "step": {"type": "text"}},
+            "fields": {
+                "item": {"type": "int"},
+                "step": {"type": "text"},
+                "detail": {"type": "text"},
+            },
         }
     },
 }
+
+
+class ProgramError(Exception):
+    pass
 
 
 class Fireweed:
@@ -78,11 +101,12 @@ class Fireweed:
         await self.proc.stdin.drain()
         r = await self.waiting[i]
         if "error" in r:
-            sys.exit(f"queue.py: {op}: {r['error']}")
+            raise ProgramError(f"{op}: {r['error']}")
         return r
 
     async def execute(self, statements, durability="tracked"):
-        """Runs a program; returns its results and the executor's time in µs."""
+        """Runs a program; returns its results, the executor's time in µs and
+        the durability it reached."""
         program = {
             "request_id": f"r{next(self.ids)}",
             "issued_at": datetime.datetime.now(datetime.UTC).isoformat(),
@@ -91,43 +115,81 @@ class Fireweed:
         }
         r = await self.call("execute", program=program)
         if r["ok"]["status"] != "committed":
-            sys.exit(f"queue.py: rejected: {r['ok'].get('rejected')}")
-        return r["ok"]["results"], r["us"]
+            raise ProgramError(f"rejected: {r['ok'].get('rejected')}")
+        return r["ok"]["results"], r["us"], r["ok"].get("durability")
 
 
-async def worker(fw, a, claim_us, settle_us):
-    """Claims and settles until the queue is empty; returns items settled."""
+class Claims:
+    """What the claim programs reached, across workers."""
+
+    def __init__(self):
+        self.us, self.programs, self.durable = [], 0, 0
+        self.downgraded, self.errors, self.first_problem = 0, 0, None
+
+    def problem(self, msg):
+        self.first_problem = self.first_problem or msg
+
+
+async def worker(fw, a, claims, settle_us):
+    """Claims and settles until the queue is empty; returns items settled. A
+    durable claim that errors or reaches less than `durable` ends the worker."""
     done = 0
     claim = {"claim": {"from": "work", "limit": a.batch, "lease": "5m", "worker": "w"}}
+    detail = "d" * a.audit_payload
     while True:
-        results, us = await fw.execute([claim], a.claims)
-        claim_us.append(us)
+        claims.programs += 1
+        try:
+            results, us, reached = await fw.execute([claim], a.claims)
+        except ProgramError as e:
+            claims.errors += 1
+            claims.problem(f"claim failed: {e}")
+            return done
+        claims.us.append(us)
+        if reached == "durable":
+            claims.durable += 1
+        if reached != a.claims:
+            claims.downgraded += 1
+            claims.problem(f"claim asked for {a.claims}, reached {reached}")
+            if a.claims == "durable":
+                return done
         items = results[0]
         if not items:
             return done
         refs = [{"id": i["id"], "token": i["token"]} for i in items]
         audit = [{"item": i["id"], "step": "done"} for i in items]
-        _, us = await fw.execute([
-            {"settle": {"queue": "work", "outcome": "complete", "items": refs, "require_all": True}},
-            {"insert": {"into": "audit", "rows": audit}},
-        ])
+        if a.audit_payload:
+            for row in audit:
+                row["detail"] = detail
+        try:
+            _, us, _ = await fw.execute([
+                {"settle": {"queue": "work", "outcome": "complete", "items": refs, "require_all": True}},
+                {"insert": {"into": "audit", "rows": audit}},
+            ])
+        except ProgramError as e:
+            sys.exit(f"queue.py: settle: {e}")
         settle_us.append(us)
         done += len(items)
 
 
 def pct(v, p):
+    if not v:
+        return 0.0
     v = sorted(v)
     return v[max(1, math.ceil(len(v) * p)) - 1] / 1000
 
 
 async def measure(a, config):
+    """Returns the problems found and the CSV row (without its config label)."""
     space = f"perf_{os.getpid()}_{int(time.time())}"
     proc = await asyncio.create_subprocess_exec(
         a.fireweed, "--config", config,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=1 << 26,
     )
     fw = Fireweed(proc, space)
-    await fw.call("apply_schema", schema=SCHEMA)
+    try:
+        await fw.call("apply_schema", schema=SCHEMA)
+    except ProgramError as e:
+        sys.exit(f"queue.py: {e}")
 
     t0 = time.perf_counter()
     pad = "x" * a.payload
@@ -136,23 +198,38 @@ async def measure(a, config):
             {"key": f"k{i}", "priority": i % 10, "campaign": f"c{i % 50}", "body": {"pad": pad}}
             for i in range(start, min(a.items, start + 1000))
         ]
-        await fw.execute([{"insert": {"into": "work", "rows": rows}}])
+        try:
+            await fw.execute([{"insert": {"into": "work", "rows": rows}}])
+        except ProgramError as e:
+            sys.exit(f"queue.py: fill: {e}")
     fill = time.perf_counter() - t0
 
     t1 = time.perf_counter()
-    claim_us, settle_us = [], []
-    done = await asyncio.gather(*(worker(fw, a, claim_us, settle_us) for _ in range(a.workers)))
+    claims, settle_us = Claims(), []
+    done = await asyncio.gather(*(worker(fw, a, claims, settle_us) for _ in range(a.workers)))
     passed = time.perf_counter() - t1
+
+    problems = []
+    if a.claims == "durable" and (claims.downgraded or claims.errors):
+        problems.append(
+            f"{claims.downgraded} of {claims.programs} durable claims downgraded and "
+            f"{claims.errors} errored; first: {claims.first_problem}"
+        )
+    elif claims.errors:
+        problems.append(f"{claims.errors} claims errored; first: {claims.first_problem}")
     if sum(done) != a.items:
-        sys.exit(f"queue.py: settled {sum(done)} of {a.items} items")
+        problems.append(f"settled {sum(done)} of {a.items} items")
 
     proc.stdin.close()
-    if await proc.wait() != 0:
-        sys.exit("queue.py: fireweed failed")
-    return (
+    code = await proc.wait()
+    if code != 0:
+        problems.append(f"fireweed exited with status {code}")
+    return problems, (
         f"{a.claims},{a.items},{a.batch},{a.workers},{fill:.2f},{passed:.2f},"
-        f"{a.items / passed:.0f},{pct(claim_us, 0.5):.2f},{pct(claim_us, 0.99):.2f},"
-        f"{pct(settle_us, 0.5):.2f},{pct(settle_us, 0.99):.2f}"
+        f"{a.items / passed:.0f},{pct(claims.us, 0.5):.2f},{pct(claims.us, 0.99):.2f},"
+        f"{pct(settle_us, 0.5):.2f},{pct(settle_us, 0.99):.2f},"
+        f"{claims.programs},{claims.durable},{claims.downgraded},{claims.errors},"
+        f"{a.payload},{a.audit_payload},{'failed' if problems else 'ok'}"
     )
 
 
@@ -164,8 +241,12 @@ def main():
     p.add_argument("--set", action="append", default=[], metavar="NAME=VALUE")
     p.add_argument("--items", type=int, default=20_000)
     p.add_argument("--batch", type=int, default=100)
-    p.add_argument("--workers", type=int, default=1)
-    p.add_argument("--payload", type=int, default=200)
+    p.add_argument("--workers", type=int, default=None,
+                   help="default 1 for tracked claims, 4 for durable")
+    p.add_argument("--payload", type=int, default=400,
+                   help="item body bytes (the gate: about 400)")
+    p.add_argument("--audit-payload", type=int, default=1024,
+                   help="audit row detail bytes (the gate: about 1 KB); 0 for none")
     p.add_argument("--claims", choices=["tracked", "durable"], default="tracked")
     a = p.parse_args()
     if a.header:
@@ -173,16 +254,26 @@ def main():
         return
     if not a.config:
         p.error("--config is required")
+    if a.workers is None:
+        a.workers = 4 if a.claims == "durable" else 1
+    if a.claims == "durable" and a.workers < 4:
+        print(f"queue.py: warning: durable claims with {a.workers} worker(s) measure "
+              "latency, not throughput; B5 needs 4 or more", file=sys.stderr)
 
     sets = dict(s.split("=", 1) for s in a.set)
     label = " ".join([pathlib.Path(a.config).stem, *a.set])
     run_dir = tempfile.mkdtemp(prefix="fw-perf-")
     try:
         text = pathlib.Path(a.config).read_text()
-        text = string.Template(text).substitute({**os.environ, **sets, "dir": run_dir})
+        text = string.Template(text).substitute(
+            {**KNOB_DEFAULTS, **os.environ, **sets, "dir": run_dir}
+        )
         config = pathlib.Path(run_dir, "config.yaml")
         config.write_text(text)
-        print(f"{label}," + asyncio.run(measure(a, str(config))), flush=True)
+        problems, row = asyncio.run(measure(a, str(config)))
+        print(f"{label},{row}", flush=True)
+        if problems:
+            sys.exit("queue.py: FAILED: " + "; ".join(problems))
     finally:
         shutil.rmtree(run_dir, ignore_errors=True)
 

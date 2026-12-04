@@ -10,6 +10,11 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 Breaking for `fireweed-turso` and for `fireweed` configs that ship the log.
 
+- `scripts/perf` (fireweed-397e4ee5): `queue.py` records the durability each claim reached and fails a
+  `durable` run in which a claim downgraded or errored (status `failed`, exit 1); payloads default to the
+  §3.8 sizes (400 B item body, 1 KB audit row; `--payload 200 --audit-payload 0` for older runs); durable runs
+  default to 4 workers and `run.sh` sweeps them at 4 and 8. The CSV gains columns at the end; `turso-ship` takes
+  `DURABLE_WAIT_MS`.
 - `fireweed-turso` (ADR-027 §10): each space carries its own ownership epoch.
   `Shipping::new` takes an `Ownership`: `Granted` serves only the spaces granted with
   `TursoExecutor::acquire(key, epoch)` (which now takes the epoch), and `All(epoch)` owns

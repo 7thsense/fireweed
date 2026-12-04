@@ -7,7 +7,12 @@
 # Each argument names a file in scripts/perf/configs (without .yaml) and
 # values for its ${NAME}s. The default is turso, turso-ship with
 # SHIP_MS=10 PUT_DELAY_MS=0, and postgres when FIREWEED_PG_TEST_URL is set.
-# A B5 sweep:
+# Payloads default to the §3.8 sizes (400 B item body, 1 KB audit row); set
+# PAYLOAD=200 AUDIT_PAYLOAD=0 to compare with older runs. Durable claims run
+# with DURABLE_WORKERS (default "4 8") instead of WORKERS. A durable run in
+# which a claim downgrades or errors prints a row with status "failed" and a
+# FAILED line; DURABLE_WAIT_MS=<ms> in a turso-ship config shortens the wait.
+# A B5 sweep (durable rows use 4 and 8 workers):
 #
 #   CLAIMS="tracked durable" scripts/perf/run.sh \
 #     "turso-ship SHIP_MS=10 PUT_DELAY_MS=0" "turso-ship SHIP_MS=10 PUT_DELAY_MS=40" \
@@ -18,8 +23,12 @@ here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
 ITEMS="${ITEMS:-10000 100000}"
 WORKERS="${WORKERS:-1 4}"
+# Durable claims need several workers: one measures latency, not throughput.
+DURABLE_WORKERS="${DURABLE_WORKERS:-4 8}"
 CLAIMS="${CLAIMS:-tracked}"
 BATCH="${BATCH:-100}"
+PAYLOAD="${PAYLOAD:-400}"
+AUDIT_PAYLOAD="${AUDIT_PAYLOAD:-1024}"
 OUT="${OUT:-$root/target/perf/$(date +%Y%m%dT%H%M%S).csv}"
 
 configs=("$@")
@@ -38,10 +47,12 @@ for c in "${configs[@]}"; do
   sets=()
   for v in $vars; do sets+=(--set "$v"); done
   for items in $ITEMS; do
-    for workers in $WORKERS; do
-      for claims in $CLAIMS; do
+    for claims in $CLAIMS; do
+      case "$claims" in durable) worker_set="$DURABLE_WORKERS" ;; *) worker_set="$WORKERS" ;; esac
+      for workers in $worker_set; do
         python3 "$here/queue.py" --fireweed "$bin" --config "$here/configs/$name.yaml" \
-          "${sets[@]}" --items "$items" --batch "$BATCH" --workers "$workers" \
+          "${sets[@]}" --payload "$PAYLOAD" --audit-payload "$AUDIT_PAYLOAD" \
+          --items "$items" --batch "$BATCH" --workers "$workers" \
           --claims "$claims" | tee -a "$OUT" ||
           echo "FAILED: $c items=$items workers=$workers claims=$claims" >&2
       done

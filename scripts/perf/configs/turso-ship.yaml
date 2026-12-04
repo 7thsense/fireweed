@@ -6,4 +6,5 @@ ship:
   dir: $dir/log
   interval_ms: ${SHIP_MS}
   put_delay_ms: ${PUT_DELAY_MS}
+  durable_wait_ms: ${DURABLE_WAIT_MS}  # queue.py defaults it to 10000; a few ms makes durable claims time out
   epoch: 1  # one engine owns every space
