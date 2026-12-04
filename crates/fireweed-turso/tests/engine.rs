@@ -621,3 +621,160 @@ fn a_slow_space_does_not_delay_another() {
         assert_eq!(h.join().unwrap().durability, Durability::Durable);
     });
 }
+
+/// A batch insert costs the same number of SQL statements however many rows
+/// it carries, for queues, keyed tables and sequenced tables, and what it
+/// stores reads back as given.
+#[test]
+fn inserts_run_a_constant_number_of_statements() {
+    use fireweed_turso::ScanProbe;
+    let probe = Arc::new(ScanProbe::default());
+    let dir = scratch("inserts");
+    let mut cfg = Config::new(&dir);
+    cfg.probe = Some(probe.clone());
+    let mut s = TursoExecutor::open(cfg).unwrap().session();
+    s.set_now(Some(T0)).unwrap();
+    let schema: Schema = from_yaml(
+        r#"
+version: 1
+request_retention: 10m
+queues:
+  work:
+    max_attempts: 2
+    fields:
+      n: {type: int}
+      f: {type: float}
+      note: {type: text}
+      tags: {type: text_set, index: true}
+tables:
+  slots:
+    key: [a, b]
+    fields:
+      a: {type: text}
+      b: {type: int}
+      v: {type: float}
+  log:
+    sequenced: true
+    fields:
+      event: {type: text}
+      n: {type: int}
+"#,
+    )
+    .unwrap();
+    s.blocking_apply_schema("t", "s", &schema, None).unwrap();
+    let run = |id: &str, stmts: serde_json::Value| -> Response {
+        let p: Program = serde_json::from_value(json!({
+            "request_id": id, "issued_at": T0, "statements": stmts,
+        }))
+        .unwrap();
+        s.blocking_execute("t", "s", &p).unwrap()
+    };
+    let fill = |tag: &str, n: usize| -> (u64, Response) {
+        let before = probe.statements();
+        let r = run(
+            tag,
+            json!([
+                {"insert": {"into": "work", "rows": (0..n).map(|i| json!({
+                    "key": format!("{tag}-{i}"), "priority": i, "n": i,
+                    "f": i as f64 + 0.5, "note": format!("say \"hi\" {i} 'x' \\ é"),
+                    "tags": ["a", "b"], "body": {"i": i},
+                })).collect::<Vec<_>>()}},
+                {"insert": {"into": "slots", "rows": (0..n).map(|i| json!({
+                    "a": format!("{tag}-{i}"), "b": i, "v": 1.5,
+                })).collect::<Vec<_>>()}},
+                {"insert": {"into": "log", "rows": (0..n).map(|i| json!({
+                    "event": format!("e{i}"), "n": i,
+                })).collect::<Vec<_>>()}},
+            ]),
+        );
+        (probe.statements() - before, r)
+    };
+    // The first program after `apply_schema` also reads the schema document
+    // into the space's cache; warm it so both counts see the cached schema.
+    fill("w", 1);
+    let (small, _) = fill("s", 3);
+    let (big, r) = fill("b", 300);
+    assert_eq!(small, big, "statements grow with the rows");
+    assert_eq!(probe.scans(), 0, "a key lookup scanned a table");
+    let ids: Vec<i64> = r.results[2]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids, (5..305).collect::<Vec<_>>());
+    // Existing keys come back as such, in order, with the new ones inserted.
+    let r = run(
+        "again",
+        json!([{"insert": {"into": "work", "rows": [
+            {"key": "b-1"}, {"key": "fresh"}, {"key": "b-2"}], "on_conflict": "skip"}}]),
+    );
+    let st: Vec<&str> = r.results[0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(st, ["exists", "inserted", "exists"]);
+    // Values survive the round trip.
+    let big_int = 9_007_199_254_740_993_i64;
+    run(
+        "edge",
+        json!([{"insert": {"into": "work", "rows": [{"key": "edge",
+            "n": big_int, "f": 0.1, "note": "123", "tags": []}]}}]),
+    );
+    let r = run(
+        "read",
+        json!([{"select": {"from": "work", "where": {"eq": ["key", "edge"]},
+            "fields": ["n", "f", "note"], "limit": 1}}]),
+    );
+    let row = &r.results[0][0];
+    assert_eq!(row["n"], big_int);
+    assert_eq!(row["f"], 0.1);
+    assert_eq!(row["note"], "123");
+    let r = run(
+        "read2",
+        json!([{"select": {"from": "work", "where": {"eq": ["key", "b-7"]},
+            "fields": ["note", "n", "f"], "limit": 1}}]),
+    );
+    let row = &r.results[0][0];
+    assert_eq!(row["note"], "say \"hi\" 7 'x' \\ é");
+    assert_eq!(row["n"], 7);
+    assert_eq!(row["f"], 7.5);
+}
+
+/// Rows too wide for one statement's parameters are split across
+/// statements, none lost.
+#[test]
+fn wide_inserts_split_across_statements() {
+    let dir = scratch("wide");
+    let s = engine(&dir, None);
+    let fields: String = (0..40)
+        .map(|i| format!("      c{i}: {{type: int}}\n"))
+        .collect();
+    let schema: Schema = from_yaml(&format!(
+        "version: 1\nrequest_retention: 10m\nqueues:\n  work:\n    max_attempts: 2\n    fields:\n{fields}"
+    ))
+    .unwrap();
+    s.blocking_apply_schema("t", "s", &schema, None).unwrap();
+    let rows: Vec<_> = (0..1000)
+        .map(|i| {
+            let mut r = json!({"key": format!("w{i}")});
+            for c in 0..40 {
+                r[format!("c{c}")] = json!(i * 100 + c);
+            }
+            r
+        })
+        .collect();
+    let p: Program = serde_json::from_value(json!({
+        "request_id": "wide", "issued_at": T0,
+        "statements": [
+            {"insert": {"into": "work", "rows": rows}},
+            {"select": {"from": "work", "where": {"eq": ["key", "w999"]}, "fields": ["c0", "c39"], "limit": 1}},
+        ],
+    }))
+    .unwrap();
+    let r = s.blocking_execute("t", "s", &p).unwrap();
+    assert_eq!(r.results[0].as_array().unwrap().len(), 1000);
+    assert_eq!(r.results[1][0], json!({"c0": 99900, "c39": 99939}));
+}

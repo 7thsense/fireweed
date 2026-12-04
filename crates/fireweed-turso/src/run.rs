@@ -79,6 +79,45 @@ pub struct Run<'a> {
     pub counters: &'a mut Counters,
 }
 
+/// Most parameters one statement binds.
+const MAX_PARAMS: usize = 32_766;
+
+/// A place in a multi-row `INSERT ... VALUES` tuple.
+enum Piece {
+    /// Column `n` of the row's parameters.
+    Row(usize),
+    /// Literal SQL, or a shared parameter (`?1`...).
+    Sql(&'static str),
+}
+
+/// The `INSERT ... VALUES ` prefix and the shape of each row's tuple.
+struct Values {
+    head: String,
+    tuple: Vec<Piece>,
+}
+
+/// Element `i` of a JSON array held in `from`.
+fn jx_of(from: &str, i: usize) -> String {
+    format!("json_extract({from}, '$[{i}]')")
+}
+
+/// Rows of parameters as a JSON array of arrays, for `json_each`.
+fn rows_json<R: AsRef<[Val]>>(rows: &[R]) -> Result<Val> {
+    let one = |v: &Val| match v {
+        Val::Null => Ok(Value::Null),
+        Val::I(i) => Ok(Value::from(*i)),
+        Val::F(f) => serde_json::Number::from_f64(*f)
+            .map(Value::Number)
+            .ok_or_else(|| Error::Invalid(format!("{f} is not a number"))),
+        Val::T(t) => Ok(Value::String(t.clone())),
+    };
+    let rows = rows
+        .iter()
+        .map(|r| r.as_ref().iter().map(one).collect::<Result<Vec<_>>>())
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Val::T(Value::from(rows).to_string()))
+}
+
 fn ids_json(ids: &[i64]) -> Val {
     Val::T(Value::from(ids.to_vec()).to_string())
 }
@@ -843,6 +882,50 @@ impl Run<'_> {
         ))
     }
 
+    /// Writes `rows` with multi-row `INSERT ... VALUES` statements: one
+    /// unless the rows carry more parameters than `MAX_PARAMS`. Each row's
+    /// parameters fill the tuple's [`Piece::Row`] places, after `consts`
+    /// (`?1`...). Rows in `doomed` are deleted first, so a key they held can
+    /// be taken again.
+    fn flush_rows(
+        &mut self,
+        ob: &Obj<'_>,
+        insert: &Values,
+        consts: &[Val],
+        doomed: &mut Vec<i64>,
+        rows: &mut Vec<Vec<Val>>,
+    ) -> Result<()> {
+        self.delete_rows(ob, doomed)?;
+        doomed.clear();
+        let Some(width) = rows.first().map(Vec::len) else {
+            return Ok(());
+        };
+        let per = (MAX_PARAMS.saturating_sub(consts.len()) / width).max(1);
+        for chunk in rows.chunks(per) {
+            let mut sql = insert.head.clone();
+            let mut p = consts.to_vec();
+            for (r, row) in chunk.iter().enumerate() {
+                sql.push_str(if r == 0 { "(" } else { ",(" });
+                for (i, piece) in insert.tuple.iter().enumerate() {
+                    if i > 0 {
+                        sql.push_str(", ");
+                    }
+                    match piece {
+                        Piece::Row(c) => {
+                            sql.push_str(&format!("?{}", consts.len() + 1 + r * width + c));
+                        }
+                        Piece::Sql(t) => sql.push_str(t),
+                    }
+                }
+                sql.push(')');
+                p.extend(row.iter().cloned());
+            }
+            self.db.exec(&sql, &p)?;
+        }
+        rows.clear();
+        Ok(())
+    }
+
     fn insert_queue(&mut self, i: &RInsertQueue) -> Result<Outcome> {
         let (o, rows, on_conflict) = (&i.queue, &i.rows, i.on_conflict);
         let decl = &o.decl;
@@ -852,24 +935,61 @@ impl Run<'_> {
         let fields: Vec<(&String, FieldType)> =
             decl.fields.iter().map(|(f, d)| (f, d.ty)).collect();
         let cols: String = fields.iter().map(|(f, _)| format!(", \"f_{f}\"")).collect();
-        let marks: String = (0..fields.len()).map(|i| format!(", ?{}", 8 + i)).collect();
-        let insert = format!(
-            "INSERT INTO \"{t}\" (id, key, state, priority, due_at, attempts, version, created_at, updated_at, body{cols}) \
-             VALUES (?1, ?2, 'pending', ?3, ?4, 0, ?5, ?6, ?6, ?7{marks})",
-            t = ob.table
-        );
-        let lookup = format!(
-            "SELECT id, finished_at FROM \"{}\" WHERE key = ?1",
-            ob.table
-        );
-        let sets = ob.indexed_sets();
+        // Row columns: id, key, priority, due, body, then the fields.
+        let mut tuple = vec![
+            Piece::Row(0),
+            Piece::Row(1),
+            Piece::Sql("'pending'"),
+            Piece::Row(2),
+            Piece::Row(3),
+            Piece::Sql("0"),
+            Piece::Sql("?1"),
+            Piece::Sql("?2"),
+            Piece::Sql("?2"),
+            Piece::Row(4),
+        ];
+        tuple.extend((0..fields.len()).map(|i| Piece::Row(5 + i)));
+        let insert = Values {
+            head: format!(
+                "INSERT INTO \"{t}\" (id, key, state, priority, due_at, attempts, version, created_at, updated_at, body{cols}) VALUES ",
+                t = ob.table
+            ),
+            tuple,
+        };
+        let consts = [Val::I(version), Val::I(self.now)];
+        // The stored items holding the batch's keys, one lookup.
+        let mut known: HashMap<String, (i64, Option<i64>)> = HashMap::new();
+        let mut keys: Vec<&String> = rows.iter().filter_map(|r| r.key.as_ref()).collect();
+        keys.sort();
+        keys.dedup();
+        if !keys.is_empty() {
+            let found = self.db.query(
+                &format!(
+                    // The cast gives the key a type, so the planner seeks
+                    // the key index rather than scanning the queue.
+                    "SELECT o.key, o.id, o.finished_at FROM json_each(?1) AS j \
+                     JOIN \"{}\" AS o ON o.key = CAST(j.value AS TEXT)",
+                    ob.table
+                ),
+                &[Val::T(
+                    Value::from(keys.into_iter().cloned().collect::<Vec<_>>()).to_string(),
+                )],
+            )?;
+            for row in found {
+                known.insert(
+                    row[0].text()?.to_owned(),
+                    (row[1].int()?, row[2].opt_int()?),
+                );
+            }
+        }
         let mut out = vec![];
         let mut new_ids = vec![];
+        let mut pending = vec![];
+        let mut doomed = vec![];
         for r in rows {
             if let Some(k) = &r.key
-                && let Some(row) = self.db.query_opt(&lookup, &[Val::T(k.clone())])?
+                && let Some((id, fin)) = known.get(k).copied()
             {
-                let (id, fin) = (row[0].int()?, row[1].opt_int()?);
                 // A finished item past retention gives up its key.
                 let expired = fin.is_some_and(|f| f <= self.now - retention_us);
                 if !expired {
@@ -879,7 +999,7 @@ impl Run<'_> {
                     out.push(json!({"id": id, "key": k, "status": "exists"}));
                     continue;
                 }
-                self.delete_rows(&ob, &[id])?;
+                doomed.push(id);
             }
             let id = self
                 .counters
@@ -893,8 +1013,6 @@ impl Run<'_> {
                 r.key.clone().map_or(Val::Null, Val::T),
                 Val::I(r.priority),
                 Val::I(due),
-                Val::I(version),
-                Val::I(self.now),
                 r.body.as_ref().map_or(Val::Null, |b| Val::T(canon(b))),
             ];
             for (f, ty) in &fields {
@@ -903,10 +1021,15 @@ impl Run<'_> {
                     None => Val::Null,
                 });
             }
-            self.db.exec(&insert, &p)?;
+            pending.push(p);
+            if let Some(k) = &r.key {
+                known.insert(k.clone(), (id, None));
+            }
             new_ids.push(id);
             out.push(json!({"id": id, "key": r.key, "status": "inserted"}));
         }
+        self.flush_rows(&ob, &insert, &consts, &mut doomed, &mut pending)?;
+        let sets = ob.indexed_sets();
         let wob = Obj::queue(o, "").for_write();
         self.reindex_sets(&wob, &sets, &new_ids)?;
         Ok(Outcome::Done(Value::Array(out)))
@@ -923,19 +1046,29 @@ impl Run<'_> {
         let fields: Vec<(&String, FieldType)> =
             decl.fields.iter().map(|(f, d)| (f, d.ty)).collect();
         let cols: String = fields.iter().map(|(f, _)| format!(", \"f_{f}\"")).collect();
-        let marks: String = (0..fields.len()).map(|i| format!(", ?{}", 5 + i)).collect();
-        let insert = format!(
-            "INSERT INTO \"{t}\" (id, version, created_at, updated_at, expires_at{cols}) VALUES (?1, ?2, ?3, ?3, ?4{marks})",
-            t = ob.table
-        );
-        let now = self.now;
+        // Row columns: id, then the fields.
+        let mut tuple = vec![
+            Piece::Row(0),
+            Piece::Sql("?1"),
+            Piece::Sql("?2"),
+            Piece::Sql("?2"),
+            Piece::Sql("?3"),
+        ];
+        tuple.extend((0..fields.len()).map(|i| Piece::Row(1 + i)));
+        let insert = Values {
+            head: format!(
+                "INSERT INTO \"{t}\" (id, version, created_at, updated_at, expires_at{cols}) VALUES ",
+                t = ob.table
+            ),
+            tuple,
+        };
+        let consts = [
+            Val::I(version),
+            Val::I(self.now),
+            expires.map_or(Val::Null, Val::I),
+        ];
         let row_params = |id: i64, r: &BTreeMap<String, Value>| -> Result<Vec<Val>> {
-            let mut p = vec![
-                Val::I(id),
-                Val::I(version),
-                Val::I(now),
-                expires.map_or(Val::Null, Val::I),
-            ];
+            let mut p = vec![Val::I(id)];
             for (f, ty) in &fields {
                 p.push(match r.get(*f) {
                     Some(v) => to_val(v, *ty)?,
@@ -961,12 +1094,13 @@ impl Run<'_> {
                 .int()?;
             let first = last - rows.len() as i64 + 1;
             let mut ids = vec![];
+            let mut pending = vec![];
             for (i, r) in rows.iter().enumerate() {
                 let id = first + i as i64;
-                let p = row_params(id, r)?;
-                self.db.exec(&insert, &p)?;
+                pending.push(row_params(id, r)?);
                 ids.push(id);
             }
+            self.flush_rows(&ob, &insert, &consts, &mut vec![], &mut pending)?;
             self.reindex_sets(&wob, &sets, &ids)?;
             return Ok(Outcome::Done(Value::Array(
                 ids.iter()
@@ -974,39 +1108,71 @@ impl Run<'_> {
                     .collect(),
             )));
         }
-        let key_cond: Vec<String> = decl
+        // The stored rows holding the batch's keys, one lookup.
+        let row_keys: Vec<Vec<Val>> = rows
+            .iter()
+            .map(|r| {
+                decl.key
+                    .iter()
+                    .map(|k| to_val(&r[k], decl.fields[k].ty))
+                    .collect::<Result<_>>()
+            })
+            .collect::<Result<_>>()?;
+        let mut distinct: Vec<&Vec<Val>> = vec![];
+        let mut seen = BTreeSet::new();
+        for k in &row_keys {
+            if seen.insert(format!("{k:?}")) {
+                distinct.push(k);
+            }
+        }
+        let on = decl
             .key
             .iter()
             .enumerate()
-            .map(|(i, k)| format!("\"f_{k}\" = ?{}", i + 1))
-            .collect();
-        let lookup = format!(
-            "SELECT id, expires_at FROM \"{}\" WHERE {}",
-            ob.table,
-            key_cond.join(" AND ")
-        );
+            .map(|(i, k)| {
+                let cast = match decl.fields[k].ty {
+                    FieldType::Float => "REAL",
+                    FieldType::Text | FieldType::Json | FieldType::TextSet => "TEXT",
+                    FieldType::Int | FieldType::Bool | FieldType::Timestamp => "INTEGER",
+                };
+                format!("o.\"f_{k}\" = CAST({} AS {cast})", jx_of("j.value", i))
+            })
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let found = self.db.query(
+            &format!(
+                "SELECT j.key, o.id, o.expires_at FROM json_each(?1) AS j JOIN \"{}\" AS o ON {on}",
+                ob.table
+            ),
+            &[rows_json(&distinct)?],
+        )?;
+        let mut known: HashMap<String, (i64, Option<i64>)> = HashMap::new();
+        for row in found {
+            let k = format!("{:?}", distinct[row[0].int()? as usize]);
+            known.insert(k, (row[1].int()?, row[2].opt_int()?));
+        }
         let mut out = vec![];
         let mut touched = vec![];
-        for r in rows {
-            let key: Vec<Val> = decl
-                .key
-                .iter()
-                .map(|k| to_val(&r[k], decl.fields[k].ty))
-                .collect::<Result<_>>()?;
-            let existing = self.db.query_opt(&lookup, &key)?;
-            let Some(row) = existing else {
+        let mut pending = vec![];
+        let mut doomed = vec![];
+        for (r, key) in rows.iter().zip(&row_keys) {
+            let kid = format!("{key:?}");
+            let Some((id, exp)) = known.get(&kid).copied() else {
                 let id = self
                     .counters
                     .take(self.db, &format!("id:{}", ob.table), 1)?;
-                self.db.exec(&insert, &row_params(id, r)?)?;
+                pending.push(row_params(id, r)?);
+                known.insert(kid, (id, expires));
                 touched.push(id);
                 out.push(json!({"id": id, "status": "inserted"}));
                 continue;
             };
-            let (id, exp) = (row[0].int()?, row[1].opt_int()?);
             let expired = exp.is_some_and(|e| e <= self.now);
             match on_conflict {
                 OnConflict::Update => {
+                    // The row may be one this batch just wrote.
+                    self.flush_rows(&ob, &insert, &consts, &mut doomed, &mut pending)?;
+                    known.insert(kid, (id, expires));
                     let given: Vec<&String> = r.keys().filter(|k| !decl.key.contains(*k)).collect();
                     let mut q = Q::new(self.now);
                     let a = &wob.alias;
@@ -1073,11 +1239,12 @@ impl Run<'_> {
                 }
                 _ if expired => {
                     // A row past its expiry gives up its key.
-                    self.delete_rows(&ob, &[id])?;
+                    doomed.push(id);
                     let id = self
                         .counters
                         .take(self.db, &format!("id:{}", ob.table), 1)?;
-                    self.db.exec(&insert, &row_params(id, r)?)?;
+                    pending.push(row_params(id, r)?);
+                    known.insert(kid, (id, expires));
                     touched.push(id);
                     out.push(json!({"id": id, "status": "inserted"}));
                 }
@@ -1085,6 +1252,7 @@ impl Run<'_> {
                 OnConflict::Skip => out.push(json!({"id": id, "status": "exists"})),
             }
         }
+        self.flush_rows(&ob, &insert, &consts, &mut doomed, &mut pending)?;
         self.reindex_sets(&wob, &sets, &touched)?;
         Ok(Outcome::Done(Value::Array(out)))
     }

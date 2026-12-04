@@ -47,6 +47,11 @@ Breaking for `fireweed-turso` and for `fireweed` configs that ship the log.
   retention index. A space made by an earlier release is upgraded when it opens (it
   builds the two indexes, drops the old `_claim` and `_fin`, and leaves `claim_at`
   unused).
+- `fireweed-turso`: an insert statement looks up its batch's keys with one query and
+  writes its rows with one multi-row `INSERT ... VALUES`, instead of a lookup and an
+  INSERT per row. A 1,000-row insert no longer runs about 2,000 SQL statements; the
+  count doesn't grow with the rows (a batch past 32,766 bound parameters is split).
+  Results and rejections are unchanged.
 
 ## [0.39.0] - 2026-12-03
 
