@@ -40,6 +40,7 @@ mod ddl;
 mod err;
 mod executor;
 mod lower;
+mod record;
 mod run;
 #[cfg(feature = "s3")]
 pub mod s3;
@@ -93,6 +94,10 @@ struct OpenSpace {
     shipper: Option<Arc<ship::SpaceShipper>>,
     /// Released while a request waited for it: refuse the request.
     released: bool,
+    /// The schema last read, with its version: programs reuse it while
+    /// `fw_space` still holds that version. Cleared whenever a schema is
+    /// applied.
+    schema: Option<(i64, Arc<Schema>)>,
     _lock: File,
 }
 
@@ -348,6 +353,7 @@ impl Session {
                 floor: i64::MIN,
                 shipper: None,
                 released: false,
+                schema: None,
                 _lock: lock_file,
             });
         };
@@ -367,6 +373,7 @@ impl Session {
             floor: i64::MIN,
             shipper: Some(opened.shipper.clone()),
             released: false,
+            schema: None,
             _lock: lock_file,
         };
         if opened.needs_base || !opened.shipper.matches_local_log()? {
@@ -427,9 +434,14 @@ impl Session {
             sp.db.begin()?;
         }
         let mut counters = Counters::default();
+        if create {
+            sp.schema = None;
+        }
+        counters.schema = sp.schema.take();
         let out = f(&mut sp.db, now, &mut counters)
             .and_then(|out| counters.flush(&mut sp.db).map(|()| out))
             .and_then(|out| sp.db.batch("COMMIT").map(|()| out).map_err(Error::from));
+        sp.schema = counters.schema.take();
         let (out, replay) = match out {
             Ok(x) => x,
             Err(e) => {
@@ -685,6 +697,25 @@ fn load_schema(db: &mut Db) -> Result<(Schema, Option<i64>)> {
     Ok((schema, row[1].opt_int()?))
 }
 
+/// The space's schema and request horizon. The schema is parsed once per
+/// version: a program reads the version and horizon, and the document only
+/// when the cached version is not the stored one.
+fn cached_schema(db: &mut Db, counters: &mut Counters) -> Result<(Arc<Schema>, Option<i64>)> {
+    let row = db
+        .query_opt("SELECT version, horizon FROM fw_space", &[])?
+        .ok_or(Error::SpaceNotFound)?;
+    let (version, horizon) = (row[0].int()?, row[1].opt_int()?);
+    if let Some((v, s)) = &counters.schema
+        && *v == version
+    {
+        return Ok((s.clone(), horizon));
+    }
+    let (schema, _) = load_schema(db)?;
+    let schema = Arc::new(schema);
+    counters.schema = Some((version, schema.clone()));
+    Ok((schema, horizon))
+}
+
 /// Runs one program inside the open transaction. Returns its response and
 /// whether it was a replay. A rejection rolls back its statements but keeps
 /// the request record (API-008 §Transactions).
@@ -696,7 +727,9 @@ fn program(
     asked: Durability,
     counters: &mut Counters,
 ) -> Result<(Response, bool)> {
-    let (schema, horizon) = load_schema(db)?;
+    let (schema, horizon) = cached_schema(db, counters)?;
+    let schema = &*schema;
+    let mut issued_at = None;
     let mut recorded: Option<(String, Option<String>)> = None;
     if let (Some(rid), Some(issued)) = (&p.request_id, &p.issued_at) {
         let issued = lower::timestamp(issued)?;
@@ -709,31 +742,32 @@ fn program(
         if issued < horizon.unwrap_or(i64::MIN).max(now - retention) {
             return Err(Error::RequestExpired);
         }
-        let fresh = db.query(
-            "INSERT INTO fw_requests (request_id, fingerprint, response, issued_at) \
-             VALUES (?1, ?2, NULL, ?3) ON CONFLICT (request_id) DO NOTHING RETURNING 1",
-            &[Val::T(rid.clone()), Val::T(fp.into()), Val::I(issued)],
-        )?;
-        if fresh.is_empty() {
-            let r = db
-                .query_opt(
-                    "SELECT fingerprint, response FROM fw_requests WHERE request_id = ?1",
-                    &[Val::T(rid.clone())],
-                )?
-                .ok_or_else(|| Error::Unavailable("request record vanished".into()))?;
+        // The record is written once, with the response, when the program
+        // ends. A duplicate is found by reading: this connection is the
+        // space's only writer, and a batch's earlier programs have already
+        // written theirs inside the same transaction.
+        if let Some(r) = db.query_opt(
+            "SELECT fingerprint, response FROM fw_requests WHERE request_id = ?1",
+            &[Val::T(rid.clone())],
+        )? {
             recorded = Some((r[0].text()?.to_owned(), r[1].opt_text()?.map(str::to_owned)));
         }
+        issued_at = Some(issued);
     }
-    let r = check::resolve(&schema, p)?;
+    let r = check::resolve(schema, p)?;
     if let Some((rfp, resp)) = recorded {
         if rfp != fp {
             return Err(Error::RequestIdConflict);
         }
-        let mut resp: Response = serde_json::from_str(resp.as_deref().unwrap_or("null"))
-            .map_err(|e| Error::Unavailable(format!("stored response: {e}")))?;
+        let mut resp = record::decode(
+            resp.as_deref().unwrap_or("null"),
+            p.request_id.clone(),
+            asked,
+        )
+        .map_err(|e| Error::Unavailable(format!("stored response: {e}")))?;
         Run {
             db,
-            schema: &schema,
+            schema,
             now,
             counters,
         }
@@ -746,7 +780,7 @@ fn program(
     {
         let mut run = Run {
             db: &mut *db,
-            schema: &schema,
+            schema,
             now,
             counters: &mut *counters,
         };
@@ -761,14 +795,17 @@ fn program(
     }
     db.batch("RELEASE SAVEPOINT program")?;
     let resp = results.response(p.request_id.clone(), asked);
-    if let Some(rid) = &p.request_id {
+    if let (Some(rid), Some(issued)) = (&p.request_id, issued_at) {
         // Claims are recorded as ids and tokens; a replay re-reads the items.
         let rec = fireweed_dsl::exec::compact_claims(&r, &resp);
         db.exec(
-            "UPDATE fw_requests SET response = ?1 WHERE request_id = ?2",
+            "INSERT INTO fw_requests (request_id, fingerprint, response, issued_at) \
+             VALUES (?1, ?2, ?3, ?4)",
             &[
-                Val::T(serde_json::to_string(&rec).expect("responses serialize")),
                 Val::T(rid.clone()),
+                Val::T(fp.into()),
+                Val::T(record::encode(&rec)),
+                Val::I(issued),
             ],
         )?;
     }

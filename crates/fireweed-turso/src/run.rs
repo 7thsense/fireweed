@@ -36,6 +36,8 @@ use crate::sql::{Db, V, Val};
 pub struct Counters {
     last: HashMap<String, i64>,
     dirty: BTreeSet<String>,
+    /// The space's cached schema, carried in and out of the transaction.
+    pub schema: Option<(i64, std::sync::Arc<Schema>)>,
 }
 
 impl Counters {
