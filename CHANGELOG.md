@@ -23,6 +23,13 @@ Breaking for `fireweed-turso` and for `fireweed` configs that ship the log.
   `Backend::release` when the grant ends. Both do nothing for PostgreSQL.
 - `fireweed-cli`: `acquire` (with `epoch`) and `release` ops.
   `scripts/perf/configs/turso-ship.yaml` sets `epoch: 1`.
+- `fireweed-turso` (perf): a queue table drops its `claim_at` column. The claim index is
+  now the partial `(due_at, priority, id) WHERE state IN ('pending', 'leased')` and the
+  retention index the partial `(finished_at) WHERE finished_at IS NOT NULL`, so a state
+  change writes one fewer column and inserts, claims and renewals no longer write the
+  retention index. A space made by an earlier release is upgraded when it opens (it
+  builds the two indexes, drops the old `_claim` and `_fin`, and leaves `claim_at`
+  unused).
 
 ## [0.39.0] - 2026-12-03
 

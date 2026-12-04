@@ -10,11 +10,14 @@
 //! - Timestamps are integers: microseconds since the epoch, UTC.
 //! - `json` and `text_set` values are JSON text; a set is kept sorted and
 //!   without duplicates, in code-point order.
-//! - A queue has a `claim_at` column: `due_at` while the item is pending or
-//!   leased, null otherwise. The claim index is `(claim_at, priority, id)`,
-//!   a full index over a column that is null for finished items. It holds
-//!   the same entries as PostgreSQL's partial claim index; SQLite's and
-//!   Turso's planners use it where they ignore a partial one.
+//! - A queue's claim index is `(due_at, priority, id) WHERE state IN
+//!   ('pending', 'leased')`, a partial index like PostgreSQL's. Turso's
+//!   planner uses it when the statement repeats the predicate and names the
+//!   index, as a claim does. Earlier layouts kept a `claim_at` column (`due_at`
+//!   while active, null otherwise) under a full index, and a full index on
+//!   `finished_at`; [`layout_upgrade`] moves an existing space off them.
+//!   The retention index `(finished_at) WHERE finished_at IS NOT NULL` holds
+//!   finished items only, so inserts, claims and renewals don't touch it.
 //! - An indexed `text_set` field gets a side table `x_<object>_<field>` of
 //!   `(value, id)` pairs instead of a GIN index; writes keep it current.
 
@@ -51,8 +54,51 @@ pub fn field_index(object_table: &str, field: &str) -> String {
     format!("{object_table}_f_{field}")
 }
 
+/// The partial claim index of a queue.
 pub fn claim_index(queue: &str) -> String {
-    format!("{}_claim", queue_table(queue))
+    format!("{}_due", queue_table(queue))
+}
+
+/// The partial retention index of a queue, over `finished_at`.
+pub fn done_index(queue: &str) -> String {
+    format!("{}_done", queue_table(queue))
+}
+
+/// The statements that create the claim and retention indexes.
+fn queue_indexes(name: &str, q: &QueueDecl) -> Vec<String> {
+    let t = queue_table(name);
+    let desc = if q.priority == PriorityOrder::Desc {
+        " DESC"
+    } else {
+        ""
+    };
+    vec![
+        format!(
+            "CREATE INDEX \"{}\" ON \"{t}\" (due_at, priority{desc}, id) \
+             WHERE state IN ('pending', 'leased')",
+            claim_index(name)
+        ),
+        format!(
+            "CREATE INDEX \"{}\" ON \"{t}\" (finished_at) WHERE finished_at IS NOT NULL",
+            done_index(name)
+        ),
+    ]
+}
+
+/// Moves a queue table made by an earlier layout to the current indexes.
+/// Returns the name of the claim index, which a table in the current layout
+/// has, and the statements to run, in one transaction, when it doesn't. They
+/// are idempotent. The old `claim_at` column stays, unused and null for new
+/// rows.
+pub fn layout_upgrade(name: &str, q: &QueueDecl) -> (String, Vec<String>) {
+    let t = queue_table(name);
+    let mut out: Vec<String> = queue_indexes(name, q)
+        .into_iter()
+        .map(|s| s.replacen("CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ", 1))
+        .collect();
+    out.push(format!("DROP INDEX IF EXISTS \"{t}_claim\""));
+    out.push(format!("DROP INDEX IF EXISTS \"{t}_fin\""));
+    (claim_index(name), out)
 }
 
 pub fn column_type(t: FieldType) -> &'static str {
@@ -83,11 +129,6 @@ fn index(t: &str, field: &str, f: &FieldDecl, out: &mut Vec<String>) {
 
 fn queue(name: &str, q: &QueueDecl, out: &mut Vec<String>) {
     let t = queue_table(name);
-    let desc = if q.priority == PriorityOrder::Desc {
-        " DESC"
-    } else {
-        ""
-    };
     let cols: String = q
         .fields
         .iter()
@@ -95,16 +136,12 @@ fn queue(name: &str, q: &QueueDecl, out: &mut Vec<String>) {
         .collect();
     out.push(format!(
         "CREATE TABLE \"{t}\" (id INTEGER PRIMARY KEY, key TEXT, state TEXT NOT NULL, \
-         priority INTEGER NOT NULL, due_at INTEGER NOT NULL, claim_at INTEGER, \
+         priority INTEGER NOT NULL, due_at INTEGER NOT NULL, \
          attempts INTEGER NOT NULL, version INTEGER NOT NULL, lease_owner TEXT, lease_token TEXT, \
          created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, finished_at INTEGER, body TEXT{cols})"
     ));
     out.push(format!("CREATE UNIQUE INDEX \"{t}_key\" ON \"{t}\" (key)"));
-    out.push(format!(
-        "CREATE INDEX \"{}\" ON \"{t}\" (claim_at, priority{desc}, id)",
-        claim_index(name)
-    ));
-    out.push(format!("CREATE INDEX \"{t}_fin\" ON \"{t}\" (finished_at)"));
+    out.extend(queue_indexes(name, q));
     out.push(format!(
         "CREATE INDEX \"{t}_state\" ON \"{t}\" (state, due_at, attempts)"
     ));
