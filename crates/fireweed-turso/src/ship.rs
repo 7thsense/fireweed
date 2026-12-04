@@ -345,7 +345,8 @@ pub struct Shipping {
     /// Key prefix for every space this engine serves.
     pub prefix: String,
     pub ownership: Ownership,
-    /// How long the uploader gathers commits into one object.
+    /// How long the uploader gathers commits into one object (a `Durable`
+    /// request waiting ends the gathering).
     pub interval: Duration,
     /// How long a `Durable` request waits before `DurabilityPending`.
     pub durable_wait: Duration,
@@ -737,8 +738,13 @@ struct ShipState {
     released: bool,
     /// Set when the uploader last failed; cleared on success.
     last_error: Option<String>,
-    /// A round is queued or running for this space.
-    scheduled: bool,
+    /// A round of puts is running for this space.
+    running: bool,
+    /// When the round queued for this space is due, if one is.
+    queued: Option<Instant>,
+    /// `Durable` waits (and flushes) in progress: while any, puts do not
+    /// wait out `interval`.
+    waiters: u32,
     /// When the last put started: puts start at least `interval` apart.
     last_put: Option<Instant>,
     /// A checkpoint's image is being built or stored from the database
@@ -1068,19 +1074,26 @@ impl SpaceShipper {
         self.lock().shipped >= n
     }
 
-    /// Queues a round of puts for the space unless one is queued. A put
-    /// starts at least `interval` after the last one started, so a commit
-    /// on an idle space ships at once and a busy one ships about every
-    /// `interval`.
+    /// Queues a round of puts for the space unless one is running or queued
+    /// as soon. A put starts at least `interval` after the last one
+    /// started, so a commit on an idle space ships at once and a busy one
+    /// ships about every `interval`; with a `Durable` request waiting, a put
+    /// starts as soon as the one in flight is done.
     fn kick(self: &Arc<Self>, st: &mut ShipState) {
-        if st.scheduled || st.fenced || st.abandoned || st.released {
+        if st.running || st.fenced || st.abandoned || st.released {
             return;
         }
-        st.scheduled = true;
         let now = Instant::now();
-        let due = st
-            .last_put
-            .map_or(now, |t| (t + self.cfg.interval).max(now));
+        let due = if st.waiters > 0 {
+            now
+        } else {
+            st.last_put
+                .map_or(now, |t| (t + self.cfg.interval).max(now))
+        };
+        if st.queued.is_some_and(|q| q <= due) {
+            return;
+        }
+        st.queued = Some(due);
         self.pool.schedule(Task::Round(self.clone()), due);
     }
 
@@ -1195,38 +1208,52 @@ impl SpaceShipper {
     /// Waits until commit `n` is stored. Fails with `InstanceSuperseded`
     /// if the space is fenced, and with `DurabilityPending` after
     /// `durable_wait`.
-    pub(crate) fn await_durable(&self, n: u64, reached: DurabilityLevel) -> DpResult<()> {
+    pub(crate) fn await_durable(
+        self: &Arc<Self>,
+        n: u64,
+        reached: DurabilityLevel,
+    ) -> DpResult<()> {
         let deadline = Instant::now() + self.cfg.durable_wait;
         let mut st = self.lock();
-        loop {
+        let mut counted = false;
+        let out = loop {
             if st.fenced {
-                return Err(DataPlaneError::InstanceSuperseded);
+                break Err(DataPlaneError::InstanceSuperseded);
             }
             if st.abandoned {
-                return Err(DataPlaneError::Unavailable(
+                break Err(DataPlaneError::Unavailable(
                     "the engine was abandoned".into(),
                 ));
             }
             if st.shipped >= n {
-                return Ok(());
+                break Ok(());
             }
             if st.released {
-                return Err(DataPlaneError::NotGranted);
+                break Err(DataPlaneError::NotGranted);
             }
             let now = Instant::now();
             if now >= deadline {
-                return Err(DataPlaneError::DurabilityPending { reached });
+                break Err(DataPlaneError::DurabilityPending { reached });
+            }
+            if !counted {
+                counted = true;
+                st.waiters += 1;
+                self.kick(&mut st);
             }
             st = self
                 .cv
                 .wait_timeout(st, deadline - now)
                 .unwrap_or_else(|p| p.into_inner())
                 .0;
+        };
+        if counted {
+            st.waiters -= 1;
         }
+        out
     }
 
     /// Waits until every captured commit is stored.
-    pub fn flush(&self) -> DpResult<()> {
+    pub fn flush(self: &Arc<Self>) -> DpResult<()> {
         let n = self.lock().captured;
         self.await_durable(n, DurabilityLevel::Tracked)
     }
@@ -1245,6 +1272,14 @@ impl SpaceShipper {
     /// round takes jobs, so a failed put puts them back at the front. Runs
     /// on an uploader thread; another space's slow put does not delay it.
     fn run_round(self: &Arc<Self>) {
+        {
+            let mut st = self.lock();
+            if st.running {
+                return;
+            }
+            st.running = true;
+            st.queued = None;
+        }
         loop {
             let (seq, jobs) = {
                 let mut st = self.lock();
@@ -1253,14 +1288,16 @@ impl SpaceShipper {
                     || st.released
                     || !st.pending.front().is_some_and(Job::ready)
                 {
-                    st.scheduled = false;
+                    st.running = false;
                     return;
                 }
                 let now = Instant::now();
-                if let Some(due) = st.last_put.map(|t| t + self.cfg.interval)
+                if st.waiters == 0
+                    && let Some(due) = st.last_put.map(|t| t + self.cfg.interval)
                     && due > now
                 {
-                    // The `scheduled` mark stays: this round continues then.
+                    st.running = false;
+                    st.queued = Some(due);
                     drop(st);
                     self.pool.schedule(Task::Round(self.clone()), due);
                     return;
@@ -1336,7 +1373,7 @@ impl SpaceShipper {
                     // A different object at our next sequence: a takeover by
                     // another epoch. Stop for good.
                     st.fenced = true;
-                    st.scheduled = false;
+                    st.running = false;
                     self.cv.notify_all();
                     return;
                 }
@@ -1345,11 +1382,11 @@ impl SpaceShipper {
                     for j in jobs.into_iter().rev() {
                         st.pending.push_front(j);
                     }
+                    let due = Instant::now() + Duration::from_millis(100);
+                    st.running = false;
+                    st.queued = Some(due);
                     drop(st);
-                    self.pool.schedule(
-                        Task::Round(self.clone()),
-                        Instant::now() + Duration::from_millis(100),
-                    );
+                    self.pool.schedule(Task::Round(self.clone()), due);
                     return;
                 }
             }

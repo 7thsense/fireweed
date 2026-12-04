@@ -618,7 +618,8 @@ DUR-4 (SIGKILL) is not covered yet.
   added to Turso's logical log (`space.db-log`); it reads nothing. It does not wrap `DurableStorage`,
   so Turso is unchanged. A pool of uploader threads (`upload_threads`, default 8) stores each space's
   queue, one put at a time and in order, with at least `interval` between a space's put starts: a
-  commit on an idle space ships at once, a busy one about every interval. A put streams its frames
+  commit on an idle space ships at once, a busy one about every interval, and a space with a
+  `durable` request waiting does not wait out the interval at all. A put streams its frames
   from the log file in chunks (`LogStore::put_if_absent_body`; the directory store and S3 do, a store
   that doesn't gets the bytes in memory). Another space's slow put does not delay a space.
 - **The engine runs checkpoints, and an uploader thread ships their image.** Turso's automatic

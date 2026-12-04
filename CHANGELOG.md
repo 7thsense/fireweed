@@ -29,7 +29,8 @@ Breaking for `fireweed-turso` and for `fireweed` configs that ship the log.
   logs restore unchanged. Uploads run on a pool of threads (`Shipping::upload_threads`,
   default 8): a space's puts stay in order, but another space's slow put no longer delays it,
   and a put starts as soon as `interval` has passed since the space's last one instead of
-  after a fixed wait. New `LogStore::put_if_absent_body` (default: buffer and call
+  after a fixed wait, or at once while a `durable` request waits (so the interval gathers
+  `tracked` commits but no longer adds to a `durable` request's latency). New `LogStore::put_if_absent_body` (default: buffer and call
   `put_if_absent`), implemented streaming for `DirLogStore` and `S3LogStore`.
 - `fireweed-cli`: `acquire` (with `epoch`) and `release` ops.
   `scripts/perf/configs/turso-ship.yaml` sets `epoch: 1`.
