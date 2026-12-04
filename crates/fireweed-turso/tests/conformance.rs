@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use fireweed_conformance::{Conn, Harness, runtime, suite};
-use fireweed_turso::ship::{DirLogStore, Shipping};
+use fireweed_turso::ship::{DirLogStore, Ownership, Shipping};
 use fireweed_turso::{Config, ScanProbe, Session, TursoExecutor};
 
 pub fn scratch(tag: &str) -> std::path::PathBuf {
@@ -41,7 +41,7 @@ pub fn make(shipping: bool) -> Option<LocalExec> {
     cfg.probe = Some(probe.clone());
     if shipping {
         let store = Arc::new(DirLogStore::new(scratch(&format!("{tag}-store"))));
-        let mut s = Shipping::new(store, "fleet", 1);
+        let mut s = Shipping::new(store, "fleet", Ownership::All(1));
         s.interval = Duration::from_millis(1);
         s.durable_wait = Duration::from_secs(5);
         s.checkpoint_bytes = 256 << 10;

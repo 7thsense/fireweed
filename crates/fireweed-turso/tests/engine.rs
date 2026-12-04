@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use fireweed_dsl::{Durability, Error, Program, Response, Schema, from_yaml};
-use fireweed_turso::ship::{DirLogStore, LogStore, Shipping};
+use fireweed_turso::ship::{DirLogStore, LogStore, Ownership, Shipping};
 use fireweed_turso::{Config, Session, SpaceKey, TursoExecutor};
 use serde_json::json;
 
@@ -50,7 +50,7 @@ fn local(dir: &PathBuf, ship: Option<Shipping>) -> (TursoExecutor, Session) {
 }
 
 fn shipping(store: &Arc<dyn LogStore>, epoch: u64) -> Shipping {
-    let mut s = Shipping::new(store.clone(), "fleet", epoch);
+    let mut s = Shipping::new(store.clone(), "fleet", Ownership::All(epoch));
     s.interval = Duration::from_millis(2);
     s.durable_wait = Duration::from_secs(5);
     s
@@ -185,7 +185,7 @@ fn durable_survives_loss_of_local_storage() {
         }
         enqueue(&b, "last", keys("z", 1), Some(Durability::Durable)).unwrap();
         more.insert("z00000".into());
-        s.epoch = 4;
+        s.ownership = Ownership::All(4);
         let d = engine(&scratch("d"), Some(s));
         // Everything drained at epoch 2 stays leased; the new items are
         // pending.
@@ -259,6 +259,104 @@ fn higher_epoch_fences_the_old_writer() {
     let got = drain_keys(&b, "d");
     assert_eq!(got.len(), 15, "{got:?}");
     assert!(!got.iter().any(|k| k.starts_with('x')));
+}
+
+/// Shipping where the control plane grants each space.
+fn granted(store: &Arc<dyn LogStore>) -> Shipping {
+    let mut s = shipping(store, 0);
+    s.ownership = Ownership::Granted;
+    s
+}
+
+fn create_space(s: &Session, space: &str) {
+    let schema: Schema = from_yaml(
+        "version: 1\nrequest_retention: 10m\nqueues:\n  work: {max_attempts: unlimited}\n",
+    )
+    .unwrap();
+    s.blocking_apply_schema("t", space, &schema, None).unwrap();
+}
+
+fn insert(s: &Session, space: &str, id: &str, n: usize) -> Result<Response, Error> {
+    let rows: Vec<_> = (0..n)
+        .map(|i| json!({"key": format!("{id}-{i}")}))
+        .collect();
+    let p: Program = serde_json::from_value(json!({
+        "request_id": id,
+        "issued_at": T0,
+        "durability": "tracked",
+        "statements": [{"insert": {"into": "work", "rows": rows}}],
+    }))
+    .unwrap();
+    s.blocking_execute("t", space, &p)
+}
+
+/// A request routed to an engine that wasn't granted the space fails with
+/// `NotOwner` and takes nothing over: the owner keeps writing, durably.
+#[test]
+fn ungranted_request_is_refused_and_takes_nothing_over() {
+    let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(scratch("store")));
+    let (a, sa) = local(&scratch("a"), Some(granted(&store)));
+    // Not granted yet: even creating the space is refused.
+    let schema: Schema = from_yaml("version: 1\nqueues:\n  work: {}\n").unwrap();
+    let e = sa
+        .blocking_apply_schema("t", "s", &schema, None)
+        .unwrap_err();
+    assert!(e == Error::NotOwner && e.is_busy(), "{e}");
+    // The space doesn't exist yet; the grant lets `a` create it.
+    assert!(!a.acquire(&key(), 1).unwrap());
+    create(&sa);
+    enqueue(&sa, "e1", keys("a", 3), Some(Durability::Durable)).unwrap();
+
+    // `b` serves the same prefix but holds no grant for the space.
+    let (b, sb) = local(&scratch("b"), Some(granted(&store)));
+    let e = enqueue(&sb, "e2", keys("b", 1), None).unwrap_err();
+    assert!(e == Error::NotOwner && e.is_busy(), "{e}");
+    assert_eq!(
+        sb.blocking_get_schema("t", "s").unwrap_err(),
+        Error::NotOwner
+    );
+    assert!(b.open_spaces().is_empty());
+
+    // The owner was not fenced and its next durable commit ships.
+    assert!(!a.is_fenced(&key()));
+    let r = enqueue(&sa, "e3", keys("c", 2), Some(Durability::Durable)).unwrap();
+    assert_eq!(r.durability, Durability::Durable);
+    assert_eq!(drain_keys(&sa, "d").len(), 5);
+}
+
+/// Releasing one space ships what it committed and closes only that space:
+/// its requests fail with `NotOwner`, its sibling keeps serving, and the
+/// engine granted it next restores every commit, `tracked` ones included.
+#[test]
+fn release_closes_one_space_and_hands_it_over() {
+    let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(scratch("store")));
+    let (a, sa) = local(&scratch("a"), Some(granted(&store)));
+    let other = SpaceKey::new("t", "s2");
+    a.acquire(&key(), 1).unwrap();
+    a.acquire(&other, 1).unwrap();
+    create(&sa);
+    create_space(&sa, "s2");
+    insert(&sa, "s", "k", 20).unwrap();
+    insert(&sa, "s2", "j", 5).unwrap();
+
+    a.release(&key()).unwrap();
+    assert_eq!(a.open_spaces(), vec![other.clone()]);
+    let e = insert(&sa, "s", "late", 1).unwrap_err();
+    assert!(e == Error::NotOwner && e.is_busy(), "{e}");
+    insert(&sa, "s2", "more", 1).unwrap();
+
+    // The control plane grants the space to `b` at the next epoch.
+    let (b, sb) = local(&scratch("b"), Some(granted(&store)));
+    assert!(b.acquire(&key(), 2).unwrap());
+    assert_eq!(drain_keys(&sb, "d").len(), 20);
+    // Granting it back to `a` (at a later epoch) works too, and `a` sees
+    // what `b` wrote once `b` releases it.
+    insert(&sb, "s", "from-b", 2).unwrap();
+    b.release(&key()).unwrap();
+    assert!(a.acquire(&key(), 3).unwrap());
+    let mut sa = sa;
+    sa.set_now(Some("2030-01-01T00:01:01Z")).unwrap();
+    assert_eq!(drain_keys(&sa, "e").len(), 22);
 }
 
 /// An engine opened at an epoch below the log's newest is refused.

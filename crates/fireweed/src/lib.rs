@@ -17,7 +17,9 @@
 //!     secret_access_key: …  #   the default AWS credential chain
 //!     path_style: false     # the default
 //!   prefix: fireweed        # the default: key prefix for every space
-//!   epoch: 1                # the default: the ownership epoch granted
+//!   epoch: 1                # optional: own every space at this epoch;
+//!                           #   without it, call `Backend::acquire` for
+//!                           #   each space the control plane grants
 //!   interval_ms: 10         # the default: how long commits gather per put
 //!   durable_wait_ms: 10000  # the default: how long `durable` waits
 //!   put_delay_ms: 0         # the default: added before each put, to model
@@ -87,10 +89,12 @@ pub struct ShipConfig {
     pub s3: Option<S3Config>,
     #[serde(default = "default_prefix")]
     pub prefix: String,
-    /// The ownership epoch the control plane granted (API-006 §Local
-    /// engine rule 3).
-    #[serde(default = "default_epoch")]
-    pub epoch: u64,
+    /// Own every space at this epoch, for a single engine with no control
+    /// plane. Without it, the engine serves only the spaces granted with
+    /// [`Backend::acquire`] (ADR-027 §10, API-006 §Local engine rule 3);
+    /// a request for any other space fails with `NotOwner`.
+    #[serde(default)]
+    pub epoch: Option<u64>,
     #[serde(default)]
     pub interval_ms: Option<u64>,
     #[serde(default)]
@@ -131,10 +135,6 @@ fn default_prefix() -> String {
     "fireweed".into()
 }
 
-fn default_epoch() -> u64 {
-    1
-}
-
 fn default_region() -> String {
     "us-east-1".into()
 }
@@ -173,6 +173,36 @@ pub struct Backend {
 impl Backend {
     pub fn executor(&self) -> Arc<dyn Executor> {
         self.executor.clone()
+    }
+
+    /// Grants this engine `tenant`/`space` at `epoch`, as the control
+    /// plane decided, and opens the space if it exists, restoring it from
+    /// the log and taking it over. A space that doesn't exist yet is
+    /// created at this epoch by its first `apply_schema`. Only a Turso
+    /// executor whose log ships has grants; PostgreSQL has nothing to do.
+    /// Blocks on object storage; call it from a blocking thread.
+    pub fn acquire(&self, tenant: &str, space: &str, epoch: u64) -> Result<(), Error> {
+        #[cfg(feature = "turso")]
+        if let Some(t) = &self.turso {
+            let key = fireweed_turso::SpaceKey::new(tenant, space);
+            return t.acquire(&key, epoch).map(drop).map_err(err);
+        }
+        let _ = (tenant, space, epoch);
+        Ok(())
+    }
+
+    /// Ends this engine's grant of `tenant`/`space`: ships what it
+    /// committed, then closes the space so later requests fail with
+    /// `NotOwner`. Other spaces keep serving. PostgreSQL has nothing to do.
+    /// Blocks on object storage; call it from a blocking thread.
+    pub fn release(&self, tenant: &str, space: &str) -> Result<(), Error> {
+        #[cfg(feature = "turso")]
+        if let Some(t) = &self.turso {
+            let key = fireweed_turso::SpaceKey::new(tenant, space);
+            return t.release(&key).map_err(err);
+        }
+        let _ = (tenant, space);
+        Ok(())
     }
 
     /// Ships every open space's unshipped log (Turso) and closes them.
@@ -222,7 +252,7 @@ fn open_turso(_: &TursoConfig) -> Result<Backend, Error> {
 
 #[cfg(feature = "turso")]
 fn open_turso(c: &TursoConfig) -> Result<Backend, Error> {
-    use fireweed_turso::ship::{DirLogStore, LogStore, Shipping};
+    use fireweed_turso::ship::{DirLogStore, LogStore, Ownership, Shipping};
     use std::time::Duration;
 
     let mut tc = fireweed_turso::Config::new(&c.dir);
@@ -237,7 +267,11 @@ fn open_turso(c: &TursoConfig) -> Result<Backend, Error> {
         } else {
             store
         };
-        let mut sh = Shipping::new(store, s.prefix.clone(), s.epoch);
+        let ownership = match s.epoch {
+            Some(e) => Ownership::All(e),
+            None => Ownership::Granted,
+        };
+        let mut sh = Shipping::new(store, s.prefix.clone(), ownership);
         if let Some(ms) = s.interval_ms {
             sh.interval = Duration::from_millis(ms);
         }

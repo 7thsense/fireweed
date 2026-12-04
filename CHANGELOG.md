@@ -6,6 +6,24 @@ tests the crates against PostgreSQL 18, publishes `fireweed-dsl`, `fireweed-post
 creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-postgres` was
 `fireweed-dsl-postgres` and `fireweed-turso` was `fireweed-dsl-local`.
 
+## [Unreleased]
+
+Breaking for `fireweed-turso` and for `fireweed` configs that ship the log.
+
+- `fireweed-turso` (ADR-027 §10): each space carries its own ownership epoch.
+  `Shipping::new` takes an `Ownership`: `Granted` serves only the spaces granted with
+  `TursoExecutor::acquire(key, epoch)` (which now takes the epoch), and `All(epoch)` owns
+  every space at one epoch, as before. A request for an ungranted space fails with
+  `NotOwner` and writes no takeover record, so it can't fence the owner. The new
+  `TursoExecutor::release(key)` ships one space's log and closes it; its later requests
+  and unfinished `durable` waits fail with `NotOwner` while the other spaces keep serving.
+- `fireweed`: `ship.epoch` is optional. With it, the engine owns every space at that
+  epoch; without it (the new default, previously `epoch: 1`), call the new
+  `Backend::acquire(tenant, space, epoch)` for each space the control plane grants, and
+  `Backend::release` when the grant ends. Both do nothing for PostgreSQL.
+- `fireweed-cli`: `acquire` (with `epoch`) and `release` ops.
+  `scripts/perf/configs/turso-ship.yaml` sets `epoch: 1`.
+
 ## [0.39.0] - 2026-12-03
 
 No breaking changes; the other published crates' code is unchanged from 0.38.0

@@ -629,9 +629,14 @@ DUR-4 (SIGKILL) is not covered yet.
   still wanted.
 - **The fence is per space.** A put that finds its sequence taken fences that space only. The
   engine's other spaces keep serving.
-- **Takeover happens at first open.** `LocalDataPlane::acquire(key)` opens a space at once, so the
-  control plane can take it over (and fence the old owner) when it grants it. Otherwise the takeover
-  happens at the space's first request.
+- **Each space is granted on its own.** `TursoExecutor::acquire(key, epoch)` records the control
+  plane's grant and opens the space at once, so the takeover (and the fence on the old owner) happens
+  when the grant does. A request for a space this engine holds no grant for fails with `NotOwner`
+  and writes nothing to the log, so a misrouted request can't fence the owner. `release(key)` ships
+  what the space committed and closes it alone; its later requests and unfinished `durable` waits
+  fail with `NotOwner`, and the engine's other spaces keep serving. `Ownership::All(epoch)` keeps the
+  single-engine mode with no control plane: every space at one epoch, taken over at its first
+  request.
 - **A reopen at the same epoch keeps the local files** and ships a fresh base, because the local log
   may hold commits the S3 log never got.
 - **`Durable` waits outside the space lock**, so transitions keep committing while a claim waits.

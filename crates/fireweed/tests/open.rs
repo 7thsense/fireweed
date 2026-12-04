@@ -67,11 +67,13 @@ fn enqueue(durability: Option<&str>) -> Program {
     serde_json::from_value(p).unwrap()
 }
 
-/// Applies the schema, enqueues, and returns the durability reached.
+/// Grants the space, applies the schema, enqueues, and returns the
+/// durability reached.
 async fn roundtrip(config: &Config, tenant: &str) -> Durability {
     let backend = open(config).unwrap();
     let exec = backend.executor();
     let space = unique("s");
+    tokio::task::block_in_place(|| backend.acquire(tenant, &space, 1)).unwrap();
     let a = exec
         .apply_schema(tenant, &space, &schema(), None)
         .await
@@ -91,8 +93,11 @@ fn reads_each_backend() {
     let s = t.ship.unwrap();
     assert_eq!(
         (s.prefix.as_str(), s.epoch, s.put_delay_ms),
-        ("fireweed", 3, 0)
+        ("fireweed", Some(3), 0)
     );
+    let c = Config::from_yaml("backend: turso\ndir: /d\nship: {dir: /l}\n").unwrap();
+    let Config::Turso(t) = c else { panic!() };
+    assert_eq!(t.ship.unwrap().epoch, None);
 
     let c = Config::from_yaml("backend: postgres\nurl: postgres://h/db\n").unwrap();
     assert!(matches!(c, Config::Postgres(p) if p.url == "postgres://h/db"));
@@ -145,6 +150,36 @@ async fn turso_ships_to_a_directory() {
     .unwrap();
     assert_eq!(roundtrip(&c, "t").await, Durability::Durable);
     assert!(std::fs::read_dir(dir.join("log")).unwrap().next().is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Without `ship.epoch` the engine serves only the spaces it is granted;
+/// a released space refuses requests again.
+#[tokio::test(flavor = "multi_thread")]
+async fn turso_serves_only_granted_spaces() {
+    let dir = tmp("fw-open");
+    let c = Config::from_yaml(&format!(
+        "backend: turso\ndir: {}\nship: {{dir: {}}}\n",
+        dir.join("db").display(),
+        dir.join("log").display()
+    ))
+    .unwrap();
+    let backend = open(&c).unwrap();
+    let exec = backend.executor();
+    let e = exec
+        .apply_schema("t", "s", &schema(), None)
+        .await
+        .unwrap_err();
+    assert!(e.is_busy(), "{e}");
+    tokio::task::block_in_place(|| backend.acquire("t", "s", 1)).unwrap();
+    exec.apply_schema("t", "s", &schema(), None).await.unwrap();
+    let r = exec.execute("t", "s", &enqueue(None)).await.unwrap();
+    assert_eq!(r.durability, Durability::Durable);
+    tokio::task::block_in_place(|| backend.release("t", "s")).unwrap();
+    let e = exec.execute("t", "s", &enqueue(None)).await.unwrap_err();
+    assert!(e.is_busy(), "{e}");
+    drop(exec);
+    backend.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 

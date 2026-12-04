@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use fireweed_dsl::{Durability, Error, Program, Response, Schema, from_yaml};
 use fireweed_turso::s3::{S3Config, S3LogStore};
-use fireweed_turso::ship::{LogStore, Shipping};
+use fireweed_turso::ship::{LogStore, Ownership, Shipping};
 use fireweed_turso::{Config, Session, SpaceKey, TursoExecutor};
 use serde_json::json;
 
@@ -54,10 +54,10 @@ fn put_if_absent_is_exclusive() {
     assert_eq!(s.list(&k).unwrap(), vec![k.clone()]);
 }
 
-fn engine(store: &Arc<S3LogStore>, prefix: &str, epoch: u64) -> (TursoExecutor, Session) {
+fn engine(store: &Arc<S3LogStore>, prefix: &str, ownership: Ownership) -> (TursoExecutor, Session) {
     let dir = std::env::temp_dir().join(unique("fireweed-turso-s3"));
     let mut cfg = Config::new(dir);
-    let mut s = Shipping::new(store.clone(), prefix, epoch);
+    let mut s = Shipping::new(store.clone(), prefix, ownership);
     s.interval = Duration::from_millis(5);
     s.checkpoint_bytes = 64 << 10;
     cfg.shipping = Some(s);
@@ -112,7 +112,7 @@ fn restore_and_fence_on_s3() {
         return;
     };
     let prefix = unique("fleet");
-    let (_a, sa) = engine(&s, &prefix, 1);
+    let (_a, sa) = engine(&s, &prefix, Ownership::All(1));
     let schema: Schema = from_yaml(
         "version: 1\nrequest_retention: 10m\nqueues:\n  work: {max_attempts: unlimited}\n",
     )
@@ -130,9 +130,9 @@ fn restore_and_fence_on_s3() {
         assert_eq!(r.durability, level);
         expect.extend(ks);
     }
-    let (b, sb) = engine(&s, &prefix, 2);
+    let (b, sb) = engine(&s, &prefix, Ownership::Granted);
     // The control plane hands the space to `b` at epoch 2.
-    assert!(b.acquire(&SpaceKey::new("t", "s")).unwrap());
+    assert!(b.acquire(&SpaceKey::new("t", "s"), 2).unwrap());
     let e = enqueue(&sa, "late", &["late".into()], Some(Durability::Durable)).unwrap_err();
     assert_eq!(e, Error::NotOwner);
     assert_eq!(drain(&sb), expect);

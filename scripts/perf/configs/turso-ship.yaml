@@ -6,3 +6,4 @@ ship:
   dir: $dir/log
   interval_ms: ${SHIP_MS}
   put_delay_ms: ${PUT_DELAY_MS}
+  epoch: 1  # one engine owns every space

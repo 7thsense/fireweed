@@ -32,6 +32,8 @@ pub enum DataPlaneError {
     InstanceSuperseded,
     /// Another engine holds the space's files.
     SpaceBusy,
+    /// This engine wasn't granted the space, or its grant ended.
+    NotGranted,
     /// Shipping is behind; writes wait.
     RateLimited {
         retry_after_ms: Option<u64>,
@@ -49,7 +51,9 @@ impl From<DataPlaneError> for Error {
         match e {
             DataPlaneError::Unavailable(m) => Error::Unavailable(m),
             DataPlaneError::Internal(m) => Error::Unavailable(format!("internal: {m}")),
-            DataPlaneError::InstanceSuperseded | DataPlaneError::SpaceBusy => Error::NotOwner,
+            DataPlaneError::InstanceSuperseded
+            | DataPlaneError::SpaceBusy
+            | DataPlaneError::NotGranted => Error::NotOwner,
             DataPlaneError::RateLimited { retry_after_ms } => Error::RetryLater {
                 after_ms: retry_after_ms.unwrap_or(10),
             },

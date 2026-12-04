@@ -16,6 +16,14 @@
 //! no cached schemas and no loaded queues. Each call reads the space's
 //! schema row, checks the program, and runs it.
 //!
+//! **Ownership** (ADR-027 §10). With shipping, the embedder's control plane
+//! decides which engine writes a space and at what epoch.
+//! [`ship::Ownership::Granted`] serves only the spaces granted with
+//! [`TursoExecutor::acquire`]: any other request fails with `NotOwner` and
+//! never takes the space over. [`TursoExecutor::release`] ends one space's
+//! grant. [`ship::Ownership::All`] makes the engine the one writer for every
+//! space under its prefix.
+//!
 //! **Time.** The request time is the engine's clock, which never goes back
 //! for a space while it is open. A [`Session`] can fix it, as PostgreSQL's
 //! `fireweed.now` setting does in tests.
@@ -83,12 +91,17 @@ struct OpenSpace {
     /// The latest request time used, so the clock never goes back.
     floor: i64,
     shipper: Option<Arc<ship::SpaceShipper>>,
+    /// Released while a request waited for it: refuse the request.
+    released: bool,
     _lock: File,
 }
 
 struct Shared {
     cfg: Config,
     spaces: Mutex<HashMap<SpaceKey, Arc<Mutex<OpenSpace>>>>,
+    /// With [`ship::Ownership::Granted`], the spaces granted and their
+    /// epochs. Lock order: `spaces`, then `grants`.
+    grants: Mutex<HashMap<SpaceKey, u64>>,
     uploader: OnceLock<ship::Uploader>,
     abandoned: AtomicBool,
 }
@@ -122,6 +135,7 @@ impl TursoExecutor {
             shared: Arc::new(Shared {
                 cfg,
                 spaces: Mutex::new(HashMap::new()),
+                grants: Mutex::new(HashMap::new()),
                 uploader: OnceLock::new(),
                 abandoned: AtomicBool::new(false),
             }),
@@ -160,11 +174,49 @@ impl TursoExecutor {
             .is_some_and(|s| lock(s).shipper.as_ref().is_some_and(|sh| sh.is_fenced()))
     }
 
-    /// Opens a space now (restoring it from the log at this engine's epoch
-    /// when shipping), rather than on its first request. False if it
-    /// doesn't exist.
-    pub fn acquire(&self, key: &SpaceKey) -> Result<bool> {
+    /// Grants this engine the space at `epoch`, as the control plane
+    /// decided (ADR-027 §10), and opens it now when it exists: restoring
+    /// it from the log if a lower epoch wrote it last, and writing a
+    /// takeover record. A space that doesn't exist yet is created at this
+    /// epoch by its first `apply_schema`. Returns whether it exists.
+    ///
+    /// If the space is open at another epoch, it is released first. Without
+    /// shipping there is no log and no epoch: this only opens the space.
+    /// Blocks on object storage; call it from a blocking thread.
+    pub fn acquire(&self, key: &SpaceKey, epoch: u64) -> Result<bool> {
+        if self.shared.cfg.shipping.is_some() {
+            let held = lock(&self.shared.spaces).get(key).cloned();
+            let held_at = held.and_then(|s| lock(&s).shipper.as_ref().map(|sh| sh.epoch()));
+            if held_at.is_some_and(|e| e != epoch) {
+                // The old grant's flush may fail (fenced, store down); the
+                // new grant proceeds either way.
+                let _ = self.release(key);
+            }
+            lock(&self.shared.grants).insert(key.clone(), epoch);
+        }
         Ok(self.session().space(key, false)?.is_some())
+    }
+
+    /// Ends this engine's grant of the space, as when its lease ends: waits
+    /// until what it committed has shipped, then closes it. Later requests
+    /// fail with `NotOwner` (with [`ship::Ownership::All`] they open it
+    /// again), as do `durable` waits that can no longer complete. Other
+    /// spaces keep serving. Fails if the space's log could not be shipped
+    /// (for example, a later owner fenced it); it is closed regardless.
+    pub fn release(&self, key: &SpaceKey) -> Result<()> {
+        lock(&self.shared.grants).remove(key);
+        let Some(h) = lock(&self.shared.spaces).remove(key) else {
+            return Ok(());
+        };
+        // Waits for the request running on the space, if any.
+        let mut sp = lock(&h);
+        sp.released = true;
+        let Some(sh) = sp.shipper.clone() else {
+            return Ok(());
+        };
+        let shipped = sh.flush();
+        sh.release();
+        Ok(shipped?)
     }
 
     pub fn shipper(&self, key: &SpaceKey) -> Option<Arc<ship::SpaceShipper>> {
@@ -228,6 +280,20 @@ impl Session {
         if let Some(s) = m.get(key) {
             return Ok(Some(s.clone()));
         }
+        // The epoch to hold the space at; a space this engine wasn't granted
+        // is someone else's, whether or not it exists.
+        let epoch = match &self.shared.cfg.shipping {
+            None => None,
+            Some(sh) => {
+                let granted = lock(&self.shared.grants).get(key).copied();
+                match (granted, sh.ownership) {
+                    (Some(e), _) | (None, ship::Ownership::All(e)) => Some(e),
+                    (None, ship::Ownership::Granted) => {
+                        return Err(DataPlaneError::NotGranted.into());
+                    }
+                }
+            }
+        };
         let dir = self.path(key);
         let db_path = dir.join("space.db");
         if !create && !db_path.exists() {
@@ -239,12 +305,18 @@ impl Session {
                 return Ok(None);
             }
         }
-        let s = Arc::new(Mutex::new(self.open_space(key, &dir, &db_path)?));
+        let s = Arc::new(Mutex::new(self.open_space(key, &dir, &db_path, epoch)?));
         m.insert(key.clone(), s.clone());
         Ok(Some(s))
     }
 
-    fn open_space(&self, key: &SpaceKey, dir: &Path, db_path: &Path) -> Result<OpenSpace> {
+    fn open_space(
+        &self,
+        key: &SpaceKey,
+        dir: &Path,
+        db_path: &Path,
+        epoch: Option<u64>,
+    ) -> Result<OpenSpace> {
         std::fs::create_dir_all(dir).map_err(io)?;
         let lock_file = File::options()
             .create(true)
@@ -275,6 +347,7 @@ impl Session {
                 db,
                 floor: i64::MIN,
                 shipper: None,
+                released: false,
                 _lock: lock_file,
             });
         };
@@ -282,7 +355,8 @@ impl Session {
             .shared
             .uploader
             .get_or_init(|| ship::Uploader::start(ship_cfg.interval));
-        let opened = ship::SpaceShipper::open(ship_cfg, key, db_path, uploader)?;
+        let epoch = epoch.expect("an epoch whenever the engine ships");
+        let opened = ship::SpaceShipper::open(ship_cfg, epoch, key, db_path, uploader)?;
         let mut db = open_db()?;
         db.batch("PRAGMA mvcc_checkpoint_threshold = -1")?;
         for s in ddl::CATALOG {
@@ -292,6 +366,7 @@ impl Session {
             db,
             floor: i64::MIN,
             shipper: Some(opened.shipper.clone()),
+            released: false,
             _lock: lock_file,
         };
         if opened.needs_base || !opened.shipper.matches_local_log()? {
@@ -306,6 +381,9 @@ impl Session {
     /// Before a request: refuses it if the space is fenced, or, for a
     /// write, if shipping is behind.
     fn admit(sp: &OpenSpace, write: bool) -> Result<()> {
+        if sp.released {
+            return Err(DataPlaneError::NotGranted.into());
+        }
         match &sp.shipper {
             Some(sh) if write => Ok(sh.admit()?),
             Some(sh) if sh.is_fenced() => Err(DataPlaneError::InstanceSuperseded.into()),
@@ -575,6 +653,7 @@ impl Session {
             return Ok(None);
         };
         let mut g = lock(&h);
+        Self::admit(&g, false)?;
         let r = g.db.query_opt(
             "SELECT response FROM fw_requests WHERE request_id = ?1",
             &[Val::T(request_id.into())],

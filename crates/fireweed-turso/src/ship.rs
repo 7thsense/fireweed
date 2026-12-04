@@ -130,14 +130,29 @@ impl LogStore for DirLogStore {
     }
 }
 
-/// Shipping settings and the ownership epoch the control plane granted.
+/// Which spaces an engine that ships its log may write, and at what epoch
+/// (ADR-027 §10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ownership {
+    /// The embedder's control plane grants each space at its own epoch with
+    /// [`TursoExecutor::acquire`](crate::TursoExecutor::acquire) and ends
+    /// the grant with [`release`](crate::TursoExecutor::release). A request
+    /// for a space this engine wasn't granted fails with `NotOwner` and
+    /// never takes the space over.
+    Granted,
+    /// This engine owns every space under the prefix at this epoch: one
+    /// writer for the whole prefix, such as a single node or a test. A
+    /// request for any space opens it, taking it over from a lower epoch.
+    All(u64),
+}
+
+/// Shipping settings, and who grants this engine its spaces.
 #[derive(Clone)]
 pub struct Shipping {
     pub store: Arc<dyn LogStore>,
     /// Key prefix for every space this engine serves.
     pub prefix: String,
-    /// The ownership epoch (API-006 §Local engine rule 3).
-    pub epoch: u64,
+    pub ownership: Ownership,
     /// How long the uploader gathers commits into one object.
     pub interval: Duration,
     /// How long a `Durable` request waits before `DurabilityPending`.
@@ -150,11 +165,11 @@ pub struct Shipping {
 }
 
 impl Shipping {
-    pub fn new(store: Arc<dyn LogStore>, prefix: impl Into<String>, epoch: u64) -> Self {
+    pub fn new(store: Arc<dyn LogStore>, prefix: impl Into<String>, ownership: Ownership) -> Self {
         Self {
             store,
             prefix: prefix.into(),
-            epoch,
+            ownership,
             interval: Duration::from_millis(10),
             durable_wait: Duration::from_secs(10),
             max_unshipped_bytes: 64 << 20,
@@ -347,6 +362,8 @@ struct ShipState {
     fenced: bool,
     /// The engine was abandoned (a crash in tests): nothing more ships.
     abandoned: bool,
+    /// The grant ended: nothing more ships, and waits fail with `NotOwner`.
+    released: bool,
     /// Set when the uploader last failed; cleared on success.
     last_error: Option<String>,
     /// Page hashes of the database image the log holds (empty: unknown, so
@@ -359,6 +376,8 @@ struct ShipState {
 
 pub struct SpaceShipper {
     cfg: Shipping,
+    /// The epoch this engine holds the space at.
+    epoch: u64,
     log_prefix: String,
     db_path: PathBuf,
     log_path: PathBuf,
@@ -404,12 +423,13 @@ pub(crate) fn log_exists(cfg: &Shipping, key: &SpaceKey) -> DpResult<bool> {
 }
 
 impl SpaceShipper {
-    /// Takes over the space at `cfg.epoch`: restores the local files from
-    /// the log when a lower epoch wrote it last, then writes a takeover
-    /// record at the next sequence. Fails with `InstanceSuperseded` if the
-    /// log already has a higher epoch.
+    /// Takes over the space at `epoch`: restores the local files from the
+    /// log when a lower epoch wrote it last, then writes a takeover record
+    /// at the next sequence. Fails with `InstanceSuperseded` if the log
+    /// already has a higher epoch.
     pub(crate) fn open(
         cfg: &Shipping,
+        epoch: u64,
         key: &SpaceKey,
         db_path: &Path,
         uploader: &Uploader,
@@ -441,10 +461,10 @@ impl SpaceShipper {
                 tail.push(o);
             }
             tail.reverse();
-            if newest_epoch > cfg.epoch {
+            if newest_epoch > epoch {
                 return Err(DataPlaneError::InstanceSuperseded);
             }
-            let restore = !keys.is_empty() && (!db_path.exists() || newest_epoch < cfg.epoch);
+            let restore = !keys.is_empty() && (!db_path.exists() || newest_epoch < epoch);
             let mut st = ShipState {
                 next_seq,
                 ..Default::default()
@@ -508,7 +528,7 @@ impl SpaceShipper {
             };
             let takeover = Obj {
                 kind: Kind::Takeover,
-                epoch: cfg.epoch,
+                epoch,
                 generation: st.generation,
                 start: 0,
                 payload: vec![],
@@ -522,6 +542,7 @@ impl SpaceShipper {
                 st.next_seq += 1;
                 let shipper = Arc::new(Self {
                     cfg: cfg.clone(),
+                    epoch,
                     log_prefix,
                     db_path: db_path.to_owned(),
                     log_path,
@@ -564,6 +585,9 @@ impl SpaceShipper {
         if st.fenced {
             return Err(DataPlaneError::InstanceSuperseded);
         }
+        if st.released {
+            return Err(DataPlaneError::NotGranted);
+        }
         if st.unshipped_bytes > self.cfg.max_unshipped_bytes {
             return Err(DataPlaneError::RateLimited {
                 retry_after_ms: Some(self.cfg.interval.as_millis() as u64),
@@ -574,6 +598,21 @@ impl SpaceShipper {
 
     pub fn is_fenced(&self) -> bool {
         self.lock().fenced
+    }
+
+    /// The epoch this engine holds the space at.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Ends the grant: ships nothing more, and fails remaining `durable`
+    /// waits with `NotOwner`. What is still queued is dropped; the caller
+    /// flushes first for a clean handover.
+    pub(crate) fn release(&self) {
+        let mut st = self.lock();
+        st.released = true;
+        st.pending.clear();
+        self.cv.notify_all();
     }
 
     /// Drops everything still queued and ships nothing more, as a crash
@@ -624,7 +663,7 @@ impl SpaceShipper {
             .map_err(|e| DataPlaneError::Unavailable(e.to_string()))?;
         let obj = Obj {
             kind: Kind::Frames,
-            epoch: self.cfg.epoch,
+            epoch: self.epoch,
             generation: st.generation,
             start: st.read_off,
             payload: bytes,
@@ -673,7 +712,7 @@ impl SpaceShipper {
             st.delta_since_base = 0;
             Obj {
                 kind: Kind::Base,
-                epoch: self.cfg.epoch,
+                epoch: self.epoch,
                 generation: st.generation,
                 start: 0,
                 payload: db,
@@ -683,7 +722,7 @@ impl SpaceShipper {
             st.delta_since_base += payload.len() as u64;
             Obj {
                 kind: Kind::Delta,
-                epoch: self.cfg.epoch,
+                epoch: self.epoch,
                 generation: st.generation,
                 start: 0,
                 payload,
@@ -711,6 +750,9 @@ impl SpaceShipper {
             }
             if st.shipped >= n {
                 return Ok(());
+            }
+            if st.released {
+                return Err(DataPlaneError::NotGranted);
             }
             let now = Instant::now();
             if now >= deadline {
@@ -746,7 +788,7 @@ impl SpaceShipper {
         loop {
             let (seq, jobs) = {
                 let mut st = self.lock();
-                if st.fenced || st.abandoned || st.pending.is_empty() {
+                if st.fenced || st.abandoned || st.released || st.pending.is_empty() {
                     return;
                 }
                 let mut jobs = vec![st.pending.pop_front().expect("non-empty")];

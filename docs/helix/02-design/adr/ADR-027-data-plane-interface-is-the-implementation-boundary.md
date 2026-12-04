@@ -474,7 +474,10 @@ timer that charges nothing is a `release` settle with `after` (D39).
 
 **Local-engine ownership.** The embedder's control plane decides which node
 writes a space and fences old writers (D15, D28). The engine opens a space
-at the epoch the control plane granted. It writes S3 log keys with
+at the epoch the control plane granted, and serves only the spaces it was
+granted: a request for any other space fails `not_owner` without touching
+the log, and releasing a grant ships the space's log and closes that space
+alone. It writes S3 log keys with
 `If-None-Match: *`, so a stale writer's next upload fails and no `durable`
 commit is lost or forked. Fencing is per space. Clients recheck placement
 on an interval and after a refusal. A space stays on the backend it starts
