@@ -30,14 +30,15 @@ is due. The executor keeps nothing in the process between calls.
 | `fireweed-turso` | The Turso executor: one database per space on local disk, with the log optionally shipped to S3 (feature `s3`); `TursoExecutor` implements `Executor`. |
 | `fireweed` | Opens an executor from a config (`backend: postgres` or `turso`, with its log shipped to a directory or S3) as `Arc<dyn Executor>`, for the binary that starts one. |
 
-The first four are on crates.io (`fireweed-postgres` and `fireweed-turso` were `fireweed-dsl-postgres` and `fireweed-dsl-local` before 0.38.0); `fireweed` is published with the next release:
+All five are on crates.io (`fireweed-postgres` and `fireweed-turso` were `fireweed-dsl-postgres` and `fireweed-dsl-local` before 0.38.0):
 
 ```toml
 [dependencies]
-fireweed-dsl = "0.38"
-fireweed-postgres = "0.38"
-fireweed-umf = "0.38"   # only for UMF schema documents
-fireweed-turso = "0.38"   # only for the in-process Turso executor
+fireweed-dsl = "0.39"
+fireweed-postgres = "0.39"
+fireweed-umf = "0.39"   # only for UMF schema documents
+fireweed-turso = "0.39"   # only for the in-process Turso executor
+fireweed = "0.39"   # only in the binary that opens an executor from a config
 ```
 
 Application code depends on `fireweed-dsl` alone and takes an
