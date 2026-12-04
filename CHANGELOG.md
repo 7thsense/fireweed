@@ -23,6 +23,12 @@ Breaking for `fireweed-turso` and for `fireweed` configs that ship the log.
   `Backend::release` when the grant ends. Both do nothing for PostgreSQL.
 - `fireweed-cli`: `acquire` (with `epoch`) and `release` ops.
   `scripts/perf/configs/turso-ship.yaml` sets `epoch: 1`.
+- `fireweed-turso`: a program writes its request record once, with its response, instead of
+  inserting it and updating it; a duplicate is found by a read. Stored responses are about a
+  quarter of their size (id columns that count up and repeated statuses are stored once; the
+  request id, durability and `replayed` are not stored), and a program reuses the space's
+  parsed schema while `fw_space` holds the same version. Records in the earlier form still
+  replay.
 
 ## [0.39.0] - 2026-12-03
 
