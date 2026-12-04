@@ -3,9 +3,9 @@
 //! `412 Precondition Failed` means the key exists.
 
 use aws_sdk_s3::error::SdkError;
-use aws_sdk_s3::primitives::ByteStream;
+use aws_sdk_s3::primitives::{ByteStream, SdkBody};
 
-use crate::ship::LogStore;
+use crate::ship::{Body, BodyReader, LogStore};
 
 pub struct S3Config {
     pub bucket: String,
@@ -79,7 +79,72 @@ impl S3LogStore {
     }
 }
 
+/// A [`Body`] read as it is sent: one chunk at a time, from its files.
+struct Stream {
+    r: BodyReader,
+    left: u64,
+}
+
+impl http_body::Body for Stream {
+    type Data = bytes::Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        use std::io::Read;
+        let mut buf = vec![0; (self.left as usize).min(64 << 10)];
+        if buf.is_empty() {
+            return std::task::Poll::Ready(None);
+        }
+        // A read from the page cache; it does not wait on the network.
+        std::task::Poll::Ready(Some(self.r.read(&mut buf).and_then(|n| {
+            if n == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            buf.truncate(n);
+            self.left -= n as u64;
+            Ok(http_body::Frame::data(bytes::Bytes::from(buf)))
+        })))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.left == 0
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::with_exact(self.left)
+    }
+}
+
 impl LogStore for S3LogStore {
+    fn put_if_absent_body(&self, key: &str, body: &Body) -> Result<bool, String> {
+        let b = body.clone();
+        let len = body.len();
+        let stream = ByteStream::new(SdkBody::retryable(move || {
+            SdkBody::from_body_1_x(Stream {
+                r: b.reader(),
+                left: len,
+            })
+        }));
+        let r = self.rt.block_on(
+            self.client
+                .put_object()
+                .bucket(&self.bucket)
+                .key(key)
+                .if_none_match("*")
+                .content_length(len as i64)
+                .body(stream)
+                .send(),
+        );
+        match r {
+            Ok(_) => Ok(true),
+            Err(e) if status(&e) == Some(412) => Ok(false),
+            Err(e) => Err(format!("put {key}: {e:?}")),
+        }
+    }
+
     fn put_if_absent(&self, key: &str, body: &[u8]) -> Result<bool, String> {
         let r = self.rt.block_on(
             self.client

@@ -614,19 +614,35 @@ DUR-4 (SIGKILL) is not covered yet.
 
 **L3, first increment.** It differs from §5.1 and §5.2 in these ways:
 
-- **Shipping reads the log file.** After each commit the engine reads the new bytes of Turso's
-  logical log (`space.db-log`) and queues them. It does not wrap `DurableStorage`, so Turso is
-  unchanged. One uploader thread per engine batches each space's bytes into one object per interval.
-- **The engine runs checkpoints.** Turso's automatic checkpoint is off
-  (`mvcc_checkpoint_threshold = -1`). Past a threshold (default 16 MB of log), the engine:
-  1. captures the log;
-  2. runs a `TRUNCATE` checkpoint;
-  3. ships the database file as a base, which starts a new generation.
+- **Shipping streams the log file.** After each commit the engine queues the byte range the commit
+  added to Turso's logical log (`space.db-log`); it reads nothing. It does not wrap `DurableStorage`,
+  so Turso is unchanged. A pool of uploader threads (`upload_threads`, default 8) stores each space's
+  queue, one put at a time and in order, with at least `interval` between a space's put starts: a
+  commit on an idle space ships at once, a busy one about every interval. A put streams its frames
+  from the log file in chunks (`LogStore::put_if_absent_body`; the directory store and S3 do, a store
+  that doesn't gets the bytes in memory). Another space's slow put does not delay a space.
+- **The engine runs checkpoints, and an uploader thread ships their image.** Turso's automatic
+  checkpoint is off (`mvcc_checkpoint_threshold = -1`). Past a threshold (default 4 MB of log), the
+  commit that crossed it:
+  1. copies into memory the log bytes still queued (a checkpoint truncates the file they stream
+     from);
+  2. runs a `TRUNCATE` checkpoint, which in Turso 0.8.3 takes the blocking checkpoint lock: no
+     transaction runs during it;
+  3. starts a new generation and queues its image, then returns.
 
-  A restore is the latest base plus that generation's frames, after a continuity check. This closes
-  §1.7 gaps 1 and 2 without an upstream change. Each base is a whole copy of the database, so upload
-  volume grows with database size times checkpoint rate; incremental checkpoint shipping upstream is
-  still wanted.
+  An uploader thread then hashes the database file (a 64-bit hash per page, off the space lock),
+  compares it with the image the log holds, and stores the changed pages as a delta (or, once deltas
+  outgrow the database, the whole file, copied aside first) as a side object under
+  `<space>/img/<epoch>-<generation>-<nonce>`, in parallel with the log objects before it. Only then
+  does the log object that references it (`BaseRef` or `DeltaRef`, which also carries the new
+  generation's first frames) ship. The next checkpoint waits until a delta has been read from the
+  database file. A restore is the latest base reference (or base) plus the deltas and that
+  generation's frames, after a continuity check. An image stored before its reference ships is
+  unreferenced, and restore ignores it; frames of the new generation are never acknowledged before
+  the reference ships. This closes §1.7 gaps 1 and 2 without an upstream change. Turso's
+  `experimental_mvcc_passive_checkpoint` would let writers run during a checkpoint, but it leaves the
+  WAL non-empty and keeps pre-snapshot frames in the logical log, which this restore recipe (a
+  database file plus a log from offset 0) cannot ship.
 - **The fence is per space.** A put that finds its sequence taken fences that space only. The
   engine's other spaces keep serving.
 - **Each space is granted on its own.** `TursoExecutor::acquire(key, epoch)` records the control

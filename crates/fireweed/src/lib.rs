@@ -22,6 +22,9 @@
 //!                           #   each space the control plane grants
 //!   interval_ms: 10         # the default: how long commits gather per put
 //!   durable_wait_ms: 10000  # the default: how long `durable` waits
+//!   checkpoint_bytes: 4194304  # the default: log size that starts a checkpoint;
+//!                           #   smaller means shorter, more frequent stalls
+//!   upload_threads: 8       # the default: threads storing the spaces' logs
 //!   put_delay_ms: 0         # the default: added before each put, to model
 //!                           #   object-storage latency in tests
 //! ```
@@ -99,6 +102,14 @@ pub struct ShipConfig {
     pub interval_ms: Option<u64>,
     #[serde(default)]
     pub durable_wait_ms: Option<u64>,
+    /// The local log size that starts an engine checkpoint (default 4 MiB).
+    /// A checkpoint stops the space's writes while Turso runs it, for a time
+    /// that grows with the log it clears.
+    #[serde(default)]
+    pub checkpoint_bytes: Option<u64>,
+    /// Threads storing the spaces' logs (default 8).
+    #[serde(default)]
+    pub upload_threads: Option<usize>,
     /// Added before each put, to model object-storage latency in tests.
     #[serde(default)]
     pub put_delay_ms: u64,
@@ -278,6 +289,12 @@ fn open_turso(c: &TursoConfig) -> Result<Backend, Error> {
         if let Some(ms) = s.durable_wait_ms {
             sh.durable_wait = Duration::from_millis(ms);
         }
+        if let Some(n) = s.checkpoint_bytes {
+            sh.checkpoint_bytes = n;
+        }
+        if let Some(n) = s.upload_threads {
+            sh.upload_threads = n;
+        }
         tc.shipping = Some(sh);
     }
     let t = fireweed_turso::TursoExecutor::open(tc).map_err(err)?;
@@ -335,6 +352,14 @@ mod turso {
             std::thread::sleep(self.1);
             self.0.put_if_absent(key, body)
         }
+        fn put_if_absent_body(
+            &self,
+            key: &str,
+            body: &fireweed_turso::ship::Body,
+        ) -> Result<bool, String> {
+            std::thread::sleep(self.1);
+            self.0.put_if_absent_body(key, body)
+        }
         fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
             self.0.get(key)
         }
@@ -351,6 +376,13 @@ mod turso {
     impl<S: LogStore + 'static> LogStore for OffRuntime<S> {
         fn put_if_absent(&self, key: &str, body: &[u8]) -> Result<bool, String> {
             self.0.as_ref().expect("live").put_if_absent(key, body)
+        }
+        fn put_if_absent_body(
+            &self,
+            key: &str,
+            body: &fireweed_turso::ship::Body,
+        ) -> Result<bool, String> {
+            self.0.as_ref().expect("live").put_if_absent_body(key, body)
         }
         fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
             self.0.as_ref().expect("live").get(key)

@@ -191,7 +191,8 @@ fn durable_survives_loss_of_local_storage() {
         // pending.
         assert_eq!(drain_keys(&d, "x"), more);
     }
-    // Byte 4 of a log object is its kind: 2 a full base, 3 a page delta.
+    // Byte 4 of a log object is its kind: 2 or 4 a full base (in the object
+    // or stored beside the log), 3 or 5 a page delta.
     let kinds: Vec<u8> = store
         .list("fleet/74/73/log/")
         .unwrap()
@@ -199,8 +200,8 @@ fn durable_survives_loss_of_local_storage() {
         .map(|k| store.get(k).unwrap().unwrap()[4])
         .collect();
     let (bases, deltas) = (
-        kinds.iter().filter(|k| **k == 2).count(),
-        kinds.iter().filter(|k| **k == 3).count(),
+        kinds.iter().filter(|k| matches!(**k, 2 | 4)).count(),
+        kinds.iter().filter(|k| matches!(**k, 3 | 5)).count(),
     );
     assert!(deltas > bases, "bases {bases}, deltas {deltas}");
 }
@@ -434,4 +435,189 @@ fn held_shipping_reports_tracked_then_backpressure() {
     let r = enqueue(&sa, "e1", keys("p", 5), Some(Durability::Durable)).unwrap();
     assert!(r.replayed);
     assert_eq!(r.durability, Durability::Durable);
+}
+
+/// A store with a per-put delay for keys matching a pattern, and a switch
+/// that fails puts to the log's sequence (not the images beside it).
+struct Slow {
+    inner: DirLogStore,
+    delay: Vec<(String, Duration)>,
+    hold_log: AtomicBool,
+}
+
+impl Slow {
+    fn new(root: PathBuf, delay: Vec<(String, Duration)>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: DirLogStore::new(root),
+            delay,
+            hold_log: AtomicBool::new(false),
+        })
+    }
+    fn gate(&self, key: &str) -> Result<(), String> {
+        if self.hold_log.load(Ordering::SeqCst) && key.contains("/log/") {
+            return Err("held".into());
+        }
+        for (pat, d) in &self.delay {
+            if key.contains(pat.as_str()) {
+                std::thread::sleep(*d);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl LogStore for Slow {
+    fn put_if_absent(&self, key: &str, body: &[u8]) -> Result<bool, String> {
+        self.gate(key)?;
+        self.inner.put_if_absent(key, body)
+    }
+    fn put_if_absent_body(
+        &self,
+        key: &str,
+        body: &fireweed_turso::ship::Body,
+    ) -> Result<bool, String> {
+        self.gate(key)?;
+        self.inner.put_if_absent_body(key, body)
+    }
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        self.inner.get(key)
+    }
+    fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
+        self.inner.list(prefix)
+    }
+}
+
+/// Slow puts leave log bytes queued across several checkpoints (the engine
+/// reads them from the local log until it truncates it, then from memory),
+/// and checkpoint images upload beside the log; a later owner restores every
+/// commit through them.
+#[test]
+fn slow_store_across_checkpoints_restores() {
+    let slow = Slow::new(
+        scratch("store"),
+        vec![
+            ("/log/".into(), Duration::from_millis(15)),
+            ("/img/".into(), Duration::from_millis(40)),
+        ],
+    );
+    let store: Arc<dyn LogStore> = slow.clone();
+    let mut expect = BTreeSet::new();
+    {
+        let mut s = shipping(&store, 1);
+        s.checkpoint_bytes = 32 << 10;
+        let a = engine(&scratch("a"), Some(s));
+        create(&a);
+        for b in 0..60 {
+            let ks = keys(&format!("b{b:02}-"), 40);
+            enqueue(&a, &format!("e{b}"), ks.clone(), Some(Durability::Tracked)).unwrap();
+            expect.extend(ks);
+        }
+        let ks = keys("last-", 3);
+        let r = enqueue(&a, "last", ks.clone(), Some(Durability::Durable)).unwrap();
+        assert_eq!(r.durability, Durability::Durable);
+        expect.extend(ks);
+    }
+    let kinds: Vec<u8> = store
+        .list("fleet/74/73/log/")
+        .unwrap()
+        .iter()
+        .map(|k| store.get(k).unwrap().unwrap()[4])
+        .collect();
+    assert!(
+        kinds.iter().filter(|k| matches!(**k, 4 | 5)).count() >= 2,
+        "{kinds:?}"
+    );
+    assert!(!store.list("fleet/74/73/img/").unwrap().is_empty());
+    let b = engine(&scratch("b"), Some(shipping(&store, 2)));
+    assert_eq!(drain_keys(&b, "d"), expect);
+}
+
+/// A crash after a checkpoint's image is stored but before the log object
+/// that references it is leaves an unreferenced image; a later owner
+/// restores the commits that did ship and ignores it.
+#[test]
+fn crash_between_image_and_its_reference_loses_nothing_acknowledged() {
+    let slow = Slow::new(scratch("store"), vec![]);
+    let store: Arc<dyn LogStore> = slow.clone();
+    let mut expect = BTreeSet::new();
+    let mut s = shipping(&store, 1);
+    s.checkpoint_bytes = 32 << 10;
+    let (a, sa) = local(&scratch("a"), Some(s));
+    create(&sa);
+    for b in 0..6 {
+        let ks = keys(&format!("a{b}-"), 40);
+        enqueue(&sa, &format!("a{b}"), ks.clone(), Some(Durability::Tracked)).unwrap();
+        expect.extend(ks);
+    }
+    let ks = keys("ack-", 2);
+    enqueue(&sa, "ack", ks.clone(), Some(Durability::Durable)).unwrap();
+    expect.extend(ks);
+    // From here nothing reaches the log; images still do.
+    slow.hold_log.store(true, Ordering::SeqCst);
+    let images = |n: usize| store.list("fleet/74/73/img/").unwrap().len() >= n;
+    let before = store.list("fleet/74/73/img/").unwrap().len();
+    for b in 0..40 {
+        let ks = keys(&format!("u{b:02}-"), 40);
+        let _ = enqueue(&sa, &format!("u{b}"), ks, Some(Durability::Tracked));
+        if images(before + 1) {
+            break;
+        }
+    }
+    let t = std::time::Instant::now();
+    while !images(before + 1) && t.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        images(before + 1),
+        "no image was stored while the log was held"
+    );
+    a.crash();
+    slow.hold_log.store(false, Ordering::SeqCst);
+    let b = engine(&scratch("b"), Some(shipping(&store, 2)));
+    let got = drain_keys(&b, "d");
+    // Everything acknowledged durable is there.
+    assert!(
+        expect.is_subset(&got),
+        "missing {:?}",
+        expect.difference(&got).collect::<Vec<_>>()
+    );
+}
+
+/// One space's slow puts do not hold up another space's durable commits.
+#[test]
+fn a_slow_space_does_not_delay_another() {
+    // The space "slow" is 736c6f77 in hex.
+    let slow = Slow::new(
+        scratch("store"),
+        vec![("736c6f77".into(), Duration::from_millis(600))],
+    );
+    let store: Arc<dyn LogStore> = slow.clone();
+    let mut sh = shipping(&store, 1);
+    sh.durable_wait = Duration::from_secs(10);
+    let (_a, sa) = local(&scratch("a"), Some(sh));
+    create(&sa);
+    create_space(&sa, "slow");
+    let durable = |space: &str, id: &str| {
+        let p: Program = serde_json::from_value(json!({
+            "request_id": id,
+            "issued_at": T0,
+            "durability": "durable",
+            "statements": [{"insert": {"into": "work", "rows": [{"key": id}]}}],
+        }))
+        .unwrap();
+        sa.blocking_execute("t", space, &p).unwrap()
+    };
+    std::thread::scope(|sc| {
+        let h = sc.spawn(|| durable("slow", "x"));
+        std::thread::sleep(Duration::from_millis(100));
+        let t = std::time::Instant::now();
+        let r = durable("s", "y");
+        assert_eq!(r.durability, Durability::Durable);
+        assert!(
+            t.elapsed() < Duration::from_millis(400),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(h.join().unwrap().durability, Durability::Durable);
+    });
 }
