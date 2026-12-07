@@ -23,6 +23,8 @@ whose timestamps are not RFC 3339.
   and the parsed `issued_at`. The new `time` module parses and formats timestamps.
 - `fireweed-postgres`: a `request_id` without `issued_at` is `invalid`. It was `unavailable`,
   which `is_retryable` tells the caller to send again.
+- `fireweed-postgres`: `settle` and `renew` find their items by id. When the planner's
+  statistics were older than the leases, each one read every leased item in the queue.
 - `fireweed-turso`: a timestamp with a non-ASCII offset no longer panics. The panic left the
   space's transaction open, so every later request to the space failed.
 - `scripts/perf` (fireweed-397e4ee5): `queue.py` records the durability each claim reached and fails a

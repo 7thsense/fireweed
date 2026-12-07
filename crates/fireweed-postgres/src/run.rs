@@ -223,6 +223,11 @@ fn common_sets(ob: &Obj, q: &mut Q, set: &[(Column, Expr)], body: &[RPatch]) -> 
 /// Settle and renew: one `UPDATE` with `sets` over the items whose token
 /// matches an unexpired lease. Other items are reported `stale` (ADR-027
 /// D6).
+///
+/// `IS TRUE` keeps the lease test out of the `(state, due_at, attempts)`
+/// index, so items are found by id. Statistics from before a burst of claims
+/// say few items are leased, and the planner would then read every lease in
+/// the queue to settle one.
 async fn lease_update(
     tx: &Transaction<'_>,
     ob: &Obj,
@@ -241,7 +246,7 @@ async fn lease_update(
     q.sql = format!(
         "UPDATE {t} o SET {sets}
          FROM (SELECT DISTINCT * FROM jsonb_to_recordset({items_p}) AS i(id bigint, token text)) i
-         WHERE o.id = i.id AND o.lease_token = i.token AND o.state = 'leased' AND o.due_at > {NOW}
+         WHERE o.id = i.id AND o.lease_token = i.token AND (o.state = 'leased' AND o.due_at > {NOW}) IS TRUE
          RETURNING o.id",
         t = ob.table,
         sets = sets.join(", "),

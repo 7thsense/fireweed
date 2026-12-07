@@ -669,6 +669,52 @@ pub fn claims_read_few_index_entries<E: Harness>(e: &E) {
     }
 }
 
+/// Settling or renewing one item reads that item, not every lease in the
+/// queue, even when the planner's statistics predate the leases.
+pub fn lease_writes_read_only_their_items<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "leases");
+    fill(
+        &mut c,
+        &sp,
+        "f",
+        (0..5000).map(|i| format!("{{key: k{i}}}")),
+    );
+    // Statistics from before the claims say that nothing is leased.
+    c.analyze(TENANT, &sp);
+    let mut held = vec![];
+    for i in 0..5 {
+        let r = run(
+            &mut c,
+            &sp,
+            &format!(
+                "request_id: c{i}\nstatements:\n  - claim: {{from: work, limit: 1000, lease: 1h, worker: w}}\n"
+            ),
+        );
+        held.extend(rows(&r, 0).iter().cloned());
+    }
+    assert_eq!(held.len(), 5000);
+    for (i, st) in ["renew: {lease: 1h, ", "settle: {outcome: complete, "]
+        .iter()
+        .enumerate()
+    {
+        let (reads, scans) = (c.index_reads(TENANT, &sp), c.table_scans(TENANT, &sp));
+        let r = run(
+            &mut c,
+            &sp,
+            &format!(
+                "request_id: w{i}\nstatements:\n  - {st}queue: work, items: [{{id: {}, token: {}}}]}}\n",
+                held[2500]["id"], held[2500]["token"]
+            ),
+        );
+        assert_eq!(rows(&r, 0)[0]["status"], "ok");
+        assert_eq!(c.table_scans(TENANT, &sp), scans, "{st} scanned the queue");
+        if let (Some(before), Some(after)) = (reads, c.index_reads(TENANT, &sp)) {
+            let read = after - before;
+            assert!(read < 50, "{st} read {read} index entries for one item");
+        }
+    }
+}
+
 /// An update reschedules and reprioritises unleased items in bulk.
 pub fn update_reschedules_unleased_items<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "resched");

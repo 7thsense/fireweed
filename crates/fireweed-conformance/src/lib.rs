@@ -216,6 +216,7 @@ macro_rules! suite {
             programs_that_break_the_rules_are_refused,
             statements_use_indexes_not_table_scans,
             claims_read_few_index_entries,
+            lease_writes_read_only_their_items,
             update_reschedules_unleased_items,
             update_retires_lapsed_leases,
             replayed_claims_reread_their_items,
