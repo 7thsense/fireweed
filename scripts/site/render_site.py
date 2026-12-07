@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SITE = ROOT / "docs/site"
 META_PATH = SITE / "_meta/site-meta.json"
 MANIFEST = SITE / "_meta/example-manifest.yaml"
+CONTRACT = SITE / "_meta/api-contract.yaml"
 EX_SRC = SITE / "examples/src"
 
 NAV = [
@@ -51,6 +52,10 @@ def load_meta() -> dict:
 
 def load_manifest() -> dict:
     return yaml.safe_load(MANIFEST.read_text(encoding="utf-8"))
+
+
+def load_contract() -> dict:
+    return yaml.safe_load(CONTRACT.read_text(encoding="utf-8"))
 
 
 def gh(meta: dict, key: str) -> str:
@@ -816,103 +821,459 @@ def page_example(meta: dict, example: dict, manifest: dict) -> str:
     )
 
 
-def page_api_index(meta: dict) -> str:
+def render_lifecycle_svg() -> str:
+    return """
+        <div class="lifecycle-wrap">
+          <div class="diagram">
+            <svg class="lifecycle-svg" viewBox="0 0 880 225" role="img" aria-label="Queue item lifecycle: pending, leased, complete, and failed states with clickable statement transitions">
+              <defs>
+                <marker id="fw-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#161616"/>
+                </marker>
+                <marker id="fw-arrow-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f766e"/>
+                </marker>
+              </defs>
+              <!-- Nodes -->
+              <rect x="20" y="74" width="140" height="58" rx="6" fill="#fffffb" stroke="#161616" stroke-width="1.5"/>
+              <text x="90" y="99" text-anchor="middle">pending</text>
+              <text x="90" y="117" text-anchor="middle" class="thin" font-size="11">due_at ≤ now</text>
+
+              <rect x="330" y="74" width="160" height="58" rx="6" fill="#fff0d8" stroke="#b45309" stroke-width="1.5"/>
+              <text x="410" y="99" text-anchor="middle">leased</text>
+              <text x="410" y="117" text-anchor="middle" class="thin" font-size="11">token + due_at</text>
+
+              <rect x="690" y="24" width="165" height="56" rx="6" fill="#dcefe4" stroke="#146c43" stroke-width="1.5"/>
+              <text x="772" y="49" text-anchor="middle">complete</text>
+              <text x="772" y="67" text-anchor="middle" class="thin" font-size="11">retained → swept</text>
+
+              <rect x="690" y="132" width="165" height="56" rx="6" fill="#fde2e2" stroke="#b91c1c" stroke-width="1.5"/>
+              <text x="772" y="157" text-anchor="middle">failed</text>
+              <text x="772" y="175" text-anchor="middle" class="thin" font-size="11">retained → swept</text>
+
+              <!-- pending -> leased (claim) -->
+              <line x1="160" y1="94" x2="326" y2="94" stroke="#0f766e" stroke-width="2" marker-end="url(#fw-arrow-teal)"/>
+              <a class="node-link" href="#stmt-claim">
+                <rect x="204" y="62" width="82" height="24" rx="4" fill="#fffffb" stroke="#c9c4b7"/>
+                <text x="245" y="78" text-anchor="middle" font-size="12">claim</text>
+              </a>
+
+              <!-- leased -> leased (renew) -->
+              <path d="M 380 74 C 380 28, 440 28, 440 74" fill="none" stroke="#0f766e" stroke-width="1.8" marker-end="url(#fw-arrow-teal)"/>
+              <a class="node-link" href="#stmt-renew">
+                <rect x="336" y="12" width="148" height="24" rx="4" fill="#fffffb" stroke="#c9c4b7"/>
+                <text x="410" y="28" text-anchor="middle" font-size="12">renew (lease/set/body)</text>
+              </a>
+
+              <!-- leased -> pending (settle retry/release or expiry) -->
+              <line x1="330" y1="116" x2="164" y2="116" stroke="#161616" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fw-arrow)"/>
+              <a class="node-link" href="#stmt-settle">
+                <rect x="178" y="128" width="134" height="24" rx="4" fill="#fffffb" stroke="#c9c4b7"/>
+                <text x="245" y="144" text-anchor="middle" font-size="11.5">retry / release / expiry</text>
+              </a>
+
+              <!-- leased -> complete -->
+              <path d="M 490 92 L 686 54" fill="none" stroke="#146c43" stroke-width="1.8" marker-end="url(#fw-arrow)"/>
+              <a class="node-link" href="#stmt-settle">
+                <rect x="536" y="46" width="114" height="24" rx="4" fill="#fffffb" stroke="#c9c4b7"/>
+                <text x="593" y="62" text-anchor="middle" font-size="12">settle complete</text>
+              </a>
+
+              <!-- leased -> failed -->
+              <path d="M 490 116 L 686 156" fill="none" stroke="#b91c1c" stroke-width="1.8" marker-end="url(#fw-arrow)"/>
+              <a class="node-link" href="#stmt-settle">
+                <rect x="524" y="146" width="136" height="24" rx="4" fill="#fffffb" stroke="#c9c4b7"/>
+                <text x="592" y="162" text-anchor="middle" font-size="11.5">fail / max_attempts</text>
+              </a>
+
+              <!-- insert entry & update bulk -->
+              <a class="node-link" href="#stmt-insert">
+                <rect x="34" y="12" width="112" height="24" rx="4" fill="#fffffb" stroke="#c9c4b7"/>
+                <text x="90" y="28" text-anchor="middle" font-size="12">insert (new)</text>
+              </a>
+              <line x1="90" y1="36" x2="90" y2="70" stroke="#0f766e" stroke-width="1.8" marker-end="url(#fw-arrow-teal)"/>
+
+              <a class="node-link" href="#stmt-update">
+                <rect x="20" y="176" width="230" height="24" rx="4" fill="#fffffb" stroke="#c9c4b7"/>
+                <text x="135" y="192" text-anchor="middle" font-size="11.5">update (reschedule / cancel / break)</text>
+              </a>
+            </svg>
+          </div>
+          <p class="caption">
+            Click any transition label to jump to its statement card. Lease expiry and
+            attempt exhaustion are evaluated lazily from stored times; <code>sweep</code>
+            only materializes state and removes expired rows.
+          </p>
+        </div>
+"""
+
+
+def render_statement_card(st: dict) -> str:
+    name = st["name"]
+    cats = ",".join(st["categories"])
+    write_badge = (
+        '<span class="badge warn">write</span>'
+        if st["writes"]
+        else '<span class="badge ok">read-only</span>'
+    )
+    cat_tags = "".join(f'<span class="tag">{html.escape(c)}</span>' for c in st["categories"])
+    search_blob = " ".join(
+        [
+            name,
+            st["summary"],
+            st["signature"],
+            " ".join(st["categories"]),
+            " ".join(st.get("tags", [])),
+            " ".join(f["name"] + " " + f["desc"] for f in st["fields"]),
+            " ".join(st.get("rejections", [])),
+            st["result_wire"],
+            st["result_rust"],
+        ]
+    )
+
+    field_rows = "".join(
+        f"<tr><td><code>{html.escape(f['name'])}</code></td>"
+        f"<td><code>{html.escape(f['type'])}</code></td>"
+        f"<td><code>{html.escape(str(f['req']))}</code></td>"
+        f"<td>{inline(f['desc'])}</td></tr>"
+        for f in st["fields"]
+    )
+    rules_li = "".join(f"<li>{inline(r)}</li>" for r in st["rules"])
+    rejs = (
+        ", ".join(f"<code>{html.escape(r)}</code>" for r in st["rejections"])
+        if st["rejections"]
+        else "None (schema/check failures return <code>invalid</code> error)"
+    )
+
+    p_yaml = f"panel-{name}-yaml"
+    p_fields = f"panel-{name}-fields"
+    p_rules = f"panel-{name}-rules"
+
+    return f"""
+          <article class="stmt-card" id="stmt-{html.escape(name)}" data-cats="{html.escape(cats)}" data-search="{html.escape(search_blob)}" data-tabgroup>
+            <div class="stmt-head">
+              <div class="stmt-title">
+                <h3>{html.escape(name)}</h3>
+                <span class="stmt-sig">{html.escape(st["signature"])}</span>
+              </div>
+              <div class="stmt-badges">
+                {write_badge}
+                {cat_tags}
+              </div>
+            </div>
+            <p class="stmt-summary">{inline(st["summary"])}</p>
+            <div class="api-tabs" role="tablist" aria-label="{html.escape(name)} details">
+              <button class="api-tab" type="button" role="tab" aria-selected="true" aria-controls="{p_yaml}">Syntax (YAML)</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="{p_fields}">Fields ({len(st["fields"])})</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="{p_rules}">Result &amp; rules</button>
+            </div>
+            <div class="api-panel" id="{p_yaml}" role="tabpanel">
+              <div class="code-block">
+                <div class="label"><span>{html.escape(name)} statement</span></div>
+                <pre>{html.escape(st["yaml"].rstrip())}</pre>
+              </div>
+              <div class="stmt-result-grid">
+                <div class="stmt-meta-box">
+                  <strong>Wire result</strong>
+                  <code>{html.escape(st["result_wire"])}</code>
+                </div>
+                <div class="stmt-meta-box">
+                  <strong>Rust <code>StatementResult</code></strong>
+                  <code>{html.escape(st["result_rust"])}</code>
+                </div>
+              </div>
+            </div>
+            <div class="api-panel" id="{p_fields}" role="tabpanel">
+              <table class="data">
+                <thead><tr><th>Field</th><th>Type</th><th>Required / default</th><th>Meaning</th></tr></thead>
+                <tbody>{field_rows}</tbody>
+              </table>
+            </div>
+            <div class="api-panel" id="{p_rules}" role="tabpanel">
+              <ul class="stmt-rules">{rules_li}</ul>
+              <div class="stmt-result-grid">
+                <div class="stmt-meta-box">
+                  <strong>Result shape</strong>
+                  <code>{html.escape(st["result_wire"])}</code>
+                </div>
+                <div class="stmt-meta-box">
+                  <strong>Possible rejections</strong>
+                  <span>{rejs}</span>
+                </div>
+              </div>
+            </div>
+            <div class="stmt-foot">
+              <span>Worked example: <a href="../examples/{html.escape(st['example_slug'])}.html">{html.escape(st['example_title'])}</a></span>
+              <a href="rust.html">Rust types →</a>
+            </div>
+          </article>
+"""
+
+
+def page_api_index(meta: dict, contract: dict) -> str:
     api008 = gh(meta, "api008")
+
+    type_rows = "".join(
+        f"<tr><td><code>{html.escape(t['name'])}</code></td>"
+        f"<td>{'Yes' if t['indexable'] else 'No'}</td>"
+        f"<td>{inline(t['semantics'])}</td></tr>"
+        for t in contract["types"]
+    )
+    schema_rows = "".join(
+        f"<tr><td><code>{html.escape(k['key'])}</code></td>"
+        f"<td><code>{html.escape(str(k['default']))}</code></td>"
+        f"<td>{inline(k['meaning'])}</td></tr>"
+        for k in contract["schema_keys"]
+    )
+    qcol_rows = "".join(
+        f"<tr><td><code>{html.escape(c['name'])}</code></td>"
+        f"<td><code>{html.escape(c['type'])}</code></td>"
+        f"<td><code>{html.escape(c['writable'])}</code></td>"
+        f"<td>{inline(c['meaning'])}</td></tr>"
+        for c in contract["queue_columns"]
+    )
+    prog_rows = "".join(
+        f"<tr><td><code>{html.escape(k['key'])}</code></td>"
+        f"<td><code>{html.escape(str(k['default']))}</code></td>"
+        f"<td>{inline(k['meaning'])}</td></tr>"
+        for k in contract["program_keys"]
+    )
+    dur_rows = "".join(
+        f"<tr><td><code>{html.escape(d['level'])}</code></td>"
+        f"<td>{inline(d['latency'])}</td>"
+        f"<td>{inline(d['guarantee'])}</td>"
+        f"<td>{inline(d['use'])}</td></tr>"
+        for d in contract["durability_tiers"]
+    )
+    adv_pills = "".join(
+        f'<button type="button" class="filter-btn" data-advisor-btn aria-pressed="{"true" if i == 0 else "false"}" '
+        f'data-dur="{html.escape(a["durability"])}" '
+        f'data-rid="{html.escape(a["request_id"])}" '
+        f'data-batch="{html.escape(a["batching"])}" '
+        f'data-why="{html.escape(a["why"])}">{html.escape(a["label"])}</button>'
+        for i, a in enumerate(contract["durability_advisor"])
+    )
+    first_adv = contract["durability_advisor"][0]
+
+    stmt_cards = "".join(render_statement_card(st) for st in contract["statements"])
+
+    def expr_table(rows: list[dict]) -> str:
+        trs = "".join(
+            f"<tr><td><code>{html.escape(r['form'])}</code></td><td>{inline(r['meaning'])}</td></tr>"
+            for r in rows
+        )
+        return f'<table class="data"><thead><tr><th>Form</th><th>Meaning</th></tr></thead><tbody>{trs}</tbody></table>'
+
+    rej_rows = "".join(
+        f"<tr><td><code>{html.escape(r['code'])}</code></td><td>{inline(r['cause'])}</td></tr>"
+        for r in contract["rejections"]
+    )
+    err_rows = "".join(
+        f"<tr><td><code>{html.escape(e['code'])}</code></td>"
+        f"<td>{html.escape(e['retryable'])}</td>"
+        f"<td><code>{html.escape(e['classifier'])}</code></td>"
+        f"<td>{inline(e['meaning'])}</td></tr>"
+        for e in contract["errors"]
+    )
+    lim_rows = "".join(
+        f"<tr><td>{inline(l['name'])}</td><td><code>{html.escape(str(l['value']))}</code></td></tr>"
+        for l in contract["limits"]
+    )
+
     body = f"""
         <div class="page-intro">
-          <h2>DSL reference</h2>
+          <h2>Interactive DSL contract</h2>
           <p>
-            A summary of the schema and program documents. The full specification,
-            with every rule and the SQL each statement becomes, is
-            <a href="{api008}">API-008</a>. For the Rust functions, see
+            Backend-agnostic reference for Fireweed schemas, programs, statements,
+            durability tiers and limits. The normative specification is
+            <a href="{api008}">API-008 ({html.escape(contract['version'])})</a>;
+            for the Rust <code>Executor</code> trait and typed results, see
             <a href="rust.html">Rust crates</a>.
           </p>
         </div>
-        <div class="prose">
-          <p>
-            Both documents are YAML or JSON; unknown keys are refused. Object, field,
-            parameter and read names match <code>[a-z][a-z0-9_]{{0,47}}</code>.
-            Durations are a string with a unit (<code>250ms</code>, <code>30s</code>,
-            <code>5m</code>, <code>2h</code>, <code>7d</code>) or milliseconds.
-          </p>
-          <h2>Schema document</h2>
+
+        <div class="callout">
+          <p><strong>Contract revision ({html.escape(contract['revision_date'])}):</strong> {inline(contract['pending_note'])}</p>
         </div>
-        <table class="data">
-          <thead><tr><th>Key</th><th>Meaning</th></tr></thead>
-          <tbody>
-            <tr><td><code>version</code></td><td>Increases with every change. <code>apply_schema</code> takes the version it expects to replace.</td></tr>
-            <tr><td><code>request_retention</code></td><td>How long request ids are remembered. Default <code>1d</code>.</td></tr>
-            <tr><td><code>queues.&lt;name&gt;</code></td><td><code>max_attempts</code> (default 10, or <code>unlimited</code>), <code>retention</code> of finished items (default <code>7d</code>), <code>priority</code> (<code>asc</code> or <code>desc</code>), <code>fields</code>.</td></tr>
-            <tr><td><code>tables.&lt;name&gt;</code></td><td><code>key</code> (fields that identify a row), or <code>sequenced: true</code>; <code>expire_after_write</code>; <code>fields</code>.</td></tr>
-            <tr><td><code>fields.&lt;name&gt;</code></td><td><code>type</code>; <code>index: true</code>; <code>merge</code> (<code>add_only</code> or <code>non_decreasing</code>).</td></tr>
-            <tr><td><code>reads</code></td><td>Named, versioned <code>select</code>s with typed <code>params</code>. A name and version, once declared, never change.</td></tr>
-          </tbody>
-        </table>
-        <div class="prose">
-          <h2>Program document</h2>
-        </div>
-        <table class="data">
-          <thead><tr><th>Key</th><th>Meaning</th></tr></thead>
-          <tbody>
-            <tr><td><code>request_id</code></td><td>Required if any statement writes. A replay returns the recorded response.</td></tr>
-            <tr><td><code>issued_at</code></td><td>Required with <code>request_id</code>: when the caller created it. Resent unchanged on every retry.</td></tr>
-            <tr><td><code>durability</code></td><td><code>durable</code> (default) or <code>fire_and_forget</code>. The response reports the level reached, which on Turso may be <code>tracked</code>.</td></tr>
-            <tr><td><code>params</code></td><td>Values the statements refer to as <code>{{param: name}}</code>.</td></tr>
-            <tr><td><code>statements</code></td><td>Run in order, as one transaction. The response has one result per statement.</td></tr>
-          </tbody>
-        </table>
-        <div class="prose">
+
+        <nav class="api-jump" aria-label="Contract sections">
+          <a href="#lifecycle">Lifecycle</a>
+          <a href="#statements">Statements ({len(contract['statements'])})</a>
+          <a href="#durability">NVMe &amp; S3 Durability</a>
+          <a href="#expressions">Expressions</a>
+          <a href="#schema">Schema &amp; Types</a>
+          <a href="#program">Program Envelope</a>
+          <a href="#errors">Rejections &amp; Errors</a>
+          <a href="#limits">Limits</a>
+        </nav>
+
+        <section class="api-section" id="lifecycle">
+          <h2>Queue item lifecycle</h2>{render_lifecycle_svg()}
+        </section>
+
+        <section class="api-section" id="statements" data-stmt-explorer>
           <h2>Statements</h2>
-        </div>
-        <table class="data">
-          <thead><tr><th>Statement</th><th>Does</th><th>Result</th></tr></thead>
-          <tbody>
-            <tr><td><code>insert</code></td><td>Adds queue items or table rows. <code>on_conflict</code>: <code>skip</code> (default), <code>reject</code>, or <code>update</code> on tables.</td><td><code>[{{id, key?, status}}]</code></td></tr>
-            <tr><td><code>claim</code></td><td>Leases up to <code>limit</code> due items for <code>lease</code>, in claim order, skipping rows other transactions hold.</td><td>Items with <code>token</code></td></tr>
-            <tr><td><code>settle</code></td><td>Ends leases as <code>complete</code>, <code>fail</code>, <code>retry</code> or <code>release</code>, with <code>set</code> and <code>body</code> patches.</td><td><code>[{{id, status: ok | stale}}]</code></td></tr>
-            <tr><td><code>renew</code></td><td>Extends unexpired leases.</td><td>As <code>settle</code></td></tr>
-            <tr><td><code>update</code></td><td>Changes matched rows. <code>expect</code> bounds the match count; <code>on_limit: step</code> pages large changes; <code>leased</code> picks how leased items are treated.</td><td><code>{{matched, met?, more?, last?}}</code></td></tr>
-            <tr><td><code>delete</code></td><td>Deletes matched rows.</td><td><code>{{matched, met?}}</code></td></tr>
-            <tr><td><code>assert</code></td><td>Counts matched rows against <code>expect</code>; writes nothing.</td><td><code>{{matched, met}}</code></td></tr>
-            <tr><td><code>select</code></td><td>Reads <code>fields</code>, or an <code>aggregate</code> with <code>group_by</code>; <code>order_by</code>; <code>limit</code> required.</td><td>Row objects</td></tr>
-            <tr><td><code>read</code></td><td>Runs a declared read with its parameters.</td><td>Row objects</td></tr>
-            <tr><td><code>pause</code>, <code>resume</code></td><td>A paused queue's claims return nothing.</td><td><code>{{}}</code></td></tr>
-          </tbody>
-        </table>
-        <div class="prose">
-          <h2>Inside a statement</h2>
-          <ul>
-            <li><strong>Operands:</strong> a column, <code>{{field: name}}</code>, <code>{{param: name}}</code>, <code>{{value: v}}</code>, <code>{{now: "-5m"}}</code>, <code>{{path: /a/b, type: text}}</code> into a queue item's body. No implicit casts.</li>
-            <li><strong>Predicates:</strong> <code>and</code>, <code>or</code>, <code>not</code>; <code>eq</code>, <code>ne</code>, <code>lt</code>, <code>le</code>, <code>gt</code>, <code>ge</code>; <code>in</code>; <code>contains</code>; <code>is_null</code>, <code>not_null</code>; <code>exists</code>, a lookup in another object of the space.</li>
-            <li><strong>Assignments:</strong> a value or operand, <code>add</code>, <code>sub</code>, <code>coalesce</code>, <code>set_add</code>, <code>set_remove</code>.</li>
-            <li><strong>Body patches:</strong> <code>set</code>, <code>remove</code>, <code>append</code> with <code>keep_last</code>, <code>replace</code>.</li>
-          </ul>
-          <h2>Rejections and errors</h2>
-          <p>
-            A rejection rolls back every statement, keeps the request record and
-            reports the statement and reason: <code>key_conflict</code>,
-            <code>stale_lease</code>, <code>limit_exceeded</code>,
-            <code>expect_unmet</code>, <code>merge_violation</code>. Errors change
-            nothing and are not recorded: <code>invalid</code>,
-            <code>space_not_found</code>, <code>schema_conflict</code>,
-            <code>request_id_conflict</code>, <code>request_expired</code>,
-            <code>contention</code>, <code>not_owner</code> and
-            <code>retry_later</code> (Turso only), <code>unavailable</code>.
-          </p>
+          <div class="api-controls">
+            <input class="api-search" type="search" data-stmt-search placeholder="Filter statements, fields, rejections (e.g. renew, version, stale_lease, step)…" aria-label="Filter statements" />
+            <div class="filter-group" role="group" aria-label="Filter by category">
+              <button type="button" class="filter-btn" data-stmt-filter="all" aria-pressed="true">All</button>
+              <button type="button" class="filter-btn" data-stmt-filter="queue" aria-pressed="false">Queue</button>
+              <button type="button" class="filter-btn" data-stmt-filter="table" aria-pressed="false">Table</button>
+              <button type="button" class="filter-btn" data-stmt-filter="read" aria-pressed="false">Reads</button>
+              <button type="button" class="filter-btn" data-stmt-filter="guard" aria-pressed="false">Guards</button>
+              <button type="button" class="filter-btn" data-stmt-filter="control" aria-pressed="false">Control</button>
+            </div>
+            <span class="api-count" data-stmt-count>{len(contract['statements'])} of {len(contract['statements'])} statements</span>
+          </div>
+          <div class="stmt-list">{stmt_cards}
+          </div>
+          <p class="api-empty" data-stmt-empty hidden>No statements match that filter.</p>
+        </section>
+
+        <section class="api-section" id="durability">
+          <h2>Durability &amp; throughput (NVMe vs. S3)</h2>
+          <div class="prose">
+            <p>
+              Fireweed's local storage model pairs <strong>local NVMe</strong> (high throughput,
+              low latency, low cost, occasional local-disk loss) with <strong>S3</strong>
+              (high throughput, high durability, low cost, higher per-PUT latency amortized
+              across batches). Pick the lowest durability level an operation requires, omit
+              <code>request_id</code> when an operation is already naturally fenced or idempotent,
+              and batch at the statement level whenever possible.
+            </p>
+          </div>
+          <div class="advisor" data-advisor>
+            <p class="advisor-label">Workload advisor — select an operation to see recommended settings</p>
+            <div class="advisor-pills" role="group" aria-label="Workload presets">
+              {adv_pills}
+            </div>
+            <div class="advisor-out">
+              <div class="stmt-meta-box">
+                <strong>Durability</strong>
+                <span data-advisor-dur>{html.escape(first_adv['durability'])}</span>
+              </div>
+              <div class="stmt-meta-box">
+                <strong><code>request_id</code></strong>
+                <span data-advisor-rid>{html.escape(first_adv['request_id'])}</span>
+              </div>
+              <div class="stmt-meta-box">
+                <strong>Batching</strong>
+                <span data-advisor-batch>{html.escape(first_adv['batching'])}</span>
+              </div>
+            </div>
+            <p class="advisor-why" data-advisor-why>{html.escape(first_adv['why'])}</p>
+          </div>
+          <table class="data">
+            <thead><tr><th>Level</th><th>Latency</th><th>Guarantee</th><th>Typical use</th></tr></thead>
+            <tbody>{dur_rows}</tbody>
+          </table>
+          <div class="prose">
+            <p>
+              Levels are ordered <code>fire_and_forget &lt; tracked &lt; durable</code>.
+              In Rust, check <code>Response::committed_at_least(Durability::Durable)</code>.
+              <strong>Commit durability is separate from per-item success:</strong> a
+              durable <code>renew</code> or <code>settle</code> batch with
+              <code>require_all: false</code> can still contain <code>Stale</code> items —
+              confirm <code>Applied</code>, <code>committed_at_least</code> and an active
+              lease before invoking external handlers, or set <code>require_all: true</code>.
+              An unrecorded read-only program establishes no write durability (never fsyncs,
+              checkpoints or waits on S3) and returns <code>committed_at_least == false</code>.
+              When a recorded write has an ambiguous outcome or returns <code>tracked</code>,
+              resending the identical <code>request_id</code> + <code>issued_at</code>
+              replays without reapplying writes and waits only on <strong>that original
+              commit's</strong> log sequence.
+            </p>
+          </div>
+        </section>
+
+        <section class="api-section" id="expressions">
+          <h2>Operands, predicates, assignments &amp; body patches</h2>
+          <div class="stmt-card" data-tabgroup>
+            <div class="api-tabs" role="tablist" aria-label="Expression grammar">
+              <button class="api-tab" type="button" role="tab" aria-selected="true" aria-controls="expr-operands">Operands</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="expr-predicates">Predicates (<code>where</code>)</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="expr-assignments">Assignments (<code>set</code>)</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="expr-patches">Body patches (<code>body</code>)</button>
+            </div>
+            <div class="api-panel" id="expr-operands" role="tabpanel">{expr_table(contract['expressions']['operands'])}</div>
+            <div class="api-panel" id="expr-predicates" role="tabpanel">{expr_table(contract['expressions']['predicates'])}</div>
+            <div class="api-panel" id="expr-assignments" role="tabpanel">{expr_table(contract['expressions']['assignments'])}</div>
+            <div class="api-panel" id="expr-patches" role="tabpanel">{expr_table(contract['expressions']['patches'])}</div>
+          </div>
+          <div class="prose" style="margin-top:12px">
+            <p>
+              <strong>Index rule:</strong> every <code>where</code> in <code>select</code>,
+              <code>update</code>, <code>delete</code>, <code>assert</code> and <code>claim</code>
+              must include a top-level <code>eq</code>, <code>in</code> or <code>contains</code> on
+              an indexed column (or select by <code>ids</code>/<code>keys</code>, use pure
+              <code>not exists</code> exclusions on <code>claim</code>, or run an index-covered
+              <code>aggregate</code>). Ranges and <code>due_at</code> alone are refused.
+            </p>
+          </div>
+        </section>
+
+        <section class="api-section" id="schema">
+          <h2>Schema document &amp; types</h2>
+          <div class="prose">
+            <p>
+              Both documents are YAML or JSON; unknown keys are refused. Names match
+              <code>[a-z][a-z0-9_]{{0,47}}</code>. Durations are <code>250ms</code>,
+              <code>30s</code>, <code>5m</code>, <code>2h</code>, <code>7d</code> or integer
+              milliseconds. Schema changes are additive-only.
+            </p>
+          </div>
+          <table class="data">
+            <thead><tr><th>Key</th><th>Default</th><th>Meaning</th></tr></thead>
+            <tbody>{schema_rows}</tbody>
+          </table>
+          <div class="prose"><h3>Field types</h3></div>
+          <table class="data">
+            <thead><tr><th>Type</th><th>Indexable</th><th>Semantics</th></tr></thead>
+            <tbody>{type_rows}</tbody>
+          </table>
+          <div class="prose"><h3>Queue system columns</h3></div>
+          <table class="data">
+            <thead><tr><th>Column</th><th>Type</th><th>Written by</th><th>Meaning</th></tr></thead>
+            <tbody>{qcol_rows}</tbody>
+          </table>
+        </section>
+
+        <section class="api-section" id="program">
+          <h2>Program document</h2>
+          <table class="data">
+            <thead><tr><th>Key</th><th>Default</th><th>Meaning</th></tr></thead>
+            <tbody>{prog_rows}</tbody>
+          </table>
+        </section>
+
+        <section class="api-section" id="errors">
+          <h2>Rejections &amp; errors</h2>
+          <div class="prose">
+            <p>
+              <strong>Rejections</strong> roll back every write in the program; when
+              <code>request_id</code> is set, the rejection is recorded and replayed.
+            </p>
+          </div>
+          <table class="data">
+            <thead><tr><th>Rejection</th><th>When</th></tr></thead>
+            <tbody>{rej_rows}</tbody>
+          </table>
+          <div class="prose">
+            <p><strong>Errors</strong> change nothing and are never recorded.</p>
+          </div>
+          <table class="data">
+            <thead><tr><th>Error</th><th>Retryable</th><th>Rust classifier</th><th>Meaning</th></tr></thead>
+            <tbody>{err_rows}</tbody>
+          </table>
+        </section>
+
+        <section class="api-section" id="limits">
           <h2>Limits</h2>
-        </div>
-        <table class="data">
-          <thead><tr><th>Limit</th><th>Value</th></tr></thead>
-          <tbody>
-            <tr><td>Statements per program</td><td>64</td></tr>
-            <tr><td>Rows per <code>insert</code>; items per <code>settle</code> or <code>renew</code></td><td>1,000</td></tr>
-            <tr><td><code>claim</code> limit</td><td>1,000</td></tr>
-            <tr><td><code>update</code>, <code>delete</code> and <code>select</code> limit</td><td>10,000</td></tr>
-            <tr><td>Program size</td><td>8 MiB</td></tr>
-            <tr><td>Programs per <code>execute_batch</code></td><td>64</td></tr>
-            <tr><td>Statement timeout</td><td>5 s</td></tr>
-          </tbody>
-        </table>
+          <table class="data">
+            <thead><tr><th>Limit</th><th>Value</th></tr></thead>
+            <tbody>{lim_rows}</tbody>
+          </table>
+        </section>
 """
     return layout(
         page="api/index.html",
@@ -920,7 +1281,7 @@ def page_api_index(meta: dict) -> str:
         title="DSL reference — Fireweed",
         body=body,
         meta=meta,
-        description="Schema and program documents: keys, statements, rejections and limits.",
+        description="Interactive Fireweed API-008 DSL contract: schemas, programs, statements, durability tiers, rejections and limits.",
     )
 
 
@@ -979,7 +1340,7 @@ def page_api_rust(meta: dict) -> str:
           <tbody>
             <tr><td><code>from_yaml&lt;T&gt;(&amp;str)</code></td><td>Reads a YAML or JSON document into a <code>Schema</code> or <code>Program</code>.</td></tr>
             <tr><td><code>Schema</code>, <code>Program</code>, <code>Statement</code></td><td>The documents, with serde names matching the YAML keys.</td></tr>
-            <tr><td><code>Response</code></td><td><code>request_id</code>, <code>status</code> (<code>Committed</code> or <code>Rejected</code>), <code>rejected</code>, <code>results</code>, <code>durability</code>, <code>replayed</code>.</td></tr>
+            <tr><td><code>Response</code></td><td><code>request_id</code>, <code>status</code> (<code>Committed</code> or <code>Rejected</code>), <code>rejected</code>, <code>results: Vec&lt;Value&gt;</code> (wire format preserved), <code>durability</code>, <code>replayed</code>, <code>statement_result(&amp;Program, usize) -&gt; Result&lt;StatementResult&gt;</code>, and <code>committed_at_least(Durability)</code> (false for unrecorded read-only programs).</td></tr>
             <tr><td><code>Applied</code></td><td><code>version</code> and whether the schema <code>changed</code>.</td></tr>
             <tr><td><code>Error</code></td><td><code>Invalid</code>, <code>SpaceNotFound</code>, <code>SchemaConflict</code>, <code>RequestIdConflict</code>, <code>RequestExpired</code>, <code>Contention</code>, <code>NotOwner</code>, <code>RetryLater</code>, <code>Unavailable</code>. Non-exhaustive. <code>is_retryable()</code> says whether sending the same program again may succeed; <code>is_rate_limited()</code>, <code>is_busy()</code> and <code>is_superseded()</code> classify the rest the same way on every executor.</td></tr>
             <tr><td><code>check::resolve(&amp;Schema, &amp;Program)</code></td><td>Checks a program against a schema without a database.</td></tr>
@@ -1007,6 +1368,7 @@ def render_all() -> dict[str, str]:
     """Every page, keyed by its path under docs/site/."""
     meta = load_meta()
     manifest = load_manifest()
+    contract = load_contract()
     pages = {
         "index.html": page_home(meta, manifest["examples"]),
         "why.html": page_why(meta),
@@ -1015,7 +1377,7 @@ def render_all() -> dict[str, str]:
         "support.html": page_support(meta),
         "contribute.html": page_contribute(meta),
         "examples/index.html": page_examples_index(meta, manifest),
-        "api/index.html": page_api_index(meta),
+        "api/index.html": page_api_index(meta, contract),
         "api/rust.html": page_api_rust(meta),
     }
     for ex in manifest["examples"]:

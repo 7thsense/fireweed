@@ -8,63 +8,62 @@ ddx:
 
 # API-008: The Fireweed data-plane DSL
 
-**Type**: Document language (schemas and programs) and executor contract
+**Type**: Data-plane contract (schemas, programs, responses and executor interface)
 **Version**: v1
 **Status**: accepted (ADR-027 D64).
-**Related**: ADR-027
+**Related**: [ADR-027](../adr/ADR-027-data-plane-interface-is-the-implementation-boundary.md),
+[API-009](API-009-umf-space-documents.md)
 
-This is the contract for DSL programs and their results across executors.
-[API-009](API-009-umf-space-documents.md) defines the UMF representation
-of space schemas.
+This document is the backend-agnostic contract for Fireweed's data-plane
+DSL and `Executor` trait. Every executor (`fireweed-postgres`,
+`fireweed-turso`, and any future backend) must implement the exact
+semantics defined here. Backend internals, consumer usage patterns and test
+checklists live in separate documents (§Related documents).
 
 **Implementation status (2026-12-07).** The following interface revisions
 specified below are pending implementation across `fireweed-dsl`,
-`fireweed-postgres` and `fireweed-turso`:
+`fireweed-postgres`, `fireweed-turso` and `fireweed-umf`:
 - unified `renew` (optional `lease`, `set`, `body`, and optional `version` on
   `ItemRef` for `settle` and `renew`), replacing the earlier `update.leases`
   draft;
-- optional `request_id` on writing programs;
-- read-only programs exempted from durability barriers and checkpoints;
+- optional `request_id` on writing programs with explicit ambiguous-retry
+  rules;
+- read-only programs exempted from durability barriers and checkpoints, with
+  `committed_at_least` returning `false` for unrecorded read-only programs;
 - exact per-request commit-sequence durability recheck on replay;
-- `Response::committed_at_least` and native typed `StatementResult` values on
-  `Response`;
-- `claim` field projections (`fields`), queue `state_index: false` opt-out,
-  and symmetric `delete` (`on_limit: step`, `leased`).
+- `Response::committed_at_least` and typed `Response::statement_result`
+  decoding over the existing wire format;
+- `claim` field projections (`fields`, always returning `id`, `token` and
+  `version` for surviving items), queue `state_index: false` opt-out (with
+  API-009 UMF mapping), and symmetric `delete` (`on_limit: step`, `leased`).
 
-A consumer works with Fireweed in two kinds of documents:
-- a **schema** declares a space's queues, tables and reads, and the
-  executor creates real tables and indexes from it;
-- a **program** is a list of typed statements that run against those tables
-  as one transaction.
-
-Each executor turns each statement into plain SQL. The Rust types are in
-the crate `fireweed-dsl`, with the `Executor` trait every executor implements
-(§Executors). The PostgreSQL executor is `fireweed-postgres`; it keeps
-no state in the process: everything it needs to run a program is in the
-database. The Turso executor (`fireweed-turso`, ADR-027 §4) runs the
-same programs on Turso.
+A consumer interacts with a space through two kinds of documents:
+- a **schema** declares a space's queues, tables, indexes and named reads;
+- a **program** is a list of typed statements that run in order as one
+  atomic transaction over that space.
 
 ## Documents
 
-Both kinds of document are YAML or JSON (ADR-027 D37), read into the same
-types. Unknown keys are refused.
+Both documents are YAML or JSON (ADR-027 D37), decoded into the same Rust
+types in `fireweed-dsl`. Unknown keys are refused.
 
-**Names.** Space ids are any non-empty text. Object, field, parameter and
-read names match `[a-z][a-z0-9_]{0,47}`.
+**Names.** Space and tenant ids are any non-empty UTF-8 string. Object,
+field, parameter and read names match `[a-z][a-z0-9_]{0,47}`.
 
 **Types.**
 
-| Type | Values | PostgreSQL column |
-|------|--------|-------------------|
-| `text` | string | `text COLLATE "C"` |
-| `int` | 64-bit integer | `bigint` |
-| `float` | finite 64-bit float | `double precision` |
-| `bool` | true or false | `boolean` |
-| `timestamp` | RFC 3339 string, stored to the microsecond | `timestamptz` |
-| `json` | any JSON value | `jsonb` |
-| `text_set` | array of strings, kept sorted and without duplicates | `text[]` |
+| Type | Semantics |
+|------|-----------|
+| `text` | UTF-8 string, compared and ordered in Unicode code-point order. |
+| `int` | Signed 64-bit integer. |
+| `float` | Finite IEEE-754 64-bit floating-point number (`NaN` and `±Inf` refused). |
+| `bool` | `true` or `false`. |
+| `timestamp` | UTC instant in RFC 3339 format, stored to microsecond precision. |
+| `json` | Any valid JSON value. |
+| `text_set` | Array of strings, stored deduplicated and sorted in code-point order. |
 
-Every declared field may be null.
+Every declared field may be `null` except table key fields, which are
+required and non-null.
 
 **Timestamps** are full RFC 3339: a date, a time with seconds, and `Z` or an
 offset (`2026-11-16T09:30:00Z`, `2026-11-16T10:30:00.5+01:00`), in the years
@@ -75,8 +74,8 @@ in UTC. Anything else, such as `now`, `tomorrow`, a date alone or a time
 without an offset, is `invalid`. For the request time, use the operand
 `{now: {}}` (§Operands).
 
-**Durations** are a string with a unit (`250ms`, `30s`, `5m`, `2h`, `7d`) or
-an integer number of milliseconds.
+**Durations** are a non-negative string with a unit (`250ms`, `30s`, `5m`,
+`2h`, `7d`) or a non-negative integer number of milliseconds.
 
 ## Schema documents
 
@@ -85,10 +84,10 @@ version: 2                 # increases with every change
 request_retention: 1d      # how long request ids are remembered (default 1d)
 queues:
   instances:
-    max_attempts: unlimited  # or an integer; default 10
-    retention: 31d           # finished items are deleted this long after they finish (default 7d)
+    max_attempts: unlimited  # positive integer or "unlimited" (default 10)
+    retention: 31d           # finished items expire this long after finishing (default 7d)
     priority: asc            # asc (default) or desc: breaks ties among items due at the same instant
-    state_index: true        # true (default) for whole-queue state counts; false keeps a partial leased-only sweep index
+    state_index: true        # true (default) for whole-queue state counts; false for leased-only sweep index
     fields:
       campaign: {type: text, index: true}
       awaits:   {type: text_set, index: true}
@@ -127,98 +126,90 @@ reads:
 
 ### Queues
 
-A queue holds work items. Every item has these system columns, which
-programs can read. Only `claim`, `settle` and `renew` write lease columns
-(`lease_owner`, `lease_token`, `attempts`); `update` may also set `priority`,
-`due_at` and `state` on items that aren't leased (or break leases under
-`leased: break`):
+A queue holds work items. Every item has these system fields, which
+programs may read. Only `claim`, `settle` and `renew` write lease columns
+(`lease_owner`, `lease_token`, `attempts`); `update` may also set
+`priority`, `due_at` and `state` on items that aren't leased (or clear
+leases under `leased: break`):
 
-| Column | Meaning |
-|--------|---------|
-| `id` | Assigned at insert; never reused in the queue. |
-| `key` | Optional client key, unique in the queue while the item exists. |
-| `state` | `pending`, `leased`, `complete` or `failed` (see Time). |
-| `priority` | Integer; orders items due at the same instant. |
-| `due_at` | When the item next needs attention. For a pending item, when it becomes claimable. For a leased item, when its lease expires. |
-| `attempts` | Claims charged so far. |
-| `version` | A new value on every change to the item, from a sequence per space, so a key's versions never repeat, even after a delete and a reinsert (ADR-027 D61). |
-| `lease_owner` | The worker holding the lease. |
-| `created_at`, `updated_at`, `finished_at` | Times. |
-| `body` | Optional JSON document. |
+| Column | Type | Meaning |
+|--------|------|---------|
+| `id` | `int` | Assigned at insert; never reused in the queue. |
+| `key` | `text` | Optional client key, unique in the queue while the item is live. |
+| `state` | `text` | Effective state: `pending`, `leased`, `complete` or `failed` (§Time). |
+| `priority` | `int` | Orders items due at the same instant (`asc` or `desc`). |
+| `due_at` | `timestamp` | When the item next needs attention: claimable time when `pending`, lease expiry when `leased`. |
+| `attempts` | `int` | Claims charged so far. |
+| `version` | `int` | Strictly increasing per-space version on every change; never repeats for a key even across delete and reinsert (ADR-027 D61). |
+| `lease_owner` | `text` | Worker name holding the active lease, or `null`. |
+| `created_at`, `updated_at`, `finished_at` | `timestamp` | Lifecycle timestamps. |
+| `body` | `json` | Optional JSON document. |
 
-Declared fields are further columns. `index: true` creates an index on a
-field (a GIN index for a `text_set`).
+Declared fields are additional typed columns. Setting `index: true` on a
+field maintains an index over it (`json` fields cannot be indexed).
 
-The executor creates for each queue:
-- the table;
-- a unique index on `key`;
-- the claim index `(due_at, priority, id) WHERE state IN ('pending', 'leased')`,
-  which leads with due time (ADR-027 D39) and is the claim order;
-- an index on `finished_at` for retention (`WHERE finished_at IS NOT NULL`);
-- when `state_index: true` (the default), an index on `(state, due_at,
-  attempts)`, from which the sweep finds expired leases and a whole-queue
-  count by `state` computes each item's effective state; when
-  `state_index: false`, a partial index `(due_at, attempts) WHERE state =
-  'leased'` instead, which keeps expired-lease sweeps indexed while avoiding
-  secondary index writes on inserts, completions and non-leased updates;
-- one index per indexed field: `(field, id)` for a btree, so stepping
-  through a field's matches with one `eq` is a range scan.
+Every queue guarantees indexed access for:
+- client `key` uniqueness and lookup;
+- claiming active (`pending` or `leased`) items in `(due_at, priority, id)`
+  order without scanning sleeping or finished items (ADR-027 D39, D42);
+- retention cleanup of finished items by `finished_at`;
+- expired-lease sweeps: when `state_index: true` (the default), an index
+  covering `(state, due_at, attempts)` supports both sweeps and whole-queue
+  counts by `state`; when `state_index: false`, only active leased items are
+  indexed for sweeps, avoiding a full secondary-index write on every queue
+  transition;
+- each declared `index: true` field: ordered `(field, id)` access for
+  scalar fields (supporting range-scanned stepping) and membership lookup
+  for `text_set` fields.
 
-A queue table is created with `fillfactor = 80`. That keeps updates of
-unindexed fields (including lease-fenced `renew` patches that omit `lease`)
-on their page. Claims, settles and deadline-extending renews change indexed
-columns, so they write every index (ADR-027 question 40); setting
-`state_index: false` on high-throughput queues that don't need whole-queue
-state counts eliminates one full secondary index from every transition.
-
-`max_attempts: unlimited` turns off the store's redelivery bound
+`max_attempts: unlimited` disables automatic attempt exhaustion
 (ADR-027 D30).
 
 ### Tables
 
-A table holds rows. Every row has `id` (assigned), `version` (as for
-queue items),
-`created_at`, `updated_at` and, with `expire_after_write`, `expires_at`.
-`key` lists the fields that identify a row; they must be non-null and get
-a unique index. A **sequenced** table has no `key`: `id` is assigned from a
-counter row in the same transaction, so ids are gapless and in commit
-order (ADR-027 D16). Rows of a sequenced table are never updated.
+A table holds keyed or sequenced rows. Every row has system columns `id`,
+`version` (from the space's monotonic version sequence), `created_at`,
+`updated_at` and, when `expire_after_write` is set, `expires_at`.
 
-`merge` on a field (ADR-027 D20):
-- `add_only` (a `text_set`): an update may add values, never remove them;
-- `non_decreasing` (an `int`, `float` or `timestamp`): an update may not
-  lower it.
+- **Keyed tables** declare `key: [field, …]`. Key fields are non-null and
+  uniquely identify a live row.
+- **Sequenced tables** declare `sequenced: true` and no `key`. Ids are
+  assigned gaplessly in commit order (ADR-027 D16). Rows of a sequenced
+  table are immutable (no `update`).
 
-An update that would break a merge rule rejects the program, unless it
-sets `override_merge: true`.
+Field `merge` rules (tables only, ADR-027 D20):
+- `add_only` (`text_set`): updates may add elements, never remove them;
+- `non_decreasing` (`int`, `float` or `timestamp`): updates may not lower
+  the value.
+
+An update or conflict-update that breaks a merge rule rejects the program
+with `merge_violation`, unless `override_merge: true` is set.
 
 ### Reads
 
-A declared read is a named, versioned `select` (below) with typed
-parameters (ADR-027 D10). A name and version, once declared, never change;
-a new version is a new entry.
+A declared read is a named, versioned `select` with typed `params`
+(ADR-027 D10). A `(name, version)` pair is immutable once declared; a new
+version is a new entry.
 
 ### Changing a schema
 
-`apply_schema` takes a schema and the version the caller expects to
-replace (none for a new space). Changes may only add (ADR-027 D22). They
-can add:
-- queues and tables, with any indexes;
-- unindexed fields on existing queues and tables;
-- reads and new read versions.
+`apply_schema(tenant, space, schema, expected)` creates a space
+(`expected: None`) or applies an additive change (`expected: Some(v)`).
+Changes may only add (ADR-027 D22):
+- new queues and tables (with any indexes);
+- new unindexed fields on existing queues and tables;
+- new reads and new read versions;
+- higher `request_retention` or queue `retention`.
 
-An existing field never changes, a queue's `state_index` setting never
-changes, and a field added to a live object can't be indexed: building an
-index blocks the object's writes.
-
-They can also raise `request_retention` and a queue's `retention`. Anything
-else is refused. A schema identical to the stored one is accepted
-unchanged.
+Existing fields never change, a queue's `state_index` setting never
+changes, and fields added to a live object cannot be indexed (avoiding
+blocking index builds). Anything else is refused. Submitting a schema
+identical to the stored one succeeds with `changed: false`.
 
 ## Programs
 
 ```yaml
-request_id: transition-r1-7      # optional: enables idempotent replay via fw_requests
+request_id: transition-r1-7      # optional: enables idempotent replay
 issued_at: 2026-11-16T09:30:00Z  # required when request_id is set
 durability: durable              # optional (writes only): fire_and_forget, tracked or durable
 params:
@@ -246,30 +237,31 @@ statements:
       expect: {min: 1, max: 1}
 ```
 
-Statements run in order, and each sees the effects of those before it.
-The response has one result per statement.
+Statements run in order in one transaction; later statements see earlier
+ones' effects. The response carries one result per statement.
 
 ### Operands
 
 | Form | Meaning |
 |------|---------|
 | `"name"` (first operand of a comparison) | A column of the target object. |
-| a literal (second operand) | A value of the other operand's type. |
-| `{field: name}` | A column, anywhere. |
+| literal (second operand) | A value of the other operand's type. |
+| `{field: name}` | A column, in any operand position. |
 | `{param: name}` | A program parameter. |
-| `{value: v}` | A literal, written out where a bare object would read as an operand (a `json` value such as `{param: 1}`). |
-| `{now: {}}` or `{now: "-5m"}` | The request time, optionally shifted. |
-| `{path: /a/b, type: text}` | A value inside a queue item's body, read as `type`. |
+| `{value: v}` | Explicit literal, used where a bare object would parse as an operand (e.g., a `json` value `{param: 1}`). |
+| `{now: {}}` or `{now: "-5m"}` | The request time, optionally shifted by a signed duration. |
+| `{path: /a/b, type: text}` | Value inside a queue item's JSON `body`, read as `type`. |
 
-There are no implicit casts. An operand whose type does not match is
-refused when the program is checked.
+There are no implicit casts. Type mismatches are refused at check time.
 
 ### Predicates (`where`)
 
 `{and: [p, …]}`, `{or: [p, …]}`, `{not: p}`;
-`{eq|ne|lt|le|gt|ge: [a, b]}`; `{in: [a, [v, …]]}`;
+`{eq|ne|lt|le|gt|ge: [a, b]}`; `{in: [a, [v, …]]}` (at most 1,000 values);
 `{contains: [set_field, v]}`; `{is_null: a}`; `{not_null: a}`;
-`{exists: {in: object, match: {…}, where: …}}` (below).
+`{exists: {in: object, match: {…}, where: …}}`.
+
+Comparisons with `null` evaluate to false.
 
 ### Lookups (`exists`)
 
@@ -278,79 +270,71 @@ where:
   not:
     exists:
       in: suppression                    # another queue or table in the same space
-      match: {address: {field: email}}   # its field = a value or the outer row's field
-      where: {is_null: lifted_at}        # optional, over the other object
+      match: {address: {field: email}}   # inner field = literal, param, or outer field
+      where: {is_null: lifted_at}        # optional predicate over the inner object
 ```
 
-`exists` is true when a row of `in` matches every `match` pair and passes
-its own `where`. A `match` value is a literal, a `{param}` or a `{field}`
-of the statement's own object. One `match` field must be indexed in the
-other object. A lookup tests existence only: it returns no columns, and
-there are no joins (ADR-027 §14).
+`exists` is true when at least one live row of `in` satisfies every `match`
+equality and the optional inner `where`. At least one matched field must be
+indexed in `in`. Lookups test existence only; there are no joins
+(ADR-027 §14).
 
-A claim's `where` made only of `not exists` exclusions needs no access
-term. Its claim reads past the few items it excludes.
+### Index rule
 
-A comparison with a null is false, as in SQL.
-
-**Index rule.** A `where` in `select`, `update`, `delete` and `assert` must
-contain, directly or inside a top-level `and`, an **access term**: an
-`eq`, `in` or `contains` between an indexed column and a value (a literal,
-parameter or `now`). The indexed columns are:
-- `id`, and `key` on a queue;
+Every `where` in `select`, `update`, `delete`, `assert` and `claim` must
+contain, directly or inside a top-level `and`, an **access term**: an `eq`,
+`in` or `contains` comparing an indexed column with a value (literal,
+parameter or `now`). Indexed columns are:
+- `id` (and `key` on a queue);
 - the first key field of a table;
-- an `index: true` field.
+- any `index: true` field.
 
-Ranges are not access terms, because a range alone can match the whole
-object. They can still narrow an access term, as in a stepped update. Nor
-is `due_at`, which leads only the partial claim index. Selecting by
-`ids` or `keys` needs no `where`. A program that breaks the rule is
-refused.
+Exceptions and rules:
+- Selections by `ids` or `keys` need no `where`.
+- A `claim` with no `where`, or a `where` composed solely of `not exists`
+  exclusions, uses the claim index directly and needs no separate access
+  term.
+- Ranges (`lt`, `le`, `gt`, `ge`) and `due_at` are not access terms; they
+  may narrow an access term (for example `{gt: [id, last]}` when stepping).
+- A `select` with `aggregate` needs no access term when a single ordered
+  index covers every column read in `where`, `group_by` and `aggregate`:
+  `id`, queue `key`, queue `(state, due_at, attempts)` when
+  `state_index: true`, table key fields, or scalar `(field, id)` indexes.
+  Expiring tables (`expire_after_write`) have no covering index because
+  every read checks `expires_at`. When `state_index: false`, an unindexed
+  whole-queue aggregate over `state` is refused.
+- A `select` with `order_by` or `aggregate` reads all rows matched by its
+  indexed `where` and caps returned rows at `limit`; without them, `limit`
+  bounds rows read. The statement timeout bounds every statement.
 
-A `select` with `aggregate` needs no access term, and no `where` at all,
-when one btree index holds every column it reads: its `where`, its
-`group_by` and its aggregate arguments. The database then reads that
-index, not the table. The btree indexes are:
-- `id`, and `key` on a queue;
-- a queue's `(state, due_at, attempts)` when `state_index: true` (the
-  default), which serves `state`, because an item's effective state is
-  computed from those three; when `state_index: false`, an unindexed
-  aggregate over `state` is refused;
-- a table's key fields;
-- `(field, id)` for each indexed field that isn't a `text_set`.
-
-An expiring table has no such index, because every read of it also tests
-the row's expiry. So a queue's depth by state, or its items per campaign,
-is one indexed aggregate, with no cap on the rows counted.
-
-A `select` with `order_by` or `aggregate` reads every row its `where`
-matches, and its `limit` bounds the rows returned. Without them, its
-`limit` also bounds the rows read. The statement timeout bounds both.
+Programs violating the index rule are refused with `invalid`.
 
 ### Assignments (`set`)
 
-A map from declared field to a value: a literal, `null`, an operand, or
+A map from field name to a literal, `null`, an operand, or one of:
 `{add: [a, b]}`, `{sub: [a, b]}`, `{coalesce: [a, b]}`,
-`{set_add: [values]}`, `{set_remove: [values]}`. System columns can't be
-set, except that an `update` may set a queue item's `priority`, `due_at`
-and `state` (`pending`, `complete` or `failed`) when it doesn't preserve
-leases.
+`{set_add: [values]}`, `{set_remove: [values]}`.
+
+System columns cannot be assigned, except that `update` may set a queue
+item's `priority`, `due_at` and `state` (`pending`, `complete` or `failed`)
+when `leased` is not `preserve`.
 
 ### Body patches (`body`, queues only)
 
-A list applied in order:
+Applied in list order:
 
 | Patch | Effect |
 |-------|--------|
-| `{set: /a/b, value: v}` | Sets the value at the path, creating parents. |
-| `{remove: /a/b}` | Removes it. |
-| `{append: /a, value: v, keep_last: n}` | Appends to the array at the path, keeping the last `n` elements. |
-| `{replace: v}` | Replaces the whole body. |
+| `{set: /a/b, value: v}` | Sets the value at the JSON pointer path, creating object parents as needed. |
+| `{remove: /a/b}` | Removes the key at the path. |
+| `{append: /a, value: v, keep_last: n}` | Appends to the array at the path (creating one if absent), optionally retaining only the last `n` elements. |
+| `{replace: v}` | Replaces the entire body. |
 
 ## Statements
 
-Every statement names one object. "Rejects" means the whole program rolls
-back and the response reports the statement and reason (see Transactions).
+Every statement targets one object. "Rejects" means every write in the
+program rolls back and the response reports the rejecting statement index
+and reason (§Transactions).
 
 ### `insert`
 
@@ -361,23 +345,25 @@ insert:
   on_conflict: skip        # skip (default), reject, or update (tables only)
 ```
 
-- **Queue rows** may have `key`, `priority` (default 0), `due` (a timestamp)
-  or `after` (a duration from now; default due now), `body`, and declared
-  fields.
-- **Table rows** have declared fields, and must include the key fields.
-- **Keys.** A key may appear only once in one `insert`.
-- **Conflicts.** A row whose key exists is skipped and reported `exists`.
-  With `reject`, the program rejects with `key_conflict`. With `update` on
-  a table, the row's given fields are set under merge rules, and it is
-  reported `updated`. Every row must give the same fields, and a
-  merge-rule break rejects with `merge_violation`.
-- **Expired rows.** A finished item past its queue's `retention`, or a table
-  row past `expires_at`, gives up its key. The new row replaces it.
-- **Sequenced tables.** An insert into a sequenced table holds the table's
-  counter row until commit. So it must come after every other write in its
-  program.
+- **Queue rows** may specify `key`, `priority` (default `0`), `due`
+  (timestamp) or `after` (duration from now; default due now), `body`, and
+  declared fields.
+- **Table rows** specify declared fields and must include all key fields.
+- **Keys.** A key may appear at most once within one `insert`.
+- **Conflicts.** Under `skip`, an existing live key is skipped and reported
+  `exists` with the existing row's `id`. Under `reject`, any conflict
+  rejects the program with `key_conflict`. Under `update` (tables only),
+  every row must name the same fields; conflicting rows are updated under
+  merge rules (violation rejects with `merge_violation`) and reported
+  `updated`.
+- **Expired keys.** A finished queue item past `retention`, or a table row
+  past `expires_at`, yields its key to a new insert even before `sweep`
+  runs.
+- **Sequenced tables.** Inserts into a sequenced table must appear after
+  all other writing statements in the program so sequence assignment does
+  not block concurrent writers across earlier statements.
 
-Result: `[{id, key?, status: inserted | exists | updated}]` in row order.
+Result: `[{id, key?, status: inserted | exists | updated}]` in input order.
 
 ### `claim`
 
@@ -392,56 +378,61 @@ claim:
   fields: [id, key, version, campaign]   # optional: omit for all claim columns and declared fields
 ```
 
-Leases up to `limit` claimable items in claim order: `due_at`, then
-priority, then `id`. This is the claim index's order, so a claim reads about
-`limit` index entries whether most items are due or most are sleeping.
-Priority breaks ties among items due at the same instant (ADR-027 D42). Each one becomes `leased`, gets a new random lease
-token, `due_at` = now + `lease`, one more attempt, and a new version.
-Items that other transactions hold are skipped, not waited for. `where`
-filters further and follows the index rule, so a rare value narrows
-through its index. Exclusions written as `not exists` are allowed without
-an access term (§Lookups). `eligible_at` replaces now only when
-testing whether a pending item is due (Snorri CONTRACT-005); leases use
-now. A paused queue returns no items.
+Leases up to `limit` claimable items in claim order (`due_at`, then
+`priority` per the queue's `asc`/`desc` setting, then `id`), skipping items
+held by concurrent transactions without waiting. Each claimed item becomes
+`leased`, receives a fresh random lease `token`, `lease_owner = worker`,
+`due_at = now + lease`, `attempts = attempts + 1`, and a new `version`.
 
-`fields` optionally projects which columns are returned beside `id` and
-`token` (which are always included). Omitting `fields` returns the full
-item (`id`, `key`, `token`, `attempts`, `priority`, `version`, `body`, and
-every declared field). Projecting only routing fields avoids reading,
-serializing and copying large `body` payloads on high-throughput dispatch
-paths.
+- `where` filters candidates under the index rule (or pure `not exists`
+  exclusions).
+- `eligible_at` replaces `now` only when checking whether a `pending` item
+  is due; lease expiry, attempt exhaustion and lease deadlines always use
+  `now`.
+- A paused queue returns `[]`.
+- `fields` optionally selects which columns are returned alongside `id`,
+  `token` and `version` (all three are always included for every fresh or
+  surviving replayed item). Always returning `version` on surviving items
+  lets a replayed claim unambiguously distinguish a surviving item
+  (`{id, token, version, …}`) from a deleted item (`{id, token}` with no
+  `version`), even when `fields: []` is requested. Omitting `fields` returns
+  `id`, `key`, `token`, `attempts`, `priority`, `version`, `body`, and all
+  declared fields.
 
-Result: `[{id, token, ...requested fields}]` (or `[{id, key, token, attempts, priority, version, body, <fields>}]` when `fields` is omitted).
+Result: `[{id, token, version, …}]` in claim order (on replay, deleted items
+return `{id, token}`).
 
 ### `settle`
 
 ```yaml
 settle:
   queue: <queue>
-  outcome: retry
+  outcome: retry           # complete | fail | retry | release
   items: [{id, token, version?}, …]
-  after: 1m
-  set: {…}
-  body: […]
+  after: 1m                # optional delay for retry / release (default 0)
+  set: {…}                 # optional declared field assignments
+  body: […]                # optional body patches
   require_all: false
 ```
 
-Each item in `items` takes an `id`, a `token` and an optional expected
-`version` (each a literal or `{param}`). Each item must be leased with that
-token, an unexpired lease and (when given) that exact `version`; otherwise it
-is reported `stale` and left alone (ADR-027 D6). With `require_all: true`, a
-stale item rejects the program with `stale_lease`. The lease ends and the
-item's version increases.
+Each entry in `items` takes `id`, `token` and optional expected `version`
+(each a literal or `{param}`). An item matches only if it is currently
+leased with that exact `token`, an unexpired lease, and (when provided)
+that exact `version`; otherwise it is left unchanged and reported `stale`
+(ADR-027 D6). Under `require_all: true`, any mismatch rejects the program
+with `stale_lease`.
 
-| `outcome` | Result state |
-|-----------|--------------|
-| `complete` | `complete`, `finished_at` = now |
-| `fail` | `failed`, `finished_at` = now |
-| `retry` | `pending`, due after `after` (default now); `failed` instead if attempts are used up |
-| `release` | `pending`, due after `after`, with the claim's attempt given back (a timer that charges nothing, ADR-027 D39) |
+| `outcome` | Resulting state |
+|-----------|-----------------|
+| `complete` | `complete`, `finished_at = now`, lease cleared |
+| `fail` | `failed`, `finished_at = now`, lease cleared |
+| `retry` | `pending` due after `after`, or `failed` if `attempts >= max_attempts`; lease cleared |
+| `release` | `pending` due after `after`, `attempts` decremented by 1 (non-charging wait, ADR-027 D39); lease cleared |
 
-`set` and `body` apply in the same step. Result: `[{id, status: ok | stale}]`
-in input order.
+`set` and `body` apply atomically in the same write, advancing `version`
+once.
+
+Result: `[{id, status: ok | stale}]` in input order.
 
 ### `renew`
 
@@ -449,78 +440,66 @@ in input order.
 renew:
   queue: <queue>
   items: [{id, token, version?}, …]
-  lease: 30s                 # optional: extends due_at to now + lease; omitted keeps the deadline
-  set: {…}                   # optional: declared fields
-  body: […]                  # optional: body patches
+  lease: 30s               # optional: extends due_at to now + lease; omitted keeps deadline
+  set: {…}                 # optional declared field assignments
+  body: […]                # optional body patches
   require_all: false
 ```
 
-Checks and updates up to 1,000 distinct leased items in one queue under
-their active leases. At least one of `lease`, `set` or `body` is required.
+Atomically verifies and updates up to 1,000 distinct leased items in one
+queue. At least one of `lease`, `set` or `body` is required.
 
-The executor locks the selected items in `id` order through commit and
-verifies each item's `token`, unexpired lease and any expected `version`.
-Items that fail a check are left alone and reported `stale`; with
-`require_all: true`, any mismatch rejects the whole program with
-`stale_lease`.
+Matched items are locked in `id` order through commit and checked for
+matching `token`, unexpired lease and any expected `version`. Mismatches
+are left unchanged and reported `stale`; under `require_all: true`, any
+mismatch rejects the program with `stale_lease`.
 
 For each matched item, `renew` preserves `state`, `lease_owner`,
 `lease_token` and `attempts`, applies `set` and `body`, and advances
-`version` once (ADR-027 D18). When `lease` is present, it sets `due_at` =
-now + `lease`. When `lease` is omitted, `due_at` stays unchanged, avoiding
-writes to the claim index (and allowing in-page updates when only unindexed
-fields or `body` change). Combining `set`/`body` and `lease` in one `renew`
-statement replaces the older two-statement `update` + `renew` pattern with
-one SQL statement, one index pass and one version bump.
+`version` once (ADR-027 D18). When `lease` is present, `due_at` becomes
+`now + lease`; when omitted, `due_at` is unchanged (avoiding claim-index
+writes).
 
-Result: `[{id, status: ok | stale}]` in input order.
+Result: `[{id, status: ok | stale}]` in input order. Commit durability is
+separate from per-item success: a durable batch with `require_all: false`
+can commit durably while still reporting `stale` for individual items.
+Callers that gate side effects on an item write must verify both the
+item's `ok` (`Applied`) status and the commit's durability, or set
+`require_all: true` for all-or-nothing rejection.
 
 ### `update`
 
 ```yaml
 update:
   target: <queue or table>
-  where: <pred>                 # and/or one of:
-  ids: [1, 2]                   #   ids
+  where: <pred>                 # and/or:
+  ids: [1, 2]                   #   row/item ids
   keys: [{k1: v, k2: v}]        #   table keys, or queue client keys as strings
   set: {…}
   body: […]                     # queues only
   leased: skip                  # queues: skip (default), preserve, or break
-  limit: 1000                   # default 1000
+  limit: 1000                   # default 1000, max 10000
   on_limit: reject              # reject (default) or step
   expect: {min: 1, max: 1}      # optional; on_unmet: reject (default) or report
   override_merge: false
 ```
 
-Matches the rows, locks them in `id` order, and applies `set` and `body`.
-To change a leased item only while a specific lease token (and optional
-version) holds, use [`renew`](#renew) instead of `update`. On queues, leased
-items with unexpired leases are:
-- skipped (`skip`);
-- included, keeping the lease (`preserve`);
-- included and returned to `pending` with the lease cleared (`break`, for
-  operator repair).
+Locks up to `limit + 1` matching rows in `id` order, checks `limit` and
+`expect`, and applies `set` and `body`. For lease-fenced updates (checking
+`token` and optionally extending the lease), use [`renew`](#renew).
 
-If more than `limit` rows match:
-- `reject` rejects with `limit_exceeded`;
-- `step` changes the first `limit` rows and returns `more: true` and
-  `last`, the last id it changed. The caller sends the next step as a new
-  program, adding `{gt: [id, last]}` to its `where`.
-
-The whole update is one SQL statement. It locks up to `limit + 1` matching
-rows in id order, counts them, and updates the first `limit` only if the
-count passes `limit` and `expect`.
-
-`expect` bounds the number of matched rows; outside it, the program rejects
-with `expect_unmet`. This gives compare-and-set (`where: {eq: [version,
-7]}`, `expect: {min: 1, max: 1}`) and conditional increments.
-
-**`on_unmet`.** An `expect` may say `on_unmet: report`. When the count
-misses, that statement changes nothing and its result says `met: false`,
-and the rest of the program runs and commits. This gives a batch of
-guards in one program a result per guard. With the default `reject`, a
-miss rejects the whole program. `assert` and `delete` take it too. With
-an `expect`, a result carries `met: true` or `met: false`.
+- **Queue `leased` policy** (for unexpired leased items): `skip` excludes
+  them; `preserve` mutates fields/body while keeping the lease; `break`
+  clears the lease and returns items to `pending` (operator repair).
+- **Limits:** if more than `limit` rows match, `reject` rejects with
+  `limit_exceeded`; `step` updates the first `limit` rows in `id` order and
+  returns `more: true` and `last` (the caller resumes with `{gt: [id, last]}`
+  in a new program).
+- **`expect`:** bounds the matched count (`min` and/or `max`). If unmet,
+  `on_unmet: reject` (default) rejects with `expect_unmet`;
+  `on_unmet: report` changes nothing for this statement, reports
+  `met: false`, and lets the rest of the program commit. When `expect` is
+  present, results carry `met: true | false`.
 
 Result: `{matched, met?, more?, last?}`.
 
@@ -531,17 +510,17 @@ delete:
   target: <queue or table>
   where: <pred>                 # and/or ids or keys
   leased: any                   # queues: any (default), or skip
-  limit: 1000                   # default 1000
+  limit: 1000                   # default 1000, max 10000
   on_limit: reject              # reject (default) or step
   expect: {min: 1, max: 1}      # optional; on_unmet: reject (default) or report
 ```
 
-Deletes matching rows, locking up to `limit + 1` in `id` order before
-deleting, symmetric with `update`. On queues, `leased: any` (the default)
-deletes items in any state; `leased: skip` leaves items with unexpired
-leases alone. With `on_limit: step`, deleting more than `limit` rows removes
-the first `limit` in `id` order and returns `more: true` and `last`, so bulk
-run retirement never stalls single-writer NVMe claims behind one huge delete.
+Symmetric with `update`: locks up to `limit + 1` matching rows in `id`
+order, checks `limit` and `expect`, and deletes them. On queues,
+`leased: any` (default) deletes items in any state; `leased: skip` leaves
+items with unexpired leases alone. `on_limit: step` deletes the first
+`limit` rows in `id` order and returns `more: true` and `last`, so bulk
+deletes and run retirement never stall claims behind one large write.
 
 Result: `{matched, met?, more?, last?}`.
 
@@ -551,9 +530,11 @@ Result: `{matched, met?, more?, last?}`.
 assert: {target: …, where | ids | keys, expect: {min: 0, max: 0}}
 ```
 
-Counts matching rows and rejects with `expect_unmet` outside `expect`,
-or reports `met: false` with `on_unmet: report`. Writes nothing (ADR-027
-D20). Result: `{matched, met}`.
+Counts matching live rows (holding shared locks on matched rows until
+commit) and checks `expect` without writing (ADR-027 D20). Respects
+`on_unmet: reject | report`.
+
+Result: `{matched, met}`.
 
 ### `select`
 
@@ -565,12 +546,13 @@ select:
   aggregate: {n: count, total: {sum: amount}, p95: {percentile: [latency, 0.95]}}
   group_by: [campaign]
   order_by: [{field: due_at, desc: false}]
-  limit: 100                                   # required, at most 10000
+  limit: 100                                  # required, max 10000
 ```
 
-Aggregates: `count`, `{sum|min|max|avg: field}`, and
-`{percentile: [field, p]}`, which is exact (`percentile_disc`). Result: a
-list of row objects.
+Supported aggregates: `count`, `{sum|min|max|avg: field}`, and exact
+discrete percentile `{percentile: [field, p]}` (`0 <= p <= 1`).
+
+Result: array of row objects.
 
 ### `read`
 
@@ -578,70 +560,88 @@ list of row objects.
 read: {name: awaiting, version: 1, params: {wait: "evt:42"}}
 ```
 
-Runs a declared read. Result: a list of row objects.
+Executes a declared read from the space's schema with typed `params`.
+
+Result: array of row objects.
 
 ### `pause`, `resume`
 
 ```yaml
 pause: {queue: <queue>}
+resume: {queue: <queue>}
 ```
 
-A paused queue's claims return nothing. Result: `{}`.
+Pauses or resumes claims on the named queue. Result: `{}`.
 
 ## Transactions and request ids
 
-A program runs in one database transaction:
-- **Isolation.** Programs run at `READ COMMITTED`.
-  - Guards lock what they count: `update` and `delete` lock their matched
-    rows `FOR UPDATE`, and `assert` locks them `FOR SHARE`. So no counted
-    row changes or leaves before commit.
-  - A guard can't lock rows that don't exist yet. A concurrent insert can
-    therefore raise a count past any `max`, and the two order as if the
-    guard ran first.
-  - A program retries a deadlock up to 5 times, then fails with
-    `contention`.
-- **Request records (opt-in idempotency).** `request_id` (paired with
-  `issued_at`) is optional on all programs, including writes.
-  - **When `request_id` is omitted**, the executor does not hash the program
-    or read/write `fw_requests`. Operations that are already naturally fenced
-    or idempotent (`settle` and `renew` fenced by lease token and optional
-    version, keyed `insert` with `on_conflict: skip`, worker `claim` loops
-    recovered by lease expiry, stepped bulk `update`/`delete`) should omit
-    `request_id` to avoid request-table index writes, extra NVMe WAL and S3
-    log bytes, extra round trips and sweep work.
-  - **When `request_id` is present**, the program is recorded in
-    `fw_requests` with a fingerprint (SHA-256 of the program's canonical
-    JSON, computed in the same pass that checks program size) and its
-    response. Use `request_id` for non-idempotent state transitions and
-    at-most-once dispatch intents.
-  - A program whose id has a record returns the recorded response, if its
-    fingerprint matches, without running again. Otherwise it fails with
-    `request_id_conflict`.
-  - A program running concurrently with the same id waits for the first
-    to commit, under the statement timeout, then returns its record.
-  - A claim's items are recorded as ids and tokens. A replay re-reads
-    their current fields and returns them with the original tokens. An
-    item that no longer exists comes back as its recorded id and token.
-    Replaying a claim grants no lease.
-  - `issued_at` is when the caller created the request id. The caller
-    takes it once, keeps it with the id, and resends both unchanged on
-    every retry. It is part of the fingerprint, so the same id with a
-    different `issued_at` is `request_id_conflict` while the record exists.
-  - An `issued_at` more than 5 minutes ahead of the database clock is
-    `invalid`, and the same id may be sent again later.
-  - Each space has a **horizon**, which only moves forward. The sweep moves
-    it to `now - request_retention` and deletes the records issued before
-    it. A request issued before the horizon, or before
-    `now - request_retention`, fails with `request_expired`, with no
-    effect. So a request whose record may be gone is refused, never run a
-    second time, even if the clock goes back (ADR-027 D61).
-  - A record is never taken over by a new run.
-- **Rejections.** A rejection rolls back every statement; when the program
-  carries a `request_id`, it keeps the request record so a replay returns
-  the same rejection (ADR-027 D19). Rejection reasons: `key_conflict`,
-  `stale_lease`, `limit_exceeded`, `expect_unmet` and `merge_violation`.
+A program runs as one atomic transaction:
 
-Response:
+- **Isolation.** Read-committed isolation with row-level locking on guarded
+  rows: `update` and `delete` lock matched rows exclusively through commit;
+  `assert` holds shared locks on matched rows so concurrent updates/deletes
+  wait. A concurrent `insert` of a previously nonexistent row cannot be
+  locked in advance and orders as if the guard ran first. Multi-writer
+  executors retry deadlocks up to 5 times before returning `contention`.
+- **Opt-in idempotency (`request_id`) and ambiguous retries.** `request_id`
+  (paired with `issued_at`) is optional on all programs, including writes.
+  Callers must distinguish a **confirmed rollback** from an **ambiguous
+  commit outcome**:
+  - **Confirmed rollback:** a `Rejected` response, or an error returned
+    before commit (`invalid`, `space_not_found`, `schema_conflict`,
+    `request_id_conflict`, `request_expired`, `contention`, `not_owner`,
+    `retry_later`), guarantees that nothing committed.
+  - **Ambiguous outcome:** a dropped connection, client timeout, or
+    `unavailable` error after submitting a write leaves whether the program
+    committed unknown.
+  - **When to include `request_id` + `issued_at`:** include them whenever
+    the caller needs guaranteed idempotent replay after an ambiguous write,
+    needs to recheck durability after a commit returned below `durable`,
+    runs a multi-statement transition, or applies a non-idempotent mutation.
+    Do **not** omit `request_id` solely by statement name: for example, a
+    token-fenced `renew` that appends to `body` (or increments a field)
+    without a `version` check can apply twice if retried after a lost
+    response while the same lease token is still live. To retry an ambiguous
+    recorded write safely, resend the identical program with the same
+    `request_id` and `issued_at`.
+  - **When `request_id` may be omitted:** omit `request_id` only when the
+    specific program's semantics make duplicate execution or a lost response
+    safe for the caller (for example, an idempotent overwrite, an
+    `on_conflict: skip` keyed insert whose result needs no replay, a pure
+    deadline-extending `renew` with no non-idempotent patches, a `claim`
+    poll where lease expiry recovers a lost response, or a `version`-fenced
+    single-item CAS where the caller handles `stale` on retry). When
+    omitted, the executor computes no fingerprint and reads/writes no
+    request record.
+  - **When present**, the program is recorded with its SHA-256 canonical
+    JSON fingerprint (computed in the same pass as the size check) and
+    response:
+    - A duplicate `request_id` with a matching fingerprint replays the
+      recorded response (`replayed: true`) without re-executing writes; a
+      mismatched fingerprint fails with `request_id_conflict`.
+    - A concurrent program with the same `request_id` waits for the first
+      to finish (bounded by the statement timeout), then replays.
+    - Claim records store only `id` and `token` (no bodies). Replay
+      re-reads current item fields — always including `version` for
+      surviving items — and returns them with the original tokens; an item
+      that no longer exists returns only its recorded `id` and `token`.
+      Replaying a claim grants no new lease.
+    - `issued_at` is when the caller minted the id, resent unchanged on
+      every retry (part of the fingerprint). An `issued_at` more than 5
+      minutes ahead of the store clock fails with `invalid`.
+    - Each space maintains a monotonically advancing **horizon**. `sweep`
+      advances it to `now - request_retention` and deletes older records.
+      Requests issued before the horizon or `now - request_retention` fail
+      with `request_expired` so pruned ids can never run twice (ADR-027 D61).
+    - Records are never overwritten or taken over.
+- **Rejections.** A rejection rolls back all statements in the program; if
+  `request_id` is set, the rejection is recorded and replayed (ADR-027 D19).
+  Rejection reasons: `key_conflict`, `stale_lease`, `limit_exceeded`,
+  `expect_unmet`, `merge_violation`.
+
+### Response and errors
+
+Wire response:
 
 ```yaml
 request_id: transition-r1-7
@@ -652,129 +652,132 @@ durability: durable
 replayed: false
 ```
 
-Errors are not recorded and change nothing:
-- `invalid` (the program doesn't check against the schema; carries the
-  reason);
-- `space_not_found`, `schema_conflict`, `request_id_conflict`,
-  `request_expired` and `contention`;
-- `not_owner`: this process doesn't hold the space, because another owner
-  does or a later one fenced it; the caller rechecks placement (ADR-027
-  §10);
-- `retry_later` (carries `after_ms`): the backend can't take writes now,
-  because its log is behind;
-- `unavailable` (database errors).
+Errors are never recorded and change nothing:
 
-Only the Turso executor returns `not_owner` and `retry_later`. Callers
-handle every error above whatever the backend.
+| Error | Retryable? | Meaning |
+|-------|------------|---------|
+| `invalid` | No | Schema/program validation failure (carries reason). |
+| `space_not_found` | No | Space does not exist. |
+| `schema_conflict` | No | `expected` version did not match current schema version. |
+| `request_id_conflict` | No | Same `request_id` reused with a different program/fingerprint. |
+| `request_expired` | No | `issued_at` is older than the space's horizon or `request_retention`. |
+| `contention` | Yes | Lock/deadlock contention persisted after retries. |
+| `not_owner` | Recheck placement | This executor does not hold the space or was fenced by a newer owner (local/sharded executors, ADR-027 §10). |
+| `retry_later` | Yes (after `after_ms`) | Backpressure: log shipping is behind. |
+| `unavailable` | Yes | Storage or transport failure. |
 
 ### Batches
 
 Prefer **statement-level batching** (`insert`, `claim`, `settle` and `renew`
-take up to 1,000 items in one SQL pass) whenever items share a mutation: it
-minimizes round trips, index churn, WAL bytes and S3 PUT cost per item.
+up to 1,000 items in one statement) whenever items share a mutation: it
+minimizes round trips, index writes, WAL bytes and S3 PUT cost per item.
 
-When independent items need distinct per-item payloads or independent guards
-(for example, per-effect dispatch guards), `execute_batch(tenant, space,
-programs)` runs up to 64 independent programs in one space as one
-transaction with one commit, one fsync and one S3 log frame (ADR-027 D62).
-Each program runs under its own savepoint:
-- a program that commits, rejects or replays gets its response;
-- a program that fails (`invalid`, `request_id_conflict`,
-  `request_expired`) is rolled back to its savepoint and gets its error;
-- a program that hits a deadlock is rolled back and run again in a new
-  transaction, up to 5 times.
+When independent items need distinct per-item payloads or independent
+guards, `execute_batch(tenant, space, programs)` runs up to 64 independent
+programs in one space inside one transaction with one commit, one fsync and
+one S3 log frame (ADR-027 D62). Each program runs under its own savepoint:
+- committed, rejected or replayed programs return their `Response`;
+- errored programs (`invalid`, `request_id_conflict`, `request_expired`)
+  roll back their own savepoint and return their `Error` without affecting
+  siblings;
+- deadlocked programs roll back and retry up to 5 times.
 
-Executors amortize space and schema lookup once per batch (never per
-sub-program), and on PostgreSQL pipeline setup across sub-programs rather
-than paying full per-program round-trip overhead. The commit waits for the
-WAL flush unless every writing program is `fire_and_forget`, and waits for
-shipping only when at least one writing program asks for `durable`. A
-program holds its locks until the batch commits, so a batch should hold
-programs that don't wait on each other.
+Executors amortize space/schema lookup once per batch and commit once. The
+batch waits for WAL flush unless every writing program is `fire_and_forget`,
+and waits for S3 shipping only when at least one writing program asks for
+`durable`.
 
 ## Time
 
-The request time is the database's: `fireweed.now()`, which returns the
-transaction's start time (`now()`). Tests set the session setting
-`fireweed.now` to an instant to fix it. There is one time authority per
-database (ADR-027 D2).
+Each space has one authoritative clock (the executor's storage clock; tests
+may fix an instant per session, ADR-027 D2). All statements in a program
+observe the same transaction timestamp `now`.
 
-Time-driven changes are conditions on stored times, so no caller drives a
-clock (ADR-027 D1):
-
-- A `pending` item is claimable when `due_at <= now`.
-- A `leased` item whose `due_at` (its lease expiry) is past is claimable
-  again if it has attempts left. If it has none, it counts as `failed`
+Time-driven transitions are lazy predicates over stored timestamps — no
+caller drives a clock (ADR-027 D1):
+- A `pending` item is claimable when `due_at <= now` (or `<= eligible_at`
+  when passed to `claim`).
+- A `leased` item with `due_at <= now` is claimable again if it has
+  attempts remaining, or effectively `failed` if `attempts >= max_attempts`
   (ADR-027 D17).
-- Every statement that reads `state` sees this effective state.
-  `fireweed.sweep(space)` writes it back and deletes three things:
-  - finished items past `retention`;
-  - table rows past `expires_at`;
-  - request records issued before the space's horizon, after moving
-    the horizon to `now - request_retention`.
-  It works in bounded batches. Results don't depend on when it runs:
-  every statement already applies these conditions.
+- Expired table rows (`expires_at <= now`) are invisible to reads and yield
+  their keys to inserts.
+- `sweep(tenant, space, batch)` materializes expired lease states and
+  deletes up to `batch` rows per object past retention/expiry/horizon.
+  Correctness never depends on when `sweep` runs.
 
 ## Durability
 
-Fireweed's local engine exploits two complementary storage tiers: **local
-NVMe** (high throughput, low latency, low cost, with occasional local-disk
-durability loss) and **object storage / S3** (high throughput, high
-durability, low cost, with higher per-PUT latency amortized across batched
-frames). Choosing the lowest durability level an operation actually requires
-is the primary lever for throughput per cost per queue.
+Fireweed's local storage model pairs two complementary tiers: **local
+NVMe** (high throughput, low latency, low cost, occasional local-storage
+loss) and **object storage / S3** (high throughput, high durability, low
+cost, higher per-PUT latency amortized across batched frames). Choosing the
+lowest durability level an operation requires is the primary lever for
+throughput per cost per queue.
 
-A writing program that names no level asks for `durable`, on every backend
-(ADR-027 D68).
+A writing program that omits `durability` asks for `durable` on every
+executor (ADR-027 D68).
 
-| Level | PostgreSQL | Turso (NVMe + S3 log) | Typical use |
-|-------|------------|-----------------------|-------------|
-| `fire_and_forget` | `SET LOCAL synchronous_commit = off`. | Commits without fsync; lost on process/machine crash. | Best-effort or ephemeral updates where loss is harmless. |
-| `tracked` | Satisfied at `durable`. | Commits after local NVMe fsync; streamed asynchronously to S3 in batched frames. Sub-millisecond latency; survives process restart; unshipped tail can be lost on local NVMe failure. | High-frequency, lease-recoverable or re-derivable ops (`claim`, heartbeat `renew`, intermediate retries). |
-| `durable` (default) | Normal commit (server assumed fully replicated, ADR-027 D14). | Commits to NVMe and waits until its log frame and every earlier frame is stored in S3 (amortized across concurrent writers and batches). | Irreversible or externally visible boundaries (external ingress `insert`, at-most-once dispatch intent, terminal completion). |
+| Level | Guarantee | Typical use |
+|-------|-----------|-------------|
+| `fire_and_forget` | Visible locally; may be lost on process or machine failure. | Ephemeral or best-effort writes. |
+| `tracked` | Survives process crash and local storage reopen; streamed asynchronously to durable object storage in batched frames. Unshipped tail may be lost on local-disk loss. | High-frequency, lease-recoverable or re-derivable writes (`claim`, heartbeat `renew`, intermediate retries). |
+| `durable` (default) | Survives loss of local storage (replicated DB commit, or log frame and all prior frames persisted in S3). | Irreversible or externally visible boundaries (external ingress `insert`, at-most-once dispatch intent, terminal completion). |
 
 **Read-only programs.** A program with no writing statements (`select`,
-`read`, `assert`) and no `request_id` has no durability barrier: executors
-must not toggle fsync, trigger a checkpoint or wait on S3 shipping for a
-read-only program.
+`read`, `assert`) and no `request_id` establishes **no write durability**:
+executors must not fsync, trigger a checkpoint or wait on S3 shipping, and
+`Response::committed_at_least` returns `false` for it for every `Durability`
+level.
 
-The response's `durability` reports the level reached. The levels are
-ordered `fire_and_forget < tracked < durable`. On Turso, a `durable` write
-can return `status: committed` with `durability: tracked` when no log is
-shipped or the shipping wait runs out (ADR-027 §Durability).
+For writing and recorded programs, the response's `durability` reports the
+level achieved, ordered `fire_and_forget < tracked < durable`. A backend
+that satisfies `tracked` at `durable` (such as replicated PostgreSQL)
+reports `durable`. A `durable` write on a local engine may return
+`status: committed` with `durability: tracked` when shipping is disabled or
+the wait times out.
 
 In Rust, `Response::committed_at_least(&self, minimum: Durability) -> bool`
-is true when the program committed and the level reached is at least the
-minimum. A committed result below the minimum still records the writes.
+returns `true` iff the program committed a write (or recorded request) and
+achieved `durability >= minimum`. It returns `false` for rejected programs,
+for unrecorded read-only programs, and for writes that committed below
+`minimum`.
 
-**Rechecking durability on replay.** For a recorded write (`request_id`),
-the executor associates the request with the commit's log sequence (its own
-commit watermark, not the space's moving head). A caller whose `durable`
-request returned `tracked` can recheck durability by sending the identical
-program with the same `request_id` and `issued_at` while the request is
-replayable: the executor waits only for **that original commit's sequence**
-to reach S3 — without reapplying writes, mutating storage, triggering a
-checkpoint, or blocking on newer unrelated commits — and reports the
-achieved level. A backend without shipping keeps reporting `tracked`.
+**Commit durability vs. per-item success.** `committed_at_least` reports
+only that the transaction committed at or above `minimum`; it does **not**
+imply that every item in a `settle` or `renew` batch succeeded. Under
+`require_all: false`, a durable commit can contain `Stale` items alongside
+`Applied` items. Any caller gating an external side effect on a batch item
+must confirm all three: that item's status is `Applied` (wire `ok`),
+`committed_at_least(required)` is `true`, and the lease still holds.
+
+**Durability recheck on replay.** For a recorded write (`request_id`), the
+executor associates the request with **that commit's log sequence** (never
+the space's moving head watermark). If a `durable` write returned
+`tracked`, or its response was lost after commit, resending the identical
+program with the same `request_id` and `issued_at` while replayable waits
+only until that original commit's sequence reaches durable storage —
+without reapplying writes, mutating state, triggering a checkpoint, or
+blocking on newer unrelated commits — and reports the achieved level.
 
 ## Limits
 
 | Limit | Value |
 |-------|-------|
 | Statements per program | 64 |
-| Rows per `insert`, items per `settle` or `renew` | 1,000 |
+| Rows per `insert`; items per `settle` or `renew` | 1,000 |
 | Items per `claim` | 1,000 |
 | `update` and `delete` limit | 10,000 |
 | `select` limit | 10,000 |
-| Program size | 8 MiB |
+| Values per `in` predicate | 1,000 |
+| Program size (canonical JSON) | 8 MiB |
 | Programs per `execute_batch` | 64 |
 | Statement timeout | 5 s |
 
-## Executors
+## Rust interface (`fireweed-dsl`)
 
-A consumer depends on `fireweed-dsl` only and calls the five functions
-through its `Executor` trait, so the same code runs on any backend
-(ADR-027 D67):
+Application code depends only on `fireweed-dsl` and holds an
+`Arc<dyn Executor>`; host startup chooses the executor (ADR-027 D67, D70).
 
 ```rust
 pub trait Executor: Send + Sync {
@@ -791,272 +794,100 @@ pub trait Executor: Send + Sync {
 }
 ```
 
-The consumer holds an `Arc<dyn Executor>`. The host picks the backend when
-it starts:
+Calls may run concurrently across Tokio tasks. Dropping a future mid-call
+must never leave a leaked transaction or poisoned connection.
 
-| Backend | Crate and type | Constructed from |
-|---------|----------------|------------------|
-| PostgreSQL 18 | `fireweed_postgres::PgExecutor` | `PgExecutor::new(config)` (no TLS), or `with_connector` for TLS. Calls share a pool of connections. |
-| Turso MVCC, log in S3 | `fireweed_turso::TursoExecutor` | `TursoExecutor::open(Config::new(dir))` with `Shipping` over `S3LogStore` (feature `s3`); without shipping, for tests, in a temporary directory |
+### Error classification
 
-A binary can instead read a config and call `fireweed::open` (ADR-027 D70),
-which builds either from `backend: postgres` with `url`, or `backend: turso`
-with `dir` and an optional `ship` to a directory or S3.
+`fireweed_dsl::Error` is `#[non_exhaustive]` and exposes backend-neutral
+classifiers:
+- `is_retryable()` — `contention`, `retry_later`, `unavailable`
+- `is_rate_limited()` — `retry_later` (wait `after_ms`)
+- `is_busy()` / `is_superseded()` — `not_owner` (stop serving the space and
+  recheck placement)
 
-Calls may run concurrently from many tasks; each is its own transaction.
-The implementations need a Tokio runtime. The Turso executor runs each call
-on Tokio's blocking pool, because it waits on fsync and, for `durable`, on
-shipping. A call dropped part way never hands back a PostgreSQL connection
-with an open transaction.
+### Typed results (`Response::statement_result`)
 
-Errors are `fireweed_dsl::Error` on every backend (§Responses); connection
-and pool failures are `unavailable`. `Error` classifies them without naming
-a backend:
-
-| Method | True for | What the caller does |
-|--------|----------|----------------------|
-| `is_retryable` | `contention`, `retry_later` and `unavailable` | Sends the same program again, with the same request id and `issued_at`; a replay never runs a committed program twice |
-| `is_rate_limited` | `retry_later` (shipping is behind) | Retries after `after_ms` |
-| `is_busy`, `is_superseded` | `not_owner` (another engine holds the space, or a later owner fenced it) | Stops serving the space and rechecks placement |
-
-The other errors (`invalid`, `space_not_found`, `schema_conflict`,
-`request_id_conflict`, `request_expired`) don't succeed on a retry.
-
-Maintenance beyond `sweep` is each executor's own (ADR-027 §12): the local
-executor also manages ownership and log shipping. `fireweed_dsl::exec`
-holds what this document defines once for every executor: statement
-outcomes, `expect` handling, the response, and how a request record keeps
-claims (ADR-027 D68).
-
-### Typed results in Rust
-
-`Response.results` carries a typed `Vec<StatementResult>` directly in Rust,
-so callers match on every statement's result without re-parsing
-`serde_json::Value` or passing `&Program` back in. Wire serialization
-(`serde`) preserves the exact JSON/YAML representation each statement
-specifies above.
+The existing wire format is preserved (`Response.results` remains
+`Vec<Value>`). In Rust, `Response::statement_result(&self, program:
+&Program, statement_index: usize) -> Result<StatementResult>` decodes
+`self.results[statement_index]` using `program.statements[statement_index]`
+(returning a decoding error if the index is out of range, the program was
+rejected, or the result is malformed). Commit status and achieved
+durability remain on `Response`.
 
 | Statement | `StatementResult` variant |
 |-----------|---------------------------|
-| `insert` | `Insert(Vec<InsertItem>)` — row `id`, optional `key`, and `InsertStatus` (`Inserted`, `Exists`, `Updated`) in input order. |
-| `claim` | `Claim(Vec<ClaimItem>)` — fresh grants carry `id`, `token` and a typed item snapshot (`key`, `attempts`, `priority`, `version`, JSON `body` and declared fields, respecting `claim.fields`); a replay carries the recorded `id` and `token` with `Option<ClaimSnapshot>` (`None` if the item no longer exists). |
-| `settle`, `renew` | `LeaseItems(Vec<LeaseItemResult>)` — shared per-item `id` and `LeaseStatus` (`Applied` — wire value `ok` — or `Stale`) in input order. |
-| `update`, `delete`, `assert` | `Affected { matched, met, more, last }` — matched count, optional guard result and optional stepping cursor. |
-| `select`, `read` | `Rows(Vec<BTreeMap<String, Value>>)` — result rows in order. |
-| `pause`, `resume` | `Empty` — wire value `{}`. |
+| `insert` | `Insert(Vec<InsertItem>)` — `id`, optional `key`, `InsertStatus` (`Inserted`, `Exists`, `Updated`) |
+| `claim` | `Claim(ClaimResult)` — distinguishes fresh grants (`replayed == false`, each item carrying `id`, `token`, typed `version` and requested/full metadata + JSON `body`/fields) from replays (`replayed == true`, each item carrying `id`, `token` and `Option<ClaimSnapshot>`, where presence of `version` identifies a surviving item and its absence identifies a deleted item) |
+| `settle`, `renew` | `LeaseItems(Vec<LeaseItemResult>)` — `id`, `LeaseStatus` (`Applied` — wire `ok` — or `Stale`) |
+| `update`, `delete`, `assert` | `Affected { matched, met, more, last }` |
+| `select`, `read` | `Rows(Vec<BTreeMap<String, Value>>)` |
+| `pause`, `resume` | `Empty` (wire `{}`) |
 
-Item bodies and declared fields stay JSON. Executors record compact claim
-references (`id` and `token` only) in `fw_requests` and rehydrate typed
-snapshots on replay.
+## Worked example: at-most-once dispatch (Snorri)
 
-## The PostgreSQL executor
+These rules apply to any queue consumer that executes external side
+effects; Snorri's effect dispatch illustrates how they fit together:
 
-The target is PostgreSQL 18 (ADR-027 D44).
-
-`fireweed_postgres::PgExecutor` is its `Executor`, over a pool of
-connections; the same five operations are free functions over one
-`tokio_postgres::Client`. It holds no state between calls. Each call reads
-what it needs from the database.
-
-**Layout.**
-- **Catalog.** `fireweed.spaces` maps (tenant, space) to the PostgreSQL
-  schema holding the space, the stored schema document and the space's
-  request horizon.
-- **One PostgreSQL schema per space.** It holds:
-  - one table per queue (`q_<name>`) and per table (`t_<name>`), with
-    declared fields as columns named `f_<name>`;
-  - `fw_requests` (request records, indexed by `issued_at`);
-  - `fw_queue_state` (paused flags);
-  - `fw_sequences` (sequenced-table counters);
-  - the sequence `fw_versions`, from which every write takes a version.
-
-  Whether spaces should instead share tables is ADR-027 question 31.
-
-  Queue and table DDL matches what UMF's `umf.tables` compiler renders for
-  the same objects (API-009): text columns use `COLLATE "C"`, and partial
-  predicates are written as UMF writes them. `text_set` values are kept in
-  code-point order (`fireweed.text_set` sorts with `COLLATE "C"`), which is
-  UMF's canonical set order.
-
-**Running a program.**
-1. BEGIN.
-2. In one pipelined flight, set the timeouts, set a savepoint, call
-   `fireweed.open_space(tenant, space, request_id, fingerprint,
-   issued_at)`, which reads the schema row, refuses an expired request
-   and writes the request record, and set a second savepoint.
-3. Check the program against the schema in Rust.
-4. Run each statement as one SQL statement.
-5. Write the response, and commit.
-
-Queries are sent unprepared, with every parameter typed `text`, so each
-is one round trip and nothing is cached per connection. A program's
-transaction sets `enable_seqscan = off`: the checker admits only
-statements with an index path, and the planner must take it even where
-it judges a small table cheaper to read whole. `apply_schema`
-sets a 5 s lock timeout, so an `ALTER TABLE` never leaves claims queued
-behind an unbounded lock wait.
-
-Each statement's SQL:
-
-| Statement | SQL |
-|-----------|-----|
-| `insert` | `INSERT … SELECT … FROM jsonb_to_recordset($rows) … ON CONFLICT … DO NOTHING / DO UPDATE … WHERE <expired or merge rules hold> RETURNING`, joined back to the input rows |
-| `claim` | `UPDATE q SET … FROM (SELECT id FROM q WHERE <claimable> AND <where> ORDER BY due_at, priority, id LIMIT $n FOR UPDATE SKIP LOCKED) c WHERE q.id = c.id RETURNING …` |
-| `settle`, `renew` | `UPDATE q SET … FROM jsonb_to_recordset($items) i WHERE q.id = i.id AND q.lease_token = i.token AND (i.version IS NULL OR q.version = i.version) AND <unexpired> RETURNING q.id` |
-| `update` | `WITH m AS (SELECT id, <old merge fields> … ORDER BY id LIMIT $limit + 1 FOR UPDATE), total AS (…), u AS (UPDATE … FROM <first $limit of m> WHERE <count passes> RETURNING <merge checks>) SELECT …` |
-| `delete` | The same shape with `DELETE … USING` (and `on_limit: step` / `leased` filtering) |
-| `assert` | `SELECT count(*) FROM (SELECT 1 … LIMIT $max + 1 FOR SHARE)` |
-| `select`, `read` | `SELECT jsonb_build_object(…) FROM … WHERE … [GROUP BY …] [ORDER BY …] LIMIT $n` |
-
-Literals and parameters are always bound, never spliced into SQL text.
-Names in SQL are validated object and field names, and quoted.
-
-## Consumer mapping
-
-### Snorri (TD-012 revision 6 §3.7)
-
-| # | State | In the DSL |
-|---|-------|-----------|
-| 1 | Instance body | Item in an `instances` queue with a `json` body. A transition is one program: a `settle` of the head item with `body` patches and `set`. |
-| 2 | Consumed inputs | Items in an `inputs` queue, settled `complete` in the transition's program. |
-| 3 | Waits and routing | `awaits: text_set, index: true`; changed with `set_add` and `set_remove`; routed by a read with `contains`. |
-| 4 | Effects | Items in an `effects` queue, inserted in the transition's program, which uses `durability: durable`. |
-| 5 | Handler idempotency | Table keyed by idempotency key, with `expire_after_write`. |
-| 6 | External events, 31-day dedupe | Items keyed by provider event id in a queue with `retention: 31d`; `insert` with `on_conflict: skip`. |
-| 7 | Timeline | A sequenced table, inserted last in each transition's program. Full history goes to Niflheim. |
-| 8 | Definitions (up to 256 KiB, D31) | Table row keyed by digest, with a `text` field. |
-| 9 | Admission chunk | Table row keyed by run and chunk: `insert` with `on_conflict: reject`, then `update` by keys with `where: {eq: [version, v]}` and `expect: {min: 1, max: 1}`. |
-| 10 | Send-rate counters | Not Fireweed's (ADR-027 D49). |
-| 11 | Re-entry across runs (D29) | Table in the workflow's space, keyed by subject, with `non_decreasing` timestamps, updated with `expect`. Admission and the re-entry check share one program, so one transaction (ADR-027 D51). |
-
-Snorri's queues declare `max_attempts: unlimited` (D30). A Snorri space is one
-workflow with all its runs (ADR-027 D50). Its queues and tables carry an
-indexed `run` field, so run-scoped selects, cancels and retirement meet the
-index rule and step through `(run, id)`.
-
-**At-most-once effect dispatch.** Snorri claims batches of effects at
-NVMe speed (`durability: tracked`, omitting `request_id` since lease expiry
-recovers lost claim responses, and optionally projecting `fields`), then
-records dispatch intent at `durability: durable` before invoking external
-handlers:
-
-- When claimed effects share a mutation with no per-effect guards, Snorri
-  batches them into one `renew` statement (`items: [{id, token, version}, …]`,
-  `set`/`body`, optional `lease`).
-- When effects need distinct per-item intent payloads or per-effect dispatch
-  guards, Snorri submits one intent program per effect through
-  `execute_batch`, amortizing the single commit, fsync and S3 PUT across the
-  whole batch. Each program uses `renew` with `items: [{id, token, version}]`,
-  `set`/`body`, `lease` and `require_all: true`, followed by its dispatch
-  guards in the same program so a rejected guard rolls back the intent.
-
-Snorri calls the external handler only when
-`committed_at_least(Durability::Durable)` is true and it still holds the
-lease. If an intent committed below `durable` (for example, `tracked` during
-a slow S3 PUT), the live attempt replays the identical `request_id` to wait
-on that original commit's log sequence without reapplying writes, and
-verifies its lease before dispatch. After a restart, an existing unsent or
-unconfirmed intent follows Snorri's at-most-once recovery path. Periodic
-heartbeat renewals run with `durability: tracked` and no `request_id`. On a
-handler answer, Snorri settles the effect (fenced by `token`, omitting
-`request_id` when no cross-object transition needs replay) and joins the
-result to its owner when the owner awaits it.
-
-### Cayce (draft)
-
-| State | In the DSL |
-|-------|-----------|
-| Per-recipient lifecycle | Queue items with indexed fields (campaign, step, domain, status) |
-| Suppression | A copy in each workflow space (ADR-027 D54): a `suppression` table (`reasons` add_only, `lifted_at`, `seq` non_decreasing) and a `host_cursors` table, kept current by Cayce's background propagation (ADR-027 §14). A send's claim excludes suppressed contacts with `not exists`, or a send's program runs `assert` on the address with `expect: {max: 0}`. |
-| Dedupe by resolved entity | Cayce stamps an indexed `entity` field at admission. Guard: `not exists` an item with the same entity in a done state (ADR-027 §14). |
-| Caps and rate windows | Not Fireweed's (ADR-027 D49) |
-| Delivery and engagement events | Queue items keyed by provider id; a sequenced table for timelines |
-| UI counts and lists | Declared reads |
+1. **Claim a batch** at NVMe speed (`durability: tracked`, omitting
+   `request_id` because lease expiry recovers a lost claim response, and
+   optionally passing `fields` to skip large payloads while still receiving
+   `id`, `token` and `version`). Decode the result with
+   `Response::statement_result`.
+2. **Record dispatch intent at `durability: durable` with `request_id` +
+   `issued_at`:**
+   - When items share an intent patch and have no per-item guards, submit
+     one batched `renew` (`items: [{id, token, version}, …]`, `set`/`body`,
+     optional `lease`). Because `require_all` defaults to `false`, the
+     commit may succeed durably while individual items come back `Stale`.
+   - When items carry distinct per-item payloads or per-item dispatch
+     guards, submit one program per item via `execute_batch`, each using
+     `renew` with `items: [{id, token, version}]` and `require_all: true`
+     followed by its guards, amortizing one commit, fsync and S3 PUT across
+     the batch.
+3. **Verify before calling the external handler:** for each item, invoke
+   the handler **only** when all three hold:
+   - the item's `LeaseItemResult` status is `Applied` (never `Stale`),
+   - `response.committed_at_least(Durability::Durable)` is `true`, and
+   - the worker still holds the active lease.
+4. **Recover from `tracked` or ambiguous outcomes:** if the intent commit
+   returned `durability: tracked`, or the response was lost after commit,
+   resend the identical program with the same `request_id` and `issued_at`.
+   Replay waits only on that original commit's log sequence without
+   reapplying writes (preventing duplicate `body` appends or side effects),
+   then re-checks the three conditions above before dispatch.
+5. **Heartbeats and settlement:** pure deadline-extending heartbeats
+   (`renew` with `lease` only, no non-idempotent patches) run at
+   `durability: tracked` without `request_id`. Any `renew` that appends to
+   `body` or mutates non-idempotently without a `version` check must carry
+   `request_id` + `issued_at` (or a `version` guard when replay isn't
+   needed). Once the handler completes, settle the item under its lease
+   token (with `request_id` + `issued_at` whenever the settle shares a
+   program with cross-object workflow writes).
 
 ## Not in v1
 
-These are left out of v1:
-- cohorts (ADR-027 question 37);
+Deferred out of v1:
+- cohorts (ADR-027 Q37);
 - group keys and per-group ordering;
 - dynamic gates and metadata blockers;
 - recurrence beyond `release` with `after`;
 - joins;
-- maintained counts by state (an aggregate over a whole queue needs an
-  index-backed condition).
+- maintained counts by state.
 
-Each can be added as a statement or schema option when a consumer needs
-it.
+## Related documents
 
-## Conformance
-
-The checker's own rules are tested without a database, each refusal by its
-message (`crates/fireweed-dsl/tests/check.rs`).
-
-The conformance cases (crate `fireweed-conformance`) run programs
-against every executor and check results and the resulting rows: PostgreSQL,
-and the Turso executor with and without its log shipped (ADR-027
-§4). Every program goes through the backend's `Executor`. A check that reads
-backend counters (sequential scans, index entries read) uses PostgreSQL's
-statistics there and each statement's query plan on Turso. The PostgreSQL tests also check the indexes each
-schema creates and an insert racing a same-key insert. They cover:
-- the DDL each schema creates, its indexes, and additive changes;
-- every statement;
-- rejections rolling back while keeping the request record;
-- replay and fingerprint conflicts;
-- concurrent claims from several connections never leasing an item twice;
-- lease expiry, reclaim and attempt exhaustion under a fixed `fireweed.now`;
-- merge rules, expectations and stepping;
-- that claims, indexed selects and keyed updates over 5,000 items add
-  nothing to PostgreSQL's sequential-scan count for the table;
-- that a claim on a queue of 5,000 sleeping items and 3 due ones reads
-  fewer than 50 index entries;
-- that a filtered claim, a grouped count and a sweep over 5,000 items do no
-  sequential scans;
-- that an update leaves no matched item holding a lapsed lease;
-- that an insert waiting on a same-key insert reports the winner's id;
-- that counts by state and by an indexed field over 5,000 items read an
-  index, with expired leases counted as pending;
-- that a request issued before the horizon is refused, also after its
-  record is swept and the clock goes back, and one issued far ahead is
-  invalid;
-- that a time that isn't RFC 3339, or a request id without `issued_at`, is
-  `invalid`, and only for its own program in a batch;
-- that a key's version after a delete and a reinsert exceeds its old one;
-- that programs in a batch commit, reject or fail independently, and
-  replay;
-- that the microsite's example documents run as their pages describe, one
-  case per worked example (`site_*`), each in its own space;
-- that a replayed claim re-reads its items, and its record holds no bodies;
-- that every type reads back as written, timestamps in UTC;
-- grouped counts, sums, minimums, maximums, averages and exact percentiles;
-- body paths read by type, and patches that build missing parents;
-- that the sweep deletes finished items past retention and expired rows,
-  and an insert takes over such a key before it runs;
-- descending priority, a relative `eligible_at`, and a renew in time.
-- the same programs through `Arc<dyn Executor>` on every backend: a
-  schema, an insert, claims from four concurrent tasks that never lease an
-  item twice, a settle, a batch and a sweep (§Executors).
-
-Conformance for the 2026-12-07 interface revisions must cover:
-
-- `renew` with `set`/`body` preserving the lease deadline when `lease` is
-  omitted, and extending it when `lease` is present, while preserving
-  `state`, `lease_owner`, `lease_token` and `attempts` and advancing
-  `version` once;
-- optional `version` checks on `ItemRef` in both `settle` and `renew`,
-  reporting `stale` under `require_all: false` and rolling back the whole
-  program with `stale_lease` under `require_all: true`;
-- writing programs without `request_id` committing with no `fw_requests`
-  row written;
-- read-only programs running without fsync, checkpointing or S3 shipping
-  waits even when shipping is held;
-- a `durable` request whose below-minimum committed response fails
-  `committed_at_least`, and a replay that meets `durable` once **that
-  commit's** log sequence ships (even while newer commits remain unshipped),
-  without reapplying writes;
-- native typed `StatementResult` values on `Response` for all statements
-  (preserving exact wire JSON), including `claim` with `fields` projections
-  and replays with a changed or deleted item;
-- `state_index: false` queues using the partial leased-only index for sweeps
-  and rejecting unindexed whole-queue `state` aggregates;
-- `delete` with `on_limit: step` and `leased: skip`.
+- [ADR-027](../adr/ADR-027-data-plane-interface-is-the-implementation-boundary.md):
+  architectural decision and owner rulings (D1–D70).
+- [API-009](API-009-umf-space-documents.md): UMF representation of space
+  schemas (`fireweed-umf`).
+- [PostgreSQL 18 executor](../postgres-executor.md): PostgreSQL catalog,
+  DDL, round-trip profile, and SQL lowering (`fireweed-postgres`).
+- [Turso local executor plan](../../04-build/turso-queue-implementation-plan.md):
+  Turso MVCC layout, single-writer lanes, S3 log shipping, and epoch
+  fencing (`fireweed-turso`).
+- [Consumer mappings](../consumer-mappings.md): how Snorri and Cayce model
+  workflows and campaigns on API-008.
+- [Conformance suite](../../../../crates/fireweed-conformance/README.md):
+  backend-neutral contract verification across executors.

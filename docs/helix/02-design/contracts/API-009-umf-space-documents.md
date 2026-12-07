@@ -45,7 +45,7 @@ kind: space
 version: 2                      # the schema's version
 requestRetention: 86400000      # milliseconds
 queues:
-  instances: {record: {module: space, element: instances}, maxAttempts: unlimited, retention: 2678400000, priority: asc}
+  instances: {record: {module: space, element: instances}, maxAttempts: unlimited, retention: 2678400000, priority: asc, stateIndex: true}
 tables:
   suppression: {record: {module: space, element: suppression}, sequenced: false}
   timeline: {record: {module: space, element: timeline}, sequenced: true, expireAfterWrite: 2678400000}
@@ -80,8 +80,8 @@ The other members of each Field:
 - **Keys.** A Record's primary Key is `id`. A table's key is its alternate
   Key `key`.
 
-The `umf.tables` declaration is the executor's layout (API-008 §The
-PostgreSQL executor):
+The `umf.tables` declaration is the PostgreSQL executor's layout
+([postgres-executor.md](../postgres-executor.md)):
 - **Tables.** Each queue is the table `q_<name>`, with `fillfactor` 80.
   Each table is `t_<name>`.
 - **Columns.** System columns keep their names, and declared fields are
@@ -90,8 +90,13 @@ PostgreSQL executor):
   - a queue's unique index on `key`;
   - its claim index `(due_at, priority [DESC], id) WHERE state IN
     ('pending', 'leased')`;
-  - its retention index on `finished_at`;
-  - its sweep index `(state, due_at, attempts)`;
+  - its retention index on `finished_at` (`WHERE finished_at IS NOT NULL`);
+  - its sweep/state index, governed by `state_index` (`stateIndex` in
+    `fireweed.space`, default `true`):
+    - when `state_index: true` (default): full btree index `id: state` on
+      `(state, due_at, attempts)`;
+    - when `state_index: false`: partial btree index `id: leased` on
+      `(due_at, attempts) WHERE state = 'leased'`;
   - a table's expiry index on `expires_at`;
   - one index per indexed field: btree `(f_<field>, id)`, or GIN for a
     `text_set`.
@@ -103,10 +108,15 @@ PostgreSQL executor):
   every command. The executor connects as one service role, so that role
   is UMF's batch audience.
 
-**Index choices are physical.** UMF keeps index choices out of the logical
-Field, so a field's `index: true` comes from its `umf.tables` field index.
-A table's first key field is indexed by the key's unique index. It loads
-as indexed and has no index of its own.
+**Index choices are physical.** UMF keeps field index choices out of the
+logical Field, so a field's `index: true` comes from its `umf.tables` field
+index. A table's first key field is indexed by the key's unique index. It
+loads as indexed and has no index of its own. A queue's `state_index`
+setting must survive an `export` -> `load` round trip unchanged: `export`
+emits both the `fireweed.space` `stateIndex` boolean (defaulting to `true`
+when omitted on input) and the matching `umf.tables` sweep/state index
+(`state` vs. partial `leased`), and `load` rejects any mismatch between the
+two with `FIREWEED_NOT_CANONICAL`.
 
 ## Loading
 
@@ -147,15 +157,18 @@ grants. The configuration names:
 
 The executor's own DDL is written to match UMF's rendering:
 - every text column uses `COLLATE "C"`;
-- partial predicates are `state IN ('pending'::text COLLATE "C", …)` and
+- partial predicates are `state IN ('pending'::text COLLATE "C", …)`,
+  `state = 'leased'::text COLLATE "C"` (when `state_index: false`), and
   `NOT (finished_at IS NULL)`.
 
-So both produce the same catalog. A PostgreSQL 18 test
-(`crates/fireweed-umf/tests/umf.rs`) applies both to the API-008 example,
-the microsite example and a schema with every field type. It compares the
-`q_`/`t_` tables' columns (type, nullability, collation, identity), index
-definitions and uniqueness, and storage parameters. They must be equal. The
-test also checks three things:
+So both produce the same catalog for both `state_index: true` and
+`state_index: false`. A PostgreSQL 18 test (`crates/fireweed-umf/tests/umf.rs`)
+applies both to the API-008 example, the microsite example, a `state_index:
+false` queue, and a schema with every field type. It verifies round-trip
+fidelity (`export` -> `load`) and compares the `q_`/`t_` tables' columns
+(type, nullability, collation, identity), index definitions and uniqueness,
+and storage parameters. They must be equal. The test also checks three
+things:
 - the executor's claim query uses UMF's claim index;
 - the batch role inserts through the identity column;
 - a person can't insert.

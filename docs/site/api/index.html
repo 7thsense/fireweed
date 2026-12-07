@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="description" content="Schema and program documents: keys, statements, rejections and limits." />
+    <meta name="description" content="Interactive Fireweed API-008 DSL contract: schemas, programs, statements, durability tiers, rejections and limits." />
     <title>DSL reference — Fireweed</title>
     <link rel="stylesheet" href="../assets/site.css" />
   </head>
@@ -33,99 +33,966 @@
       <main>
 
         <div class="page-intro">
-          <h2>DSL reference</h2>
+          <h2>Interactive DSL contract</h2>
           <p>
-            A summary of the schema and program documents. The full specification,
-            with every rule and the SQL each statement becomes, is
-            <a href="https://github.com/7thsense/fireweed/blob/main/docs/helix/02-design/contracts/API-008-data-plane-dsl.md">API-008</a>. For the Rust functions, see
+            Backend-agnostic reference for Fireweed schemas, programs, statements,
+            durability tiers and limits. The normative specification is
+            <a href="https://github.com/7thsense/fireweed/blob/main/docs/helix/02-design/contracts/API-008-data-plane-dsl.md">API-008 (v1)</a>;
+            for the Rust <code>Executor</code> trait and typed results, see
             <a href="rust.html">Rust crates</a>.
           </p>
         </div>
-        <div class="prose">
-          <p>
-            Both documents are YAML or JSON; unknown keys are refused. Object, field,
-            parameter and read names match <code>[a-z][a-z0-9_]{0,47}</code>.
-            Durations are a string with a unit (<code>250ms</code>, <code>30s</code>,
-            <code>5m</code>, <code>2h</code>, <code>7d</code>) or milliseconds.
+
+        <div class="callout">
+          <p><strong>Contract revision (2026-12-07):</strong> Reflects the 2026-12-07 API-008 contract revision: unified lease-fenced renew (optional lease, set, body, and version on ItemRef), optional request_id with explicit ambiguous-retry rules, read-only exemption from durability barriers (committed_at_least returns false), per-commit replay durability recheck, claim field projections (always returning id, token and version on surviving items), queue state_index opt-out (with API-009 UMF mapping), symmetric stepped delete, and typed Response::statement_result decoding over the existing wire format.</p>
+        </div>
+
+        <nav class="api-jump" aria-label="Contract sections">
+          <a href="#lifecycle">Lifecycle</a>
+          <a href="#statements">Statements (11)</a>
+          <a href="#durability">NVMe &amp; S3 Durability</a>
+          <a href="#expressions">Expressions</a>
+          <a href="#schema">Schema &amp; Types</a>
+          <a href="#program">Program Envelope</a>
+          <a href="#errors">Rejections &amp; Errors</a>
+          <a href="#limits">Limits</a>
+        </nav>
+
+        <section class="api-section" id="lifecycle">
+          <h2>Queue item lifecycle</h2>
+        <div class="lifecycle-wrap">
+          <div class="diagram">
+            <svg class="lifecycle-svg" viewBox="0 0 880 225" role="img" aria-label="Queue item lifecycle: pending, leased, complete, and failed states with clickable statement transitions">
+              <defs>
+                <marker id="fw-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#161616"/>
+                </marker>
+                <marker id="fw-arrow-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f766e"/>
+                </marker>
+              </defs>
+              <!-- Nodes -->
+              <rect x="20" y="74" width="140" height="58" rx="6" fill="#fffffb" stroke="#161616" stroke-width="1.5"/>
+              <text x="90" y="99" text-anchor="middle">pending</text>
+              <text x="90" y="117" text-anchor="middle" class="thin" font-size="11">due_at ≤ now</text>
+
+              <rect x="330" y="74" width="160" height="58" rx="6" fill="#fff0d8" stroke="#b45309" stroke-width="1.5"/>
+              <text x="410" y="99" text-anchor="middle">leased</text>
+              <text x="410" y="117" text-anchor="middle" class="thin" font-size="11">token + due_at</text>
+
+              <rect x="690" y="24" width="165" height="56" rx="6" fill="#dcefe4" stroke="#146c43" stroke-width="1.5"/>
+              <text x="772" y="49" text-anchor="middle">complete</text>
+              <text x="772" y="67" text-anchor="middle" class="thin" font-size="11">retained → swept</text>
+
+              <rect x="690" y="132" width="165" height="56" rx="6" fill="#fde2e2" stroke="#b91c1c" stroke-width="1.5"/>
+              <text x="772" y="157" text-anchor="middle">failed</text>
+              <text x="772" y="175" text-anchor="middle" class="thin" font-size="11">retained → swept</text>
+
+              <!-- pending -> leased (claim) -->
+              <line x1="160" y1="94" x2="326" y2="94" stroke="#0f766e" stroke-width="2" marker-end="url(#fw-arrow-teal)"/>
+              <a class="node-link" href="#stmt-claim">
+                <rect x="204" y="62" width="82" height="24" rx="4" fill="#fffffb" stroke="#c9c4b7"/>
+                <text x="245" y="78" text-anchor="middle" font-size="12">claim</text>
+              </a>
+
+              <!-- leased -> leased (renew) -->
+              <path d="M 380 74 C 380 28, 440 28, 440 74" fill="none" stroke="#0f766e" stroke-width="1.8" marker-end="url(#fw-arrow-teal)"/>
+              <a class="node-link" href="#stmt-renew">
+                <rect x="336" y="12" width="148" height="24" rx="4" fill="#fffffb" stroke="#c9c4b7"/>
+                <text x="410" y="28" text-anchor="middle" font-size="12">renew (lease/set/body)</text>
+              </a>
+
+              <!-- leased -> pending (settle retry/release or expiry) -->
+              <line x1="330" y1="116" x2="164" y2="116" stroke="#161616" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#fw-arrow)"/>
+              <a class="node-link" href="#stmt-settle">
+                <rect x="178" y="128" width="134" height="24" rx="4" fill="#fffffb" stroke="#c9c4b7"/>
+                <text x="245" y="144" text-anchor="middle" font-size="11.5">retry / release / expiry</text>
+              </a>
+
+              <!-- leased -> complete -->
+              <path d="M 490 92 L 686 54" fill="none" stroke="#146c43" stroke-width="1.8" marker-end="url(#fw-arrow)"/>
+              <a class="node-link" href="#stmt-settle">
+                <rect x="536" y="46" width="114" height="24" rx="4" fill="#fffffb" stroke="#c9c4b7"/>
+                <text x="593" y="62" text-anchor="middle" font-size="12">settle complete</text>
+              </a>
+
+              <!-- leased -> failed -->
+              <path d="M 490 116 L 686 156" fill="none" stroke="#b91c1c" stroke-width="1.8" marker-end="url(#fw-arrow)"/>
+              <a class="node-link" href="#stmt-settle">
+                <rect x="524" y="146" width="136" height="24" rx="4" fill="#fffffb" stroke="#c9c4b7"/>
+                <text x="592" y="162" text-anchor="middle" font-size="11.5">fail / max_attempts</text>
+              </a>
+
+              <!-- insert entry & update bulk -->
+              <a class="node-link" href="#stmt-insert">
+                <rect x="34" y="12" width="112" height="24" rx="4" fill="#fffffb" stroke="#c9c4b7"/>
+                <text x="90" y="28" text-anchor="middle" font-size="12">insert (new)</text>
+              </a>
+              <line x1="90" y1="36" x2="90" y2="70" stroke="#0f766e" stroke-width="1.8" marker-end="url(#fw-arrow-teal)"/>
+
+              <a class="node-link" href="#stmt-update">
+                <rect x="20" y="176" width="230" height="24" rx="4" fill="#fffffb" stroke="#c9c4b7"/>
+                <text x="135" y="192" text-anchor="middle" font-size="11.5">update (reschedule / cancel / break)</text>
+              </a>
+            </svg>
+          </div>
+          <p class="caption">
+            Click any transition label to jump to its statement card. Lease expiry and
+            attempt exhaustion are evaluated lazily from stored times; <code>sweep</code>
+            only materializes state and removes expired rows.
           </p>
-          <h2>Schema document</h2>
         </div>
-        <div class="table-wrap"><table class="data">
-          <thead><tr><th>Key</th><th>Meaning</th></tr></thead>
-          <tbody>
-            <tr><td><code>version</code></td><td>Increases with every change. <code>apply_schema</code> takes the version it expects to replace.</td></tr>
-            <tr><td><code>request_retention</code></td><td>How long request ids are remembered. Default <code>1d</code>.</td></tr>
-            <tr><td><code>queues.&lt;name&gt;</code></td><td><code>max_attempts</code> (default 10, or <code>unlimited</code>), <code>retention</code> of finished items (default <code>7d</code>), <code>priority</code> (<code>asc</code> or <code>desc</code>), <code>fields</code>.</td></tr>
-            <tr><td><code>tables.&lt;name&gt;</code></td><td><code>key</code> (fields that identify a row), or <code>sequenced: true</code>; <code>expire_after_write</code>; <code>fields</code>.</td></tr>
-            <tr><td><code>fields.&lt;name&gt;</code></td><td><code>type</code>; <code>index: true</code>; <code>merge</code> (<code>add_only</code> or <code>non_decreasing</code>).</td></tr>
-            <tr><td><code>reads</code></td><td>Named, versioned <code>select</code>s with typed <code>params</code>. A name and version, once declared, never change.</td></tr>
-          </tbody>
-        </table></div>
-        <div class="prose">
-          <h2>Program document</h2>
-        </div>
-        <div class="table-wrap"><table class="data">
-          <thead><tr><th>Key</th><th>Meaning</th></tr></thead>
-          <tbody>
-            <tr><td><code>request_id</code></td><td>Required if any statement writes. A replay returns the recorded response.</td></tr>
-            <tr><td><code>issued_at</code></td><td>Required with <code>request_id</code>: when the caller created it. Resent unchanged on every retry.</td></tr>
-            <tr><td><code>durability</code></td><td><code>durable</code> (default) or <code>fire_and_forget</code>. The response reports the level reached, which on Turso may be <code>tracked</code>.</td></tr>
-            <tr><td><code>params</code></td><td>Values the statements refer to as <code>{param: name}</code>.</td></tr>
-            <tr><td><code>statements</code></td><td>Run in order, as one transaction. The response has one result per statement.</td></tr>
-          </tbody>
-        </table></div>
-        <div class="prose">
+
+        </section>
+
+        <section class="api-section" id="statements" data-stmt-explorer>
           <h2>Statements</h2>
-        </div>
-        <div class="table-wrap"><table class="data">
-          <thead><tr><th>Statement</th><th>Does</th><th>Result</th></tr></thead>
-          <tbody>
-            <tr><td><code>insert</code></td><td>Adds queue items or table rows. <code>on_conflict</code>: <code>skip</code> (default), <code>reject</code>, or <code>update</code> on tables.</td><td><code>[{id, key?, status}]</code></td></tr>
-            <tr><td><code>claim</code></td><td>Leases up to <code>limit</code> due items for <code>lease</code>, in claim order, skipping rows other transactions hold.</td><td>Items with <code>token</code></td></tr>
-            <tr><td><code>settle</code></td><td>Ends leases as <code>complete</code>, <code>fail</code>, <code>retry</code> or <code>release</code>, with <code>set</code> and <code>body</code> patches.</td><td><code>[{id, status: ok | stale}]</code></td></tr>
-            <tr><td><code>renew</code></td><td>Extends unexpired leases.</td><td>As <code>settle</code></td></tr>
-            <tr><td><code>update</code></td><td>Changes matched rows. <code>expect</code> bounds the match count; <code>on_limit: step</code> pages large changes; <code>leased</code> picks how leased items are treated.</td><td><code>{matched, met?, more?, last?}</code></td></tr>
-            <tr><td><code>delete</code></td><td>Deletes matched rows.</td><td><code>{matched, met?}</code></td></tr>
-            <tr><td><code>assert</code></td><td>Counts matched rows against <code>expect</code>; writes nothing.</td><td><code>{matched, met}</code></td></tr>
-            <tr><td><code>select</code></td><td>Reads <code>fields</code>, or an <code>aggregate</code> with <code>group_by</code>; <code>order_by</code>; <code>limit</code> required.</td><td>Row objects</td></tr>
-            <tr><td><code>read</code></td><td>Runs a declared read with its parameters.</td><td>Row objects</td></tr>
-            <tr><td><code>pause</code>, <code>resume</code></td><td>A paused queue's claims return nothing.</td><td><code>{}</code></td></tr>
-          </tbody>
-        </table></div>
-        <div class="prose">
-          <h2>Inside a statement</h2>
-          <ul>
-            <li><strong>Operands:</strong> a column, <code>{field: name}</code>, <code>{param: name}</code>, <code>{value: v}</code>, <code>{now: "-5m"}</code>, <code>{path: /a/b, type: text}</code> into a queue item's body. No implicit casts.</li>
-            <li><strong>Predicates:</strong> <code>and</code>, <code>or</code>, <code>not</code>; <code>eq</code>, <code>ne</code>, <code>lt</code>, <code>le</code>, <code>gt</code>, <code>ge</code>; <code>in</code>; <code>contains</code>; <code>is_null</code>, <code>not_null</code>; <code>exists</code>, a lookup in another object of the space.</li>
-            <li><strong>Assignments:</strong> a value or operand, <code>add</code>, <code>sub</code>, <code>coalesce</code>, <code>set_add</code>, <code>set_remove</code>.</li>
-            <li><strong>Body patches:</strong> <code>set</code>, <code>remove</code>, <code>append</code> with <code>keep_last</code>, <code>replace</code>.</li>
-          </ul>
-          <h2>Rejections and errors</h2>
-          <p>
-            A rejection rolls back every statement, keeps the request record and
-            reports the statement and reason: <code>key_conflict</code>,
-            <code>stale_lease</code>, <code>limit_exceeded</code>,
-            <code>expect_unmet</code>, <code>merge_violation</code>. Errors change
-            nothing and are not recorded: <code>invalid</code>,
-            <code>space_not_found</code>, <code>schema_conflict</code>,
-            <code>request_id_conflict</code>, <code>request_expired</code>,
-            <code>contention</code>, <code>not_owner</code> and
-            <code>retry_later</code> (Turso only), <code>unavailable</code>.
-          </p>
+          <div class="api-controls">
+            <input class="api-search" type="search" data-stmt-search placeholder="Filter statements, fields, rejections (e.g. renew, version, stale_lease, step)…" aria-label="Filter statements" />
+            <div class="filter-group" role="group" aria-label="Filter by category">
+              <button type="button" class="filter-btn" data-stmt-filter="all" aria-pressed="true">All</button>
+              <button type="button" class="filter-btn" data-stmt-filter="queue" aria-pressed="false">Queue</button>
+              <button type="button" class="filter-btn" data-stmt-filter="table" aria-pressed="false">Table</button>
+              <button type="button" class="filter-btn" data-stmt-filter="read" aria-pressed="false">Reads</button>
+              <button type="button" class="filter-btn" data-stmt-filter="guard" aria-pressed="false">Guards</button>
+              <button type="button" class="filter-btn" data-stmt-filter="control" aria-pressed="false">Control</button>
+            </div>
+            <span class="api-count" data-stmt-count>11 of 11 statements</span>
+          </div>
+          <div class="stmt-list">
+          <article class="stmt-card" id="stmt-insert" data-cats="queue,table" data-search="insert Adds up to 1,000 queue items or table rows in one batched write. insert: {into, rows, on_conflict?} queue table enqueue dedupe key conflict sequenced batch into Target queue or table name. rows Queue rows take key?, priority? (0), due? or after? (now), body?, declared fields. Table rows require all key fields. on_conflict skip (report exists), reject (key_conflict), or update (tables only; obeys merge rules). key_conflict merge_violation [{id, key?, status: inserted | exists | updated}] StatementResult::Insert(Vec&lt;InsertItem&gt;)" data-tabgroup>
+            <div class="stmt-head">
+              <div class="stmt-title">
+                <h3>insert</h3>
+                <span class="stmt-sig">insert: {into, rows, on_conflict?}</span>
+              </div>
+              <div class="stmt-badges">
+                <span class="badge warn">write</span>
+                <span class="tag">queue</span><span class="tag">table</span>
+              </div>
+            </div>
+            <p class="stmt-summary">Adds up to 1,000 queue items or table rows in one batched write.</p>
+            <div class="api-tabs" role="tablist" aria-label="insert details">
+              <button class="api-tab" type="button" role="tab" aria-selected="true" aria-controls="panel-insert-yaml">Syntax (YAML)</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-insert-fields">Fields (3)</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-insert-rules">Result &amp; rules</button>
+            </div>
+            <div class="api-panel" id="panel-insert-yaml" role="tabpanel">
+              <div class="code-block">
+                <div class="label"><span>insert statement</span></div>
+                <pre>- insert:
+    into: sends
+    rows:
+      - {key: c1-ana, priority: 1, after: 5m, campaign: c1, body: {template: welcome}}
+      - {key: c1-bo,  priority: 5, due: &quot;2026-12-07T15:00:00Z&quot;, campaign: c1}
+    on_conflict: skip   # skip (default) | reject | update (tables only)</pre>
+              </div>
+              <div class="stmt-result-grid">
+                <div class="stmt-meta-box">
+                  <strong>Wire result</strong>
+                  <code>[{id, key?, status: inserted | exists | updated}]</code>
+                </div>
+                <div class="stmt-meta-box">
+                  <strong>Rust <code>StatementResult</code></strong>
+                  <code>StatementResult::Insert(Vec&lt;InsertItem&gt;)</code>
+                </div>
+              </div>
+            </div>
+            <div class="api-panel" id="panel-insert-fields" role="tabpanel">
+              <div class="table-wrap"><table class="data">
+                <thead><tr><th>Field</th><th>Type</th><th>Required / default</th><th>Meaning</th></tr></thead>
+                <tbody><tr><td><code>into</code></td><td><code>name</code></td><td><code>required</code></td><td>Target queue or table name.</td></tr><tr><td><code>rows</code></td><td><code>list&lt;object&gt;</code></td><td><code>1..1000</code></td><td>Queue rows take key?, priority? (0), due? or after? (now), body?, declared fields. Table rows require all key fields.</td></tr><tr><td><code>on_conflict</code></td><td><code>enum</code></td><td><code>skip</code></td><td>skip (report exists), reject (key_conflict), or update (tables only; obeys merge rules).</td></tr></tbody>
+              </table></div>
+            </div>
+            <div class="api-panel" id="panel-insert-rules" role="tabpanel">
+              <ul class="stmt-rules"><li>A client key may appear at most once within a single insert statement.</li><li>Finished queue items past retention and expired table rows yield their keys even before sweep runs.</li><li>Inserts into a sequenced table must appear after all other writing statements in the program.</li></ul>
+              <div class="stmt-result-grid">
+                <div class="stmt-meta-box">
+                  <strong>Result shape</strong>
+                  <code>[{id, key?, status: inserted | exists | updated}]</code>
+                </div>
+                <div class="stmt-meta-box">
+                  <strong>Possible rejections</strong>
+                  <span><code>key_conflict</code>, <code>merge_violation</code></span>
+                </div>
+              </div>
+            </div>
+            <div class="stmt-foot">
+              <span>Worked example: <a href="../examples/enqueue-once.html">Enqueue exactly once</a></span>
+              <a href="rust.html">Rust types →</a>
+            </div>
+          </article>
+
+          <article class="stmt-card" id="stmt-claim" data-cats="queue" data-search="claim Leases up to 1,000 due items in (due_at, priority, id) order, skipping contended rows. claim: {from, limit, lease, worker, where?, eligible_at?, fields?} queue dequeue lease token priority eligible_at projection fields not_exists from Target queue name. limit Maximum items to lease. lease Lease duration (sets due_at = now + lease). worker Stored in lease_owner. where Must satisfy index rule, or consist solely of not exists exclusions. eligible_at Replaces now only for pending item due_at check (never for leases). fields Projection of columns returned alongside id, token and version (all three always returned for surviving items). Omit for full item.  [{id, token, version, ...fields}] StatementResult::Claim(ClaimResult)" data-tabgroup>
+            <div class="stmt-head">
+              <div class="stmt-title">
+                <h3>claim</h3>
+                <span class="stmt-sig">claim: {from, limit, lease, worker, where?, eligible_at?, fields?}</span>
+              </div>
+              <div class="stmt-badges">
+                <span class="badge warn">write</span>
+                <span class="tag">queue</span>
+              </div>
+            </div>
+            <p class="stmt-summary">Leases up to 1,000 due items in (due_at, priority, id) order, skipping contended rows.</p>
+            <div class="api-tabs" role="tablist" aria-label="claim details">
+              <button class="api-tab" type="button" role="tab" aria-selected="true" aria-controls="panel-claim-yaml">Syntax (YAML)</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-claim-fields">Fields (7)</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-claim-rules">Result &amp; rules</button>
+            </div>
+            <div class="api-panel" id="panel-claim-yaml" role="tabpanel">
+              <div class="code-block">
+                <div class="label"><span>claim statement</span></div>
+                <pre>- claim:
+    from: sends
+    limit: 100
+    lease: 30s
+    worker: w1
+    where:
+      not: {exists: {in: suppression, match: {address: {field: address}}}}
+    fields: [id, key, version, campaign, address]</pre>
+              </div>
+              <div class="stmt-result-grid">
+                <div class="stmt-meta-box">
+                  <strong>Wire result</strong>
+                  <code>[{id, token, version, ...fields}]</code>
+                </div>
+                <div class="stmt-meta-box">
+                  <strong>Rust <code>StatementResult</code></strong>
+                  <code>StatementResult::Claim(ClaimResult)</code>
+                </div>
+              </div>
+            </div>
+            <div class="api-panel" id="panel-claim-fields" role="tabpanel">
+              <div class="table-wrap"><table class="data">
+                <thead><tr><th>Field</th><th>Type</th><th>Required / default</th><th>Meaning</th></tr></thead>
+                <tbody><tr><td><code>from</code></td><td><code>name</code></td><td><code>required</code></td><td>Target queue name.</td></tr><tr><td><code>limit</code></td><td><code>int</code></td><td><code>1..1000</code></td><td>Maximum items to lease.</td></tr><tr><td><code>lease</code></td><td><code>duration</code></td><td><code>required</code></td><td>Lease duration (sets due_at = now + lease).</td></tr><tr><td><code>worker</code></td><td><code>text</code></td><td><code>required</code></td><td>Stored in lease_owner.</td></tr><tr><td><code>where</code></td><td><code>pred</code></td><td><code>optional</code></td><td>Must satisfy index rule, or consist solely of not exists exclusions.</td></tr><tr><td><code>eligible_at</code></td><td><code>operand</code></td><td><code>optional</code></td><td>Replaces now only for pending item due_at check (never for leases).</td></tr><tr><td><code>fields</code></td><td><code>list&lt;name&gt;</code></td><td><code>optional</code></td><td>Projection of columns returned alongside id, token and version (all three always returned for surviving items). Omit for full item.</td></tr></tbody>
+              </table></div>
+            </div>
+            <div class="api-panel" id="panel-claim-rules" role="tabpanel">
+              <ul class="stmt-rules"><li>Claims both pending items with due_at &lt;= now (or eligible_at) and expired leases with attempts &lt; max_attempts.</li><li>Skips items locked by concurrent transactions without waiting.</li><li>Paused queues return [].</li><li>Replayed claims always include version for surviving items ({id, token, version, ...}) and omit it for deleted items ({id, token}), even when fields: [] is requested; replay never grants a new lease.</li></ul>
+              <div class="stmt-result-grid">
+                <div class="stmt-meta-box">
+                  <strong>Result shape</strong>
+                  <code>[{id, token, version, ...fields}]</code>
+                </div>
+                <div class="stmt-meta-box">
+                  <strong>Possible rejections</strong>
+                  <span>None (schema/check failures return <code>invalid</code> error)</span>
+                </div>
+              </div>
+            </div>
+            <div class="stmt-foot">
+              <span>Worked example: <a href="../examples/filtered-claim.html">Filtered claim</a></span>
+              <a href="rust.html">Rust types →</a>
+            </div>
+          </article>
+
+          <article class="stmt-card" id="stmt-settle" data-cats="queue" data-search="settle Ends up to 1,000 active leases as complete, fail, retry or release, with optional field/body updates. settle: {queue, outcome, items, after?, set?, body?, require_all?} queue ack complete fail retry release token version lease queue Target queue name. outcome complete, fail, retry (charges attempt; fails at max_attempts), or release (refunds attempt). items Each entry has id, token and optional expected version (literals or {param}). after Delay before item becomes due again (retry and release only). set Declared field assignments applied atomically. body Body patches applied in order. require_all If true, any stale/mismatched item rejects the whole program with stale_lease. stale_lease [{id, status: ok | stale}] StatementResult::LeaseItems(Vec&lt;LeaseItemResult&gt;)" data-tabgroup>
+            <div class="stmt-head">
+              <div class="stmt-title">
+                <h3>settle</h3>
+                <span class="stmt-sig">settle: {queue, outcome, items, after?, set?, body?, require_all?}</span>
+              </div>
+              <div class="stmt-badges">
+                <span class="badge warn">write</span>
+                <span class="tag">queue</span>
+              </div>
+            </div>
+            <p class="stmt-summary">Ends up to 1,000 active leases as complete, fail, retry or release, with optional field/body updates.</p>
+            <div class="api-tabs" role="tablist" aria-label="settle details">
+              <button class="api-tab" type="button" role="tab" aria-selected="true" aria-controls="panel-settle-yaml">Syntax (YAML)</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-settle-fields">Fields (7)</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-settle-rules">Result &amp; rules</button>
+            </div>
+            <div class="api-panel" id="panel-settle-yaml" role="tabpanel">
+              <div class="code-block">
+                <div class="label"><span>settle statement</span></div>
+                <pre>- settle:
+    queue: sends
+    outcome: retry   # complete | fail | retry | release
+    items: [{id: 41, token: &quot;6f1c…&quot;, version: 7}]
+    after: 1m
+    set: {step: 2}
+    body: [{set: /last_err, value: &quot;timeout&quot;}]
+    require_all: false</pre>
+              </div>
+              <div class="stmt-result-grid">
+                <div class="stmt-meta-box">
+                  <strong>Wire result</strong>
+                  <code>[{id, status: ok | stale}]</code>
+                </div>
+                <div class="stmt-meta-box">
+                  <strong>Rust <code>StatementResult</code></strong>
+                  <code>StatementResult::LeaseItems(Vec&lt;LeaseItemResult&gt;)</code>
+                </div>
+              </div>
+            </div>
+            <div class="api-panel" id="panel-settle-fields" role="tabpanel">
+              <div class="table-wrap"><table class="data">
+                <thead><tr><th>Field</th><th>Type</th><th>Required / default</th><th>Meaning</th></tr></thead>
+                <tbody><tr><td><code>queue</code></td><td><code>name</code></td><td><code>required</code></td><td>Target queue name.</td></tr><tr><td><code>outcome</code></td><td><code>enum</code></td><td><code>required</code></td><td>complete, fail, retry (charges attempt; fails at max_attempts), or release (refunds attempt).</td></tr><tr><td><code>items</code></td><td><code>list&lt;ItemRef&gt;</code></td><td><code>1..1000</code></td><td>Each entry has id, token and optional expected version (literals or {param}).</td></tr><tr><td><code>after</code></td><td><code>duration</code></td><td><code>0ms</code></td><td>Delay before item becomes due again (retry and release only).</td></tr><tr><td><code>set</code></td><td><code>map</code></td><td><code>optional</code></td><td>Declared field assignments applied atomically.</td></tr><tr><td><code>body</code></td><td><code>list&lt;patch&gt;</code></td><td><code>optional</code></td><td>Body patches applied in order.</td></tr><tr><td><code>require_all</code></td><td><code>bool</code></td><td><code>false</code></td><td>If true, any stale/mismatched item rejects the whole program with stale_lease.</td></tr></tbody>
+              </table></div>
+            </div>
+            <div class="api-panel" id="panel-settle-rules" role="tabpanel">
+              <ul class="stmt-rules"><li>Verifies matching lease_token, unexpired lease, and optional version; mismatches are left alone and reported stale.</li><li>Clears lease_token and lease_owner and advances version once.</li><li>Commit durability is separate from per-item success: a durable batch with require_all: false can still contain stale items.</li></ul>
+              <div class="stmt-result-grid">
+                <div class="stmt-meta-box">
+                  <strong>Result shape</strong>
+                  <code>[{id, status: ok | stale}]</code>
+                </div>
+                <div class="stmt-meta-box">
+                  <strong>Possible rejections</strong>
+                  <span><code>stale_lease</code></span>
+                </div>
+              </div>
+            </div>
+            <div class="stmt-foot">
+              <span>Worked example: <a href="../examples/retries.html">Retry, fail and release</a></span>
+              <a href="rust.html">Rust types →</a>
+            </div>
+          </article>
+
+          <article class="stmt-card" id="stmt-renew" data-cats="queue" data-search="renew Lease-fenced heartbeat and/or field+body mutation for up to 1,000 leased items in one statement. renew: {queue, items, lease?, set?, body?, require_all?} queue heartbeat extend intent token version lease patch atomic queue Target queue name. items Distinct items with id, token and optional expected version. lease If set, extends due_at = now + lease. If omitted, due_at stays unchanged (no claim-index write). set Declared field assignments applied under the active lease. body Body patches applied in order. require_all If true, any mismatch rolls back the entire program with stale_lease. stale_lease [{id, status: ok | stale}] StatementResult::LeaseItems(Vec&lt;LeaseItemResult&gt;)" data-tabgroup>
+            <div class="stmt-head">
+              <div class="stmt-title">
+                <h3>renew</h3>
+                <span class="stmt-sig">renew: {queue, items, lease?, set?, body?, require_all?}</span>
+              </div>
+              <div class="stmt-badges">
+                <span class="badge warn">write</span>
+                <span class="tag">queue</span>
+              </div>
+            </div>
+            <p class="stmt-summary">Lease-fenced heartbeat and/or field+body mutation for up to 1,000 leased items in one statement.</p>
+            <div class="api-tabs" role="tablist" aria-label="renew details">
+              <button class="api-tab" type="button" role="tab" aria-selected="true" aria-controls="panel-renew-yaml">Syntax (YAML)</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-renew-fields">Fields (6)</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-renew-rules">Result &amp; rules</button>
+            </div>
+            <div class="api-panel" id="panel-renew-yaml" role="tabpanel">
+              <div class="code-block">
+                <div class="label"><span>renew statement</span></div>
+                <pre>- renew:
+    queue: effects
+    items: [{id: 41, token: &quot;6f1c…&quot;, version: 7}]
+    lease: 30s       # optional: omit to preserve current deadline
+    set: {step: 3}
+    body: [{set: /intent, value: {digest: &quot;sha256:…&quot;}}]
+    require_all: true</pre>
+              </div>
+              <div class="stmt-result-grid">
+                <div class="stmt-meta-box">
+                  <strong>Wire result</strong>
+                  <code>[{id, status: ok | stale}]</code>
+                </div>
+                <div class="stmt-meta-box">
+                  <strong>Rust <code>StatementResult</code></strong>
+                  <code>StatementResult::LeaseItems(Vec&lt;LeaseItemResult&gt;)</code>
+                </div>
+              </div>
+            </div>
+            <div class="api-panel" id="panel-renew-fields" role="tabpanel">
+              <div class="table-wrap"><table class="data">
+                <thead><tr><th>Field</th><th>Type</th><th>Required / default</th><th>Meaning</th></tr></thead>
+                <tbody><tr><td><code>queue</code></td><td><code>name</code></td><td><code>required</code></td><td>Target queue name.</td></tr><tr><td><code>items</code></td><td><code>list&lt;ItemRef&gt;</code></td><td><code>1..1000</code></td><td>Distinct items with id, token and optional expected version.</td></tr><tr><td><code>lease</code></td><td><code>duration</code></td><td><code>optional</code></td><td>If set, extends due_at = now + lease. If omitted, due_at stays unchanged (no claim-index write).</td></tr><tr><td><code>set</code></td><td><code>map</code></td><td><code>optional</code></td><td>Declared field assignments applied under the active lease.</td></tr><tr><td><code>body</code></td><td><code>list&lt;patch&gt;</code></td><td><code>optional</code></td><td>Body patches applied in order.</td></tr><tr><td><code>require_all</code></td><td><code>bool</code></td><td><code>false</code></td><td>If true, any mismatch rolls back the entire program with stale_lease.</td></tr></tbody>
+              </table></div>
+            </div>
+            <div class="api-panel" id="panel-renew-rules" role="tabpanel">
+              <ul class="stmt-rules"><li>At least one of lease, set or body must be provided.</li><li>Locks matched items in id order through commit; preserves state, lease_owner, lease_token and attempts; advances version once.</li><li>Commit durability is separate from per-item success: under require_all: false, a durable commit can contain stale items; verify Applied + committed_at_least + live lease before side effects, or set require_all: true.</li><li>A non-idempotent patch (e.g. body append) without a version check can apply twice if retried under the same live token; include request_id + issued_at whenever exact replay after an ambiguous outcome is needed.</li></ul>
+              <div class="stmt-result-grid">
+                <div class="stmt-meta-box">
+                  <strong>Result shape</strong>
+                  <code>[{id, status: ok | stale}]</code>
+                </div>
+                <div class="stmt-meta-box">
+                  <strong>Possible rejections</strong>
+                  <span><code>stale_lease</code></span>
+                </div>
+              </div>
+            </div>
+            <div class="stmt-foot">
+              <span>Worked example: <a href="../examples/long-work.html">Keep a lease while working</a></span>
+              <a href="rust.html">Rust types →</a>
+            </div>
+          </article>
+
+          <article class="stmt-card" id="stmt-update" data-cats="queue,table,guard" data-search="update Set-based, guarded, or stepped mutation over matched queue items or table rows. update: {target, where|ids|keys, set?, body?, leased?, limit?, on_limit?, expect?, override_merge?} queue table guard cas version expect step bulk merge reschedule reprioritise cancel target Target queue or keyed table (sequenced tables are immutable). where / ids / keys where must satisfy the index rule. set Declared fields (plus priority, due_at, state on queues when leased != preserve). body Body patches (queues only). leased Queues only: skip (default), preserve (keep lease), or break (clear lease to pending). limit Maximum rows updated in one statement. on_limit reject (limit_exceeded) or step (update first limit in id order; return more, last). expect {min?, max?, on_unmet: reject | report}. Enables CAS and batched guards. override_merge Explicitly bypass field merge rules (e.g., lifting a suppression). limit_exceeded expect_unmet merge_violation {matched, met?, more?, last?} StatementResult::Affected { matched, met, more, last }" data-tabgroup>
+            <div class="stmt-head">
+              <div class="stmt-title">
+                <h3>update</h3>
+                <span class="stmt-sig">update: {target, where|ids|keys, set?, body?, leased?, limit?, on_limit?, expect?, override_merge?}</span>
+              </div>
+              <div class="stmt-badges">
+                <span class="badge warn">write</span>
+                <span class="tag">queue</span><span class="tag">table</span><span class="tag">guard</span>
+              </div>
+            </div>
+            <p class="stmt-summary">Set-based, guarded, or stepped mutation over matched queue items or table rows.</p>
+            <div class="api-tabs" role="tablist" aria-label="update details">
+              <button class="api-tab" type="button" role="tab" aria-selected="true" aria-controls="panel-update-yaml">Syntax (YAML)</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-update-fields">Fields (9)</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-update-rules">Result &amp; rules</button>
+            </div>
+            <div class="api-panel" id="panel-update-yaml" role="tabpanel">
+              <div class="code-block">
+                <div class="label"><span>update statement</span></div>
+                <pre>- update:
+    target: chunks
+    keys: [{run: r1, chunk: 3}]
+    where: {eq: [version, 7]}
+    set: {cursor: 1200}
+    expect: {min: 1, max: 1}</pre>
+              </div>
+              <div class="stmt-result-grid">
+                <div class="stmt-meta-box">
+                  <strong>Wire result</strong>
+                  <code>{matched, met?, more?, last?}</code>
+                </div>
+                <div class="stmt-meta-box">
+                  <strong>Rust <code>StatementResult</code></strong>
+                  <code>StatementResult::Affected { matched, met, more, last }</code>
+                </div>
+              </div>
+            </div>
+            <div class="api-panel" id="panel-update-fields" role="tabpanel">
+              <div class="table-wrap"><table class="data">
+                <thead><tr><th>Field</th><th>Type</th><th>Required / default</th><th>Meaning</th></tr></thead>
+                <tbody><tr><td><code>target</code></td><td><code>name</code></td><td><code>required</code></td><td>Target queue or keyed table (sequenced tables are immutable).</td></tr><tr><td><code>where / ids / keys</code></td><td><code>selector</code></td><td><code>at least one</code></td><td>where must satisfy the index rule.</td></tr><tr><td><code>set</code></td><td><code>map</code></td><td><code>optional</code></td><td>Declared fields (plus priority, due_at, state on queues when leased != preserve).</td></tr><tr><td><code>body</code></td><td><code>list&lt;patch&gt;</code></td><td><code>optional</code></td><td>Body patches (queues only).</td></tr><tr><td><code>leased</code></td><td><code>enum</code></td><td><code>skip</code></td><td>Queues only: skip (default), preserve (keep lease), or break (clear lease to pending).</td></tr><tr><td><code>limit</code></td><td><code>int</code></td><td><code>1000 (max 10000)</code></td><td>Maximum rows updated in one statement.</td></tr><tr><td><code>on_limit</code></td><td><code>enum</code></td><td><code>reject</code></td><td>reject (limit_exceeded) or step (update first limit in id order; return more, last).</td></tr><tr><td><code>expect</code></td><td><code>object</code></td><td><code>optional</code></td><td>{min?, max?, on_unmet: reject | report}. Enables CAS and batched guards.</td></tr><tr><td><code>override_merge</code></td><td><code>bool</code></td><td><code>false</code></td><td>Explicitly bypass field merge rules (e.g., lifting a suppression).</td></tr></tbody>
+              </table></div>
+            </div>
+            <div class="api-panel" id="panel-update-rules" role="tabpanel">
+              <ul class="stmt-rules"><li>Locks up to limit + 1 matched rows in id order before mutating.</li><li>For lease-fenced updates (validating token and optionally extending lease), use renew instead.</li><li>Resume stepped updates with {gt: [id, last]} in a new program.</li></ul>
+              <div class="stmt-result-grid">
+                <div class="stmt-meta-box">
+                  <strong>Result shape</strong>
+                  <code>{matched, met?, more?, last?}</code>
+                </div>
+                <div class="stmt-meta-box">
+                  <strong>Possible rejections</strong>
+                  <span><code>limit_exceeded</code>, <code>expect_unmet</code>, <code>merge_violation</code></span>
+                </div>
+              </div>
+            </div>
+            <div class="stmt-foot">
+              <span>Worked example: <a href="../examples/guarded-update.html">Guarded update</a></span>
+              <a href="rust.html">Rust types →</a>
+            </div>
+          </article>
+
+          <article class="stmt-card" id="stmt-delete" data-cats="queue,table,guard" data-search="delete Bounded, guarded, or stepped deletion over matched queue items or table rows. delete: {target, where|ids|keys, leased?, limit?, on_limit?, expect?} queue table guard remove retire step cleanup leased expect target Target queue or table name. where / ids / keys where must satisfy the index rule. leased Queues only: any (default, delete in any state) or skip (leave unexpired leased items alone). limit Maximum rows deleted in one statement. on_limit reject (limit_exceeded) or step (delete first limit in id order; return more, last). expect {min?, max?, on_unmet: reject | report}. limit_exceeded expect_unmet {matched, met?, more?, last?} StatementResult::Affected { matched, met, more, last }" data-tabgroup>
+            <div class="stmt-head">
+              <div class="stmt-title">
+                <h3>delete</h3>
+                <span class="stmt-sig">delete: {target, where|ids|keys, leased?, limit?, on_limit?, expect?}</span>
+              </div>
+              <div class="stmt-badges">
+                <span class="badge warn">write</span>
+                <span class="tag">queue</span><span class="tag">table</span><span class="tag">guard</span>
+              </div>
+            </div>
+            <p class="stmt-summary">Bounded, guarded, or stepped deletion over matched queue items or table rows.</p>
+            <div class="api-tabs" role="tablist" aria-label="delete details">
+              <button class="api-tab" type="button" role="tab" aria-selected="true" aria-controls="panel-delete-yaml">Syntax (YAML)</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-delete-fields">Fields (6)</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-delete-rules">Result &amp; rules</button>
+            </div>
+            <div class="api-panel" id="panel-delete-yaml" role="tabpanel">
+              <div class="code-block">
+                <div class="label"><span>delete statement</span></div>
+                <pre>- delete:
+    target: sends
+    where: {and: [{eq: [campaign, old_run]}, {gt: [id, 0]}]}
+    leased: skip
+    limit: 1000
+    on_limit: step</pre>
+              </div>
+              <div class="stmt-result-grid">
+                <div class="stmt-meta-box">
+                  <strong>Wire result</strong>
+                  <code>{matched, met?, more?, last?}</code>
+                </div>
+                <div class="stmt-meta-box">
+                  <strong>Rust <code>StatementResult</code></strong>
+                  <code>StatementResult::Affected { matched, met, more, last }</code>
+                </div>
+              </div>
+            </div>
+            <div class="api-panel" id="panel-delete-fields" role="tabpanel">
+              <div class="table-wrap"><table class="data">
+                <thead><tr><th>Field</th><th>Type</th><th>Required / default</th><th>Meaning</th></tr></thead>
+                <tbody><tr><td><code>target</code></td><td><code>name</code></td><td><code>required</code></td><td>Target queue or table name.</td></tr><tr><td><code>where / ids / keys</code></td><td><code>selector</code></td><td><code>at least one</code></td><td>where must satisfy the index rule.</td></tr><tr><td><code>leased</code></td><td><code>enum</code></td><td><code>any</code></td><td>Queues only: any (default, delete in any state) or skip (leave unexpired leased items alone).</td></tr><tr><td><code>limit</code></td><td><code>int</code></td><td><code>1000 (max 10000)</code></td><td>Maximum rows deleted in one statement.</td></tr><tr><td><code>on_limit</code></td><td><code>enum</code></td><td><code>reject</code></td><td>reject (limit_exceeded) or step (delete first limit in id order; return more, last).</td></tr><tr><td><code>expect</code></td><td><code>object</code></td><td><code>optional</code></td><td>{min?, max?, on_unmet: reject | report}.</td></tr></tbody>
+              </table></div>
+            </div>
+            <div class="api-panel" id="panel-delete-rules" role="tabpanel">
+              <ul class="stmt-rules"><li>Symmetric with update: locks up to limit + 1 rows in id order before deleting.</li><li>Use on_limit: step for run retirement so bulk deletes never stall single-writer NVMe claims.</li></ul>
+              <div class="stmt-result-grid">
+                <div class="stmt-meta-box">
+                  <strong>Result shape</strong>
+                  <code>{matched, met?, more?, last?}</code>
+                </div>
+                <div class="stmt-meta-box">
+                  <strong>Possible rejections</strong>
+                  <span><code>limit_exceeded</code>, <code>expect_unmet</code></span>
+                </div>
+              </div>
+            </div>
+            <div class="stmt-foot">
+              <span>Worked example: <a href="../examples/operate.html">Pause, reschedule and cancel</a></span>
+              <a href="rust.html">Rust types →</a>
+            </div>
+          </article>
+
+          <article class="stmt-card" id="stmt-assert" data-cats="guard,read" data-search="assert Counts matched rows under shared row locks and verifies expect without writing. assert: {target, where|ids|keys, expect} guard read guard suppression check lock expect on_unmet target Target queue or table name. where / ids / keys where must satisfy the index rule. expect {min?, max?, on_unmet: reject | report}. expect_unmet {matched, met} StatementResult::Affected { matched, met, more: None, last: None }" data-tabgroup>
+            <div class="stmt-head">
+              <div class="stmt-title">
+                <h3>assert</h3>
+                <span class="stmt-sig">assert: {target, where|ids|keys, expect}</span>
+              </div>
+              <div class="stmt-badges">
+                <span class="badge ok">read-only</span>
+                <span class="tag">guard</span><span class="tag">read</span>
+              </div>
+            </div>
+            <p class="stmt-summary">Counts matched rows under shared row locks and verifies expect without writing.</p>
+            <div class="api-tabs" role="tablist" aria-label="assert details">
+              <button class="api-tab" type="button" role="tab" aria-selected="true" aria-controls="panel-assert-yaml">Syntax (YAML)</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-assert-fields">Fields (3)</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-assert-rules">Result &amp; rules</button>
+            </div>
+            <div class="api-panel" id="panel-assert-yaml" role="tabpanel">
+              <div class="code-block">
+                <div class="label"><span>assert statement</span></div>
+                <pre>- assert:
+    target: suppression
+    keys: [{address: &quot;ana@example.com&quot;}]
+    where: {is_null: lifted_at}
+    expect: {max: 0, on_unmet: reject}</pre>
+              </div>
+              <div class="stmt-result-grid">
+                <div class="stmt-meta-box">
+                  <strong>Wire result</strong>
+                  <code>{matched, met}</code>
+                </div>
+                <div class="stmt-meta-box">
+                  <strong>Rust <code>StatementResult</code></strong>
+                  <code>StatementResult::Affected { matched, met, more: None, last: None }</code>
+                </div>
+              </div>
+            </div>
+            <div class="api-panel" id="panel-assert-fields" role="tabpanel">
+              <div class="table-wrap"><table class="data">
+                <thead><tr><th>Field</th><th>Type</th><th>Required / default</th><th>Meaning</th></tr></thead>
+                <tbody><tr><td><code>target</code></td><td><code>name</code></td><td><code>required</code></td><td>Target queue or table name.</td></tr><tr><td><code>where / ids / keys</code></td><td><code>selector</code></td><td><code>at least one</code></td><td>where must satisfy the index rule.</td></tr><tr><td><code>expect</code></td><td><code>object</code></td><td><code>required</code></td><td>{min?, max?, on_unmet: reject | report}.</td></tr></tbody>
+              </table></div>
+            </div>
+            <div class="api-panel" id="panel-assert-rules" role="tabpanel">
+              <ul class="stmt-rules"><li>Holds shared locks on matched rows until commit so concurrent updates/deletes wait.</li><li>With on_unmet: report, returns met: false and lets subsequent statements commit.</li><li>Does not write; a program containing only assert/select/read without request_id is read-only.</li></ul>
+              <div class="stmt-result-grid">
+                <div class="stmt-meta-box">
+                  <strong>Result shape</strong>
+                  <code>{matched, met}</code>
+                </div>
+                <div class="stmt-meta-box">
+                  <strong>Possible rejections</strong>
+                  <span><code>expect_unmet</code></span>
+                </div>
+              </div>
+            </div>
+            <div class="stmt-foot">
+              <span>Worked example: <a href="../examples/guarded-update.html">Guarded update</a></span>
+              <a href="rust.html">Rust types →</a>
+            </div>
+          </article>
+
+          <article class="stmt-card" id="stmt-select" data-cats="read" data-search="select Index-backed row query or grouped aggregate (count, sum, min, max, avg, exact percentile). select: {from, where?, fields?|aggregate, group_by?, order_by?, limit} read query aggregate count group_by percentile order_by index from Target queue or table name. where Required (with an access term) unless an ordered index covers the entire aggregate. fields Columns to return per row. aggregate count, {sum|min|max|avg: field}, or {percentile: [field, p]}. group_by Grouping columns (requires aggregate). order_by Sort order over output columns. limit Maximum rows returned (required).  [{col: val, ...}] StatementResult::Rows(Vec&lt;BTreeMap&lt;String, Value&gt;&gt;)" data-tabgroup>
+            <div class="stmt-head">
+              <div class="stmt-title">
+                <h3>select</h3>
+                <span class="stmt-sig">select: {from, where?, fields?|aggregate, group_by?, order_by?, limit}</span>
+              </div>
+              <div class="stmt-badges">
+                <span class="badge ok">read-only</span>
+                <span class="tag">read</span>
+              </div>
+            </div>
+            <p class="stmt-summary">Index-backed row query or grouped aggregate (count, sum, min, max, avg, exact percentile).</p>
+            <div class="api-tabs" role="tablist" aria-label="select details">
+              <button class="api-tab" type="button" role="tab" aria-selected="true" aria-controls="panel-select-yaml">Syntax (YAML)</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-select-fields">Fields (7)</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-select-rules">Result &amp; rules</button>
+            </div>
+            <div class="api-panel" id="panel-select-yaml" role="tabpanel">
+              <div class="code-block">
+                <div class="label"><span>select statement</span></div>
+                <pre>- select:
+    from: sends
+    aggregate: {n: count}
+    group_by: [state]
+    order_by: [{field: state}]
+    limit: 4</pre>
+              </div>
+              <div class="stmt-result-grid">
+                <div class="stmt-meta-box">
+                  <strong>Wire result</strong>
+                  <code>[{col: val, ...}]</code>
+                </div>
+                <div class="stmt-meta-box">
+                  <strong>Rust <code>StatementResult</code></strong>
+                  <code>StatementResult::Rows(Vec&lt;BTreeMap&lt;String, Value&gt;&gt;)</code>
+                </div>
+              </div>
+            </div>
+            <div class="api-panel" id="panel-select-fields" role="tabpanel">
+              <div class="table-wrap"><table class="data">
+                <thead><tr><th>Field</th><th>Type</th><th>Required / default</th><th>Meaning</th></tr></thead>
+                <tbody><tr><td><code>from</code></td><td><code>name</code></td><td><code>required</code></td><td>Target queue or table name.</td></tr><tr><td><code>where</code></td><td><code>pred</code></td><td><code>optional</code></td><td>Required (with an access term) unless an ordered index covers the entire aggregate.</td></tr><tr><td><code>fields</code></td><td><code>list&lt;name&gt;</code></td><td><code>fields or aggregate</code></td><td>Columns to return per row.</td></tr><tr><td><code>aggregate</code></td><td><code>map</code></td><td><code>fields or aggregate</code></td><td>count, {sum|min|max|avg: field}, or {percentile: [field, p]}.</td></tr><tr><td><code>group_by</code></td><td><code>list&lt;name&gt;</code></td><td><code>optional</code></td><td>Grouping columns (requires aggregate).</td></tr><tr><td><code>order_by</code></td><td><code>list&lt;{field, desc?}&gt;</code></td><td><code>optional</code></td><td>Sort order over output columns.</td></tr><tr><td><code>limit</code></td><td><code>int</code></td><td><code>1..10000</code></td><td>Maximum rows returned (required).</td></tr></tbody>
+              </table></div>
+            </div>
+            <div class="api-panel" id="panel-select-rules" role="tabpanel">
+              <ul class="stmt-rules"><li>Whole-queue aggregates over state without where require state_index: true on the queue.</li><li>Read-only programs without request_id skip fsync, checkpoints and S3 waits.</li></ul>
+              <div class="stmt-result-grid">
+                <div class="stmt-meta-box">
+                  <strong>Result shape</strong>
+                  <code>[{col: val, ...}]</code>
+                </div>
+                <div class="stmt-meta-box">
+                  <strong>Possible rejections</strong>
+                  <span>None (schema/check failures return <code>invalid</code> error)</span>
+                </div>
+              </div>
+            </div>
+            <div class="stmt-foot">
+              <span>Worked example: <a href="../examples/indexed-count.html">Count by state and field</a></span>
+              <a href="rust.html">Rust types →</a>
+            </div>
+          </article>
+
+          <article class="stmt-card" id="stmt-read" data-cats="read" data-search="read Runs a named, versioned select declared in the space&#x27;s schema. read: {name, version, params?} read declared versioned view query params name Declared read name from schema.reads. version Exact immutable read version. params Typed parameters declared on the read.  [{col: val, ...}] StatementResult::Rows(Vec&lt;BTreeMap&lt;String, Value&gt;&gt;)" data-tabgroup>
+            <div class="stmt-head">
+              <div class="stmt-title">
+                <h3>read</h3>
+                <span class="stmt-sig">read: {name, version, params?}</span>
+              </div>
+              <div class="stmt-badges">
+                <span class="badge ok">read-only</span>
+                <span class="tag">read</span>
+              </div>
+            </div>
+            <p class="stmt-summary">Runs a named, versioned select declared in the space&#x27;s schema.</p>
+            <div class="api-tabs" role="tablist" aria-label="read details">
+              <button class="api-tab" type="button" role="tab" aria-selected="true" aria-controls="panel-read-yaml">Syntax (YAML)</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-read-fields">Fields (3)</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-read-rules">Result &amp; rules</button>
+            </div>
+            <div class="api-panel" id="panel-read-yaml" role="tabpanel">
+              <div class="code-block">
+                <div class="label"><span>read statement</span></div>
+                <pre>- read:
+    name: campaign_depth
+    version: 1
+    params: {campaign: c7}</pre>
+              </div>
+              <div class="stmt-result-grid">
+                <div class="stmt-meta-box">
+                  <strong>Wire result</strong>
+                  <code>[{col: val, ...}]</code>
+                </div>
+                <div class="stmt-meta-box">
+                  <strong>Rust <code>StatementResult</code></strong>
+                  <code>StatementResult::Rows(Vec&lt;BTreeMap&lt;String, Value&gt;&gt;)</code>
+                </div>
+              </div>
+            </div>
+            <div class="api-panel" id="panel-read-fields" role="tabpanel">
+              <div class="table-wrap"><table class="data">
+                <thead><tr><th>Field</th><th>Type</th><th>Required / default</th><th>Meaning</th></tr></thead>
+                <tbody><tr><td><code>name</code></td><td><code>name</code></td><td><code>required</code></td><td>Declared read name from schema.reads.</td></tr><tr><td><code>version</code></td><td><code>int</code></td><td><code>required</code></td><td>Exact immutable read version.</td></tr><tr><td><code>params</code></td><td><code>map</code></td><td><code>optional</code></td><td>Typed parameters declared on the read.</td></tr></tbody>
+              </table></div>
+            </div>
+            <div class="api-panel" id="panel-read-rules" role="tabpanel">
+              <ul class="stmt-rules"><li>Checked at schema apply time; callers never need to know internal table structure.</li><li>Read-only; exempt from durability barriers when no writing statement or request_id is present.</li></ul>
+              <div class="stmt-result-grid">
+                <div class="stmt-meta-box">
+                  <strong>Result shape</strong>
+                  <code>[{col: val, ...}]</code>
+                </div>
+                <div class="stmt-meta-box">
+                  <strong>Possible rejections</strong>
+                  <span>None (schema/check failures return <code>invalid</code> error)</span>
+                </div>
+              </div>
+            </div>
+            <div class="stmt-foot">
+              <span>Worked example: <a href="../examples/indexed-count.html">Count by state and field</a></span>
+              <a href="rust.html">Rust types →</a>
+            </div>
+          </article>
+
+          <article class="stmt-card" id="stmt-pause" data-cats="queue,control" data-search="pause Pauses claiming on a queue without touching queued items or active leases. pause: {queue} queue control control halt drain queue queue Target queue name.  {} StatementResult::Empty" data-tabgroup>
+            <div class="stmt-head">
+              <div class="stmt-title">
+                <h3>pause</h3>
+                <span class="stmt-sig">pause: {queue}</span>
+              </div>
+              <div class="stmt-badges">
+                <span class="badge warn">write</span>
+                <span class="tag">queue</span><span class="tag">control</span>
+              </div>
+            </div>
+            <p class="stmt-summary">Pauses claiming on a queue without touching queued items or active leases.</p>
+            <div class="api-tabs" role="tablist" aria-label="pause details">
+              <button class="api-tab" type="button" role="tab" aria-selected="true" aria-controls="panel-pause-yaml">Syntax (YAML)</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-pause-fields">Fields (1)</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-pause-rules">Result &amp; rules</button>
+            </div>
+            <div class="api-panel" id="panel-pause-yaml" role="tabpanel">
+              <div class="code-block">
+                <div class="label"><span>pause statement</span></div>
+                <pre>- pause: {queue: sends}</pre>
+              </div>
+              <div class="stmt-result-grid">
+                <div class="stmt-meta-box">
+                  <strong>Wire result</strong>
+                  <code>{}</code>
+                </div>
+                <div class="stmt-meta-box">
+                  <strong>Rust <code>StatementResult</code></strong>
+                  <code>StatementResult::Empty</code>
+                </div>
+              </div>
+            </div>
+            <div class="api-panel" id="panel-pause-fields" role="tabpanel">
+              <div class="table-wrap"><table class="data">
+                <thead><tr><th>Field</th><th>Type</th><th>Required / default</th><th>Meaning</th></tr></thead>
+                <tbody><tr><td><code>queue</code></td><td><code>name</code></td><td><code>required</code></td><td>Target queue name.</td></tr></tbody>
+              </table></div>
+            </div>
+            <div class="api-panel" id="panel-pause-rules" role="tabpanel">
+              <ul class="stmt-rules"><li>Claims on a paused queue return [] immediately.</li><li>Inserts, settles, renews, updates and selects continue normally.</li></ul>
+              <div class="stmt-result-grid">
+                <div class="stmt-meta-box">
+                  <strong>Result shape</strong>
+                  <code>{}</code>
+                </div>
+                <div class="stmt-meta-box">
+                  <strong>Possible rejections</strong>
+                  <span>None (schema/check failures return <code>invalid</code> error)</span>
+                </div>
+              </div>
+            </div>
+            <div class="stmt-foot">
+              <span>Worked example: <a href="../examples/operate.html">Pause, reschedule and cancel</a></span>
+              <a href="rust.html">Rust types →</a>
+            </div>
+          </article>
+
+          <article class="stmt-card" id="stmt-resume" data-cats="queue,control" data-search="resume Re-enables claiming on a paused queue. resume: {queue} queue control control unpause queue queue Target queue name.  {} StatementResult::Empty" data-tabgroup>
+            <div class="stmt-head">
+              <div class="stmt-title">
+                <h3>resume</h3>
+                <span class="stmt-sig">resume: {queue}</span>
+              </div>
+              <div class="stmt-badges">
+                <span class="badge warn">write</span>
+                <span class="tag">queue</span><span class="tag">control</span>
+              </div>
+            </div>
+            <p class="stmt-summary">Re-enables claiming on a paused queue.</p>
+            <div class="api-tabs" role="tablist" aria-label="resume details">
+              <button class="api-tab" type="button" role="tab" aria-selected="true" aria-controls="panel-resume-yaml">Syntax (YAML)</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-resume-fields">Fields (1)</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-resume-rules">Result &amp; rules</button>
+            </div>
+            <div class="api-panel" id="panel-resume-yaml" role="tabpanel">
+              <div class="code-block">
+                <div class="label"><span>resume statement</span></div>
+                <pre>- resume: {queue: sends}</pre>
+              </div>
+              <div class="stmt-result-grid">
+                <div class="stmt-meta-box">
+                  <strong>Wire result</strong>
+                  <code>{}</code>
+                </div>
+                <div class="stmt-meta-box">
+                  <strong>Rust <code>StatementResult</code></strong>
+                  <code>StatementResult::Empty</code>
+                </div>
+              </div>
+            </div>
+            <div class="api-panel" id="panel-resume-fields" role="tabpanel">
+              <div class="table-wrap"><table class="data">
+                <thead><tr><th>Field</th><th>Type</th><th>Required / default</th><th>Meaning</th></tr></thead>
+                <tbody><tr><td><code>queue</code></td><td><code>name</code></td><td><code>required</code></td><td>Target queue name.</td></tr></tbody>
+              </table></div>
+            </div>
+            <div class="api-panel" id="panel-resume-rules" role="tabpanel">
+              <ul class="stmt-rules"><li>Idempotent; resuming a non-paused queue is a no-op.</li></ul>
+              <div class="stmt-result-grid">
+                <div class="stmt-meta-box">
+                  <strong>Result shape</strong>
+                  <code>{}</code>
+                </div>
+                <div class="stmt-meta-box">
+                  <strong>Possible rejections</strong>
+                  <span>None (schema/check failures return <code>invalid</code> error)</span>
+                </div>
+              </div>
+            </div>
+            <div class="stmt-foot">
+              <span>Worked example: <a href="../examples/operate.html">Pause, reschedule and cancel</a></span>
+              <a href="rust.html">Rust types →</a>
+            </div>
+          </article>
+
+          </div>
+          <p class="api-empty" data-stmt-empty hidden>No statements match that filter.</p>
+        </section>
+
+        <section class="api-section" id="durability">
+          <h2>Durability &amp; throughput (NVMe vs. S3)</h2>
+          <div class="prose">
+            <p>
+              Fireweed's local storage model pairs <strong>local NVMe</strong> (high throughput,
+              low latency, low cost, occasional local-disk loss) with <strong>S3</strong>
+              (high throughput, high durability, low cost, higher per-PUT latency amortized
+              across batches). Pick the lowest durability level an operation requires, omit
+              <code>request_id</code> when an operation is already naturally fenced or idempotent,
+              and batch at the statement level whenever possible.
+            </p>
+          </div>
+          <div class="advisor" data-advisor>
+            <p class="advisor-label">Workload advisor — select an operation to see recommended settings</p>
+            <div class="advisor-pills" role="group" aria-label="Workload presets">
+              <button type="button" class="filter-btn" data-advisor-btn aria-pressed="true" data-dur="durable" data-rid="Optional if keyed with on_conflict: skip; set request_id if unkeyed or multi-statement." data-batch="Single insert statement (up to 1,000 rows per S3 frame)." data-why="Caller discards source payload after ack, so commit must survive NVMe loss.">External ingress enqueue (cannot be re-fetched)</button><button type="button" class="filter-btn" data-advisor-btn aria-pressed="false" data-dur="tracked" data-rid="Omit (lease expiry automatically recovers lost claim responses)." data-batch="Single claim statement (limit up to 1,000; use fields projection if body is large)." data-why="Stays at NVMe speed with zero fw_requests bloat; if NVMe fails, unshipped leases simply stay pending in S3.">Worker claim loop</button><button type="button" class="filter-btn" data-advisor-btn aria-pressed="false" data-dur="tracked" data-rid="May omit when only extending lease (no non-idempotent patches); include request_id + issued_at if appending to body or mutating non-idempotently without a version check." data-batch="Single renew statement (up to 1,000 items)." data-why="Pure deadline extension is idempotent under a live token; non-idempotent patches without version can re-apply on retry.">Pure lease heartbeat (deadline extension only)</button><button type="button" class="filter-btn" data-advisor-btn aria-pressed="false" data-dur="durable" data-rid="Required (enables exact replay after a lost response or tracked commit, waiting only on that original commit&#x27;s S3 sequence)." data-batch="Single renew (require_all: false can commit durably with Stale items) or execute_batch (up to 64 programs with require_all: true and per-item guards) — one S3 PUT for the whole batch." data-why="Before calling a handler, confirm all three: item status is Applied (not Stale), committed_at_least(Durable) is true, and the lease still holds.">At-most-once external dispatch intent</button><button type="button" class="filter-btn" data-advisor-btn aria-pressed="false" data-dur="tracked (retry/release) or durable (final complete)" data-rid="May omit only if lost response / stale retry on a single-queue settle is harmless; include request_id + issued_at on multi-statement transitions or whenever exact replay is needed." data-batch="Single settle statement (up to 1,000 items)." data-why="Separate commit durability from per-item Applied/Stale status; never decide request_id solely by statement name.">Terminal settle (single-queue completion or retry)</button><button type="button" class="filter-btn" data-advisor-btn aria-pressed="false" data-dur="tracked" data-rid="May omit when the mutation is idempotent across stepped {gt: [id, last]} cursors." data-batch="Stepped update or delete with limit: 1000 and on_limit: step." data-why="Keeps each transaction bounded so single-writer NVMe claims never stall behind a large cleanup.">Bulk cancel, reschedule, or run retirement</button><button type="button" class="filter-btn" data-advisor-btn aria-pressed="false" data-dur="none (unrecorded read-only: committed_at_least returns false)" data-rid="Omit (unrecorded reads establish no write durability and never touch fw_requests, fsync, checkpoints or S3)." data-batch="Combine related reads in one program." data-why="Runs directly against local indexed state at NVMe latency.">Live dashboard counts or lookups (select / read / assert)</button>
+            </div>
+            <div class="advisor-out">
+              <div class="stmt-meta-box">
+                <strong>Durability</strong>
+                <span data-advisor-dur>durable</span>
+              </div>
+              <div class="stmt-meta-box">
+                <strong><code>request_id</code></strong>
+                <span data-advisor-rid>Optional if keyed with on_conflict: skip; set request_id if unkeyed or multi-statement.</span>
+              </div>
+              <div class="stmt-meta-box">
+                <strong>Batching</strong>
+                <span data-advisor-batch>Single insert statement (up to 1,000 rows per S3 frame).</span>
+              </div>
+            </div>
+            <p class="advisor-why" data-advisor-why>Caller discards source payload after ack, so commit must survive NVMe loss.</p>
+          </div>
+          <div class="table-wrap"><table class="data">
+            <thead><tr><th>Level</th><th>Latency</th><th>Guarantee</th><th>Typical use</th></tr></thead>
+            <tbody><tr><td><code>fire_and_forget</code></td><td>Lowest (no fsync, no S3 wait)</td><td>Visible immediately; lost on process or machine failure.</td><td>Ephemeral or best-effort writes where loss on crash is harmless.</td></tr><tr><td><code>tracked</code></td><td>Sub-ms (local NVMe fsync; async batched S3 shipping)</td><td>Survives process restart and reopen; unshipped tail may be lost on local-disk failure.</td><td>High-frequency, lease-recoverable or re-derivable ops (claim, heartbeat renew, intermediate retries).</td></tr><tr><td><code>durable</code></td><td>Amortized S3 PUT (or replicated PG commit)</td><td>Survives loss of local storage (log frame and all prior frames in S3). Default for writes.</td><td>Irreversible or externally visible boundaries (external ingress insert, at-most-once dispatch intent, terminal completion).</td></tr></tbody>
+          </table></div>
+          <div class="prose">
+            <p>
+              Levels are ordered <code>fire_and_forget &lt; tracked &lt; durable</code>.
+              In Rust, check <code>Response::committed_at_least(Durability::Durable)</code>.
+              <strong>Commit durability is separate from per-item success:</strong> a
+              durable <code>renew</code> or <code>settle</code> batch with
+              <code>require_all: false</code> can still contain <code>Stale</code> items —
+              confirm <code>Applied</code>, <code>committed_at_least</code> and an active
+              lease before invoking external handlers, or set <code>require_all: true</code>.
+              An unrecorded read-only program establishes no write durability (never fsyncs,
+              checkpoints or waits on S3) and returns <code>committed_at_least == false</code>.
+              When a recorded write has an ambiguous outcome or returns <code>tracked</code>,
+              resending the identical <code>request_id</code> + <code>issued_at</code>
+              replays without reapplying writes and waits only on <strong>that original
+              commit's</strong> log sequence.
+            </p>
+          </div>
+        </section>
+
+        <section class="api-section" id="expressions">
+          <h2>Operands, predicates, assignments &amp; body patches</h2>
+          <div class="stmt-card" data-tabgroup>
+            <div class="api-tabs" role="tablist" aria-label="Expression grammar">
+              <button class="api-tab" type="button" role="tab" aria-selected="true" aria-controls="expr-operands">Operands</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="expr-predicates">Predicates (<code>where</code>)</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="expr-assignments">Assignments (<code>set</code>)</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="expr-patches">Body patches (<code>body</code>)</button>
+            </div>
+            <div class="api-panel" id="expr-operands" role="tabpanel"><div class="table-wrap"><table class="data"><thead><tr><th>Form</th><th>Meaning</th></tr></thead><tbody><tr><td><code>&quot;col&quot;</code></td><td>Column of the target object (first operand of a comparison).</td></tr><tr><td><code>literal</code></td><td>Typed literal value (second operand of a comparison). No implicit casts.</td></tr><tr><td><code>{field: name}</code></td><td>Column reference in any operand position.</td></tr><tr><td><code>{param: name}</code></td><td>Program parameter from program.params.</td></tr><tr><td><code>{value: v}</code></td><td>Explicit literal (disambiguates JSON objects like {param: 1}).</td></tr><tr><td><code>{now: {}} or {now: &quot;-5m&quot;}</code></td><td>Authoritative transaction clock, optionally offset by a signed duration.</td></tr><tr><td><code>{path: /a/b, type: text}</code></td><td>Typed read from a queue item&#x27;s JSON body.</td></tr></tbody></table></div></div>
+            <div class="api-panel" id="expr-predicates" role="tabpanel"><div class="table-wrap"><table class="data"><thead><tr><th>Form</th><th>Meaning</th></tr></thead><tbody><tr><td><code>{and: [p, ...]}, {or: [p, ...]}, {not: p}</code></td><td>Boolean combinators.</td></tr><tr><td><code>{eq|ne|lt|le|gt|ge: [a, b]}</code></td><td>Typed comparisons (null comparisons are false).</td></tr><tr><td><code>{in: [a, [v, ...]]}</code></td><td>Set membership (up to 1,000 values or a list param).</td></tr><tr><td><code>{contains: [set_field, v]}</code></td><td>Membership test on a text_set column.</td></tr><tr><td><code>{is_null: a}, {not_null: a}</code></td><td>Null checks.</td></tr><tr><td><code>{exists: {in: obj, match: {...}, where?: p}}</code></td><td>Indexed cross-object existence lookup within the same space (no joins).</td></tr></tbody></table></div></div>
+            <div class="api-panel" id="expr-assignments" role="tabpanel"><div class="table-wrap"><table class="data"><thead><tr><th>Form</th><th>Meaning</th></tr></thead><tbody><tr><td><code>literal | null | operand</code></td><td>Direct field assignment.</td></tr><tr><td><code>{add: [a, b]}, {sub: [a, b]}</code></td><td>Arithmetic on int or float.</td></tr><tr><td><code>{coalesce: [a, b]}</code></td><td>First non-null operand.</td></tr><tr><td><code>{set_add: [values]}, {set_remove: [values]}</code></td><td>Set union / difference on text_set fields.</td></tr></tbody></table></div></div>
+            <div class="api-panel" id="expr-patches" role="tabpanel"><div class="table-wrap"><table class="data"><thead><tr><th>Form</th><th>Meaning</th></tr></thead><tbody><tr><td><code>{set: /a/b, value: v}</code></td><td>Set value at JSON pointer path, creating parent objects.</td></tr><tr><td><code>{remove: /a/b}</code></td><td>Remove key at path.</td></tr><tr><td><code>{append: /a, value: v, keep_last?: n}</code></td><td>Append to JSON array at path, optionally keeping only the last n elements.</td></tr><tr><td><code>{replace: v}</code></td><td>Replace entire body.</td></tr></tbody></table></div></div>
+          </div>
+          <div class="prose" style="margin-top:12px">
+            <p>
+              <strong>Index rule:</strong> every <code>where</code> in <code>select</code>,
+              <code>update</code>, <code>delete</code>, <code>assert</code> and <code>claim</code>
+              must include a top-level <code>eq</code>, <code>in</code> or <code>contains</code> on
+              an indexed column (or select by <code>ids</code>/<code>keys</code>, use pure
+              <code>not exists</code> exclusions on <code>claim</code>, or run an index-covered
+              <code>aggregate</code>). Ranges and <code>due_at</code> alone are refused.
+            </p>
+          </div>
+        </section>
+
+        <section class="api-section" id="schema">
+          <h2>Schema document &amp; types</h2>
+          <div class="prose">
+            <p>
+              Both documents are YAML or JSON; unknown keys are refused. Names match
+              <code>[a-z][a-z0-9_]{0,47}</code>. Durations are <code>250ms</code>,
+              <code>30s</code>, <code>5m</code>, <code>2h</code>, <code>7d</code> or integer
+              milliseconds. Schema changes are additive-only.
+            </p>
+          </div>
+          <div class="table-wrap"><table class="data">
+            <thead><tr><th>Key</th><th>Default</th><th>Meaning</th></tr></thead>
+            <tbody><tr><td><code>version</code></td><td><code>—</code></td><td>Strictly increasing integer (starts at 1). Passed as expected version to apply_schema.</td></tr><tr><td><code>request_retention</code></td><td><code>1d</code></td><td>How long request_id replay records are retained before sweep advances the horizon. May only grow.</td></tr><tr><td><code>queues.&lt;name&gt;</code></td><td><code>{}</code></td><td>Work queue declaration: max_attempts (default 10 or &#x27;unlimited&#x27;), retention (default 7d), priority (asc | desc), state_index (default true; false keeps leased-only sweep index), fields.</td></tr><tr><td><code>tables.&lt;name&gt;</code></td><td><code>{}</code></td><td>Keyed (key: [field, ...]) or sequenced (sequenced: true) table with optional expire_after_write and fields.</td></tr><tr><td><code>fields.&lt;name&gt;</code></td><td><code>{}</code></td><td>Typed column: type, index: true (on new objects only), merge (tables only: add_only for text_set, non_decreasing for int/float/timestamp).</td></tr><tr><td><code>reads</code></td><td><code>[]</code></td><td>Named, versioned select queries with typed params. Immutable once declared; add a new version to evolve.</td></tr></tbody>
+          </table></div>
+          <div class="prose"><h3>Field types</h3></div>
+          <div class="table-wrap"><table class="data">
+            <thead><tr><th>Type</th><th>Indexable</th><th>Semantics</th></tr></thead>
+            <tbody><tr><td><code>text</code></td><td>Yes</td><td>UTF-8 string, compared and ordered in Unicode code-point order.</td></tr><tr><td><code>int</code></td><td>Yes</td><td>Signed 64-bit integer.</td></tr><tr><td><code>float</code></td><td>Yes</td><td>Finite IEEE-754 64-bit float (NaN and ±Inf refused).</td></tr><tr><td><code>bool</code></td><td>Yes</td><td>true or false.</td></tr><tr><td><code>timestamp</code></td><td>Yes</td><td>UTC instant in RFC 3339 format, stored to microsecond precision.</td></tr><tr><td><code>json</code></td><td>No</td><td>Any valid JSON value. Cannot be indexed or used in a table key.</td></tr><tr><td><code>text_set</code></td><td>Yes</td><td>Array of strings, stored deduplicated and sorted in code-point order. Cannot be a table key.</td></tr></tbody>
+          </table></div>
+          <div class="prose"><h3>Queue system columns</h3></div>
+          <div class="table-wrap"><table class="data">
+            <thead><tr><th>Column</th><th>Type</th><th>Written by</th><th>Meaning</th></tr></thead>
+            <tbody><tr><td><code>id</code></td><td><code>int</code></td><td><code>assigned</code></td><td>Monotonic id within the queue; never reused.</td></tr><tr><td><code>key</code></td><td><code>text</code></td><td><code>insert</code></td><td>Optional client key, unique among live items.</td></tr><tr><td><code>state</code></td><td><code>text</code></td><td><code>claim/settle/update</code></td><td>Effective state: pending, leased, complete or failed (computed lazily from due_at and attempts).</td></tr><tr><td><code>priority</code></td><td><code>int</code></td><td><code>insert/update</code></td><td>Breaks ties among items due at the same instant (asc or desc).</td></tr><tr><td><code>due_at</code></td><td><code>timestamp</code></td><td><code>insert/claim/renew/settle/update</code></td><td>Claimable time when pending; lease deadline when leased.</td></tr><tr><td><code>attempts</code></td><td><code>int</code></td><td><code>claim/settle</code></td><td>Claims charged so far (decremented by settle release).</td></tr><tr><td><code>version</code></td><td><code>int</code></td><td><code>auto</code></td><td>Monotonic per-space version; never repeats even across delete and reinsert.</td></tr><tr><td><code>lease_owner</code></td><td><code>text</code></td><td><code>claim/settle</code></td><td>Worker holding the active lease, or null.</td></tr><tr><td><code>created_at</code></td><td><code>timestamp</code></td><td><code>auto</code></td><td>Insert timestamp.</td></tr><tr><td><code>updated_at</code></td><td><code>timestamp</code></td><td><code>auto</code></td><td>Last mutation timestamp.</td></tr><tr><td><code>finished_at</code></td><td><code>timestamp</code></td><td><code>settle</code></td><td>Completion or failure timestamp (drives retention).</td></tr><tr><td><code>body</code></td><td><code>json</code></td><td><code>insert/settle/renew/update</code></td><td>Optional JSON document, updated via ordered body patches.</td></tr></tbody>
+          </table></div>
+        </section>
+
+        <section class="api-section" id="program">
+          <h2>Program document</h2>
+          <div class="table-wrap"><table class="data">
+            <thead><tr><th>Key</th><th>Default</th><th>Meaning</th></tr></thead>
+            <tbody><tr><td><code>request_id</code></td><td><code>none</code></td><td>Optional idempotency key. Include whenever guaranteed replay after an ambiguous outcome (timeout/lost response), durability recheck, multi-statement transition, or non-idempotent patch (e.g. body append under a live token without a version check) is needed. Omit only when duplicate execution or a lost response is safe for that specific program.</td></tr><tr><td><code>issued_at</code></td><td><code>none</code></td><td>RFC 3339 timestamp when the caller minted request_id; resent unchanged on retries. Refused if &gt;5m ahead (invalid) or older than horizon/retention (request_expired).</td></tr><tr><td><code>durability</code></td><td><code>durable (writes)</code></td><td>fire_and_forget, tracked or durable. Applies to writing programs only; unrecorded read-only programs establish no write durability (committed_at_least returns false) and never fsync, checkpoint or wait on S3.</td></tr><tr><td><code>params</code></td><td><code>{}</code></td><td>Named values substituted wherever {param: name} appears.</td></tr><tr><td><code>statements</code></td><td><code>—</code></td><td>1 to 64 statements run in order inside one atomic transaction.</td></tr></tbody>
+          </table></div>
+        </section>
+
+        <section class="api-section" id="errors">
+          <h2>Rejections &amp; errors</h2>
+          <div class="prose">
+            <p>
+              <strong>Rejections</strong> roll back every write in the program; when
+              <code>request_id</code> is set, the rejection is recorded and replayed.
+            </p>
+          </div>
+          <div class="table-wrap"><table class="data">
+            <thead><tr><th>Rejection</th><th>When</th></tr></thead>
+            <tbody><tr><td><code>key_conflict</code></td><td>insert with on_conflict: reject hit an existing live key.</td></tr><tr><td><code>stale_lease</code></td><td>settle or renew with require_all: true found a wrong token, expired lease, or version mismatch.</td></tr><tr><td><code>limit_exceeded</code></td><td>update or delete with on_limit: reject matched more than limit rows.</td></tr><tr><td><code>expect_unmet</code></td><td>update, delete or assert matched outside expect.min..=max under on_unmet: reject.</td></tr><tr><td><code>merge_violation</code></td><td>Table update or conflict-update violated add_only or non_decreasing without override_merge: true.</td></tr></tbody>
+          </table></div>
+          <div class="prose">
+            <p><strong>Errors</strong> change nothing and are never recorded.</p>
+          </div>
+          <div class="table-wrap"><table class="data">
+            <thead><tr><th>Error</th><th>Retryable</th><th>Rust classifier</th><th>Meaning</th></tr></thead>
+            <tbody><tr><td><code>invalid</code></td><td>No</td><td><code>—</code></td><td>Schema or program validation failed (grammar, type, index rule, limit, or issued_at &gt;5m ahead).</td></tr><tr><td><code>space_not_found</code></td><td>No</td><td><code>—</code></td><td>Target space has no applied schema.</td></tr><tr><td><code>schema_conflict</code></td><td>No</td><td><code>—</code></td><td>apply_schema expected version did not match stored version.</td></tr><tr><td><code>request_id_conflict</code></td><td>No</td><td><code>—</code></td><td>request_id already exists with a different program fingerprint.</td></tr><tr><td><code>request_expired</code></td><td>No</td><td><code>—</code></td><td>issued_at is older than the space&#x27;s horizon or request_retention.</td></tr><tr><td><code>contention</code></td><td>Yes</td><td><code>is_retryable</code></td><td>Lock or deadlock contention persisted after 5 retries.</td></tr><tr><td><code>not_owner</code></td><td>Recheck placement</td><td><code>is_busy / is_superseded</code></td><td>Local executor does not hold the space or was fenced by a newer epoch.</td></tr><tr><td><code>retry_later</code></td><td>Yes (after_ms)</td><td><code>is_retryable / is_rate_limited</code></td><td>Backpressure — log shipping is behind max_unshipped_bytes.</td></tr><tr><td><code>unavailable</code></td><td>Yes</td><td><code>is_retryable</code></td><td>Storage, pool or transport failure.</td></tr></tbody>
+          </table></div>
+        </section>
+
+        <section class="api-section" id="limits">
           <h2>Limits</h2>
-        </div>
-        <div class="table-wrap"><table class="data">
-          <thead><tr><th>Limit</th><th>Value</th></tr></thead>
-          <tbody>
-            <tr><td>Statements per program</td><td>64</td></tr>
-            <tr><td>Rows per <code>insert</code>; items per <code>settle</code> or <code>renew</code></td><td>1,000</td></tr>
-            <tr><td><code>claim</code> limit</td><td>1,000</td></tr>
-            <tr><td><code>update</code>, <code>delete</code> and <code>select</code> limit</td><td>10,000</td></tr>
-            <tr><td>Program size</td><td>8 MiB</td></tr>
-            <tr><td>Programs per <code>execute_batch</code></td><td>64</td></tr>
-            <tr><td>Statement timeout</td><td>5 s</td></tr>
-          </tbody>
-        </table></div>
+          <div class="table-wrap"><table class="data">
+            <thead><tr><th>Limit</th><th>Value</th></tr></thead>
+            <tbody><tr><td>Statements per program</td><td><code>64</code></td></tr><tr><td>Rows per insert; items per settle or renew</td><td><code>1,000</code></td></tr><tr><td>Items per claim</td><td><code>1,000</code></td></tr><tr><td>update and delete limit</td><td><code>10,000 (default 1,000)</code></td></tr><tr><td>select limit</td><td><code>10,000</code></td></tr><tr><td>Values per in predicate</td><td><code>1,000</code></td></tr><tr><td>Program size (canonical JSON)</td><td><code>8 MiB</code></td></tr><tr><td>Programs per execute_batch</td><td><code>64</code></td></tr><tr><td>Statement timeout</td><td><code>5 s</code></td></tr></tbody>
+          </table></div>
+        </section>
 
       </main>
       <footer class="site-footer">
