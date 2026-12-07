@@ -158,8 +158,24 @@ pub struct Db {
     conn: Arc<turso_core::Connection>,
     _db: Arc<turso_core::Database>,
     sync: Option<bool>,
+    /// A call into Turso is running; still set after one that panicked.
+    in_call: bool,
+    #[cfg(test)]
+    pub fault: Option<Fault>,
     #[cfg(feature = "probe")]
     plans: Option<Plans>,
+}
+
+/// What the next matching statement does, in tests.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fault {
+    /// `ROLLBACK` fails and leaves the transaction open.
+    RollbackFails,
+    /// `COMMIT` panics before it runs.
+    PanicBeforeCommit,
+    /// `COMMIT` runs, then panics.
+    PanicAfterCommit,
 }
 
 /// Prepared statements kept per connection; statement texts vary with the
@@ -198,6 +214,9 @@ impl Db {
             conn,
             _db: db,
             sync: None,
+            in_call: false,
+            #[cfg(test)]
+            fault: None,
             #[cfg(feature = "probe")]
             plans: probe.map(|probe| Plans {
                 probe,
@@ -258,13 +277,30 @@ impl Db {
 }
 
 impl Db {
+    /// Runs a call into Turso, noting if it panics (see
+    /// [`Db::interrupted`]).
+    fn call<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.in_call = true;
+        let r = f(self);
+        self.in_call = false;
+        r
+    }
+
+    /// Whether a call into Turso panicked: its state is unknown, so the
+    /// database must be reopened.
+    pub fn interrupted(&self) -> bool {
+        self.in_call
+    }
+
     pub fn query(&mut self, sql: &str, p: &[Val]) -> DpResult<Vec<Vec<V>>> {
-        #[cfg(feature = "probe")]
-        if let Some(plans) = &mut self.plans {
-            plans.probe.statements.fetch_add(1, Ordering::SeqCst);
-            Self::note(plans, &self.conn, sql, p)?;
-        }
-        Self::run(&mut self.cache, &self.conn, sql, p)
+        self.call(|db| {
+            #[cfg(feature = "probe")]
+            if let Some(plans) = &mut db.plans {
+                plans.probe.statements.fetch_add(1, Ordering::SeqCst);
+                Self::note(plans, &db.conn, sql, p)?;
+            }
+            Self::run(&mut db.cache, &db.conn, sql, p)
+        })
     }
 
     pub fn exec(&mut self, sql: &str, p: &[Val]) -> DpResult<()> {
@@ -309,20 +345,45 @@ impl Db {
     /// Runs statements without parameters or results (DDL, transaction
     /// control), uncached.
     pub fn batch(&mut self, sql: &str) -> DpResult<()> {
-        self.conn
-            .execute(sql)
-            .map_err(|e| unavailable(format!("{e}: {sql}")))?;
-        Ok(())
+        self.call(|db| {
+            #[cfg(test)]
+            match (db.fault, sql) {
+                (Some(Fault::RollbackFails), "ROLLBACK") => {
+                    return Err(unavailable("injected: ROLLBACK"));
+                }
+                (Some(Fault::PanicBeforeCommit), "COMMIT") => panic!("injected: before COMMIT"),
+                (Some(Fault::PanicAfterCommit), "COMMIT") => {
+                    db.conn.execute(sql).unwrap();
+                    panic!("injected: after COMMIT");
+                }
+                _ => {}
+            }
+            db.conn
+                .execute(sql)
+                .map_err(|e| unavailable(format!("{e}: {sql}")))?;
+            Ok(())
+        })
+    }
+
+    /// Rolls back the open transaction, if there is one: a statement that
+    /// fails (`COMMIT` included) may already have ended it.
+    pub fn rollback(&mut self) -> DpResult<()> {
+        if self.conn.get_auto_commit() {
+            return Ok(());
+        }
+        self.batch("ROLLBACK")
     }
 
     /// Runs a `TRUNCATE` checkpoint, outside a transaction.
     pub fn checkpoint(&mut self) -> DpResult<()> {
-        self.conn
-            .checkpoint(turso_core::CheckpointMode::Truncate {
-                upper_bound_inclusive: None,
-            })
-            .map_err(unavailable)?;
-        Ok(())
+        self.call(|db| {
+            db.conn
+                .checkpoint(turso_core::CheckpointMode::Truncate {
+                    upper_bound_inclusive: None,
+                })
+                .map_err(unavailable)?;
+            Ok(())
+        })
     }
 
     /// Starts a write transaction.
