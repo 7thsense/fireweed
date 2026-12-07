@@ -80,6 +80,12 @@ whose timestamps are not RFC 3339.
   INSERT per row. A 1,000-row insert no longer runs about 2,000 SQL statements; the
   count doesn't grow with the rows (a batch past 32,766 bound parameters is split).
   Results and rejections are unchanged.
+- `fireweed-turso` (fix): a panic inside a space's transaction rolls it back, and the space keeps
+  serving. Before, the transaction stayed open and every later request to the space failed with
+  `cannot start a transaction within a transaction`. If the rollback fails, or the panic came from
+  inside Turso or after the program ran (`COMMIT`, checkpoint), the space's database is closed and
+  the next request opens it again from the local files; with shipping, the log continues at the
+  same epoch with a new base.
 
 ## [0.39.0] - 2026-12-03
 

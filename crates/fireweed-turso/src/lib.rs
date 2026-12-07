@@ -41,6 +41,8 @@ mod err;
 mod executor;
 mod lane;
 mod lower;
+#[cfg(test)]
+mod panic_test;
 mod record;
 mod run;
 #[cfg(feature = "s3")]
@@ -50,8 +52,10 @@ mod sql;
 #[cfg(test)]
 mod upgrade_test;
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::File;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -90,7 +94,9 @@ impl Config {
 }
 
 struct OpenSpace {
-    db: Db,
+    /// `None` after a failure that left the database in an unknown state:
+    /// the next request opens it again ([`Session::ready`]).
+    db: Option<Db>,
     /// The latest request time used, so the clock never goes back.
     floor: i64,
     shipper: Option<Arc<ship::SpaceShipper>>,
@@ -101,6 +107,32 @@ struct OpenSpace {
     /// applied.
     schema: Option<(i64, Arc<Schema>)>,
     _lock: File,
+}
+
+impl OpenSpace {
+    /// The database, which [`Session::ready`] has opened.
+    fn db(&mut self) -> &mut Db {
+        self.db.as_mut().expect("the space's database is open")
+    }
+
+    /// Closes the database, which drops any open transaction. The space
+    /// keeps its file lock, and its shipper until the next request opens the
+    /// database again.
+    fn close_db(&mut self) {
+        self.schema = None;
+        let db = self.db.take();
+        // After a panic inside Turso, closing may panic too.
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(db)));
+    }
+
+    /// Ends a transaction that didn't commit. If it can't be rolled back,
+    /// closes the database.
+    fn roll_back(&mut self) {
+        let r = catch_unwind(AssertUnwindSafe(|| self.db().rollback()));
+        if !matches!(r, Ok(Ok(()))) {
+            self.close_db();
+        }
+    }
 }
 
 struct Shared {
@@ -340,6 +372,25 @@ impl Session {
             Err(std::fs::TryLockError::WouldBlock) => return Err(DataPlaneError::SpaceBusy.into()),
             Err(std::fs::TryLockError::Error(e)) => return Err(io(e)),
         }
+        let (db, shipper) = self.open_db(key, db_path, epoch)?;
+        Ok(OpenSpace {
+            db: Some(db),
+            floor: i64::MIN,
+            shipper,
+            released: false,
+            schema: None,
+            _lock: lock_file,
+        })
+    }
+
+    /// Opens the database of a space whose file lock is held and, with
+    /// shipping, its log at `epoch`.
+    fn open_db(
+        &self,
+        key: &SpaceKey,
+        db_path: &Path,
+        epoch: Option<u64>,
+    ) -> Result<(Db, Option<Arc<ship::SpaceShipper>>)> {
         let cfg = &self.shared.cfg;
         let open_db = || -> Result<Db> {
             let db = Db::open(
@@ -355,14 +406,7 @@ impl Session {
                 db.batch(&if_not_exists(s))?;
             }
             upgrade_layout(&mut db)?;
-            return Ok(OpenSpace {
-                db,
-                floor: i64::MIN,
-                shipper: None,
-                released: false,
-                schema: None,
-                _lock: lock_file,
-            });
+            return Ok((db, None));
         };
         let uploader = self
             .shared
@@ -376,22 +420,43 @@ impl Session {
             db.batch(&if_not_exists(s))?;
         }
         upgrade_layout(&mut db)?;
-        let mut sp = OpenSpace {
-            db,
-            floor: i64::MIN,
-            shipper: Some(opened.shipper.clone()),
-            released: false,
-            schema: None,
-            _lock: lock_file,
-        };
         if opened.needs_base || !opened.shipper.matches_local_log()? {
             opened.shipper.before_checkpoint()?;
-            sp.db.checkpoint()?;
+            db.checkpoint()?;
             opened.shipper.after_checkpoint()?;
         } else {
             opened.shipper.after_commit()?;
         }
-        Ok(sp)
+        Ok((db, Some(opened.shipper)))
+    }
+
+    /// Admits a request (see [`Session::admit`]), and opens the space's
+    /// database again if a failure closed it. What committed is in the
+    /// local files; with shipping, the log restarts from them with a new
+    /// base. If that fails, so does the request, and the next one tries
+    /// again.
+    fn ready(&self, key: &SpaceKey, sp: &mut OpenSpace, write: bool) -> Result<()> {
+        Self::admit(sp, write)?;
+        // A read outside a transaction panicked inside Turso.
+        if sp.db.as_ref().is_some_and(Db::interrupted) {
+            sp.close_db();
+        }
+        if sp.db.is_some() {
+            return Ok(());
+        }
+        if self.shared.abandoned.load(Ordering::Acquire) {
+            return Err(Error::Unavailable("the engine was abandoned".into()));
+        }
+        // Earlier commits ship first: requests may be waiting on them, and
+        // their bytes are read from the local log.
+        if let Some(sh) = &sp.shipper {
+            sh.flush()?;
+        }
+        let epoch = sp.shipper.as_ref().map(|sh| sh.epoch());
+        let (db, shipper) = self.open_db(key, &self.path(key).join("space.db"), epoch)?;
+        sp.db = Some(db);
+        sp.shipper = shipper;
+        Ok(())
     }
 
     /// Before a request: refuses it if the space is fenced, or, for a
@@ -417,13 +482,15 @@ impl Session {
         let mut n = sh.after_commit()?;
         if sh.checkpoint_due() {
             sh.before_checkpoint()?;
-            sp.db.checkpoint()?;
+            sp.db().checkpoint()?;
             n = sh.after_checkpoint()?;
         }
         Ok(Some((sh, if replay { earlier } else { n })))
     }
 
-    /// Runs `f` in a transaction on the space, commits, and ships.
+    /// Runs `f` in a transaction on the space, commits, and ships. If `f`
+    /// fails or panics, the transaction is rolled back and the space keeps
+    /// serving; a panic is raised again in the caller.
     fn transaction<T: Send + 'static>(
         &self,
         key: &SpaceKey,
@@ -439,35 +506,59 @@ impl Session {
             .clone();
         // On the space's own thread; this caller waits for its result.
         let this = self.clone();
+        let key = key.clone();
         lane.run(move || {
             let mut g = lock(&h);
             let sp = &mut *g;
-            Self::admit(sp, write)?;
-            let now = this.now(sp);
-            sp.db.set_sync(fsync)?;
-            if create {
-                sp.db.begin_ddl()?;
-            } else {
-                sp.db.begin()?;
-            }
-            let mut counters = Counters::default();
-            if create {
-                sp.schema = None;
-            }
-            counters.schema = sp.schema.take();
-            let out = f(&mut sp.db, now, &mut counters)
-                .and_then(|out| counters.flush(&mut sp.db).map(|()| out))
-                .and_then(|out| sp.db.batch("COMMIT").map(|()| out).map_err(Error::from));
-            sp.schema = counters.schema.take();
-            let (out, replay) = match out {
-                Ok(x) => x,
-                Err(e) => {
-                    let _ = sp.db.batch("ROLLBACK");
-                    return Err(e);
+            // Between `BEGIN` and `COMMIT`.
+            let uncommitted = Cell::new(false);
+            let r = catch_unwind(AssertUnwindSafe(|| {
+                this.ready(&key, sp, write)?;
+                let now = this.now(sp);
+                sp.db().set_sync(fsync)?;
+                if create {
+                    sp.db().begin_ddl()?;
+                } else {
+                    sp.db().begin()?;
                 }
+                uncommitted.set(true);
+                if create {
+                    sp.schema = None;
+                }
+                let mut counters = Counters::default();
+                // Taken, so a panic leaves no cached schema behind.
+                counters.schema = sp.schema.take();
+                let out = f(sp.db(), now, &mut counters)
+                    .and_then(|out| counters.flush(sp.db()).map(|()| out));
+                uncommitted.set(false);
+                let out =
+                    out.and_then(|out| sp.db().batch("COMMIT").map(|()| out).map_err(Error::from));
+                sp.schema = counters.schema.take();
+                let (out, replay) = match out {
+                    Ok(x) => x,
+                    Err(e) => {
+                        sp.roll_back();
+                        return Err(e);
+                    }
+                };
+                let wait = Self::settle(sp, replay)?;
+                Ok((out, wait))
+            }));
+            let panic = match r {
+                Ok(r) => return r,
+                Err(p) => p,
             };
-            let wait = Self::settle(sp, replay)?;
-            Ok((out, wait))
+            // Our own code panicked between statements: roll back. From
+            // inside Turso, or from `COMMIT` on, the database's state is
+            // unknown: close it, and the local files decide what committed
+            // when the next request opens it.
+            if uncommitted.get() && !sp.db().interrupted() {
+                sp.roll_back();
+            } else {
+                sp.close_db();
+            }
+            drop(g);
+            resume_unwind(panic)
         })
     }
 
@@ -570,8 +661,8 @@ impl Session {
             return Ok(None);
         };
         let mut g = lock(&h);
-        Self::admit(&g, false)?;
-        match g.db.query_opt("SELECT schema_doc FROM fw_space", &[])? {
+        self.ready(&key, &mut g, false)?;
+        match g.db().query_opt("SELECT schema_doc FROM fw_space", &[])? {
             None => Ok(None),
             Some(r) => {
                 Ok(Some(serde_json::from_str(r[0].text()?).map_err(|e| {
@@ -689,8 +780,8 @@ impl Session {
             return Ok(None);
         };
         let mut g = lock(&h);
-        Self::admit(&g, false)?;
-        let r = g.db.query_opt(
+        self.ready(&key, &mut g, false)?;
+        let r = g.db().query_opt(
             "SELECT response FROM fw_requests WHERE request_id = ?1",
             &[Val::T(request_id.into())],
         )?;
