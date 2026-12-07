@@ -224,13 +224,16 @@ The executor creates for every queue:
   index, such as for Snorri's await keys.
 
 Queue tables leave 20% free space per page (`fillfactor = 80`). That helps
-only updates of unindexed fields, which can stay on their page. Claims,
-settles and renews always change `state` and `due_at`, so they write every
-index on the item (question 40). An index on `(state, due_at, attempts)`
-lets the sweep find expired leases without a scan, and lets a count by
-state read only the index. Indexes come only
-with new objects. A field added to a live object is unindexed, because an
-index build would block the object's writes.
+updates of unindexed fields — including lease-fenced `renew` patches that
+omit `lease` — stay on their page. Claims, settles and deadline-extending
+renews change `state` or `due_at`, so they write every index on the item
+(question 40). By default (`state_index: true`), an index on `(state,
+due_at, attempts)` lets the sweep find expired leases without a scan and
+lets a whole-queue count by state read only the index; a queue may set
+`state_index: false` to replace it with a partial `(due_at, attempts) WHERE
+state = 'leased'` sweep index and avoid that full-index write on every
+transition. Indexes come only with new objects. A field added to a live
+object is unindexed, because an index build would block the object's writes.
 
 Whether each space gets its own PostgreSQL tables, or spaces share tables
 keyed by space id, is decided by measurement (question 31). The v1
@@ -299,16 +302,18 @@ Each call reads the space's schema row, checks the program, and runs it.
 |-----------|-------------------|
 | `insert` | `INSERT … SELECT … FROM jsonb_to_recordset($rows) … ON CONFLICT (key) DO NOTHING / DO UPDATE … WHERE <expired or merge rules hold> RETURNING`, joined back to the rows in the same statement |
 | `claim` | `UPDATE q SET state='leased', lease_token=gen_random_uuid(), due_at=now+lease, attempts=attempts+1, version=version+1 FROM (SELECT id FROM q WHERE <claimable> AND <where> ORDER BY due_at, priority, id LIMIT $n FOR UPDATE SKIP LOCKED) c WHERE q.id=c.id RETURNING …` |
-| `settle`, `renew` | `UPDATE q SET … FROM jsonb_to_recordset($items) i WHERE q.id=i.id AND q.lease_token=i.token AND <lease unexpired> RETURNING q.id` |
+| `settle`, `renew` | `UPDATE q SET … FROM jsonb_to_recordset($items) i WHERE q.id=i.id AND q.lease_token=i.token AND (i.version IS NULL OR q.version=i.version) AND <lease unexpired> RETURNING q.id` |
 | `update` | One statement: a `FOR UPDATE` CTE of up to `limit + 1` rows in id order, their count, and `UPDATE … FROM` the first `limit` when the count allows, returning merge-rule checks |
-| `delete` | The same shape with `DELETE … USING` |
+| `delete` | The same shape with `DELETE … USING` (with optional `on_limit: step` and `leased: skip`) |
 | `assert` | `SELECT count(*) FROM (SELECT 1 FROM obj WHERE <where> LIMIT $max+1 FOR SHARE)` |
 | `select`, `read` | `SELECT jsonb_build_object(…) FROM obj WHERE … LIMIT $n`; sorted or aggregating selects add `GROUP BY` and `ORDER BY` |
 | `pause`, `resume` | `INSERT … ON CONFLICT DO UPDATE` on the space's queue-state row |
 
-[API-008](../contracts/API-008-data-plane-dsl.md#update) defines how
-queue updates reschedule, reprioritise and cancel work, and the lease
-checks and policies for changing a leased item.
+Only `claim`, `settle` and `renew` write lease columns; `renew` accepts
+optional `lease`, `set` and `body` (and optional `version` on `items`,
+shared with `settle`) so a lease-fenced mutation and optional renewal run
+in one SQL statement. Set-based `update` and `delete` remain separate
+([API-008](../contracts/API-008-data-plane-dsl.md#renew)).
 
 Each statement is one round trip. Queries are sent unprepared with text
 parameters, so nothing is prepared or cached per connection. A program
@@ -332,10 +337,15 @@ an unmet `expect`, a merge-rule break, a key conflict under `reject`, a
 `limit` overrun, or a stale lease under `require_all`. Then every
 statement rolls back and the response names the statement and reason.
 
-Request ids give idempotent replay. The space's `fw_requests` table holds
-(`request_id`, `fingerprint`, `response`, `issued_at`). A program with a
-request id carries `issued_at`, the time the caller created the id, sent
-unchanged on every retry (D61).
+Request ids give opt-in idempotent replay. They are optional even on
+writing programs: operations that are already naturally fenced or
+idempotent (lease-fenced `settle`/`renew`, keyed `insert` with
+`on_conflict: skip`, worker `claim` loops) can omit `request_id` to skip
+`fw_requests` reads, writes, index maintenance and S3 log bytes. When a
+program carries a `request_id`, the space's `fw_requests` table holds
+(`request_id`, `fingerprint`, `response`, `issued_at`), and the program
+carries `issued_at`, the time the caller created the id, sent unchanged on
+every retry (D61).
 
 1. `fireweed.open_space` refuses a request issued more than 5 minutes
    ahead of the clock (`invalid`), or before the space's horizon or
@@ -386,17 +396,25 @@ A Snorri transition is one program:
 | `tracked` | Survives a process crash and a reopen of local storage. |
 | `durable` | Also survives loss of that storage. |
 
-These are Niflheim's write modes (D14). A program may name the level it
-needs, and the response reports the level it reached.
+These are Niflheim's write modes (D14). On the local engine they reflect
+the two storage tiers: **local NVMe** gives high throughput, low latency
+and low cost with occasional local-storage durability loss (`tracked`,
+streamed asynchronously to S3 in batched frames), while **S3** gives high
+throughput, high durability and low cost with higher per-PUT latency
+amortized across batches (`durable`). A writing program names the lowest
+level it needs, and the response reports the level it reached.
 
 | Backend | Levels | Default | How |
 |---------|--------|---------|-----|
-| PostgreSQL | `fire_and_forget`, `durable` | `durable` | The server is assumed fully replicated, so a commit is `durable`. `fire_and_forget` uses `SET LOCAL synchronous_commit = off`. |
-| Local engine (Turso, S3 log) | All three | `durable` | `tracked` after the fsync; `durable` once the commit's log frame and every earlier one is in S3. Without a shipped log, or when the wait runs out, a `durable` program reaches `tracked`. |
+| PostgreSQL | `fire_and_forget`, `durable` | `durable` | The server is assumed fully replicated, so a commit is `durable` (`tracked` is satisfied at `durable`). `fire_and_forget` uses `SET LOCAL synchronous_commit = off`. |
+| Local engine (Turso, S3 log) | All three | `durable` | `tracked` after the NVMe fsync; `durable` once the commit's log frame and every earlier one is in S3. Without a shipped log, or when the wait runs out, a `durable` program reaches `tracked`. |
 
-A program that names no level asks for `durable` on every backend (D68).
+A writing program that names no level asks for `durable` on every backend
+(D68). Read-only programs without a `request_id` have no durability
+barrier and never trigger fsync, checkpoints or shipping waits.
 [API-008](../contracts/API-008-data-plane-dsl.md#durability) defines how
-the caller checks the achieved level.
+the caller checks the achieved level and how a replay waits on that
+original commit's log sequence.
 
 ### 7. Time is the database's clock
 
