@@ -279,8 +279,13 @@ impl Obj {
 
     /// `"f_x" = <expr>` for an assignment.
     pub fn assign(&self, q: &mut Q, c: &Column, e: &Expr) -> String {
+        format!("{} = {}", Self::col_name(c), self.assigned(q, c, e))
+    }
+
+    /// The value an assignment gives `c`, over the old row.
+    fn assigned(&self, q: &mut Q, c: &Column, e: &Expr) -> String {
         let me = self.col(c);
-        let rhs = match e {
+        match e {
             Expr::Operand(o) => self.operand(q, o),
             Expr::Add(a, b) => format!("({} + {})", self.operand(q, a), self.operand(q, b)),
             Expr::Sub(a, b) => format!("({} - {})", self.operand(q, a), self.operand(q, b)),
@@ -295,22 +300,51 @@ impl Obj {
                 "ARRAY(SELECT x FROM unnest(coalesce({me}, '{{}}'::text[])) x WHERE x <> ALL(coalesce({}, '{{}}'::text[])) ORDER BY x)",
                 self.operand(q, v)
             ),
-        };
-        format!("{} = {rhs}", Self::col_name(c))
+        }
     }
 
-    /// `body = <patched>` for a list of patches.
-    pub fn patches(&self, q: &mut Q, ps: &[RPatch]) -> Option<String> {
+    /// A patch's value. It reads fields as `set` leaves them and the body
+    /// from `body`, which holds the patches before it.
+    fn patch_value(&self, q: &mut Q, v: &Operand, body: &str, set: &[(Column, Expr)]) -> String {
+        match v {
+            Operand::Path(p, _) => format!("({body} #> {})", q.path(p)),
+            Operand::Column(c) if is_body(c) => body.to_string(),
+            Operand::Column(c) => match set.iter().find(|(s, _)| s == c) {
+                Some((_, e)) => self.assigned(q, c, e),
+                None => self.col(c),
+            },
+            _ => self.operand(q, v),
+        }
+    }
+
+    /// `body = <patched>` for a list of patches, applied in order after
+    /// `set` (API-008 §Body patches).
+    pub fn patches(&self, q: &mut Q, ps: &[RPatch], set: &[(Column, Expr)]) -> Option<String> {
         if ps.is_empty() {
             return None;
         }
-        let mut e = "o.body".to_string();
+        let old = "o.body";
+        let mut e = old.to_string();
         for p in ps {
+            let reads_body = match p {
+                RPatch::Set(_, v) | RPatch::Append(_, v, _) | RPatch::Replace(v) => match v {
+                    Operand::Path(..) => true,
+                    Operand::Column(c) => is_body(c),
+                    _ => false,
+                },
+                RPatch::Remove(_) => false,
+            };
+            // A patch that reads the body uses it twice, so the patches
+            // before it become a subquery; `OFFSET 0` keeps the planner from
+            // copying their expression into both places.
+            let from = (reads_body && e != old).then(|| std::mem::replace(&mut e, "b.j".into()));
             e = match p {
+                // A SQL null would make `jsonb_set` return null and empty the
+                // body; the patch writes a JSON null.
                 RPatch::Set(path, v) => format!(
-                    "fireweed.json_set({e}, {}, {})",
+                    "fireweed.json_set({e}, {}, coalesce({}, 'null'::jsonb))",
                     q.path(path),
-                    self.operand(q, v)
+                    self.patch_value(q, v, &e, set)
                 ),
                 RPatch::Remove(path) => {
                     format!("(coalesce({e}, '{{}}'::jsonb) #- {})", q.path(path))
@@ -322,11 +356,14 @@ impl Obj {
                     format!(
                         "fireweed.json_append({e}, {}, {}, {keep})",
                         q.path(path),
-                        self.operand(q, v)
+                        self.patch_value(q, v, &e, set)
                     )
                 }
-                RPatch::Replace(v) => self.operand(q, v),
+                RPatch::Replace(v) => self.patch_value(q, v, &e, set),
             };
+            if let Some(before) = from {
+                e = format!("(SELECT {e} FROM (SELECT {before} AS j OFFSET 0) b)");
+            }
         }
         Some(format!("body = {e}"))
     }
@@ -346,4 +383,8 @@ impl Obj {
             .collect();
         format!("({})", parts.join(" || "))
     }
+}
+
+fn is_body(c: &Column) -> bool {
+    c.system && c.name == "body"
 }

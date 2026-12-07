@@ -191,7 +191,7 @@ pub async fn apply_schema(
 
 /// Runs a program as one transaction (API-008 §Transactions).
 pub async fn execute(c: &mut Client, tenant: &str, space: &str, p: &Program) -> Result<Response> {
-    let fingerprint = check::fingerprint(p)?;
+    let request = check::request(p)?;
     let durability = durability(p);
     for _ in 0..RETRIES {
         let tx = c.transaction().await.map_err(db)?;
@@ -200,7 +200,7 @@ pub async fn execute(c: &mut Client, tenant: &str, space: &str, p: &Program) -> 
             tenant,
             space,
             p,
-            &fingerprint,
+            &request,
             &setup(durability),
             durability,
         )
@@ -234,9 +234,10 @@ pub async fn execute_batch(
             check::MAX_BATCH
         )));
     }
-    let mut out: Vec<Option<Result<Response>>> = programs
+    let requests: Vec<_> = programs.iter().map(check::request).collect();
+    let mut out: Vec<Option<Result<Response>>> = requests
         .iter()
-        .map(|p| check::fingerprint(p).err().map(Err))
+        .map(|r| r.as_ref().err().cloned().map(Err))
         .collect();
     for _ in 0..RETRIES {
         let pending: Vec<usize> = (0..programs.len()).filter(|&i| out[i].is_none()).collect();
@@ -257,9 +258,9 @@ pub async fn execute_batch(
         let mut setup = setup(durability);
         let mut done = vec![];
         for &i in &pending {
+            let Ok(request) = &requests[i] else { continue };
             let p = &programs[i];
-            let fp = check::fingerprint(p)?;
-            let r = program(&tx, tenant, space, p, &fp, &setup, durability).await;
+            let r = program(&tx, tenant, space, p, request, &setup, durability).await;
             setup.clear();
             let undo = if r.is_ok() {
                 "RELEASE SAVEPOINT open"
@@ -338,20 +339,19 @@ async fn program(
     tenant: &str,
     space: &str,
     p: &Program,
-    fingerprint: &str,
+    request: &check::Request,
     setup: &str,
     durability: Durability,
 ) -> std::result::Result<Response, Attempt> {
     let rid = p.request_id.clone();
-    let issued = p.issued_at.clone();
-    let fp = fingerprint.to_owned();
+    let issued = request.issued_at.map(fireweed_dsl::time::format);
     let open = "SELECT space_id, schema_doc, fingerprint, response, fresh, expired \
                 FROM fireweed.open_space($1, $2, $3, $4, $5::timestamptz)";
     let open_params: [(&(dyn ToSql + Sync), Type); 5] = [
         (&tenant, Type::TEXT),
         (&space, Type::TEXT),
         (&rid, Type::TEXT),
-        (&fp, Type::TEXT),
+        (&request.fingerprint, Type::TEXT),
         (&issued, Type::TEXT),
     ];
     let first = format!("{setup} SAVEPOINT open;");
@@ -385,7 +385,7 @@ async fn program(
     };
     let r = check::resolve(&sp.schema, p)?;
     if !row.get::<_, bool>(4) {
-        if row.get::<_, Option<&str>>(2) != Some(fingerprint) {
+        if row.get::<_, Option<&str>>(2) != Some(request.fingerprint.as_str()) {
             return Err(Attempt::Failed(Error::RequestIdConflict));
         }
         let mut resp: Response =

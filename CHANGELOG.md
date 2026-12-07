@@ -8,8 +8,33 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 ## [Unreleased]
 
-Breaking for `fireweed-turso` and for `fireweed` configs that ship the log.
+Breaking for `fireweed-turso`, for `fireweed` configs that ship the log, and for programs
+whose timestamps are not RFC 3339.
 
+- `fireweed-dsl`: the checker requires every timestamp to be RFC 3339, as API-008 says, and
+  gives executors the instant in UTC. Before, each database read the text by its own rules.
+  PostgreSQL accepted `now`, `tomorrow`, `infinity` and dates alone; an `issued_at` of `now`
+  is never older than the horizon, so a retry after its record was swept could run the
+  program twice (ADR-027 D61). Both backends accepted a date alone and a time without an
+  offset; these are now `invalid`, in programs and in a schema's reads. A stored read can't
+  change or be removed, so a space with a read that has such a time written into it (not
+  passed as a param) can't run that read or change its schema after this.
+- `fireweed-dsl`: `check::request` replaces `check::fingerprint`. It returns the fingerprint
+  and the parsed `issued_at`. The new `time` module parses and formats timestamps.
+- `fireweed-postgres`: a `request_id` without `issued_at` is `invalid`. It was `unavailable`,
+  which `is_retryable` tells the caller to send again.
+- `fireweed-postgres`: `settle` and `renew` find their items by id. When the planner's
+  statistics were older than the leases, each one read every leased item in the queue.
+- `fireweed-postgres` (data loss): a body patch `{set: /path, value: null}` writes a JSON null at
+  the path. It emptied the item's whole body, as did a null param, a null field or a `{path}`
+  that isn't there. Upgrading the executor is enough; no schema change is needed.
+- `fireweed-postgres` (behaviour change): body patches apply in list order, as API-008 says and
+  Turso does. A patch whose value is a `{path}`, `{field: body}` or a `json` field that `set`
+  changes now reads the result so far. It read the item as it was before the statement.
+- `fireweed-turso`: a patch that creates a parent from the value it reads, such as
+  `{set: /s/t, value: {path: /s, type: json}}`, writes that value. It wrote `{}`.
+- `fireweed-turso`: a timestamp with a non-ASCII offset no longer panics. The panic left the
+  space's transaction open, so every later request to the space failed.
 - `scripts/perf` (fireweed-397e4ee5): `queue.py` records the durability each claim reached and fails a
   `durable` run in which a claim downgraded or errored (status `failed`, exit 1); payloads default to the
   §3.8 sizes (400 B item body, 1 KB audit row; `--payload 200 --audit-payload 0` for older runs); durable runs

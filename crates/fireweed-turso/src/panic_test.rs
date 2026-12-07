@@ -124,11 +124,11 @@ impl Space {
     /// Runs the insert of `id` and panics before it commits.
     fn panic_in_program(&self, id: &str) {
         let p = insert(id);
-        let fp = check::fingerprint(&p).unwrap();
+        let request = check::request(&p).unwrap();
         let r = catch_unwind(AssertUnwindSafe(|| {
             self.s
                 .transaction::<()>(&key(), false, true, true, move |db, now, counters| {
-                    program(db, now, &p, &fp, Durability::Durable, counters)?;
+                    program(db, now, &p, &request, Durability::Durable, counters)?;
                     let n = db.query("SELECT 1 FROM q_work", &[])?.len();
                     assert_eq!(n, 2, "the program's row is written");
                     panic!("injected: in the program")
@@ -212,10 +212,10 @@ fn a_failed_rollback_reopens_the_space() {
         let sp = Space::new("rollback-err", ship);
         sp.fault(Fault::RollbackFails);
         let p = insert("lost");
-        let fp = check::fingerprint(&p).unwrap();
+        let request = check::request(&p).unwrap();
         let r =
             sp.s.transaction::<()>(&key(), false, true, true, move |db, now, counters| {
-                program(db, now, &p, &fp, Durability::Durable, counters)?;
+                program(db, now, &p, &request, Durability::Durable, counters)?;
                 Err(Error::Invalid("injected".into()))
             });
         assert_eq!(r.err(), Some(Error::Invalid("injected".into())));

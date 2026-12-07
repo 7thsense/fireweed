@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use fireweed_dsl::{Error, RejectReason, Response, Schema, Status, from_yaml};
+use fireweed_dsl::{Error, Program, RejectReason, Response, Schema, Status, from_yaml};
 use serde_json::{Value, json};
 
 use crate::*;
@@ -543,6 +543,8 @@ pub fn programs_that_break_the_rules_are_refused<E: Harness>(e: &E) {
         // A write without a request id.
         "statements:\n  - insert: {into: work, rows: [{key: a}]}\n",
         // A system column can't be set.
+        "request_id: x\nstatements:\n  - update: {target: work, ids: [1], set: {version: 3}}\n",
+        // A queue item has no such state.
         "request_id: x\nstatements:\n  - update: {target: work, ids: [1], set: {state: done}}\n",
         // Type mismatch.
         "statements:\n  - select: {from: work, where: {eq: [campaign, 3]}, fields: [id], limit: 1}\n",
@@ -664,6 +666,52 @@ pub fn claims_read_few_index_entries<E: Harness>(e: &E) {
             read < 50,
             "a claim read {read} index entries of a mostly sleeping queue"
         );
+    }
+}
+
+/// Settling or renewing one item reads that item, not every lease in the
+/// queue, even when the planner's statistics predate the leases.
+pub fn lease_writes_read_only_their_items<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "leases");
+    fill(
+        &mut c,
+        &sp,
+        "f",
+        (0..5000).map(|i| format!("{{key: k{i}}}")),
+    );
+    // Statistics from before the claims say that nothing is leased.
+    c.analyze(TENANT, &sp);
+    let mut held = vec![];
+    for i in 0..5 {
+        let r = run(
+            &mut c,
+            &sp,
+            &format!(
+                "request_id: c{i}\nstatements:\n  - claim: {{from: work, limit: 1000, lease: 1h, worker: w}}\n"
+            ),
+        );
+        held.extend(rows(&r, 0).iter().cloned());
+    }
+    assert_eq!(held.len(), 5000);
+    for (i, st) in ["renew: {lease: 1h, ", "settle: {outcome: complete, "]
+        .iter()
+        .enumerate()
+    {
+        let (reads, scans) = (c.index_reads(TENANT, &sp), c.table_scans(TENANT, &sp));
+        let r = run(
+            &mut c,
+            &sp,
+            &format!(
+                "request_id: w{i}\nstatements:\n  - {st}queue: work, items: [{{id: {}, token: {}}}]}}\n",
+                held[2500]["id"], held[2500]["token"]
+            ),
+        );
+        assert_eq!(rows(&r, 0)[0]["status"], "ok");
+        assert_eq!(c.table_scans(TENANT, &sp), scans, "{st} scanned the queue");
+        if let (Some(before), Some(after)) = (reads, c.index_reads(TENANT, &sp)) {
+            let read = after - before;
+            assert!(read < 50, "{st} read {read} index entries for one item");
+        }
     }
 }
 
@@ -976,6 +1024,81 @@ pub fn expired_requests_are_refused_not_rerun<E: Harness>(e: &E) {
     assert_eq!(rows(&r, 0), vec![json!({"n": 1})]);
 }
 
+/// A timestamp is RFC 3339 and means the same instant on every backend
+/// (API-008 §Documents). A word the database would read as a time of its own,
+/// such as `now`, would give a retry a new `issued_at` and let it past the
+/// horizon (ADR-027 D61).
+pub fn timestamps_are_rfc3339<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "times");
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+    let at = "2030-01-01T00:00:00Z";
+    let insert = |rid: &str, issued: &str, due: &str| -> Program {
+        from_yaml(&format!(
+            "request_id: {rid}\nissued_at: \"{issued}\"\nstatements:\n  - insert: {{into: work, rows: [{{key: {rid}, due: \"{due}\"}}]}}\n"
+        ))
+        .unwrap()
+    };
+    let mut wrong = vec![];
+    for (i, bad) in [
+        "now",
+        "tomorrow",
+        "infinity",
+        "Jan 1 2030",
+        "2030-01-01",
+        "2030-01-01T00:00:00",
+        "2030-01-01T00:00:00+\u{1f600}",
+    ]
+    .iter()
+    .enumerate()
+    {
+        for (field, p) in [
+            ("issued_at", insert(&format!("i{i}"), bad, at)),
+            ("due", insert(&format!("d{i}"), at, bad)),
+        ] {
+            let r = c.execute(TENANT, &sp, &p);
+            if !matches!(r, Err(Error::Invalid(_))) {
+                wrong.push(format!("{field} {bad:?}: {r:?}"));
+            }
+        }
+    }
+    // Retrying can't help a request id without issued_at, so it is invalid,
+    // not unavailable.
+    let mut p = insert("none", at, at);
+    p.issued_at = None;
+    let r = c.execute(TENANT, &sp, &p);
+    if !matches!(r, Err(Error::Invalid(_))) {
+        wrong.push(format!("no issued_at: {r:?}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // In a batch, only the program with the bad time fails.
+    let batch = [
+        insert("b1", at, at),
+        insert("b2", "now", at),
+        insert("b3", at, at),
+    ];
+    let out = c.execute_batch(TENANT, &sp, &batch).unwrap();
+    assert!(out[0].is_ok() && out[2].is_ok(), "{out:?}");
+    assert!(matches!(out[1], Err(Error::Invalid(_))), "{out:?}");
+
+    // Digits past the microsecond are dropped, and any offset names the same
+    // instant.
+    run(
+        &mut c,
+        &sp,
+        "request_id: s\nstatements:\n  - insert: {into: slots, rows: [{contact: c, hour: \"2030-01-01T01:00:00.1234569+01:00\"}]}\n",
+    );
+    let r = run(
+        &mut c,
+        &sp,
+        "statements:\n  - select: {from: slots, where: {and: [{eq: [contact, c]}, {eq: [hour, \"2030-01-01T00:00:00.123456Z\"]}]}, fields: [hour], limit: 1}\n",
+    );
+    assert_eq!(
+        rows(&r, 0),
+        vec![json!({"hour": "2030-01-01T00:00:00.123456+00:00"})]
+    );
+}
+
 /// Versions never repeat for a key, even after a delete and a reinsert, so a
 /// stale compare-and-set can't match the new row (ADR-027 D61).
 pub fn versions_never_repeat_after_reinsert<E: Harness>(e: &E) {
@@ -1168,6 +1291,166 @@ statements:
     );
     assert_eq!(rows(&r, 3), vec![json!({"n": 1})]);
     assert_eq!(rows(&r, 5), vec![json!({"body": {"only": true}})]);
+}
+
+/// A patch whose value is null writes a JSON null at its path and keeps the
+/// rest of the body, whether the null is a literal, a param or a path that
+/// isn't there.
+pub fn null_patches_keep_the_body<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "nulls");
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: n1
+params: {none: null}
+statements:
+  - insert: {into: work, rows: [{key: a, body: {keep: 1, x: 2, tags: [t]}}, {key: b}]}
+  - update:
+      target: work
+      keys: [a]
+      body:
+        - {set: /x, value: null}
+        - {set: /p/q, value: {param: none}}
+        - {set: /copy, value: {path: /missing, type: json}}
+        - {append: /tags, value: null}
+  - update: {target: work, keys: [b], body: [{set: /x, value: null}]}
+  - select: {from: work, where: {in: [key, [a, b]]}, fields: [key, body], order_by: [{field: key}], limit: 2}
+  - update: {target: work, keys: [a], body: [{replace: null}]}
+  - select: {from: work, where: {eq: [key, a]}, fields: [body], limit: 1}
+"#,
+    );
+    assert_eq!(
+        rows(&r, 3),
+        vec![
+            json!({"key": "a", "body": {"keep": 1, "x": null, "p": {"q": null}, "copy": null, "tags": ["t", null]}}),
+            json!({"key": "b", "body": {"x": null}}),
+        ]
+    );
+    assert_eq!(rows(&r, 5), vec![json!({"body": null})]);
+    // A settle patches the same way.
+    let r = run(
+        &mut c,
+        &sp,
+        "request_id: n2\nstatements:\n  - claim: {from: work, limit: 2, lease: 1m, worker: w, where: {eq: [key, b]}}\n",
+    );
+    let item = &rows(&r, 0)[0];
+    let r = run(
+        &mut c,
+        &sp,
+        &format!(
+            "request_id: n3\nstatements:\n  - settle: {{queue: work, outcome: complete, items: [{{id: {}, token: {}}}], body: [{{set: /y, value: null}}]}}\n  - select: {{from: work, where: {{eq: [key, b]}}, fields: [body], limit: 1}}\n",
+            item["id"], item["token"]
+        ),
+    );
+    assert_eq!(rows(&r, 1), vec![json!({"body": {"x": null, "y": null}})]);
+}
+
+/// `set` reads the item as it was. Then each patch reads what `set` and the
+/// patches before it left, and not its own effect.
+pub fn patches_apply_in_order<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "order");
+    let mut s: Schema = from_yaml(SCHEMA).unwrap();
+    s.version = 2;
+    let fields = &mut s.queues.get_mut("work").unwrap().fields;
+    fields.insert("meta".into(), from_yaml("{type: json}").unwrap());
+    c.apply_schema(TENANT, &sp, &s, Some(1)).unwrap();
+    let path = |p: &str| json!({"path": p, "type": "json"});
+    let cases = [
+        // A value set, appended or removed by an earlier patch.
+        (
+            json!({"a": 1}),
+            json!([{"set": "/a", "value": 2}, {"set": "/b", "value": path("/a")}]),
+            json!({"a": 2, "b": 2}),
+        ),
+        (
+            json!({"a": 1}),
+            json!([{"append": "/log", "value": path("/a")}, {"set": "/a", "value": 3},
+                {"append": "/log", "value": path("/a")}, {"set": "/copy", "value": path("/log")}]),
+            json!({"a": 3, "log": [1, 3], "copy": [1, 3]}),
+        ),
+        (
+            json!({"a": 1}),
+            json!([{"remove": "/a"}, {"set": "/b", "value": path("/a")}]),
+            json!({"b": null}),
+        ),
+        // The whole body, and a body replaced by part of itself.
+        (
+            json!({"a": 1}),
+            json!([{"set": "/a", "value": 2}, {"set": "/was", "value": {"field": "body"}}]),
+            json!({"a": 2, "was": {"a": 2}}),
+        ),
+        (
+            json!({"in": {"x": 1}}),
+            json!([{"set": "/in/y", "value": 2}, {"replace": path("/in")}, {"set": "/z", "value": path("/y")}]),
+            json!({"x": 1, "y": 2, "z": 2}),
+        ),
+        // A patch that replaces the value it reads with a parent.
+        (
+            json!({"s": 5}),
+            json!([{"set": "/s/t/u", "value": path("/s")}]),
+            json!({"s": {"t": {"u": 5}}}),
+        ),
+        (
+            json!({"s": {"t": 5}}),
+            json!([{"append": "/s/t/u", "value": path("/s/t")}]),
+            json!({"s": {"t": {"u": [5]}}}),
+        ),
+        // A field the same statement sets.
+        (
+            json!({}),
+            json!([{"set": "/m", "value": {"field": "meta"}}]),
+            json!({"m": {"new": true}}),
+        ),
+        // Many patches, each reading the one before.
+        (
+            json!({"v0": 1}),
+            (0..40)
+                .map(|i| json!({"set": format!("/v{}", i + 1), "value": path(&format!("/v{i}"))}))
+                .collect(),
+            (0..41).map(|i| (format!("v{i}"), json!(1))).collect(),
+        ),
+    ];
+    let execute = |c: &mut E::Conn, id: String, statements: Value| {
+        run(
+            c,
+            &sp,
+            &json!({"request_id": id, "statements": statements}).to_string(),
+        )
+    };
+    for (i, (before, patches, after)) in cases.iter().enumerate() {
+        // By `update`, then by `settle`.
+        for settle in [false, true] {
+            let key = format!("k{i}{settle}");
+            let set = json!({"meta": {"new": true}, "step": {"coalesce": [{"path": "/a", "type": "int"}, 0]}});
+            let r = execute(
+                &mut c,
+                format!("i{key}"),
+                json!([
+                    {"insert": {"into": "work", "rows": [{"key": key, "body": before, "meta": "old"}]}},
+                    {"claim": {"from": "work", "limit": 1, "lease": "1m", "worker": "w", "where": {"eq": ["key", key]}}},
+                ]),
+            );
+            let item = &rows(&r, 1)[0];
+            let write = if settle {
+                json!({"settle": {"queue": "work", "outcome": "complete",
+                    "items": [{"id": item["id"], "token": item["token"]}], "set": set, "body": patches}})
+            } else {
+                json!({"update": {"target": "work", "keys": [key], "leased": "preserve", "set": set, "body": patches}})
+            };
+            let r = execute(
+                &mut c,
+                format!("w{key}"),
+                json!([write, {"select": {"from": "work", "where": {"eq": ["key", key]}, "fields": ["body", "step"], "limit": 1}}]),
+            );
+            let step = before.get("a").cloned().unwrap_or(json!(0));
+            assert_eq!(
+                rows(&r, 1),
+                vec![json!({"body": after, "step": step})],
+                "settle: {settle}, {patches}"
+            );
+        }
+    }
 }
 
 /// The sweep deletes finished items past retention and expired table rows;
