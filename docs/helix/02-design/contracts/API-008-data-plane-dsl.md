@@ -8,10 +8,18 @@ ddx:
 
 # API-008: The Fireweed data-plane DSL
 
-**Type**: Document language (schemas and programs) and its PostgreSQL executor
+**Type**: Document language (schemas and programs) and executor contract
 **Version**: v1
 **Status**: accepted (ADR-027 D64).
 **Related**: ADR-027
+
+This is the contract for DSL programs and their results across executors.
+[API-009](API-009-umf-space-documents.md) defines the UMF representation
+of space schemas.
+
+**Implementation status (2026-12-07).** The lease selector for `update`
+and the two Rust response methods specified below are pending
+implementation.
 
 A consumer works with Fireweed in two kinds of documents:
 - a **schema** declares a space's queues, tables and reads, and the
@@ -100,9 +108,9 @@ reads:
 ### Queues
 
 A queue holds work items. Every item has these system columns, which
-programs can read. Only `claim`, `settle` and `renew` change the lease
-columns; an `update` may also set `priority`, `due_at` and `state` on items
-that aren't leased:
+programs can read. The lease operations and the lease policies under
+[update](#update) govern changes to leases. An ordinary `update` may set
+`priority`, `due_at` and `state` on items that aren't leased:
 
 | Column | Meaning |
 |--------|---------|
@@ -184,7 +192,7 @@ unchanged.
 ```yaml
 request_id: transition-r1-7      # required if any statement writes
 issued_at: 2026-11-16T09:30:00Z  # required with request_id
-durability: durable              # optional: fire_and_forget or durable
+durability: durable              # optional: fire_and_forget, tracked or durable
 params:
   inst: 41
   token: "6f1c…"
@@ -390,10 +398,8 @@ renew: {queue: <queue>, items: [{id, token}, …], lease: 30s, require_all: fals
 Extends unexpired leases to now + `lease`, and increases the version
 (ADR-027 D18). Result as above.
 
-To change a leased item only while its lease holds, put an `update` of
-the item with `leased: preserve` and a `renew` of it with
-`require_all: true` in one program. A wrong token or an expired lease
-rejects the program with `stale_lease`, so the update rolls back.
+Use the [lease selector in `update`](#update-by-lease) to change an
+item under its lease, with optional renewal in the same statement.
 
 ### `update`
 
@@ -441,6 +447,43 @@ miss rejects the whole program. `assert` and `delete` take it too. With
 an `expect`, a result carries `met: true` or `met: false`.
 
 Result: `{matched, met?, more?, last?}`.
+
+#### Update by lease
+
+```yaml
+request_id: i/effect-41/7/claim-12
+issued_at: 2026-12-07T15:00:00Z
+durability: durable
+statements:
+  - update:
+      target: effects
+      leases: [{id: 41, token: "lease-token", version: 7}]
+      set: {phase: intent_recorded}
+      body:
+        - {set: /intent, value: {request_digest: "sha256:…"}}
+      renew: 30s
+  # Dispatch guards, when needed, follow in the same program.
+```
+
+`leases` selects a batch of one to 1,000 distinct item ids in one queue.
+Each entry takes an `id`, a `token` and an optional expected `version`.
+Each value can be a literal or a program parameter. This form takes no
+`where`, `ids`, `keys`, `limit` or `expect`. The ordinary `leased`,
+`on_limit` and `override_merge` options may be omitted or left at their
+defaults. The `renew` field requires `leases`.
+
+The executor locks the selected items in id order through the end of
+the transaction and checks each token, lease deadline and any expected
+version. If any item is missing or fails a check, the statement rejects
+the program with `stale_lease`. The patch can change declared fields and
+the body under the ordinary assignment and merge rules. It preserves
+the item's state, owner, token and attempts. A successful change advances
+the version once. If `renew` is present, it sets the lease deadline to
+the request time plus that duration, as in `renew`. Otherwise the
+deadline stays the same.
+
+The result is `[{id, status: ok}]` in input order. A rejection has no statement
+results.
 
 ### `delete`
 
@@ -513,8 +556,9 @@ A program runs in one database transaction:
   - A program running concurrently with the same id waits for the first
     to commit, under the statement timeout, then returns its record.
   - A claim's items are recorded as ids and tokens. A replay re-reads
-    their current fields and returns them with the tokens the claim
-    granted.
+    their current fields and returns them with the original tokens. An
+    item that no longer exists comes back as its recorded id and token.
+    Replaying a claim grants no lease.
   - `issued_at` is when the caller created the request id. The caller
     takes it once, keeps it with the id, and resends both unchanged on
     every retry. It is part of the fingerprint, so the same id with a
@@ -607,9 +651,20 @@ A program that names no level asks for `durable`, on every backend.
 | `durable` (default) | A normal commit. The server is assumed fully replicated (ADR-027 D14). |
 | `fire_and_forget` | `SET LOCAL synchronous_commit = off`. |
 
-The response reports the level reached. On the local engine a `durable`
-commit waits for its log to reach object storage, and reaches `tracked`
-when no log is shipped or the wait runs out (ADR-027 §Durability).
+The response's `durability` reports the level reached. The levels are
+ordered `fire_and_forget`, `tracked`, then `durable`. PostgreSQL satisfies
+a `tracked` request at `durable`. On Turso, a `durable` commit waits for
+its log to reach object storage. It can return `status: committed` with
+`durability: tracked` when no log is shipped or the wait runs out
+(ADR-027 §Durability).
+
+In Rust, `Response::committed_at_least(&self, minimum: Durability) -> bool` is
+true when the program committed and the level reached is at least the
+minimum. A committed result below the minimum still records the writes.
+A caller can recheck their durability by sending the identical program
+with the same request id and `issued_at` while the request is replayable.
+The executor reports the level reached on that call without reapplying
+the writes. A backend without shipping may keep reporting `tracked`.
 
 ## Limits
 
@@ -617,7 +672,7 @@ when no log is shipped or the wait runs out (ADR-027 §Durability).
 |-------|-------|
 | Statements per program | 64 |
 | Rows per `insert`, items per settle or `renew` | 1,000 |
-| `claim` limit | 1,000 |
+| Items per `claim` or lease-selected `update` | 1,000 |
 | `update` and `delete` limit | 10,000 |
 | `select` limit | 10,000 |
 | Program size | 8 MiB |
@@ -682,6 +737,25 @@ holds what this document defines once for every executor: statement
 outcomes, `expect` handling, the response, and how a request record keeps
 claims (ADR-027 D68).
 
+### Typed queue results in Rust
+
+`Response::queue_result(&self, program: &Program, statement_index: usize) -> Result<QueueResult>`
+uses the original program and zero-based statement index to decode an
+existing JSON statement result. It returns a decoding error for a
+missing result, an unsupported statement or a malformed result. A
+successful decode leaves commit status and achieved durability to the
+response.
+
+| Statement | Typed result |
+|-----------|--------------|
+| `insert` | Row id, optional key, and insert status in input order. |
+| `claim` | A fresh grant with the id, token and item snapshot, or a replay with the recorded id and token and an optional current snapshot. Queue metadata such as version and attempts is typed. |
+| `settle`, `renew`, lease-selected `update` | One shared per-item result with id and status `Applied` (wire value `ok`) or `Stale`. |
+
+Item bodies and declared fields stay JSON. The helpers preserve the
+response's wire representation. An executor can keep an id and token
+for claim replay without storing the full snapshot.
+
 ## The PostgreSQL executor
 
 The target is PostgreSQL 18 (ADR-027 D44).
@@ -736,7 +810,7 @@ Each statement's SQL:
 | `insert` | `INSERT … SELECT … FROM jsonb_to_recordset($rows) … ON CONFLICT … DO NOTHING / DO UPDATE … WHERE <expired or merge rules hold> RETURNING`, joined back to the input rows |
 | `claim` | `UPDATE q SET … FROM (SELECT id FROM q WHERE <claimable> AND <where> ORDER BY due_at, priority, id LIMIT $n FOR UPDATE SKIP LOCKED) c WHERE q.id = c.id RETURNING …` |
 | `settle`, `renew` | `UPDATE q SET … FROM jsonb_to_recordset($items) i WHERE q.id = i.id AND q.lease_token = i.token AND <unexpired> RETURNING q.id` |
-| `update` | `WITH m AS (SELECT id, <old merge fields> … ORDER BY id LIMIT $limit + 1 FOR UPDATE), total AS (…), u AS (UPDATE … FROM <first $limit of m> WHERE <count passes> RETURNING <merge checks>) SELECT …` |
+| `update` | `WITH m AS (SELECT id, <old merge fields> … ORDER BY id LIMIT $limit + 1 FOR UPDATE), total AS (…), u AS (UPDATE … FROM <first $limit of m> WHERE <count passes> RETURNING <merge checks>) SELECT …`. The lease selector joins the supplied ids, tokens and optional versions and applies the mutation only if every lease matches. |
 | `delete` | The same shape with `DELETE … USING` |
 | `assert` | `SELECT count(*) FROM (SELECT 1 … LIMIT $max + 1 FOR SHARE)` |
 | `select`, `read` | `SELECT jsonb_build_object(…) FROM … WHERE … [GROUP BY …] [ORDER BY …] LIMIT $n` |
@@ -766,6 +840,21 @@ Snorri's queues declare `max_attempts: unlimited` (D30). A Snorri space is one
 workflow with all its runs (ADR-027 D50). Its queues and tables carry an
 indexed `run` field, so run-scoped selects, cancels and retirement meet the
 index rule and step through `(run, id)`.
+
+**At-most-once effect dispatch.** Snorri reads a typed claim result,
+then submits one intent program per effect through `execute_batch`. The
+program uses a lease-selected `update` with the claimed version to
+record the dispatch intent and renew the lease. Dispatch guards run in
+the same program, so a rejected guard rolls back the intent.
+
+Snorri asks for `durable` and calls the handler only when
+`committed_at_least(Durability::Durable)` is true and it still holds the
+lease. If the intent committed below that level, the live attempt can
+replay the same program to recheck durability. It checks that its lease
+still holds before dispatch. After a restart, an existing unsent or
+unconfirmed intent follows Snorri's at-most-once recovery path. On a
+handler answer, Snorri settles the effect and joins the result to its
+owner when the owner awaits it.
 
 ### Cayce (draft)
 
@@ -836,3 +925,16 @@ schema creates and an insert racing a same-key insert. They cover:
 - the same programs through `Arc<dyn Executor>` on every backend: a
   schema, an insert, claims from four concurrent tasks that never lease an
   item twice, a settle, a batch and a sweep (§Executors).
+
+Conformance for the lease selector and response helpers must cover:
+
+- a patch that preserves the lease deadline and a patch that renews
+  it while preserving the token and attempt count;
+- a wrong token, expired lease or version mismatch in a lease list rolling
+  back all its patches and other writes in that program;
+- a durable request whose below-minimum committed response fails
+  `committed_at_least`, and a replay that meets the minimum once the
+  commit is shipped, without reapplying the writes;
+- typed results for the supported statements, including a fresh claim
+  and a replay with a changed or missing item. The JSON shapes for
+  existing statements stay the same.
