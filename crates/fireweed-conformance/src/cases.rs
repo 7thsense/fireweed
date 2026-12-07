@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use fireweed_dsl::{Error, RejectReason, Response, Schema, Status, from_yaml};
+use fireweed_dsl::{Error, Program, RejectReason, Response, Schema, Status, from_yaml};
 use serde_json::{Value, json};
 
 use crate::*;
@@ -543,6 +543,8 @@ pub fn programs_that_break_the_rules_are_refused<E: Harness>(e: &E) {
         // A write without a request id.
         "statements:\n  - insert: {into: work, rows: [{key: a}]}\n",
         // A system column can't be set.
+        "request_id: x\nstatements:\n  - update: {target: work, ids: [1], set: {version: 3}}\n",
+        // A queue item has no such state.
         "request_id: x\nstatements:\n  - update: {target: work, ids: [1], set: {state: done}}\n",
         // Type mismatch.
         "statements:\n  - select: {from: work, where: {eq: [campaign, 3]}, fields: [id], limit: 1}\n",
@@ -974,6 +976,81 @@ pub fn expired_requests_are_refused_not_rerun<E: Harness>(e: &E) {
         "statements:\n  - select: {from: work, where: {eq: [key, once]}, aggregate: {n: count}, limit: 1}\n",
     );
     assert_eq!(rows(&r, 0), vec![json!({"n": 1})]);
+}
+
+/// A timestamp is RFC 3339 and means the same instant on every backend
+/// (API-008 §Documents). A word the database would read as a time of its own,
+/// such as `now`, would give a retry a new `issued_at` and let it past the
+/// horizon (ADR-027 D61).
+pub fn timestamps_are_rfc3339<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "times");
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+    let at = "2030-01-01T00:00:00Z";
+    let insert = |rid: &str, issued: &str, due: &str| -> Program {
+        from_yaml(&format!(
+            "request_id: {rid}\nissued_at: \"{issued}\"\nstatements:\n  - insert: {{into: work, rows: [{{key: {rid}, due: \"{due}\"}}]}}\n"
+        ))
+        .unwrap()
+    };
+    let mut wrong = vec![];
+    for (i, bad) in [
+        "now",
+        "tomorrow",
+        "infinity",
+        "Jan 1 2030",
+        "2030-01-01",
+        "2030-01-01T00:00:00",
+        "2030-01-01T00:00:00+\u{1f600}",
+    ]
+    .iter()
+    .enumerate()
+    {
+        for (field, p) in [
+            ("issued_at", insert(&format!("i{i}"), bad, at)),
+            ("due", insert(&format!("d{i}"), at, bad)),
+        ] {
+            let r = c.execute(TENANT, &sp, &p);
+            if !matches!(r, Err(Error::Invalid(_))) {
+                wrong.push(format!("{field} {bad:?}: {r:?}"));
+            }
+        }
+    }
+    // Retrying can't help a request id without issued_at, so it is invalid,
+    // not unavailable.
+    let mut p = insert("none", at, at);
+    p.issued_at = None;
+    let r = c.execute(TENANT, &sp, &p);
+    if !matches!(r, Err(Error::Invalid(_))) {
+        wrong.push(format!("no issued_at: {r:?}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // In a batch, only the program with the bad time fails.
+    let batch = [
+        insert("b1", at, at),
+        insert("b2", "now", at),
+        insert("b3", at, at),
+    ];
+    let out = c.execute_batch(TENANT, &sp, &batch).unwrap();
+    assert!(out[0].is_ok() && out[2].is_ok(), "{out:?}");
+    assert!(matches!(out[1], Err(Error::Invalid(_))), "{out:?}");
+
+    // Digits past the microsecond are dropped, and any offset names the same
+    // instant.
+    run(
+        &mut c,
+        &sp,
+        "request_id: s\nstatements:\n  - insert: {into: slots, rows: [{contact: c, hour: \"2030-01-01T01:00:00.1234569+01:00\"}]}\n",
+    );
+    let r = run(
+        &mut c,
+        &sp,
+        "statements:\n  - select: {from: slots, where: {and: [{eq: [contact, c]}, {eq: [hour, \"2030-01-01T00:00:00.123456Z\"]}]}, fields: [hour], limit: 1}\n",
+    );
+    assert_eq!(
+        rows(&r, 0),
+        vec![json!({"hour": "2030-01-01T00:00:00.123456+00:00"})]
+    );
 }
 
 /// Versions never repeat for a key, even after a delete and a reinsert, so a

@@ -223,6 +223,7 @@ macro_rules! suite {
             guards_look_up_other_objects_in_the_space,
             counts_read_an_index,
             expired_requests_are_refused_not_rerun,
+            timestamps_are_rfc3339,
             versions_never_repeat_after_reinsert,
             batch_programs_are_independent,
             values_round_trip_by_type,

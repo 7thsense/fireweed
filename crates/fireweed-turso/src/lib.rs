@@ -47,7 +47,6 @@ mod run;
 pub mod s3;
 pub mod ship;
 mod sql;
-mod time;
 #[cfg(test)]
 mod upgrade_test;
 
@@ -57,8 +56,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use fireweed_dsl::check;
 use fireweed_dsl::{Applied, Durability, Error, Program, Response, Result, Schema, Swept};
+use fireweed_dsl::{check, time};
 
 pub use err::SpaceKey;
 #[cfg(feature = "probe")]
@@ -262,7 +261,7 @@ impl Session {
 
     /// The request time now, as RFC 3339.
     pub fn now_text(&self) -> String {
-        time::format(self.now.unwrap_or_else(time::system_now))
+        time::format(self.now.unwrap_or_else(system_now))
     }
 
     fn path(&self, key: &SpaceKey) -> PathBuf {
@@ -277,7 +276,7 @@ impl Session {
         match self.now {
             Some(t) => t,
             None => {
-                let t = time::system_now().max(sp.floor);
+                let t = system_now().max(sp.floor);
                 sp.floor = t;
                 t
             }
@@ -585,7 +584,7 @@ impl Session {
     /// [`Executor::execute`](fireweed_dsl::Executor::execute), on the calling
     /// thread: runs a program as one transaction (API-008 §Transactions).
     pub fn blocking_execute(&self, tenant: &str, space: &str, p: &Program) -> Result<Response> {
-        let fp = check::fingerprint(p)?;
+        let request = check::request(p)?;
         let asked = asked(p);
         let key = SpaceKey::new(tenant, space);
         let write = p.request_id.is_some() || p.statements.iter().any(|s| s.writes());
@@ -595,7 +594,7 @@ impl Session {
             false,
             write,
             asked != Durability::FireAndForget,
-            move |db, now, counters| program(db, now, &p, &fp, asked, counters),
+            move |db, now, counters| program(db, now, &p, &request, asked, counters),
         )?;
         resp.durability = Self::reached(asked, &wait)?;
         Ok(resp)
@@ -627,9 +626,9 @@ impl Session {
                 let mut out = vec![];
                 let mut replays = true;
                 for p in &owned {
-                    let r = check::fingerprint(p).and_then(|fp| {
+                    let r = check::request(p).and_then(|request| {
                         db.batch("SAVEPOINT open")?;
-                        let r = program(db, now, p, &fp, asked(p), counters);
+                        let r = program(db, now, p, &request, asked(p), counters);
                         let undo = if r.is_ok() {
                             "RELEASE SAVEPOINT open"
                         } else {
@@ -753,6 +752,14 @@ fn load_schema(db: &mut Db) -> Result<(Schema, Option<i64>)> {
     Ok((schema, row[1].opt_int()?))
 }
 
+/// The system clock in microseconds since the Unix epoch.
+fn system_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as i64)
+        .unwrap_or(0)
+}
+
 /// The space's schema and request horizon. The schema is parsed once per
 /// version: a program reads the version and horizon, and the document only
 /// when the cached version is not the stored one.
@@ -779,16 +786,14 @@ fn program(
     db: &mut Db,
     now: i64,
     p: &Program,
-    fp: &str,
+    request: &check::Request,
     asked: Durability,
     counters: &mut Counters,
 ) -> Result<(Response, bool)> {
     let (schema, horizon) = cached_schema(db, counters)?;
     let schema = &*schema;
-    let mut issued_at = None;
     let mut recorded: Option<(String, Option<String>)> = None;
-    if let (Some(rid), Some(issued)) = (&p.request_id, &p.issued_at) {
-        let issued = lower::timestamp(issued)?;
+    if let (Some(rid), Some(issued)) = (&p.request_id, request.issued_at) {
         if issued > now + 300_000_000 {
             return Err(Error::Invalid(
                 "issued_at is more than 5 minutes ahead of the clock".into(),
@@ -808,11 +813,10 @@ fn program(
         )? {
             recorded = Some((r[0].text()?.to_owned(), r[1].opt_text()?.map(str::to_owned)));
         }
-        issued_at = Some(issued);
     }
     let r = check::resolve(schema, p)?;
     if let Some((rfp, resp)) = recorded {
-        if rfp != fp {
+        if rfp != request.fingerprint {
             return Err(Error::RequestIdConflict);
         }
         let mut resp = record::decode(
@@ -851,7 +855,7 @@ fn program(
     }
     db.batch("RELEASE SAVEPOINT program")?;
     let resp = results.response(p.request_id.clone(), asked);
-    if let (Some(rid), Some(issued)) = (&p.request_id, issued_at) {
+    if let (Some(rid), Some(issued)) = (&p.request_id, request.issued_at) {
         // Claims are recorded as ids and tokens; a replay re-reads the items.
         let rec = fireweed_dsl::exec::compact_claims(&r, &resp);
         db.exec(
@@ -859,7 +863,7 @@ fn program(
              VALUES (?1, ?2, ?3, ?4)",
             &[
                 Val::T(rid.clone()),
-                Val::T(fp.into()),
+                Val::T(request.fingerprint.clone()),
                 Val::T(record::encode(&rec)),
                 Val::I(issued),
             ],

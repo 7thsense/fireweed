@@ -14,6 +14,7 @@ pub mod check;
 mod doc;
 pub mod exec;
 mod executor;
+pub mod time;
 
 pub use doc::*;
 pub use executor::{BoxFuture, Executor, Swept};

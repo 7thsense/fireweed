@@ -147,10 +147,17 @@ impl Conn for PgConn {
     fn now(&mut self) -> String {
         self.rt.block_on(async {
             let c = self.c();
-            match c.query_one("SELECT fireweed.now()::text", &[]).await {
+            match c
+                .query_one("SELECT to_json(fireweed.now()) #>> '{}'", &[])
+                .await
+            {
                 Ok(r) => r.get(0),
                 // No catalog yet: the server's clock.
-                Err(_) => c.query_one("SELECT now()::text", &[]).await.unwrap().get(0),
+                Err(_) => c
+                    .query_one("SELECT to_json(now()) #>> '{}'", &[])
+                    .await
+                    .unwrap()
+                    .get(0),
             }
         })
     }
@@ -261,7 +268,11 @@ async fn insert_racing_the_same_key_reports_its_id() {
         .await
         .unwrap()
         .get(0);
-    let at: String = c.query_one("SELECT now()::text", &[]).await.unwrap().get(0);
+    let at: String = c
+        .query_one("SELECT to_json(now()) #>> '{}'", &[])
+        .await
+        .unwrap()
+        .get(0);
     let doc = format!(
         "request_id: i1\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: work, rows: [{{key: k1}}]}}\n"
     );

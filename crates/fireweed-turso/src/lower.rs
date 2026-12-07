@@ -7,12 +7,11 @@ use std::collections::BTreeMap;
 use fireweed_dsl::check::{
     CmpOp, Column, Expr, Kind, Obj as DslObj, Operand, QueueObj, RPred, TableObj,
 };
-use fireweed_dsl::{Error, FieldDecl, FieldType, MaxAttempts, MergeRule, Result};
+use fireweed_dsl::{Error, FieldDecl, FieldType, MaxAttempts, MergeRule, Result, time};
 use serde_json::Value;
 
 use crate::ddl::{field_index, queue_table, set_table, table_table};
 use crate::sql::{V, Val};
-use crate::time;
 
 /// A statement being built: SQL text and its parameters, numbered `?N`.
 pub struct Q {

@@ -48,6 +48,15 @@ read names match `[a-z][a-z0-9_]{0,47}`.
 
 Every declared field may be null.
 
+**Timestamps** are full RFC 3339: a date, a time with seconds, and `Z` or an
+offset (`2026-11-16T09:30:00Z`, `2026-11-16T10:30:00.5+01:00`), in the years
+1 to 9999. Digits past the microsecond are dropped. This holds for
+`issued_at`, for every literal and parameter of type `timestamp`, and on
+every backend: the checker reads the time and gives the executor the instant
+in UTC. Anything else, such as `now`, `tomorrow`, a date alone or a time
+without an offset, is `invalid`. For the request time, use the operand
+`{now: {}}` (§Operands).
+
 **Durations** are a string with a unit (`250ms`, `30s`, `5m`, `2h`, `7d`) or
 an integer number of milliseconds.
 
@@ -794,6 +803,9 @@ it.
 
 ## Conformance
 
+The checker's own rules are tested without a database, each refusal by its
+message (`crates/fireweed-dsl/tests/check.rs`).
+
 The conformance cases (crate `fireweed-conformance`) run programs
 against every executor and check results and the resulting rows: PostgreSQL,
 and the Turso executor with and without its log shipped (ADR-027
@@ -821,6 +833,8 @@ schema creates and an insert racing a same-key insert. They cover:
 - that a request issued before the horizon is refused, also after its
   record is swept and the clock goes back, and one issued far ahead is
   invalid;
+- that a time that isn't RFC 3339, or a request id without `issued_at`, is
+  `invalid`, and only for its own program in a batch;
 - that a key's version after a delete and a reinsert exceeds its old one;
 - that programs in a batch commit, reject or fail independently, and
   replay;

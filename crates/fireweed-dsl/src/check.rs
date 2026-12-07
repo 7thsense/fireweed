@@ -523,19 +523,46 @@ pub struct Resolved {
 
 // -------------------------------------------------------------- resolving
 
-/// SHA-256 of a program's canonical JSON, hex: what a request record keeps
-/// to tell a replay from a different program under the same id.
-pub fn fingerprint(p: &Program) -> Result<String> {
-    use sha2::Digest;
-    let canonical = serde_json::to_vec(p).map_err(|e| Error::Invalid(e.to_string()))?;
-    Ok(sha2::Sha256::digest(&canonical)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+/// What an executor needs from a program before it opens the space: how to
+/// find its request record and whether the request has expired.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    /// SHA-256 of the program's canonical JSON, hex: what a request record
+    /// keeps to tell a replay from a different program under the same id.
+    pub fingerprint: String,
+    /// `issued_at` in microseconds since the Unix epoch. Always present with
+    /// a request id.
+    pub issued_at: Option<i64>,
 }
 
-/// Checks `p` against `s` and resolves it. The request record's
-/// fingerprint is [`fingerprint`], which the executor takes first.
+/// The program's [`Request`]. It needs no schema, so an executor takes it
+/// first, then calls [`resolve`] with the space's schema.
+pub fn request(p: &Program) -> Result<Request> {
+    use sha2::Digest;
+    let issued_at = issued_at(p)?;
+    let canonical = serde_json::to_vec(p).map_err(|e| Error::Invalid(e.to_string()))?;
+    Ok(Request {
+        fingerprint: sha2::Sha256::digest(&canonical)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+        issued_at,
+    })
+}
+
+/// A request id comes with an `issued_at`, and `issued_at` is a timestamp.
+fn issued_at(p: &Program) -> Result<Option<i64>> {
+    match &p.issued_at {
+        None if p.request_id.is_some() => invalid("a request_id needs issued_at"),
+        None => Ok(None),
+        Some(t) => match time::parse(t) {
+            Some(us) => Ok(Some(us)),
+            None => invalid(format!("issued_at {t:?} is not an RFC 3339 time")),
+        },
+    }
+}
+
+/// Checks `p` against `s` and resolves it.
 pub fn resolve(s: &Schema, p: &Program) -> Result<Resolved> {
     let canonical = serde_json::to_vec(p).map_err(|e| Error::Invalid(e.to_string()))?;
     if canonical.len() > MAX_PROGRAM_BYTES {
@@ -548,9 +575,7 @@ pub fn resolve(s: &Schema, p: &Program) -> Result<Resolved> {
     if writes && p.request_id.as_deref().is_none_or(str::is_empty) {
         return invalid("a program that writes needs a request_id");
     }
-    if p.request_id.is_some() && p.issued_at.is_none() {
-        return invalid("a request_id needs issued_at");
-    }
+    issued_at(p)?;
     let mut statements = vec![];
     let mut sequenced = false;
     for (i, st) in p.statements.iter().enumerate() {
@@ -734,8 +759,7 @@ impl Ctx<'_> {
             Value::Object(m) if m.len() == 1 && m.contains_key("value") => m["value"].clone(),
             other => other.clone(),
         };
-        literal(&lit, ty)?;
-        Ok(Operand::Literal(lit, ty))
+        Ok(Operand::Literal(literal(lit, ty)?, ty))
     }
 
     fn pred(&self, p: &Pred) -> Result<RPred> {
@@ -851,7 +875,6 @@ impl Ctx<'_> {
         Ok(RPred::Cmp(op, a, b))
     }
 
-    /// `set` assignments to declared fields.
     /// `set` assignments. `schedule` lets an `update` on unleased queue items
     /// set `priority`, `due_at` and `state` (API-008 §update).
     fn assignments(
@@ -1162,12 +1185,18 @@ fn path(v: &Value) -> Result<Vec<String>> {
     Ok(parts)
 }
 
-/// Checks a literal against a type. Null fits every type.
-fn literal(v: &Value, ty: FieldType) -> Result<()> {
-    let ok = match (ty, v) {
+/// Checks a literal against a type and returns the value to run with: a
+/// timestamp in UTC to the microsecond, anything else unchanged. Null fits
+/// every type.
+fn literal(v: Value, ty: FieldType) -> Result<Value> {
+    let ok = match (ty, &v) {
         (_, Value::Null) | (FieldType::Json, _) => true,
-        (FieldType::Text, Value::String(s)) | (FieldType::Timestamp, Value::String(s)) => {
-            !s.contains('\0')
+        (FieldType::Text, Value::String(s)) => !s.contains('\0'),
+        (FieldType::Timestamp, Value::String(s)) => {
+            return match time::parse(s) {
+                Some(us) => Ok(Value::from(time::format(us))),
+                None => invalid(format!("{v} is not an RFC 3339 time")),
+            };
         }
         (FieldType::Int, Value::Number(n)) => n.is_i64(),
         (FieldType::Float, Value::Number(n)) => n.as_f64().is_some_and(f64::is_finite),
@@ -1178,7 +1207,7 @@ fn literal(v: &Value, ty: FieldType) -> Result<()> {
         _ => false,
     };
     if ok {
-        Ok(())
+        Ok(v)
     } else {
         invalid(format!("{v} is not a {ty:?}"))
     }
@@ -1400,7 +1429,7 @@ fn statement(s: &Schema, st: &Statement, params: &Params) -> Result<RStatement> 
                     .params
                     .get(k)
                     .ok_or_else(|| Error::Invalid(format!("read {}: no param {k}", r.name)))?;
-                literal(v, *t)?;
+                literal(v.clone(), *t)?;
             }
             if let Some(k) = decl.params.keys().find(|k| !r.params.contains_key(*k)) {
                 return invalid(format!("read {}: param {k} missing", r.name));
