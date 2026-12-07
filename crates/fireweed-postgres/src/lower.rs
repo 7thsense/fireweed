@@ -307,8 +307,10 @@ impl Obj {
         let mut e = "o.body".to_string();
         for p in ps {
             e = match p {
+                // A SQL null would make `jsonb_set` return null and empty the
+                // body; the patch writes a JSON null.
                 RPatch::Set(path, v) => format!(
-                    "fireweed.json_set({e}, {}, {})",
+                    "fireweed.json_set({e}, {}, coalesce({}, 'null'::jsonb))",
                     q.path(path),
                     self.operand(q, v)
                 ),

@@ -50,8 +50,8 @@ message (`crates/fireweed-dsl/tests/check.rs`).
 - Round-trip fidelity for every scalar, `json`, `text_set`, and UTC
   `timestamp` type.
 - Aggregates (`count`, `sum`, `min`, `max`, `avg`, exact `percentile`).
-- Body paths read by type, and patches creating missing parents and
-  enforcing `keep_last`.
+- Body paths read by type, and patches creating missing parents, enforcing
+  `keep_last`, and writing nulls without losing the rest of the body.
 - Sweep deleting finished items past retention and expired table rows, and
   inserts reclaiming expired keys before sweep runs.
 - Descending priority, relative `eligible_at`, and timely renewal.

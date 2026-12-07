@@ -230,6 +230,7 @@ macro_rules! suite {
             values_round_trip_by_type,
             aggregates_and_percentiles,
             body_paths_and_patches,
+            null_patches_keep_the_body,
             sweep_deletes_what_retention_expired,
             priority_desc_and_eligible_at,
             fenced_renew_updates_only_under_a_live_lease,

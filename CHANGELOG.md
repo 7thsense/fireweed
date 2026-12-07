@@ -25,6 +25,9 @@ whose timestamps are not RFC 3339.
   which `is_retryable` tells the caller to send again.
 - `fireweed-postgres`: `settle` and `renew` find their items by id. When the planner's
   statistics were older than the leases, each one read every leased item in the queue.
+- `fireweed-postgres` (data loss): a body patch `{set: /path, value: null}` writes a JSON null at
+  the path. It emptied the item's whole body, as did a null param, a null field or a `{path}`
+  that isn't there. Upgrading the executor is enough; no schema change is needed.
 - `fireweed-turso`: a timestamp with a non-ASCII offset no longer panics. The panic left the
   space's transaction open, so every later request to the space failed.
 - `scripts/perf` (fireweed-397e4ee5): `queue.py` records the durability each claim reached and fails a

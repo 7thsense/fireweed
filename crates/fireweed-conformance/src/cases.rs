@@ -1293,6 +1293,59 @@ statements:
     assert_eq!(rows(&r, 5), vec![json!({"body": {"only": true}})]);
 }
 
+/// A patch whose value is null writes a JSON null at its path and keeps the
+/// rest of the body, whether the null is a literal, a param or a path that
+/// isn't there.
+pub fn null_patches_keep_the_body<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "nulls");
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: n1
+params: {none: null}
+statements:
+  - insert: {into: work, rows: [{key: a, body: {keep: 1, x: 2, tags: [t]}}, {key: b}]}
+  - update:
+      target: work
+      keys: [a]
+      body:
+        - {set: /x, value: null}
+        - {set: /p/q, value: {param: none}}
+        - {set: /copy, value: {path: /missing, type: json}}
+        - {append: /tags, value: null}
+  - update: {target: work, keys: [b], body: [{set: /x, value: null}]}
+  - select: {from: work, where: {in: [key, [a, b]]}, fields: [key, body], order_by: [{field: key}], limit: 2}
+  - update: {target: work, keys: [a], body: [{replace: null}]}
+  - select: {from: work, where: {eq: [key, a]}, fields: [body], limit: 1}
+"#,
+    );
+    assert_eq!(
+        rows(&r, 3),
+        vec![
+            json!({"key": "a", "body": {"keep": 1, "x": null, "p": {"q": null}, "copy": null, "tags": ["t", null]}}),
+            json!({"key": "b", "body": {"x": null}}),
+        ]
+    );
+    assert_eq!(rows(&r, 5), vec![json!({"body": null})]);
+    // A settle patches the same way.
+    let r = run(
+        &mut c,
+        &sp,
+        "request_id: n2\nstatements:\n  - claim: {from: work, limit: 2, lease: 1m, worker: w, where: {eq: [key, b]}}\n",
+    );
+    let item = &rows(&r, 0)[0];
+    let r = run(
+        &mut c,
+        &sp,
+        &format!(
+            "request_id: n3\nstatements:\n  - settle: {{queue: work, outcome: complete, items: [{{id: {}, token: {}}}], body: [{{set: /y, value: null}}]}}\n  - select: {{from: work, where: {{eq: [key, b]}}, fields: [body], limit: 1}}\n",
+            item["id"], item["token"]
+        ),
+    );
+    assert_eq!(rows(&r, 1), vec![json!({"body": {"x": null, "y": null}})]);
+}
+
 /// The sweep deletes finished items past retention and expired table rows;
 /// before it runs, an insert already takes over such a key.
 pub fn sweep_deletes_what_retention_expired<E: Harness>(e: &E) {

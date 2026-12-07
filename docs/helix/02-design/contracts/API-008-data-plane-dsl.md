@@ -321,6 +321,10 @@ Applied in list order:
 | `{append: /a, value: v, keep_last: n}` | Appends to the array at the path (creating one if absent), optionally retaining only the last `n` elements. |
 | `{replace: v}` | Replaces the entire body. |
 
+A null value in `set` or `append`, including a `{path}` that isn't there, is
+written as a JSON null and leaves the rest of the body alone. `{replace: null}`
+clears the body.
+
 ## Statements
 
 Every statement targets one object. "Rejects" means every write in the
