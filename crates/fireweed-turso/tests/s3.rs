@@ -127,7 +127,7 @@ fn restore_and_fence_on_s3() {
             Durability::Tracked
         };
         let r = enqueue(&sa, &format!("e{b}"), &ks, Some(level)).unwrap();
-        assert_eq!(r.durability, level);
+        assert_eq!(r.durability, Some(level));
         expect.extend(ks);
     }
     let (b, sb) = engine(&s, &prefix, Ownership::Granted);

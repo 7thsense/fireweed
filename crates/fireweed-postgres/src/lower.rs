@@ -209,6 +209,19 @@ impl Obj {
                     other => format!("(({}.body #>> {path})::{})", self.alias, cast(*other)),
                 }
             }
+            Operand::ItemParam(name, t) => {
+                let k = q.bind(Some(name.clone()));
+                match t {
+                    FieldType::Json => format!(
+                        "(CASE WHEN i.params -> {k} = 'null'::jsonb THEN NULL::jsonb ELSE i.params -> {k} END)"
+                    ),
+                    FieldType::TextSet => format!(
+                        "(CASE WHEN i.params -> {k} = 'null'::jsonb THEN NULL::text[] ELSE fireweed.text_set(i.params -> {k}) END)"
+                    ),
+                    FieldType::Text => format!("(i.params ->> {k})"),
+                    other => format!("((i.params ->> {k})::{})", cast(*other)),
+                }
+            }
         }
     }
 

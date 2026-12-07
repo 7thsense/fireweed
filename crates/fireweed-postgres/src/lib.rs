@@ -192,17 +192,19 @@ pub async fn apply_schema(
 /// Runs a program as one transaction (API-008 §Transactions).
 pub async fn execute(c: &mut Client, tenant: &str, space: &str, p: &Program) -> Result<Response> {
     let request = check::request(p)?;
-    let durability = durability(p);
+    let achieved = achieved_durability(p);
+    let sync_off = achieved == Some(Durability::FireAndForget);
     for _ in 0..RETRIES {
         let tx = c.transaction().await.map_err(db)?;
         match program(
             &tx,
             tenant,
             space,
+            None,
             p,
             &request,
-            &setup(durability),
-            durability,
+            &setup(sync_off),
+            achieved,
         )
         .await
         {
@@ -219,9 +221,9 @@ pub async fn execute(c: &mut Client, tenant: &str, space: &str, p: &Program) -> 
 }
 
 /// Runs independent programs in one space as one transaction with one
-/// commit (API-008 §Batches). Each program runs under its own savepoint, so
-/// one that fails or rejects leaves the others alone; each gets its own
-/// result, in order. A program that hits a deadlock is run again.
+/// commit (API-008 §Batches). Space and schema lookup are amortized once per
+/// batch; each program runs under its own savepoint, so one that fails or
+/// rejects leaves the others alone. A program that hits a deadlock is run again.
 pub async fn execute_batch(
     c: &mut Client,
     tenant: &str,
@@ -244,24 +246,26 @@ pub async fn execute_batch(
         if pending.is_empty() {
             break;
         }
-        // One commit for all, so it waits for the WAL flush unless every
-        // program is fire-and-forget.
-        let durability = if pending
+        // One commit for all: wait for WAL flush unless every writing program
+        // asks for fire_and_forget (and no read asks for durable).
+        let any_durable = pending
             .iter()
-            .all(|&i| durability(&programs[i]) == Durability::FireAndForget)
-        {
-            Durability::FireAndForget
-        } else {
-            Durability::Durable
-        };
+            .any(|&i| achieved_durability(&programs[i]) == Some(Durability::Durable));
+        let any_write = pending.iter().any(|&i| program_writes(&programs[i]));
+        let sync_off = any_write && !any_durable;
         let tx = c.transaction().await.map_err(db)?;
-        let mut setup = setup(durability);
+        let sp = match load_in_tx(&tx, tenant, space, &setup(sync_off)).await {
+            Ok(Some(sp)) => sp,
+            Ok(None) => return Err(Error::SpaceNotFound),
+            Err(Attempt::Retry) => continue,
+            Err(Attempt::Failed(e)) => return Err(e),
+        };
         let mut done = vec![];
         for &i in &pending {
             let Ok(request) = &requests[i] else { continue };
             let p = &programs[i];
-            let r = program(&tx, tenant, space, p, request, &setup, durability).await;
-            setup.clear();
+            let achieved = achieved_durability(p);
+            let r = program(&tx, tenant, space, Some(&sp), p, request, "", achieved).await;
             let undo = if r.is_ok() {
                 "RELEASE SAVEPOINT open"
             } else {
@@ -286,10 +290,22 @@ pub async fn execute_batch(
         .collect())
 }
 
-fn durability(p: &Program) -> Durability {
+fn program_writes(p: &Program) -> bool {
+    p.request_id.is_some() || p.statements.iter().any(fireweed_dsl::Statement::writes)
+}
+
+/// Achieved durability on PostgreSQL (API-008 §Durability, ADR-027 D73):
+/// unrecorded read-only programs report `None` unless they ask for `durable`.
+fn achieved_durability(p: &Program) -> Option<Durability> {
+    if !program_writes(p) {
+        return match p.durability {
+            Some(Durability::Durable) => Some(Durability::Durable),
+            _ => None,
+        };
+    }
     match p.durability {
-        Some(Durability::FireAndForget) => Durability::FireAndForget,
-        _ => Durability::Durable,
+        Some(Durability::FireAndForget) => Some(Durability::FireAndForget),
+        _ => Some(Durability::Durable),
     }
 }
 
@@ -297,15 +313,49 @@ fn durability(p: &Program) -> Durability {
 /// duplicate request's record is bounded. The checker admits only
 /// statements with an index path (API-008 §Index rule), so the planner is
 /// told to take it rather than read a whole table it judges small.
-fn setup(durability: Durability) -> String {
+fn setup(sync_off: bool) -> String {
     let mut s = String::from(
         "SET LOCAL TimeZone = 'UTC'; SET LOCAL statement_timeout = '5s'; \
          SET LOCAL enable_seqscan = off;",
     );
-    if durability == Durability::FireAndForget {
+    if sync_off {
         s.push_str(" SET LOCAL synchronous_commit = off;");
     }
     s
+}
+
+async fn load_in_tx(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    space: &str,
+    setup: &str,
+) -> std::result::Result<Option<Space>, Attempt> {
+    let params: [(&(dyn ToSql + Sync), Type); 2] = [(&tenant, Type::TEXT), (&space, Type::TEXT)];
+    let (_, row) = match futures::try_join!(
+        tx.batch_execute(setup),
+        tx.query_typed_opt(
+            "SELECT id, schema_doc::text FROM fireweed.spaces WHERE tenant = $1 AND space = $2",
+            &params,
+        ),
+    ) {
+        Ok(x) => x,
+        Err(e)
+            if e.code()
+                .is_some_and(|c| matches!(c.code(), "42883" | "3F000" | "42P01")) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let Some(r) = row else { return Ok(None) };
+    let id: i64 = r.get(0);
+    let schema: Schema = serde_json::from_str(r.get::<_, &str>(1))
+        .map_err(|e| Attempt::Failed(Error::Unavailable(format!("stored schema: {e}"))))?;
+    Ok(Some(Space {
+        id,
+        schema_name: ddl::schema_name(id),
+        schema,
+    }))
 }
 
 pub(crate) enum Attempt {
@@ -330,75 +380,98 @@ impl From<Error> for Attempt {
 }
 
 /// Runs one program inside `tx`, under savepoint `open`, which the caller
-/// releases or rolls back to. The caller commits. Round trips: one
-/// pipelined flight of `setup`, the savepoint, `fireweed.open_space` (the
-/// space's schema and its request record) and a second savepoint; one per
-/// statement; the response.
+/// releases or rolls back to. When `loaded` is `Some` (from `execute_batch`)
+/// and the program has no `request_id`, space lookup is skipped completely.
+#[allow(clippy::too_many_arguments)]
 async fn program(
     tx: &Transaction<'_>,
     tenant: &str,
     space: &str,
+    loaded: Option<&Space>,
     p: &Program,
     request: &check::Request,
     setup: &str,
-    durability: Durability,
+    durability: Option<Durability>,
 ) -> std::result::Result<Response, Attempt> {
-    let rid = p.request_id.clone();
-    let issued = request.issued_at.map(fireweed_dsl::time::format);
-    let open = "SELECT space_id, schema_doc, fingerprint, response, fresh, expired \
-                FROM fireweed.open_space($1, $2, $3, $4, $5::timestamptz)";
-    let open_params: [(&(dyn ToSql + Sync), Type); 5] = [
-        (&tenant, Type::TEXT),
-        (&space, Type::TEXT),
-        (&rid, Type::TEXT),
-        (&request.fingerprint, Type::TEXT),
-        (&issued, Type::TEXT),
-    ];
-    let first = format!("{setup} SAVEPOINT open;");
-    let (_, row, _) = match futures::try_join!(
-        tx.batch_execute(&first),
-        tx.query_typed_one(open, &open_params),
-        tx.batch_execute("SAVEPOINT program"),
-    ) {
-        Ok(x) => x,
-        // No catalog yet: no space exists.
-        Err(e)
-            if e.code()
-                .is_some_and(|c| matches!(c.code(), "42883" | "3F000" | "42P01")) =>
-        {
+    let owned_sp: Option<Space>;
+    let sp: &Space;
+    let mut replay_row: Option<(Option<String>, Option<String>)> = None;
+
+    if let Some(existing) = loaded
+        && p.request_id.is_none()
+    {
+        tx.batch_execute(&format!("{setup} SAVEPOINT open; SAVEPOINT program;"))
+            .await?;
+        sp = existing;
+    } else {
+        let rid = p.request_id.clone();
+        let fp = request.fingerprint.clone().unwrap_or_default();
+        let issued = request.issued_at.map(fireweed_dsl::time::format);
+        let open = "SELECT space_id, schema_doc, fingerprint, response, fresh, expired \
+                    FROM fireweed.open_space($1, $2, $3, $4, $5::timestamptz)";
+        let open_params: [(&(dyn ToSql + Sync), Type); 5] = [
+            (&tenant, Type::TEXT),
+            (&space, Type::TEXT),
+            (&rid, Type::TEXT),
+            (&fp, Type::TEXT),
+            (&issued, Type::TEXT),
+        ];
+        let first = format!("{setup} SAVEPOINT open;");
+        let (_, row, _) = match futures::try_join!(
+            tx.batch_execute(&first),
+            tx.query_typed_one(open, &open_params),
+            tx.batch_execute("SAVEPOINT program"),
+        ) {
+            Ok(x) => x,
+            // No catalog yet: no space exists.
+            Err(e)
+                if e.code()
+                    .is_some_and(|c| matches!(c.code(), "42883" | "3F000" | "42P01")) =>
+            {
+                return Err(Attempt::Failed(Error::SpaceNotFound));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let Some(id) = row.get::<_, Option<i64>>(0) else {
             return Err(Attempt::Failed(Error::SpaceNotFound));
+        };
+        if row.get::<_, bool>(5) {
+            return Err(Attempt::Failed(Error::RequestExpired));
         }
-        Err(e) => return Err(e.into()),
-    };
-    let Some(id) = row.get::<_, Option<i64>>(0) else {
-        return Err(Attempt::Failed(Error::SpaceNotFound));
-    };
-    if row.get::<_, bool>(5) {
-        return Err(Attempt::Failed(Error::RequestExpired));
+        sp = match loaded {
+            Some(existing) => existing,
+            None => {
+                let schema: Schema = serde_json::from_str(row.get::<_, &str>(1)).map_err(|e| {
+                    Attempt::Failed(Error::Unavailable(format!("stored schema: {e}")))
+                })?;
+                owned_sp = Some(Space {
+                    id,
+                    schema_name: ddl::schema_name(id),
+                    schema,
+                });
+                owned_sp.as_ref().unwrap()
+            }
+        };
+        if !row.get::<_, bool>(4) {
+            replay_row = Some((row.get(2), row.get(3)));
+        }
     }
-    let schema: Schema = serde_json::from_str(row.get::<_, &str>(1))
-        .map_err(|e| Attempt::Failed(Error::Unavailable(format!("stored schema: {e}"))))?;
-    let sp = Space {
-        id,
-        schema_name: ddl::schema_name(id),
-        schema,
-    };
-    let r = check::resolve(&sp.schema, p)?;
-    if !row.get::<_, bool>(4) {
-        if row.get::<_, Option<&str>>(2) != Some(request.fingerprint.as_str()) {
+
+    let r = check::resolve_checked(&sp.schema, p)?;
+    if let Some((rfp, rresp)) = replay_row {
+        if rfp.as_deref() != request.fingerprint.as_deref() {
             return Err(Attempt::Failed(Error::RequestIdConflict));
         }
-        let mut resp: Response =
-            serde_json::from_str(row.get::<_, Option<&str>>(3).unwrap_or("null")).map_err(|e| {
-                Attempt::Failed(Error::Unavailable(format!("stored response: {e}")))
-            })?;
-        run::rehydrate_claims(tx, &sp, &r, &mut resp).await?;
+        let mut resp: Response = serde_json::from_str(rresp.as_deref().unwrap_or("null"))
+            .map_err(|e| Attempt::Failed(Error::Unavailable(format!("stored response: {e}"))))?;
+        run::rehydrate_claims(tx, sp, &r, &mut resp).await?;
+        resp.durability = durability;
         resp.replayed = true;
         return Ok(resp);
     }
     let mut results = fireweed_dsl::exec::Results::default();
     for st in &r.statements {
-        if !results.push(run::statement(tx, &sp, st).await?) {
+        if !results.push(run::statement(tx, sp, st).await?) {
             break;
         }
     }

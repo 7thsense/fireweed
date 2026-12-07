@@ -3,13 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use fireweed_dsl::check::{
-    Agg, Column, Expr, Keys, Kind, Obj as DslObj, Output, QueueObj, RClaim, RInsertQueue,
-    RInsertTable, RPatch, RSelect, RStatement, RUpdate, Selection, TableObj,
+    Agg, Column, Expr, Keys, Kind, Obj as DslObj, Operand, Output, QueueObj, RClaim, RInsertQueue,
+    RInsertTable, RLeaseItem, RPatch, RSelect, RStatement, RUpdate, Selection, TableObj,
 };
 use fireweed_dsl::exec::{StatementOutcome as Outcome, unmet, with_met};
 use fireweed_dsl::{
-    Expect, FieldType, LeasedPolicy, MergeRule, OnConflict, OnLimit, Outcome as Settle,
-    RejectReason, Swept,
+    DeleteLeasedPolicy, Expect, FieldType, LeasedPolicy, MergeRule, OnConflict, OnLimit,
+    Outcome as Settle, RejectReason, Swept,
 };
 use serde_json::{Value, json};
 use tokio_postgres::types::Type;
@@ -83,39 +83,84 @@ pub async fn statement(tx: &Transaction<'_>, sp: &Space, st: &RStatement) -> R {
             sets.push("lease_token = NULL".into());
             sets.push("lease_owner = NULL".into());
             sets.extend(common_sets(&ob, &mut q, &st.set, &st.body));
-            lease_update(tx, &ob, q, sets, &st.items, st.require_all).await
+            lease_update(
+                tx,
+                &ob,
+                q,
+                sets,
+                &st.items,
+                &st.set,
+                &st.body,
+                st.require_all,
+                false,
+            )
+            .await
         }
         RStatement::Renew(r) => {
             let ob = queue_obj(sp, &r.queue);
             let mut q = Q::default();
-            let mut sets = vec![format!("due_at = {NOW} + {}", q.duration(r.lease_ms))];
-            sets.extend(common_sets(&ob, &mut q, &[], &[]));
-            lease_update(tx, &ob, q, sets, &r.items, r.require_all).await
+            let mut sets = vec![];
+            if let Some(ms) = r.lease_ms {
+                sets.push(format!("due_at = {NOW} + {}", q.duration(ms)));
+            }
+            sets.extend(common_sets(&ob, &mut q, &r.set, &r.body));
+            lease_update(
+                tx,
+                &ob,
+                q,
+                sets,
+                &r.items,
+                &r.set,
+                &r.body,
+                r.require_all,
+                true,
+            )
+            .await
         }
         RStatement::Update(u) => update(tx, sp, u).await,
         RStatement::Delete(d) => {
-            let (limit, expect) = (&d.limit, &d.expect);
+            let (leased, limit, on_limit, expect) = (d.leased, d.limit, d.on_limit, &d.expect);
             let ob = obj(sp, &d.obj);
             let mut q = Q::default();
-            let cond = selection(&ob, &mut q, &d.sel);
-            let lim = q.bind_i64(*limit as i64);
-            let lim1 = q.bind_i64(*limit as i64 + 1);
-            let ok = expect_sql(&mut q, "(SELECT c FROM total)", expect);
+            let mut cond = selection(&ob, &mut q, &d.sel);
+            if ob.kind == Kind::Queue && leased == DeleteLeasedPolicy::Skip {
+                cond.push_str(&format!(
+                    " AND NOT (o.state = 'leased' AND o.due_at > {NOW})"
+                ));
+            }
+            let lim = q.bind_i64(limit as i64);
+            let lim1 = q.bind_i64(limit as i64 + 1);
+            let mut ok = expect_sql(&mut q, "(SELECT c FROM total)", expect);
+            if on_limit == OnLimit::Reject {
+                ok = format!("(SELECT c FROM total) <= {lim} AND {ok}");
+            }
             q.sql = format!(
                 "WITH m AS (SELECT o.id FROM {t} o WHERE {cond} ORDER BY o.id LIMIT {lim1} FOR UPDATE),
                  total AS (SELECT count(*) AS c FROM m),
-                 d AS (DELETE FROM {t} o USING m WHERE o.id = m.id AND (SELECT c FROM total) <= {lim} AND {ok} RETURNING 1)
-                 SELECT (SELECT c FROM total), (SELECT count(*) FROM d)",
+                 take AS (SELECT id FROM m ORDER BY id LIMIT {lim}),
+                 d AS (DELETE FROM {t} o USING take WHERE o.id = take.id AND {ok} RETURNING o.id)
+                 SELECT (SELECT c FROM total), (SELECT max(id) FROM d)",
                 t = ob.table
             );
-            let total: i64 = query(tx, &q).await?[0].get(0);
-            if total > *limit as i64 {
+            let row = &query(tx, &q).await?[0];
+            let total: i64 = row.get(0);
+            let last: Option<i64> = row.get(1);
+            let over = total > limit as i64;
+            if over && on_limit == OnLimit::Reject {
                 return Ok(Outcome::Rejected(RejectReason::LimitExceeded));
             }
             if let Some(unmet) = unmet(expect, total) {
                 return Ok(unmet);
             }
-            Ok(Outcome::Done(with_met(json!({"matched": total}), expect)))
+            let mut out = if over {
+                json!({"matched": limit, "more": true, "last": last})
+            } else {
+                json!({"matched": total})
+            };
+            if expect.is_some() {
+                out["met"] = json!(true);
+            }
+            Ok(Outcome::Done(out))
         }
         RStatement::Assert(a) => {
             let expect = &a.expect;
@@ -220,45 +265,106 @@ fn common_sets(ob: &Obj, q: &mut Q, set: &[(Column, Expr)], body: &[RPatch]) -> 
     sets
 }
 
-/// Settle and renew: one `UPDATE` with `sets` over the items whose token
-/// matches an unexpired lease. Other items are reported `stale` (ADR-027
-/// D6).
+/// Collects item param names used as `Timestamp`, so we normalize them to
+/// UTC microseconds (matching Turso's truncation past the microsecond).
+fn timestamp_item_params(set: &[(Column, Expr)], body: &[RPatch]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut add = |o: &Operand| {
+        if let Operand::ItemParam(name, FieldType::Timestamp) = o {
+            out.insert(name.clone());
+        }
+    };
+    for (_, e) in set {
+        match e {
+            Expr::Operand(o) | Expr::SetAdd(o) | Expr::SetRemove(o) => add(o),
+            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Coalesce(a, b) => {
+                add(a);
+                add(b);
+            }
+        }
+    }
+    for p in body {
+        match p {
+            RPatch::Set(_, o) | RPatch::Append(_, o, _) | RPatch::Replace(o) => add(o),
+            RPatch::Remove(_) => {}
+        }
+    }
+    out
+}
+
+/// Settle and renew: one `UPDATE` with `sets` over the items whose token (and
+/// optional version) matches an unexpired lease. Other items are reported
+/// `stale` (ADR-027 D6).
 ///
 /// `IS TRUE` keeps the lease test out of the `(state, due_at, attempts)`
 /// index, so items are found by id. Statistics from before a burst of claims
 /// say few items are leased, and the planner would then read every lease in
 /// the queue to settle one.
+#[allow(clippy::too_many_arguments)]
 async fn lease_update(
     tx: &Transaction<'_>,
     ob: &Obj,
     mut q: Q,
     sets: Vec<String>,
-    items: &[(i64, String)],
+    items: &[RLeaseItem],
+    set: &[(Column, Expr)],
+    body: &[RPatch],
     require_all: bool,
+    include_version: bool,
 ) -> R {
+    let ts_params = timestamp_item_params(set, body);
     let list = Value::Array(
         items
             .iter()
-            .map(|(id, t)| json!({"id": id, "token": t}))
+            .map(|it| {
+                let mut params = serde_json::Map::new();
+                for (k, v) in &it.params {
+                    let v = if ts_params.contains(k) {
+                        match v.as_str().and_then(fireweed_dsl::time::parse) {
+                            Some(us) => Value::from(fireweed_dsl::time::format(us)),
+                            None => v.clone(),
+                        }
+                    } else {
+                        v.clone()
+                    };
+                    params.insert(k.clone(), v);
+                }
+                json!({
+                    "id": it.id,
+                    "token": it.token,
+                    "version": it.version,
+                    "params": Value::Object(params),
+                })
+            })
             .collect(),
     );
     let items_p = q.bind_json(&list);
     q.sql = format!(
         "UPDATE {t} o SET {sets}
-         FROM (SELECT DISTINCT * FROM jsonb_to_recordset({items_p}) AS i(id bigint, token text)) i
-         WHERE o.id = i.id AND o.lease_token = i.token AND (o.state = 'leased' AND o.due_at > {NOW}) IS TRUE
-         RETURNING o.id",
+         FROM jsonb_to_recordset({items_p}) AS i(id bigint, token text, version bigint, params jsonb)
+         WHERE o.id = i.id AND o.lease_token = i.token
+           AND (i.version IS NULL OR o.version = i.version)
+           AND (o.state = 'leased' AND o.due_at > {NOW}) IS TRUE
+         RETURNING o.id, o.version",
         t = ob.table,
         sets = sets.join(", "),
     );
-    let done: BTreeSet<i64> = query(tx, &q).await?.iter().map(|r| r.get(0)).collect();
-    if require_all && items.iter().any(|(id, _)| !done.contains(id)) {
+    let done: BTreeMap<i64, i64> = query(tx, &q)
+        .await?
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    if require_all && items.iter().any(|it| !done.contains_key(&it.id)) {
         return Ok(Outcome::Rejected(RejectReason::StaleLease));
     }
     Ok(Outcome::Done(Value::Array(
         items
             .iter()
-            .map(|(id, _)| json!({"id": id, "status": if done.contains(id) { "ok" } else { "stale" }}))
+            .map(|it| match done.get(&it.id) {
+                Some(&v) if include_version => json!({"id": it.id, "status": "ok", "version": v}),
+                Some(_) => json!({"id": it.id, "status": "ok"}),
+                None => json!({"id": it.id, "status": "stale"}),
+            })
             .collect(),
     )))
 }

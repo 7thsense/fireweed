@@ -58,7 +58,7 @@ message (`crates/fireweed-dsl/tests/check.rs`).
 - Descending priority, relative `eligible_at`, and timely renewal.
 - Trait-level parity across all backends through `Arc<dyn Executor>`.
 
-## Pending 2026-12-07 contract revision coverage
+## 2026-12-07 contract revision coverage (ADR-027 D71–D73)
 
 - **`renew`:** with `set`/`body`, keeps `due_at` when `lease` is omitted and
   extends it when present; keeps `state`, `lease_owner`, `lease_token` and

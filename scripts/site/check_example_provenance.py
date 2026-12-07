@@ -50,7 +50,7 @@ STATEMENTS: dict[str, tuple[set[str], str | None, str | None]] = {
         "queue",
         "queue",
     ),
-    "renew": ({"queue", "items", "lease", "require_all"}, "queue", "queue"),
+    "renew": ({"queue", "items", "lease", "set", "body", "require_all"}, "queue", "queue"),
     "update": (
         {
             "target", "where", "ids", "keys", "set", "body", "leased",
@@ -59,7 +59,11 @@ STATEMENTS: dict[str, tuple[set[str], str | None, str | None]] = {
         "target",
         None,
     ),
-    "delete": ({"target", "where", "ids", "keys", "limit", "expect"}, "target", None),
+    "delete": (
+        {"target", "where", "ids", "keys", "leased", "limit", "on_limit", "expect"},
+        "target",
+        None,
+    ),
     "assert": ({"target", "where", "ids", "keys", "expect"}, "target", None),
     "select": (
         {"from", "where", "fields", "aggregate", "group_by", "order_by", "limit"},
@@ -75,7 +79,7 @@ REQUIRED = {
     "insert": {"into", "rows"},
     "claim": {"from", "limit", "lease", "worker"},
     "settle": {"queue", "outcome", "items"},
-    "renew": {"queue", "items", "lease"},
+    "renew": {"queue", "items"},
     "update": {"target"},
     "delete": {"target"},
     "assert": {"target", "expect"},
@@ -161,6 +165,8 @@ def check_statement(where: str, st, objects: dict[str, str], reads) -> list[str]
         errors.append(f"{where}: read {body.get('name')} v{body.get('version')} is not declared")
     if name == "settle" and body.get("outcome") not in OUTCOMES:
         errors.append(f"{where}: unknown settle outcome {body.get('outcome')!r}")
+    if name == "renew" and not ({"lease", "set", "body"} & set(body)):
+        errors.append(f"{where}: renew needs at least one of lease, set or body")
     if "expect" in body:
         errors += unknown(f"{where}: {name}.expect", body["expect"], EXPECT_KEYS)
     if name in {"update", "delete", "assert"} and not ({"where", "ids", "keys"} & set(body)):
@@ -173,13 +179,20 @@ def check_program(path: str, p: dict, objects: dict[str, str], reads) -> list[st
     statements = p.get("statements")
     if not isinstance(statements, list) or not statements:
         return errors + [f"{path}: statements must be a non-empty list"]
-    writes = False
+    needs_request_id = False
     for i, st in enumerate(statements):
         errors += check_statement(f"{path}: statement {i}", st, objects, reads)
-        if isinstance(st, dict) and set(st) & WRITES:
-            writes = True
-    if writes and "request_id" not in p:
-        errors.append(f"{path}: a program that writes needs request_id")
+        if isinstance(st, dict) and len(st) == 1:
+            (name, body), = st.items()
+            if name in WRITES:
+                if name in {"claim", "settle"}:
+                    pass
+                elif name == "renew" and isinstance(body, dict) and not (body.get("set") or body.get("body")):
+                    pass
+                else:
+                    needs_request_id = True
+    if needs_request_id and "request_id" not in p:
+        errors.append(f"{path}: this program needs request_id")
     if "request_id" in p and "issued_at" not in p:
         errors.append(f"{path}: request_id needs issued_at")
     return errors

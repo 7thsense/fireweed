@@ -79,7 +79,7 @@ impl Results {
     }
 
     /// The program's response. A rejected program reports no results.
-    pub fn response(self, request_id: Option<String>, durability: Durability) -> Response {
+    pub fn response(self, request_id: Option<String>, durability: Option<Durability>) -> Response {
         let rejected = self.rejected.is_some();
         Response {
             request_id,

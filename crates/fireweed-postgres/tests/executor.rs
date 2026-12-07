@@ -313,3 +313,41 @@ async fn through_the_executor_trait() {
     let e = fireweed_postgres::PgExecutor::new(pg.url.parse().unwrap());
     fireweed_conformance::interface::through_executor(std::sync::Arc::new(e)).await;
 }
+
+/// On PostgreSQL, a read-only program asking for `durable` commits synchronously
+/// after an earlier `fire_and_forget` write and reports `Durable` (API-008 §Durability).
+#[tokio::test]
+async fn durable_read_flushes_fire_and_forget_write() {
+    let Ok(url) = std::env::var("FIREWEED_PG_TEST_URL") else {
+        return;
+    };
+    let (mut c, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let sp = space("dur-read");
+    let s: Schema = from_yaml(SCHEMA).unwrap();
+    fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
+        .await
+        .unwrap();
+    let at: String = c
+        .query_one("SELECT to_json(now()) #>> '{}'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let write: Program = from_yaml(&format!(
+        "request_id: w1\nissued_at: \"{at}\"\ndurability: fire_and_forget\nstatements:\n  - insert: {{into: work, rows: [{{key: k1}}]}}\n"
+    ))
+    .unwrap();
+    let wr = fireweed_postgres::execute(&mut c, "t", &sp, &write)
+        .await
+        .unwrap();
+    assert_eq!(wr.status, Status::Committed);
+    let read: Program = from_yaml(
+        "durability: durable\nstatements:\n  - select: {from: work, where: {eq: [key, k1]}, fields: [key], limit: 1}\n",
+    )
+    .unwrap();
+    let rr = fireweed_postgres::execute(&mut c, "t", &sp, &read)
+        .await
+        .unwrap();
+    assert!(rr.committed_at_least(fireweed_dsl::Durability::Durable));
+    assert_eq!(rr.results[0][0]["key"], "k1");
+}

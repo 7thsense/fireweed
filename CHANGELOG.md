@@ -8,8 +8,27 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 ## [Unreleased]
 
-Breaking for `fireweed-turso`, for `fireweed` configs that ship the log, and for programs
-whose timestamps are not RFC 3339.
+Breaking for `fireweed-dsl` (`Response.durability` is now `Option<Durability>` and
+`Renew.lease` is `Option<Duration>`), for `fireweed-turso`, for `fireweed` configs
+that ship the log, and for programs whose timestamps are not RFC 3339.
+
+- `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso` (ADR-027 D71–D73, API-008):
+  - Unified `renew` with optional `lease`, `set`, and `body`, returning each applied
+    item's new `version`; added optional `version` checks and per-item `params` to
+    `settle` and `renew` items, requiring unique item `id`s per statement.
+  - Made `request_id` optional when every writing statement is `claim`, `settle`, or
+    a lease-only `renew` (skipping SHA-256 fingerprinting and `fw_requests` reads/writes
+    when omitted); checked `MAX_PROGRAM_BYTES` once via `check::request` +
+    `check::resolve_checked`.
+  - Changed `Response.durability` to `Option<Durability>`, ordered `Durability`
+    (`FireAndForget < Tracked < Durable`), and added `Response::committed_at_least`
+    and `Response::statement_result` (preserving wire JSON). Unrecorded read-only
+    programs wait for nothing by default (`durability: None`, no fsync/checkpoint/S3
+    wait) unless they explicitly ask for `durability: durable`.
+  - Added `leased: any | skip` and `on_limit: reject | step` (`more`, `last`) to
+    `delete` symmetrically with `update`.
+  - `fireweed-postgres`: amortized space/schema lookup once per `execute_batch`
+    transaction and skipped `fireweed.open_space` for unrecorded batch sub-programs.
 
 - `fireweed-dsl`: the checker requires every timestamp to be RFC 3339, as API-008 says, and
   gives executors the instant in UTC. Before, each database read the text by its own rules.

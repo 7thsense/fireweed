@@ -133,10 +133,10 @@ fn tracked_survives_reopen() {
         let s = engine(&dir, None);
         create(&s);
         let r = enqueue(&s, "e1", keys("k", 50), Some(Durability::Tracked)).unwrap();
-        assert_eq!(r.durability, Durability::Tracked);
+        assert_eq!(r.durability, Some(Durability::Tracked));
         // Without shipping, `durable` (the default) reaches `tracked`.
         let r = enqueue(&s, "e2", keys("j", 1), None).unwrap();
-        assert_eq!(r.durability, Durability::Tracked);
+        assert_eq!(r.durability, Some(Durability::Tracked));
     }
     let s = engine(&dir, None);
     assert_eq!(drain_keys(&s, "d").len(), 51);
@@ -161,7 +161,7 @@ fn durable_survives_loss_of_local_storage() {
                 Durability::Tracked
             };
             let r = enqueue(&a, &format!("e{b}"), ks.clone(), Some(level)).unwrap();
-            assert_eq!(r.durability, level);
+            assert_eq!(r.durability, Some(level));
             expect.extend(ks);
         }
         // The last commit was durable, so (prefix property) every commit is
@@ -321,7 +321,7 @@ fn ungranted_request_is_refused_and_takes_nothing_over() {
     // The owner was not fenced and its next durable commit ships.
     assert!(!a.is_fenced(&key()));
     let r = enqueue(&sa, "e3", keys("c", 2), Some(Durability::Durable)).unwrap();
-    assert_eq!(r.durability, Durability::Durable);
+    assert_eq!(r.durability, Some(Durability::Durable));
     assert_eq!(drain_keys(&sa, "d").len(), 5);
 }
 
@@ -412,7 +412,7 @@ fn held_shipping_reports_tracked_then_backpressure() {
     create(&sa);
     gate.hold.store(true, Ordering::SeqCst);
     let r = enqueue(&sa, "e1", keys("p", 5), Some(Durability::Durable)).unwrap();
-    assert_eq!(r.durability, Durability::Tracked);
+    assert_eq!(r.durability, Some(Durability::Tracked));
     let mut refused = None;
     for n in 0..200 {
         let ks = keys(&format!("t{n}-"), 20);
@@ -434,7 +434,7 @@ fn held_shipping_reports_tracked_then_backpressure() {
     assert_eq!(captured, shipped);
     let r = enqueue(&sa, "e1", keys("p", 5), Some(Durability::Durable)).unwrap();
     assert!(r.replayed);
-    assert_eq!(r.durability, Durability::Durable);
+    assert_eq!(r.durability, Some(Durability::Durable));
 }
 
 /// A store with a per-put delay for keys matching a pattern, and a switch
@@ -514,7 +514,7 @@ fn slow_store_across_checkpoints_restores() {
         }
         let ks = keys("last-", 3);
         let r = enqueue(&a, "last", ks.clone(), Some(Durability::Durable)).unwrap();
-        assert_eq!(r.durability, Durability::Durable);
+        assert_eq!(r.durability, Some(Durability::Durable));
         expect.extend(ks);
     }
     let kinds: Vec<u8> = store
@@ -612,13 +612,13 @@ fn a_slow_space_does_not_delay_another() {
         std::thread::sleep(Duration::from_millis(100));
         let t = std::time::Instant::now();
         let r = durable("s", "y");
-        assert_eq!(r.durability, Durability::Durable);
+        assert_eq!(r.durability, Some(Durability::Durable));
         assert!(
             t.elapsed() < Duration::from_millis(400),
             "{:?}",
             t.elapsed()
         );
-        assert_eq!(h.join().unwrap().durability, Durability::Durable);
+        assert_eq!(h.join().unwrap().durability, Some(Durability::Durable));
     });
 }
 
@@ -777,4 +777,148 @@ fn wide_inserts_split_across_statements() {
     let r = s.blocking_execute("t", "s", &p).unwrap();
     assert_eq!(r.results[0].as_array().unwrap().len(), 1000);
     assert_eq!(r.results[1][0], json!({"c0": 99900, "c39": 99939}));
+}
+
+/// While shipping is held: an unrecorded read returns immediately with no
+/// `durability` (`committed_at_least == false`), a `durable` read waits and
+/// reports `tracked` on timeout then `durable` after shipping resumes, and a
+/// durable batch with a stale item reaches `durable` while reporting `Applied`
+/// and `Stale` separately (ADR-027 D73).
+#[test]
+fn read_only_durability_and_stale_batch_with_shipping() {
+    let gate = Arc::new(Gate {
+        inner: DirLogStore::new(scratch("store")),
+        hold: AtomicBool::new(false),
+    });
+    let store: Arc<dyn LogStore> = gate.clone();
+    let mut s = shipping(&store, 1);
+    s.durable_wait = Duration::from_millis(100);
+    let (a, sa) = local(&scratch("a"), Some(s));
+    create(&sa);
+    let ins = enqueue(&sa, "i1", keys("k", 2), Some(Durability::Durable)).unwrap();
+    assert!(ins.committed_at_least(Durability::Durable));
+
+    // Hold shipping, make a tracked write (unshipped).
+    gate.hold.store(true, Ordering::SeqCst);
+    let cl_prog: Program = serde_json::from_value(json!({
+        "durability": "tracked",
+        "statements": [{"claim": {"from": "work", "limit": 2, "lease": "60s", "worker": "w1"}}]
+    }))
+    .unwrap();
+    let cl = sa.blocking_execute("t", "s", &cl_prog).unwrap();
+    assert_eq!(cl.durability, Some(Durability::Tracked));
+    let id0 = cl.results[0][0]["id"].as_i64().unwrap();
+    let tok0 = cl.results[0][0]["token"].as_str().unwrap().to_owned();
+    let id1 = cl.results[0][1]["id"].as_i64().unwrap();
+
+    // Unrecorded read naming no level returns at once with no durability.
+    let read_fast: Program = serde_json::from_value(json!({
+        "statements": [{"select": {"from": "work", "where": {"in": ["id", [id0, id1]]}, "fields": ["id", "state"], "limit": 5}}]
+    }))
+    .unwrap();
+    let t = std::time::Instant::now();
+    let rf = sa.blocking_execute("t", "s", &read_fast).unwrap();
+    assert!(t.elapsed() < Duration::from_millis(50), "{:?}", t.elapsed());
+    assert_eq!(rf.durability, None);
+    assert!(!rf.committed_at_least(Durability::FireAndForget));
+    assert_eq!(rf.results[0].as_array().unwrap().len(), 2);
+
+    // Unrecorded read naming `durable` waits for shipping timeout -> Tracked.
+    let read_dur: Program = serde_json::from_value(json!({
+        "durability": "durable",
+        "statements": [{"select": {"from": "work", "where": {"in": ["id", [id0, id1]]}, "fields": ["id", "state"], "limit": 5}}]
+    }))
+    .unwrap();
+    let rd = sa.blocking_execute("t", "s", &read_dur).unwrap();
+    assert_eq!(rd.durability, Some(Durability::Tracked));
+    assert!(!rd.committed_at_least(Durability::Durable));
+
+    // Resume shipping -> durable read succeeds at Durable.
+    gate.hold.store(false, Ordering::SeqCst);
+    let sh = a.shipper(&key()).unwrap();
+    sh.flush().unwrap();
+    let rd2 = sa.blocking_execute("t", "s", &read_dur).unwrap();
+    assert_eq!(rd2.durability, Some(Durability::Durable));
+    assert!(rd2.committed_at_least(Durability::Durable));
+
+    // Durable batch with one live item and one stale token commits at Durable
+    // while reporting `Applied` and `Stale` separately.
+    let batch_prog: Program = serde_json::from_value(json!({
+        "request_id": "rn-mix",
+        "issued_at": T0,
+        "durability": "durable",
+        "statements": [{
+            "renew": {
+                "queue": "work",
+                "items": [
+                    {"id": id0, "token": tok0},
+                    {"id": id1, "token": "wrong-token"}
+                ],
+                "lease": "120s",
+                "require_all": false
+            }
+        }]
+    }))
+    .unwrap();
+    let br = sa.blocking_execute("t", "s", &batch_prog).unwrap();
+    assert!(br.committed_at_least(Durability::Durable));
+    let fireweed_dsl::StatementResult::LeaseItems(res) =
+        br.statement_result(&batch_prog, 0).unwrap()
+    else {
+        panic!("expected LeaseItems");
+    };
+    assert_eq!(res[0].status, fireweed_dsl::LeaseStatus::Applied);
+    assert_eq!(res[1].status, fireweed_dsl::LeaseStatus::Stale);
+}
+
+/// A `durable` write that timed out at `tracked` replays at `durable` once the
+/// log as of the replay ships (even if a later commit is still held); and a
+/// write whose space is fenced during its wait returns `NotOwner`, after which
+/// resending to the new owner runs or replays cleanly (API-008 §Durability).
+#[test]
+fn replay_recheck_and_fenced_after_commit() {
+    let store_dir = scratch("store");
+    let gate = Arc::new(Gate {
+        inner: DirLogStore::new(store_dir.clone()),
+        hold: AtomicBool::new(false),
+    });
+    let store: Arc<dyn LogStore> = gate.clone();
+    let mut s = shipping(&store, 1);
+    s.durable_wait = Duration::from_millis(80);
+    let (a, sa) = local(&scratch("a"), Some(s));
+    create(&sa);
+
+    // 1. Write at durable while shipping is held -> commits at Tracked.
+    gate.hold.store(true, Ordering::SeqCst);
+    let r1 = enqueue(&sa, "e1", keys("k", 2), Some(Durability::Durable)).unwrap();
+    assert_eq!(r1.durability, Some(Durability::Tracked));
+    assert!(!r1.committed_at_least(Durability::Durable));
+
+    // Resume shipping until e1 ships, then verify replay reaches Durable.
+    gate.hold.store(false, Ordering::SeqCst);
+    a.shipper(&key()).unwrap().flush().unwrap();
+    let r_replay = enqueue(&sa, "e1", keys("k", 2), Some(Durability::Durable)).unwrap();
+    assert!(r_replay.replayed);
+    assert!(r_replay.committed_at_least(Durability::Durable));
+
+    // 2. Hold shipping on `a`, write e2 (never ships from `a`), then epoch 2
+    //    opens the space directly against the underlying store and writes a
+    //    takeover record. Unholding `a` and writing e3 at durable fences `a`
+    //    with `NotOwner`. Resending to `b`: e1 replays (shipped), e3 runs fresh.
+    gate.hold.store(true, Ordering::SeqCst);
+    let _ = enqueue(&sa, "e2", keys("m", 1), Some(Durability::Tracked)).unwrap();
+    let direct: Arc<dyn LogStore> = Arc::new(DirLogStore::new(store_dir));
+    let (_b, sb) = local(&scratch("b"), Some(shipping(&direct, 2)));
+    assert!(sb.blocking_get_schema("t", "s").unwrap().is_some());
+    gate.hold.store(false, Ordering::SeqCst);
+    let err = enqueue(&sa, "e3", keys("z", 1), Some(Durability::Durable)).unwrap_err();
+    assert_eq!(err, Error::NotOwner);
+
+    // On the new owner `b`: e1 replays, e3 runs fresh!
+    let b_e1 = enqueue(&sb, "e1", keys("k", 2), Some(Durability::Durable)).unwrap();
+    assert!(b_e1.replayed);
+    assert!(b_e1.committed_at_least(Durability::Durable));
+    let b_e3 = enqueue(&sb, "e3", keys("z", 1), Some(Durability::Durable)).unwrap();
+    assert!(!b_e3.replayed);
+    assert!(b_e3.committed_at_least(Durability::Durable));
 }

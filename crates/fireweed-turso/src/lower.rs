@@ -2,7 +2,7 @@
 //! bound parameters. Values are bound, never spliced into
 //! SQL; names in SQL are validated DSL names.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use fireweed_dsl::check::{
     CmpOp, Column, Expr, Kind, Obj as DslObj, Operand, QueueObj, RPred, TableObj,
@@ -160,6 +160,7 @@ pub fn json_path(p: &[String]) -> String {
 /// The object being lowered. A statement's own object is aliased `o`, or
 /// by its table name in an `UPDATE`; a lookup into another object of the
 /// space gets the alias `<alias>_x`.
+#[derive(Clone)]
 pub struct Obj<'a> {
     pub table: String,
     pub kind: Kind,
@@ -169,6 +170,7 @@ pub struct Obj<'a> {
     pub expires: bool,
     pub alias: String,
     fields: &'a BTreeMap<String, FieldDecl>,
+    item_params: Option<&'a HashMap<(String, FieldType), usize>>,
 }
 
 pub const ACTIVE: &str = "('pending', 'leased')";
@@ -190,6 +192,7 @@ impl<'a> Obj<'a> {
             expires: false,
             alias: alias.into(),
             fields: &q.decl.fields,
+            item_params: None,
         }
     }
 
@@ -202,12 +205,19 @@ impl<'a> Obj<'a> {
             expires: t.decl.expire_after_write.is_some(),
             alias: alias.into(),
             fields: &t.decl.fields,
+            item_params: None,
         }
     }
 
     /// The object as used by an `UPDATE` or `DELETE`, named by its table.
     pub fn for_write(mut self) -> Obj<'a> {
         self.alias = self.table.clone();
+        self
+    }
+
+    /// Binds per-item parameter slots (`i.p{slot}`) for a `settle` or `renew`.
+    pub fn with_item_params(mut self, m: &'a HashMap<(String, FieldType), usize>) -> Obj<'a> {
+        self.item_params = Some(m);
         self
     }
 
@@ -298,6 +308,13 @@ impl<'a> Obj<'a> {
                     ),
                 }
             }
+            Operand::ItemParam(name, ty) => {
+                let slot = self
+                    .item_params
+                    .and_then(|m| m.get(&(name.clone(), *ty)))
+                    .ok_or_else(|| Error::Invalid(format!("unknown item param {name:?}")))?;
+                format!("i.p{slot}")
+            }
         })
     }
 
@@ -305,6 +322,10 @@ impl<'a> Obj<'a> {
     pub fn json_operand(&self, q: &mut Q, o: &Operand) -> Result<String> {
         Ok(match o {
             Operand::Literal(Value::Null, _) => "json('null')".into(),
+            Operand::ItemParam(..) => {
+                let expr = self.operand(q, o)?;
+                format!("CASE WHEN {expr} IS NULL THEN json('null') ELSE json({expr}) END")
+            }
             other => format!("json({})", self.operand(q, other)?),
         })
     }

@@ -301,13 +301,15 @@ pub enum Operand {
     Now(i64),
     /// A value inside a queue item's body.
     Path(Vec<String>, FieldType),
+    /// A per-item parameter in `settle` or `renew` (`set` / `body`).
+    ItemParam(String, FieldType),
 }
 
 impl Operand {
     pub fn ty(&self) -> FieldType {
         match self {
             Operand::Column(c) => c.ty,
-            Operand::Literal(_, t) | Operand::Path(_, t) => *t,
+            Operand::Literal(_, t) | Operand::Path(_, t) | Operand::ItemParam(_, t) => *t,
             Operand::Now(_) => FieldType::Timestamp,
         }
     }
@@ -446,11 +448,20 @@ pub struct RClaim {
     pub eligible_at: Option<Operand>,
 }
 
+/// A resolved item reference in `settle` or `renew`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RLeaseItem {
+    pub id: i64,
+    pub token: String,
+    pub version: Option<i64>,
+    pub params: BTreeMap<String, Value>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RSettle {
     pub queue: QueueObj,
     pub outcome: Outcome,
-    pub items: Vec<(i64, String)>,
+    pub items: Vec<RLeaseItem>,
     pub after_ms: i64,
     pub set: Vec<(Column, Expr)>,
     pub body: Vec<RPatch>,
@@ -460,8 +471,10 @@ pub struct RSettle {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RRenew {
     pub queue: QueueObj,
-    pub items: Vec<(i64, String)>,
-    pub lease_ms: i64,
+    pub items: Vec<RLeaseItem>,
+    pub lease_ms: Option<i64>,
+    pub set: Vec<(Column, Expr)>,
+    pub body: Vec<RPatch>,
     pub require_all: bool,
 }
 
@@ -482,7 +495,9 @@ pub struct RUpdate {
 pub struct RDelete {
     pub obj: Obj,
     pub sel: Selection,
+    pub leased: DeleteLeasedPolicy,
     pub limit: u32,
+    pub on_limit: OnLimit,
     pub expect: Option<Expect>,
 }
 
@@ -527,25 +542,34 @@ pub struct Resolved {
 /// find its request record and whether the request has expired.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
-    /// SHA-256 of the program's canonical JSON, hex: what a request record
-    /// keeps to tell a replay from a different program under the same id.
-    pub fingerprint: String,
+    /// SHA-256 of the program's canonical JSON, hex: present only when the
+    /// program carries a `request_id` (ADR-027 D72).
+    pub fingerprint: Option<String>,
     /// `issued_at` in microseconds since the Unix epoch. Always present with
     /// a request id.
     pub issued_at: Option<i64>,
 }
 
-/// The program's [`Request`]. It needs no schema, so an executor takes it
-/// first, then calls [`resolve`] with the space's schema.
+/// The program's [`Request`]. Checks program size once and computes the
+/// SHA-256 fingerprint only when `request_id` is present (ADR-027 D72).
 pub fn request(p: &Program) -> Result<Request> {
     use sha2::Digest;
+    if p.request_id.as_deref() == Some("") {
+        return invalid("request_id can't be empty");
+    }
     let issued_at = issued_at(p)?;
     let canonical = serde_json::to_vec(p).map_err(|e| Error::Invalid(e.to_string()))?;
-    Ok(Request {
-        fingerprint: sha2::Sha256::digest(&canonical)
+    if canonical.len() > MAX_PROGRAM_BYTES {
+        return invalid("program larger than 8 MiB");
+    }
+    let fingerprint = p.request_id.is_some().then(|| {
+        sha2::Sha256::digest(&canonical)
             .iter()
             .map(|b| format!("{b:02x}"))
-            .collect(),
+            .collect()
+    });
+    Ok(Request {
+        fingerprint,
         issued_at,
     })
 }
@@ -568,11 +592,20 @@ pub fn resolve(s: &Schema, p: &Program) -> Result<Resolved> {
     if canonical.len() > MAX_PROGRAM_BYTES {
         return invalid("program larger than 8 MiB");
     }
+    resolve_checked(s, p)
+}
+
+/// Checks `p` against `s` and resolves it without re-serializing `p`, when
+/// [`request`] has already checked its byte size.
+pub fn resolve_checked(s: &Schema, p: &Program) -> Result<Resolved> {
     if p.statements.is_empty() || p.statements.len() > MAX_STATEMENTS {
         return invalid("a program has 1 to 64 statements");
     }
+    if p.request_id.as_deref() == Some("") {
+        return invalid("request_id can't be empty");
+    }
     let writes = p.statements.iter().any(Statement::writes);
-    if writes && p.request_id.as_deref().is_none_or(str::is_empty) {
+    if p.request_id.is_none() && p.statements.iter().any(|st| !st.allows_no_request_id()) {
         return invalid("a program that writes needs a request_id");
     }
     issued_at(p)?;
@@ -604,6 +637,7 @@ struct Ctx<'a> {
     schema: &'a Schema,
     obj: Obj,
     params: &'a Params,
+    item_params: Option<&'a [RLeaseItem]>,
 }
 
 fn ctx<'a>(s: &'a Schema, name: &str, params: &'a Params) -> Result<Ctx<'a>> {
@@ -624,6 +658,7 @@ fn ctx<'a>(s: &'a Schema, name: &str, params: &'a Params) -> Result<Ctx<'a>> {
         schema: s,
         obj,
         params,
+        item_params: None,
     })
 }
 
@@ -752,10 +787,27 @@ impl Ctx<'_> {
             }
             return Ok(o);
         }
-        let lit = match v {
-            Value::Object(m) if m.len() == 1 && m.contains_key("param") => {
-                self.param(&m["param"])?
+        if let Value::Object(m) = v
+            && m.len() == 1
+            && let Some(pname) = m.get("param")
+        {
+            let name = pname
+                .as_str()
+                .ok_or_else(|| Error::Invalid("param names are strings".into()))?;
+            if let Some(items) = self.item_params
+                && items
+                    .first()
+                    .is_some_and(|first| first.params.contains_key(name))
+            {
+                for it in items {
+                    literal(it.params[name].clone(), ty)?;
+                }
+                return Ok(Operand::ItemParam(name.to_owned(), ty));
             }
+            let lit = self.param(pname)?;
+            return Ok(Operand::Literal(literal(lit, ty)?, ty));
+        }
+        let lit = match v {
             Value::Object(m) if m.len() == 1 && m.contains_key("value") => m["value"].clone(),
             other => other.clone(),
         };
@@ -968,9 +1020,19 @@ impl Ctx<'_> {
             .collect()
     }
 
-    fn items(&self, items: &[ItemRef]) -> Result<Vec<(i64, String)>> {
+    fn items(&self, items: &[ItemRef]) -> Result<Vec<RLeaseItem>> {
         if items.is_empty() || items.len() > MAX_ROWS {
             return invalid("1 to 1000 items");
+        }
+        let mut seen_ids = BTreeSet::new();
+        let expected_keys: BTreeSet<&String> = items[0].params.keys().collect();
+        for k in &expected_keys {
+            if !valid_name(k) {
+                return invalid(format!("item param name {k:?}"));
+            }
+            if self.params.contains_key(*k) {
+                return invalid(format!("item param {k:?} is also a program param"));
+            }
         }
         items
             .iter()
@@ -979,11 +1041,33 @@ impl Ctx<'_> {
                     Operand::Literal(Value::Number(n), _) => n.as_i64().expect("checked int"),
                     _ => return invalid("an item id is a literal or a param"),
                 };
+                if !seen_ids.insert(id) {
+                    return invalid(format!("duplicate item id {id}"));
+                }
                 let token = match self.operand(&i.token, FieldType::Text)? {
                     Operand::Literal(Value::String(s), _) => s,
                     _ => return invalid("a token is a literal or a param"),
                 };
-                Ok((id, token))
+                let version = match &i.version {
+                    None => None,
+                    Some(v) => match self.operand(v, FieldType::Int)? {
+                        Operand::Literal(Value::Number(n), _) => {
+                            Some(n.as_i64().expect("checked int"))
+                        }
+                        _ => return invalid("a version is an integer literal or a param"),
+                    },
+                };
+                if i.params.len() != expected_keys.len()
+                    || !i.params.keys().all(|k| expected_keys.contains(k))
+                {
+                    return invalid("every item must carry the same param names");
+                }
+                Ok(RLeaseItem {
+                    id,
+                    token,
+                    version,
+                    params: i.params.clone(),
+                })
             })
             .collect()
     }
@@ -1138,7 +1222,7 @@ fn pred_columns<'p>(p: &'p RPred, out: &mut Vec<&'p Column>) -> bool {
                 true
             }
             Operand::Path(..) => false,
-            Operand::Literal(..) | Operand::Now(_) => true,
+            Operand::Literal(..) | Operand::Now(_) | Operand::ItemParam(..) => true,
         }
     }
     match p {
@@ -1340,30 +1424,45 @@ fn statement(s: &Schema, st: &Statement, params: &Params) -> Result<RStatement> 
             })
         }
         Statement::Settle(x) => {
-            let c = ctx(s, &x.queue, params)?;
+            let mut c = ctx(s, &x.queue, params)?;
             let queue = c.queue()?;
             if x.after.is_some() && !matches!(x.outcome, Outcome::Retry | Outcome::Release) {
                 return invalid("after is for retry and release");
             }
+            let items = c.items(&x.items)?;
+            c.item_params = Some(&items);
+            let set = c.assignments(&x.set, false)?;
+            let body = c.patches(&x.body)?;
             RStatement::Settle(RSettle {
-                items: c.items(&x.items)?,
+                items,
                 after_ms: x.after.map_or(0, |d| d.0),
-                set: c.assignments(&x.set, false)?,
-                body: c.patches(&x.body)?,
+                set,
+                body,
                 require_all: x.require_all,
                 outcome: x.outcome,
                 queue,
             })
         }
         Statement::Renew(r) => {
-            let c = ctx(s, &r.queue, params)?;
+            let mut c = ctx(s, &r.queue, params)?;
             let queue = c.queue()?;
-            if r.lease.0 <= 0 {
+            if r.lease.is_none() && r.set.is_empty() && r.body.is_empty() {
+                return invalid("a renew needs lease, set or body");
+            }
+            if let Some(d) = r.lease
+                && d.0 <= 0
+            {
                 return invalid("a lease is longer than 0");
             }
+            let items = c.items(&r.items)?;
+            c.item_params = Some(&items);
+            let set = c.assignments(&r.set, false)?;
+            let body = c.patches(&r.body)?;
             RStatement::Renew(RRenew {
-                items: c.items(&r.items)?,
-                lease_ms: r.lease.0,
+                items,
+                lease_ms: r.lease.map(|d| d.0),
+                set,
+                body,
                 require_all: r.require_all,
                 queue,
             })
@@ -1397,9 +1496,17 @@ fn statement(s: &Schema, st: &Statement, params: &Params) -> Result<RStatement> 
         }
         Statement::Delete(d) => {
             let c = ctx(s, &d.target, params)?;
+            if c.obj.kind() == Kind::Table && d.leased != DeleteLeasedPolicy::Any {
+                return invalid("leased is for queues");
+            }
+            if d.on_limit == OnLimit::Step && d.expect.is_some() {
+                return invalid("a stepped delete has no expect");
+            }
             RStatement::Delete(RDelete {
                 sel: c.selection(&d.filter, &d.ids, &d.keys)?,
+                leased: d.leased,
                 limit: limit(d.limit, DEFAULT_UPDATE_LIMIT, MAX_UPDATE)?,
+                on_limit: d.on_limit,
                 expect: d.expect,
                 obj: c.obj,
             })

@@ -2,7 +2,10 @@
 
 use std::collections::BTreeSet;
 
-use fireweed_dsl::{Error, Program, RejectReason, Response, Schema, Status, from_yaml};
+use fireweed_dsl::{
+    Durability, Error, InsertStatus, LeaseStatus, Program, RejectReason, Response, Schema,
+    StatementResult, Status, from_yaml,
+};
 use serde_json::{Value, json};
 
 use crate::*;
@@ -2069,4 +2072,636 @@ pub fn site_schema_change<E: Harness>(e: &E) {
         rows(&r, 1),
         vec![json!({"key": "c15-gus", "campaign": "c15", "state": "pending", "channel": "sms"})]
     );
+}
+
+/// Unified `renew` with `set`/`body` and optional `lease`, returning each
+/// applied item's new `version`; `version` checks in `renew` and `settle`
+/// under `require_all: false` and `true`; and a committed batch containing a
+/// `Stale` item alongside an `Applied` one (ADR-027 D71, D73).
+pub fn renew_patches_fenced_and_version_checked<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "renew-d71");
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+    run(
+        &mut c,
+        &sp,
+        "request_id: i1\nstatements:\n  - insert: {into: work, rows: [{key: a, step: 0, body: {n: 0}}, {key: b, step: 0}]}\n",
+    );
+    let claim = run(
+        &mut c,
+        &sp,
+        "statements:\n  - claim: {from: work, limit: 2, lease: 30s, worker: w1}\n",
+    );
+    let items = rows(&claim, 0);
+    let (a_id, a_tok, a_ver) = (
+        items[0]["id"].as_i64().unwrap(),
+        items[0]["token"].as_str().unwrap().to_owned(),
+        items[0]["version"].as_i64().unwrap(),
+    );
+    let (b_id, b_tok, b_ver) = (
+        items[1]["id"].as_i64().unwrap(),
+        items[1]["token"].as_str().unwrap().to_owned(),
+        items[1]["version"].as_i64().unwrap(),
+    );
+    let due_sel = run(
+        &mut c,
+        &sp,
+        "statements:\n  - select: {from: work, where: {eq: [key, a]}, fields: [due_at], limit: 1}\n",
+    );
+    let a_due = rows(&due_sel, 0)[0]["due_at"].clone();
+
+    // 1. Token-fenced renew WITHOUT `lease`: updates `set` and `body`, keeps
+    //    `due_at`, `state`, `lease_owner`, `attempts`, advances `version` once,
+    //    and returns the new version.
+    c.set_now(Some("2030-01-01T00:00:10Z"));
+    let r = run(
+        &mut c,
+        &sp,
+        &format!(
+            r#"
+request_id: rn1
+statements:
+  - renew:
+      queue: work
+      items: [{{id: {a_id}, token: "{a_tok}", version: {a_ver}}}]
+      set: {{step: 1}}
+      body: [{{set: /n, value: 1}}]
+  - select:
+      from: work
+      where: {{eq: [key, a]}}
+      fields: [state, due_at, lease_owner, attempts, version, step, body]
+      limit: 1
+"#
+        ),
+    );
+    assert_eq!(r.status, Status::Committed);
+    assert_eq!(rows(&r, 0)[0]["status"], "ok");
+    let a_ver2 = rows(&r, 0)[0]["version"].as_i64().unwrap();
+    assert!(a_ver2 > a_ver, "version advances: {a_ver} -> {a_ver2}");
+    let row_a = &rows(&r, 1)[0];
+    assert_eq!(row_a["state"], "leased");
+    assert_eq!(
+        row_a["due_at"], a_due,
+        "due_at unchanged when lease omitted"
+    );
+    assert_eq!(row_a["lease_owner"], "w1");
+    assert_eq!(row_a["attempts"], 1);
+    assert_eq!(row_a["version"], a_ver2);
+    assert_eq!(row_a["step"], 1);
+    assert_eq!(row_a["body"], json!({"n": 1}));
+
+    // 2. Old claim version fails check (`stale` under require_all: false);
+    //    mixed batch with live `b` commits with Applied + Stale!
+    let mixed_doc = format!(
+        r#"
+request_id: rn2
+statements:
+  - renew:
+      queue: work
+      items:
+        - {{id: {a_id}, token: "{a_tok}", version: {a_ver}}}
+        - {{id: {b_id}, token: "{b_tok}", version: {b_ver}}}
+      lease: 60s
+      set: {{step: 2}}
+"#
+    );
+    let mixed_prog = program(&mut c, &sp, &mixed_doc);
+    let r = c.execute(TENANT, &sp, &mixed_prog).unwrap();
+    assert!(r.committed_at_least(Durability::Tracked));
+    let StatementResult::LeaseItems(res) = r.statement_result(&mixed_prog, 0).unwrap() else {
+        panic!("expected LeaseItems result");
+    };
+    assert_eq!(res.len(), 2);
+    assert_eq!(
+        (res[0].id, res[0].status, res[0].version),
+        (a_id, LeaseStatus::Stale, None)
+    );
+    assert_eq!((res[1].id, res[1].status), (b_id, LeaseStatus::Applied));
+    let b_ver2 = res[1].version.expect("applied renew returns version");
+    assert!(b_ver2 > b_ver);
+
+    // 3. `require_all: true` rejects with `stale_lease` on version mismatch and
+    //    rolls back the live sibling too.
+    let r = run(
+        &mut c,
+        &sp,
+        &format!(
+            r#"
+request_id: rn3
+statements:
+  - renew:
+      queue: work
+      items:
+        - {{id: {a_id}, token: "{a_tok}", version: {a_ver}}}
+        - {{id: {b_id}, token: "{b_tok}", version: {b_ver2}}}
+      set: {{step: 99}}
+      require_all: true
+"#
+        ),
+    );
+    assert_eq!(r.status, Status::Rejected);
+    assert_eq!(
+        r.rejected.as_ref().unwrap().reason,
+        RejectReason::StaleLease
+    );
+    assert!(!r.committed_at_least(Durability::FireAndForget));
+    let check_b = run(
+        &mut c,
+        &sp,
+        "statements:\n  - select: {from: work, where: {eq: [key, b]}, fields: [step, version, due_at], limit: 1}\n",
+    );
+    assert_eq!(rows(&check_b, 0)[0]["step"], 2, "rolled back");
+    assert_eq!(rows(&check_b, 0)[0]["version"], b_ver2);
+    // `b`'s lease was extended by 60s at 00:00:10 -> 00:01:10; `a`'s was not (00:00:30).
+    assert_ne!(rows(&check_b, 0)[0]["due_at"], a_due);
+
+    // 4. Returned `a_ver2` passes a `settle` version check; stale `b_ver` does not.
+    let r = run(
+        &mut c,
+        &sp,
+        &format!(
+            r#"
+statements:
+  - settle:
+      queue: work
+      outcome: complete
+      items:
+        - {{id: {a_id}, token: "{a_tok}", version: {a_ver2}}}
+        - {{id: {b_id}, token: "{b_tok}", version: {b_ver}}}
+"#
+        ),
+    );
+    assert_eq!(
+        rows(&r, 0),
+        vec![
+            json!({"id": a_id, "status": "ok"}),
+            json!({"id": b_id, "status": "stale"}),
+        ]
+    );
+}
+
+/// One `renew` and one `settle` write distinct per-item `params` across all
+/// field types (`text`, `int`, `float`, `bool`, `timestamp`, `json`,
+/// `text_set`) and JSON `null` in body patches, and reindex `text_set` fields
+/// (ADR-027 D71).
+pub fn per_item_params_for_settle_and_renew<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "item-params");
+    let mut s: Schema = from_yaml(SCHEMA).unwrap();
+    s.version = 2;
+    let fields = &mut s.queues.get_mut("work").unwrap().fields;
+    fields.insert("flag".into(), from_yaml("{type: bool}").unwrap());
+    fields.insert("seen".into(), from_yaml("{type: timestamp}").unwrap());
+    fields.insert("meta".into(), from_yaml("{type: json}").unwrap());
+    c.apply_schema(TENANT, &sp, &s, Some(1)).unwrap();
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+
+    run(
+        &mut c,
+        &sp,
+        "request_id: i1\nstatements:\n  - insert: {into: work, rows: [{key: x, body: {keep: 1}}, {key: y, body: {keep: 2}}]}\n",
+    );
+    let cl = run(
+        &mut c,
+        &sp,
+        "statements:\n  - claim: {from: work, limit: 2, lease: 60s, worker: w1}\n",
+    );
+    let items = rows(&cl, 0);
+    let (x_id, x_tok) = (
+        items[0]["id"].as_i64().unwrap(),
+        items[0]["token"].as_str().unwrap(),
+    );
+    let (y_id, y_tok) = (
+        items[1]["id"].as_i64().unwrap(),
+        items[1]["token"].as_str().unwrap(),
+    );
+
+    // Batch `renew` with distinct per-item params for every field type + JSON null.
+    let r = run(
+        &mut c,
+        &sp,
+        &json!({
+            "request_id": "rn-params",
+            "params": {"shared_campaign": "c-shared"},
+            "statements": [{
+                "renew": {
+                    "queue": "work",
+                    "lease": "120s",
+                    "items": [
+                        {
+                            "id": x_id, "token": x_tok,
+                            "params": {
+                                "e": "x@example.com",
+                                "s": 10,
+                                "sc": 1.25,
+                                "fl": true,
+                                "ts": "2030-01-02T03:04:05.123456Z",
+                                "mt": {"tag": "alpha"},
+                                "aw": ["w2", "w1"],
+                                "pv": {"ok": true}
+                            }
+                        },
+                        {
+                            "id": y_id, "token": y_tok,
+                            "params": {
+                                "e": "y@example.com",
+                                "s": 20,
+                                "sc": 2.5,
+                                "fl": false,
+                                "ts": "2030-01-03T04:05:06Z",
+                                "mt": null,
+                                "aw": ["w3"],
+                                "pv": null
+                            }
+                        }
+                    ],
+                    "set": {
+                        "campaign": {"param": "shared_campaign"},
+                        "email": {"param": "e"},
+                        "step": {"param": "s"},
+                        "score": {"param": "sc"},
+                        "flag": {"param": "fl"},
+                        "seen": {"param": "ts"},
+                        "meta": {"param": "mt"},
+                        "awaits": {"param": "aw"}
+                    },
+                    "body": [
+                        {"set": "/val", "value": {"param": "pv"}},
+                        {"append": "/log", "value": {"param": "e"}}
+                    ]
+                }
+            }]
+        })
+        .to_string(),
+    );
+    assert_eq!(r.status, Status::Committed);
+    assert_eq!(rows(&r, 0).len(), 2);
+    assert!(
+        rows(&r, 0)
+            .iter()
+            .all(|x| x["status"] == "ok" && x["version"].is_i64())
+    );
+
+    // Verify all written fields and indexed text_set lookup.
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+statements:
+  - select:
+      from: work
+      where: {eq: [campaign, c-shared]}
+      fields: [key, email, step, score, flag, seen, meta, awaits, body]
+      order_by: [{field: key}]
+      limit: 5
+  - select:
+      from: work
+      where: {contains: [awaits, w1]}
+      fields: [key]
+      limit: 5
+"#,
+    );
+    let got = rows(&r, 0);
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0]["key"], "x");
+    assert_eq!(got[0]["email"], "x@example.com");
+    assert_eq!(got[0]["step"], 10);
+    assert_eq!(got[0]["score"], 1.25);
+    assert_eq!(got[0]["flag"], true);
+    assert_eq!(
+        fireweed_dsl::time::parse(got[0]["seen"].as_str().unwrap()),
+        fireweed_dsl::time::parse("2030-01-02T03:04:05.123456Z")
+    );
+    assert_eq!(got[0]["meta"], json!({"tag": "alpha"}));
+    assert_eq!(got[0]["awaits"], json!(["w1", "w2"]));
+    assert_eq!(
+        got[0]["body"],
+        json!({"keep": 1, "val": {"ok": true}, "log": ["x@example.com"]})
+    );
+
+    assert_eq!(got[1]["key"], "y");
+    assert_eq!(got[1]["email"], "y@example.com");
+    assert_eq!(got[1]["step"], 20);
+    assert_eq!(got[1]["score"], 2.5);
+    assert_eq!(got[1]["flag"], false);
+    assert_eq!(
+        fireweed_dsl::time::parse(got[1]["seen"].as_str().unwrap()),
+        fireweed_dsl::time::parse("2030-01-03T04:05:06Z")
+    );
+    assert_eq!(got[1]["meta"], Value::Null);
+    assert_eq!(got[1]["awaits"], json!(["w3"]));
+    assert_eq!(
+        got[1]["body"],
+        json!({"keep": 2, "val": null, "log": ["y@example.com"]})
+    );
+    assert_eq!(rows(&r, 1), vec![json!({"key": "x"})]);
+
+    // Batch `settle` with per-item params (no request_id needed!).
+    let r = run(
+        &mut c,
+        &sp,
+        &json!({
+            "statements": [{
+                "settle": {
+                    "queue": "work",
+                    "outcome": "complete",
+                    "items": [
+                        {"id": x_id, "token": x_tok, "params": {"fin": "done-x", "n": 100}},
+                        {"id": y_id, "token": y_tok, "params": {"fin": null, "n": 200}}
+                    ],
+                    "set": {"step": {"param": "n"}},
+                    "body": [{"set": "/done", "value": {"param": "fin"}}]
+                }
+            }]
+        })
+        .to_string(),
+    );
+    assert_eq!(r.status, Status::Committed);
+    let r = run(
+        &mut c,
+        &sp,
+        "statements:\n  - select: {from: work, where: {eq: [campaign, c-shared]}, fields: [key, state, step, body], order_by: [{field: key}], limit: 5}\n",
+    );
+    assert_eq!(rows(&r, 0)[0]["state"], "complete");
+    assert_eq!(rows(&r, 0)[0]["step"], 100);
+    assert_eq!(rows(&r, 0)[0]["body"]["done"], "done-x");
+    assert_eq!(rows(&r, 0)[1]["state"], "complete");
+    assert_eq!(rows(&r, 0)[1]["step"], 200);
+    assert_eq!(rows(&r, 0)[1]["body"]["done"], Value::Null);
+}
+
+/// Omitting `request_id` on `claim`, `settle` and lease-only `renew` writes no
+/// `fw_requests` row; `renew` with `set`/`body` without `request_id` is
+/// `invalid`; a resent unrecorded `settle` reports `stale`; and a recorded
+/// `renew` with body `append` replays cleanly without double-appending when
+/// resent after a lost response (ADR-027 D72).
+pub fn optional_request_id_and_lost_response_replay<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "opt-rid");
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+    run(
+        &mut c,
+        &sp,
+        "request_id: ins1\nstatements:\n  - insert: {into: work, rows: [{key: k1, body: {events: []}}]}\n",
+    );
+    // `claim` without request_id commits with durability and writes no record.
+    let cl = run(
+        &mut c,
+        &sp,
+        "statements:\n  - claim: {from: work, limit: 1, lease: 30s, worker: w1}\n",
+    );
+    assert_eq!(cl.status, Status::Committed);
+    assert!(cl.request_id.is_none());
+    assert!(cl.committed_at_least(Durability::Tracked));
+    let id = rows(&cl, 0)[0]["id"].as_i64().unwrap();
+    let tok = rows(&cl, 0)[0]["token"].as_str().unwrap().to_owned();
+
+    // Lease-only `renew` without request_id succeeds.
+    let rn = run(
+        &mut c,
+        &sp,
+        &format!(
+            "statements:\n  - renew: {{queue: work, items: [{{id: {id}, token: \"{tok}\"}}], lease: 60s}}\n"
+        ),
+    );
+    assert_eq!(rn.status, Status::Committed);
+    assert_eq!(rows(&rn, 0)[0]["status"], "ok");
+
+    // `renew` with `set` or `body` without request_id is refused as `invalid`.
+    let bad = try_run(
+        &mut c,
+        &sp,
+        &format!(
+            "statements:\n  - renew: {{queue: work, items: [{{id: {id}, token: \"{tok}\"}}], body: [{{append: /events, value: e1}}]}}\n"
+        ),
+    );
+    assert!(matches!(bad, Err(Error::Invalid(_))), "{bad:?}");
+
+    // Lost response: recorded `renew` with body `append` resent identically
+    // replays and appends only once!
+    let append_doc = format!(
+        r#"
+request_id: rn-append
+issued_at: "2030-01-01T00:00:00Z"
+statements:
+  - renew:
+      queue: work
+      items: [{{id: {id}, token: "{tok}"}}]
+      body: [{{append: /events, value: sent}}]
+"#
+    );
+    let first = run(&mut c, &sp, &append_doc);
+    assert!(!first.replayed);
+    let second = run(&mut c, &sp, &append_doc);
+    assert!(second.replayed);
+    assert_eq!(second.results, first.results);
+    let body = run(
+        &mut c,
+        &sp,
+        "statements:\n  - select: {from: work, where: {eq: [key, k1]}, fields: [body], limit: 1}\n",
+    );
+    assert_eq!(rows(&body, 0)[0]["body"], json!({"events": ["sent"]}));
+
+    // Unrecorded `settle` succeeds; resending it reports `stale` and changes nothing.
+    let settle_doc = format!(
+        "statements:\n  - settle: {{queue: work, outcome: complete, items: [{{id: {id}, token: \"{tok}\"}}], set: {{step: 7}}}}\n"
+    );
+    let s1 = run(&mut c, &sp, &settle_doc);
+    assert_eq!(rows(&s1, 0), vec![json!({"id": id, "status": "ok"})]);
+    let s2 = run(&mut c, &sp, &settle_doc);
+    assert!(!s2.replayed);
+    assert_eq!(rows(&s2, 0), vec![json!({"id": id, "status": "stale"})]);
+}
+
+/// Unrecorded read-only programs report no durability (`committed_at_least` is
+/// `false`) unless they ask for `durable`, and `Response::statement_result`
+/// decodes every statement without changing the wire JSON, including fresh vs.
+/// replayed claims with surviving and deleted items (ADR-027 D73).
+pub fn read_only_durability_and_statement_result<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "read-typed");
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+
+    // Unrecorded reads with omitted, fire_and_forget, or tracked durability
+    // report `durability: None` and `committed_at_least(_) == false`.
+    for dur in [None, Some("fire_and_forget"), Some("tracked")] {
+        let mut v = json!({
+            "statements": [{"select": {"from": "work", "where": {"eq": ["key", "none"]}, "fields": ["id"], "limit": 5}}]
+        });
+        if let Some(d) = dur {
+            v["durability"] = json!(d);
+        }
+        let p: Program = serde_json::from_value(v).unwrap();
+        let r = c.execute(TENANT, &sp, &p).unwrap();
+        assert_eq!(r.status, Status::Committed);
+        assert_eq!(r.durability, None, "dur={dur:?}");
+        assert!(!r.committed_at_least(Durability::FireAndForget));
+        assert!(!r.committed_at_least(Durability::Tracked));
+        assert!(!r.committed_at_least(Durability::Durable));
+    }
+
+    // Explicit `durability: durable` read waits and reports achieved durability.
+    let p_dur: Program = serde_json::from_value(json!({
+        "durability": "durable",
+        "statements": [{"select": {"from": "work", "where": {"eq": ["key", "none"]}, "fields": ["id"], "limit": 5}}]
+    }))
+    .unwrap();
+    let r_dur = c.execute(TENANT, &sp, &p_dur).unwrap();
+    assert!(r_dur.durability.is_some());
+    assert!(r_dur.committed_at_least(Durability::Tracked));
+
+    // Typed `statement_result` across insert, claim, assert, select, pause, resume, delete.
+    let setup_prog = program(
+        &mut c,
+        &sp,
+        r#"
+request_id: s1
+statements:
+  - insert: {into: work, rows: [{key: a, step: 1}, {key: b, step: 2}]}
+  - assert: {target: work, where: {in: [key, [a, b]]}, expect: {min: 2, max: 2}}
+  - pause: {queue: work}
+  - resume: {queue: work}
+"#,
+    );
+    let r = c.execute(TENANT, &sp, &setup_prog).unwrap();
+    let StatementResult::Insert(ins) = r.statement_result(&setup_prog, 0).unwrap() else {
+        panic!("expected Insert");
+    };
+    assert_eq!(ins.len(), 2);
+    assert_eq!(ins[0].status, InsertStatus::Inserted);
+    assert_eq!(ins[0].key.as_deref(), Some("a"));
+    let StatementResult::Affected(a) = r.statement_result(&setup_prog, 1).unwrap() else {
+        panic!("expected Affected");
+    };
+    assert_eq!((a.matched, a.met), (2, Some(true)));
+    assert!(matches!(
+        r.statement_result(&setup_prog, 2).unwrap(),
+        StatementResult::Empty
+    ));
+    assert!(matches!(
+        r.statement_result(&setup_prog, 3).unwrap(),
+        StatementResult::Empty
+    ));
+
+    // Recorded claim: fresh vs. replayed with one mutated item and one deleted item.
+    let claim_prog = program(
+        &mut c,
+        &sp,
+        "request_id: cl1\nstatements:\n  - claim: {from: work, limit: 2, lease: 60s, worker: w1}\n",
+    );
+    let fresh = c.execute(TENANT, &sp, &claim_prog).unwrap();
+    assert!(!fresh.replayed);
+    let StatementResult::Claim(fresh_items) = fresh.statement_result(&claim_prog, 0).unwrap()
+    else {
+        panic!("expected Claim");
+    };
+    assert_eq!(fresh_items.len(), 2);
+    assert!(fresh_items[0].snapshot.is_some());
+    assert!(fresh_items[1].snapshot.is_some());
+    let a_id = fresh_items[0].id;
+    let b_id = fresh_items[1].id;
+
+    // Mutate `a` and delete `b`, then replay `claim_prog`.
+    run(
+        &mut c,
+        &sp,
+        &format!(
+            r#"
+request_id: mut1
+statements:
+  - update: {{target: work, ids: [{a_id}], leased: preserve, set: {{step: 42}}}}
+  - delete: {{target: work, ids: [{b_id}]}}
+"#
+        ),
+    );
+    let replay = c.execute(TENANT, &sp, &claim_prog).unwrap();
+    assert!(replay.replayed);
+    let StatementResult::Claim(replayed_items) = replay.statement_result(&claim_prog, 0).unwrap()
+    else {
+        panic!("expected Claim on replay");
+    };
+    assert_eq!(replayed_items.len(), 2);
+    let snap_a = replayed_items[0]
+        .snapshot
+        .as_ref()
+        .expect("surviving item snapshot on replay");
+    assert_eq!(snap_a.fields.get("step"), Some(&json!(42)));
+    assert!(
+        replayed_items[1].snapshot.is_none(),
+        "deleted item on replay: {:?}",
+        replayed_items[1]
+    );
+}
+
+/// Symmetric `delete` supports `leased: skip` on queues and `on_limit: step`
+/// with `more: true` and `last` cursor (API-008 §delete).
+pub fn delete_stepped_and_skip_leased<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "del-step");
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+    run(
+        &mut c,
+        &sp,
+        r#"
+request_id: f
+statements:
+  - insert:
+      into: work
+      rows:
+        - {key: d1, campaign: c1}
+        - {key: d2, campaign: c1}
+        - {key: d3, campaign: c1}
+        - {key: d4, campaign: c1}
+        - {key: d5, campaign: c1}
+  - claim: {from: work, limit: 1, lease: 60s, worker: w1, where: {eq: [key, d2]}}
+"#,
+    );
+
+    // Step 1: delete at most 2 unleased items in campaign c1 (`d2` is leased and skipped).
+    let step1_prog = program(
+        &mut c,
+        &sp,
+        r#"
+request_id: del1
+statements:
+  - delete:
+      target: work
+      where: {eq: [campaign, c1]}
+      leased: skip
+      limit: 2
+      on_limit: step
+"#,
+    );
+    let r1 = c.execute(TENANT, &sp, &step1_prog).unwrap();
+    let StatementResult::Affected(a1) = r1.statement_result(&step1_prog, 0).unwrap() else {
+        panic!("expected Affected");
+    };
+    assert_eq!((a1.matched, a1.more), (2, Some(true)));
+    let last1 = a1.last.expect("stepped delete returns last");
+
+    // Step 2: continue past `last1`; remaining 2 unleased items deleted, `more` is None.
+    let step2_prog = program(
+        &mut c,
+        &sp,
+        &format!(
+            r#"
+request_id: del2
+statements:
+  - delete:
+      target: work
+      where: {{and: [{{eq: [campaign, c1]}}, {{gt: [id, {last1}]}}]}}
+      leased: skip
+      limit: 2
+      on_limit: step
+"#
+        ),
+    );
+    let r2 = c.execute(TENANT, &sp, &step2_prog).unwrap();
+    let StatementResult::Affected(a2) = r2.statement_result(&step2_prog, 0).unwrap() else {
+        panic!("expected Affected");
+    };
+    assert_eq!((a2.matched, a2.more), (2, None));
+
+    // Only the leased item `d2` remains!
+    let rem = run(
+        &mut c,
+        &sp,
+        "statements:\n  - select: {from: work, where: {eq: [campaign, c1]}, fields: [key, state], limit: 10}\n",
+    );
+    assert_eq!(rows(&rem, 0), vec![json!({"key": "d2", "state": "leased"})]);
 }

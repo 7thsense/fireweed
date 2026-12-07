@@ -67,7 +67,7 @@ async fn roundtrip(config: &Config, tenant: &str) -> Durability {
     assert_eq!(r.status, Status::Committed, "{r:?}");
     drop(exec);
     backend.close().unwrap();
-    r.durability
+    r.durability.expect("write response has durability")
 }
 
 #[test]
@@ -158,7 +158,7 @@ async fn turso_serves_only_granted_spaces() {
     tokio::task::block_in_place(|| backend.acquire("t", "s", 1)).unwrap();
     exec.apply_schema("t", "s", &schema(), None).await.unwrap();
     let r = exec.execute("t", "s", &enqueue(None)).await.unwrap();
-    assert_eq!(r.durability, Durability::Durable);
+    assert_eq!(r.durability, Some(Durability::Durable));
     tokio::task::block_in_place(|| backend.release("t", "s")).unwrap();
     let e = exec.execute("t", "s", &enqueue(None)).await.unwrap_err();
     assert!(e.is_busy(), "{e}");

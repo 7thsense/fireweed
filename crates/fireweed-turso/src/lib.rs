@@ -497,6 +497,7 @@ impl Session {
         create: bool,
         write: bool,
         fsync: bool,
+        need_wait: bool,
         f: impl FnOnce(&mut Db, i64, &mut Counters) -> Result<(T, bool)> + Send + 'static,
     ) -> Result<(T, Wait)> {
         let h = self.space(key, create)?.ok_or(Error::SpaceNotFound)?;
@@ -541,7 +542,16 @@ impl Session {
                         return Err(e);
                     }
                 };
-                let wait = Self::settle(sp, replay)?;
+                let wait = if write {
+                    Self::settle(sp, replay)?
+                } else if need_wait {
+                    sp.shipper.clone().map(|sh| {
+                        let earlier = sh.watermarks().0;
+                        (sh, earlier)
+                    })
+                } else {
+                    None
+                };
                 Ok((out, wait))
             }));
             let panic = match r {
@@ -591,7 +601,7 @@ impl Session {
         let doc = serde_json::to_string(schema).expect("schemas serialize");
         let schema = schema.clone();
         let (tenant, space) = (tenant.to_owned(), space.to_owned());
-        let (applied, _) = self.transaction(&key, true, true, true, move |db, _, _| {
+        let (applied, _) = self.transaction(&key, true, true, true, false, move |db, _, _| {
             let schema = &schema;
             let row = db.query_opt("SELECT version, schema_doc FROM fw_space", &[])?;
             let applied = match row {
@@ -676,18 +686,24 @@ impl Session {
     /// thread: runs a program as one transaction (API-008 §Transactions).
     pub fn blocking_execute(&self, tenant: &str, space: &str, p: &Program) -> Result<Response> {
         let request = check::request(p)?;
-        let asked = asked(p);
-        let key = SpaceKey::new(tenant, space);
         let write = p.request_id.is_some() || p.statements.iter().any(|s| s.writes());
+        let asked = asked_durability(p);
+        let fsync = write && asked != Some(Durability::FireAndForget);
+        let need_wait = asked == Some(Durability::Durable);
+        let key = SpaceKey::new(tenant, space);
         let p = p.clone();
         let (mut resp, wait) = self.transaction(
             &key,
             false,
             write,
-            asked != Durability::FireAndForget,
+            fsync,
+            need_wait,
             move |db, now, counters| program(db, now, &p, &request, asked, counters),
         )?;
-        resp.durability = Self::reached(asked, &wait)?;
+        resp.durability = match asked {
+            Some(d) => Some(Self::reached(d, &wait)?),
+            None => None,
+        };
         Ok(resp)
     }
 
@@ -708,18 +724,32 @@ impl Session {
             )));
         }
         let key = SpaceKey::new(tenant, space);
-        let fsync = programs
+        let any_write = programs
             .iter()
-            .any(|p| asked(p) != Durability::FireAndForget);
+            .any(|p| p.request_id.is_some() || p.statements.iter().any(|s| s.writes()));
+        let any_durable = programs
+            .iter()
+            .any(|p| asked_durability(p) == Some(Durability::Durable));
+        let fsync = any_write
+            && programs.iter().any(|p| {
+                (p.request_id.is_some() || p.statements.iter().any(|s| s.writes()))
+                    && asked_durability(p) != Some(Durability::FireAndForget)
+            });
         let owned = programs.to_vec();
-        let (out, wait) =
-            self.transaction(&key, false, true, fsync, move |db, now, counters| {
+        let (out, wait) = self.transaction(
+            &key,
+            false,
+            any_write,
+            fsync,
+            any_durable,
+            move |db, now, counters| {
                 let mut out = vec![];
                 let mut replays = true;
                 for p in &owned {
+                    let p_asked = asked_durability(p);
                     let r = check::request(p).and_then(|request| {
                         db.batch("SAVEPOINT open")?;
-                        let r = program(db, now, p, &request, asked(p), counters);
+                        let r = program(db, now, p, &request, p_asked, counters);
                         let undo = if r.is_ok() {
                             "RELEASE SAVEPOINT open"
                         } else {
@@ -734,15 +764,22 @@ impl Session {
                     out.push(r.map(|(resp, _)| resp));
                 }
                 Ok((out, replays))
-            })?;
+            },
+        )?;
         out.into_iter()
             .zip(programs)
             .map(|(r, p)| {
                 Ok(match r {
-                    Ok(mut resp) => Self::reached(asked(p), &wait).map(|d| {
-                        resp.durability = d;
-                        resp
-                    }),
+                    Ok(mut resp) => match asked_durability(p) {
+                        Some(d) => Self::reached(d, &wait).map(|reached| {
+                            resp.durability = Some(reached);
+                            resp
+                        }),
+                        None => {
+                            resp.durability = None;
+                            Ok(resp)
+                        }
+                    },
                     Err(e) => Err(e),
                 })
             })
@@ -754,16 +791,17 @@ impl Session {
     /// calling thread.
     pub fn blocking_sweep(&self, tenant: &str, space: &str, batch: u32) -> Result<Swept> {
         let key = SpaceKey::new(tenant, space);
-        let (out, _) = self.transaction(&key, false, true, true, move |db, now, counters| {
-            let schema = load_schema(db)?.0;
-            let mut run = Run {
-                db,
-                schema: &schema,
-                now,
-                counters,
-            };
-            Ok((run.sweep(batch as i64, schema.request_retention.0)?, false))
-        })?;
+        let (out, _) =
+            self.transaction(&key, false, true, true, false, move |db, now, counters| {
+                let schema = load_schema(db)?.0;
+                let mut run = Run {
+                    db,
+                    schema: &schema,
+                    now,
+                    counters,
+                };
+                Ok((run.sweep(batch as i64, schema.request_retention.0)?, false))
+            })?;
         Ok(out)
     }
 
@@ -827,10 +865,18 @@ fn upgrade_layout(db: &mut Db) -> Result<()> {
     Ok(())
 }
 
-/// The level a program asks for; `durable` by default (API-008
-/// §Durability).
-fn asked(p: &Program) -> Durability {
-    p.durability.unwrap_or(Durability::Durable)
+/// The durability level a program asks for (API-008 §Durability, ADR-027 D73).
+/// Writing or recorded programs default to `durable`; unrecorded read-only
+/// programs wait for nothing (`None`) unless they explicitly name `durable`.
+fn asked_durability(p: &Program) -> Option<Durability> {
+    let writes = p.request_id.is_some() || p.statements.iter().any(|s| s.writes());
+    if writes {
+        Some(p.durability.unwrap_or(Durability::Durable))
+    } else if p.durability == Some(Durability::Durable) {
+        Some(Durability::Durable)
+    } else {
+        None
+    }
 }
 
 /// The space's schema and request horizon.
@@ -878,7 +924,7 @@ fn program(
     now: i64,
     p: &Program,
     request: &check::Request,
-    asked: Durability,
+    asked: Option<Durability>,
     counters: &mut Counters,
 ) -> Result<(Response, bool)> {
     let (schema, horizon) = cached_schema(db, counters)?;
@@ -905,9 +951,9 @@ fn program(
             recorded = Some((r[0].text()?.to_owned(), r[1].opt_text()?.map(str::to_owned)));
         }
     }
-    let r = check::resolve(schema, p)?;
+    let r = check::resolve_checked(schema, p)?;
     if let Some((rfp, resp)) = recorded {
-        if rfp != request.fingerprint {
+        if Some(rfp.as_str()) != request.fingerprint.as_deref() {
             return Err(Error::RequestIdConflict);
         }
         let mut resp = record::decode(
@@ -954,11 +1000,17 @@ fn program(
              VALUES (?1, ?2, ?3, ?4)",
             &[
                 Val::T(rid.clone()),
-                Val::T(request.fingerprint.clone()),
+                Val::T(
+                    request
+                        .fingerprint
+                        .clone()
+                        .expect("fingerprint whenever request_id is set"),
+                ),
                 Val::T(record::encode(&rec)),
                 Val::I(issued),
             ],
         )?;
     }
-    Ok((resp, false))
+    let no_write = p.request_id.is_none() && !p.statements.iter().any(|s| s.writes());
+    Ok((resp, no_write))
 }

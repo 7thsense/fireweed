@@ -277,7 +277,7 @@ fn a_program_has_a_request_and_a_bounded_size() {
                 &format!(
                     "{{request_id: \"\", issued_at: 2030-01-01T00:00:00Z, statements: [{pause}]}}"
                 ),
-                "a program that writes needs a request_id",
+                "request_id can't be empty",
             ),
             (
                 &format!("{{request_id: r, statements: [{pause}]}}"),
@@ -586,7 +586,12 @@ fn inserts_are_checked() {
 #[test]
 fn claims_settles_and_renewals_are_checked() {
     let claim = |rest: &str| format!("claim: {{from: work, worker: w, {rest}}}");
-    let items = |n: usize| vec!["{id: 1, token: t}"; n].join(", ");
+    let items = |n: usize| {
+        (1..=n)
+            .map(|i| format!("{{id: {i}, token: t}}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     refused(
         &[
             (
@@ -644,6 +649,34 @@ fn claims_settles_and_renewals_are_checked() {
                 "renew: {queue: work, items: [{id: 1, token: t}], lease: 0}",
                 "a lease is longer than 0",
             ),
+            (
+                "renew: {queue: work, items: [{id: 1, token: t}]}",
+                "a renew needs lease, set or body",
+            ),
+            (
+                "renew: {queue: work, items: [{id: 1, token: t}, {id: 1, token: t2}], lease: 1s}",
+                "duplicate item id 1",
+            ),
+            (
+                "settle: {queue: work, outcome: complete, items: [{id: 1, token: t}, {id: 1, token: t2}]}",
+                "duplicate item id 1",
+            ),
+            (
+                "renew: {queue: work, items: [{id: 1, token: t, version: nope}], lease: 1s}",
+                "\"nope\" is not a Int",
+            ),
+            (
+                "renew: {queue: work, items: [{id: 1, token: t, params: {n: 1}}], set: {step: {param: n}}}",
+                "item param \"n\" is also a program param",
+            ),
+            (
+                "renew: {queue: work, items: [{id: 1, token: t, params: {a: 1}}, {id: 2, token: t2, params: {b: 1}}], set: {step: {param: a}}}",
+                "every item must carry the same param names",
+            ),
+            (
+                "renew: {queue: work, items: [{id: 1, token: t, params: {v: 1}}, {id: 2, token: t2, params: {v: bad}}], set: {step: {param: v}}}",
+                "\"bad\" is not a Int",
+            ),
             ("pause: {queue: slots}", "slots is not a queue"),
             ("resume: {queue: nope}", "no queue or table \"nope\""),
         ],
@@ -659,9 +692,213 @@ fn claims_settles_and_renewals_are_checked() {
         items(1000)
     ));
     accept(
-        "settle: {queue: work, outcome: release, after: 1s, items: [{id: {param: n}, token: {param: s}}]}",
+        "settle: {queue: work, outcome: release, after: 1s, items: [{id: {param: n}, token: {param: s}, version: {param: n}, params: {d: \"a\"}}], set: {campaign: {param: d}}, body: [{set: /d, value: {param: d}}]}",
     );
     accept("renew: {queue: work, items: [{id: 1, token: t}], lease: 1s}");
+    accept(
+        "renew: {queue: work, items: [{id: 1, token: t, version: 3, params: {d: \"x\", k: 2}}, {id: 2, token: t2, params: {d: \"y\", k: 5}}], set: {campaign: {param: d}, step: {add: [{field: step}, {param: k}]}}, body: [{append: /log, value: {param: d}}]}",
+    );
+}
+
+#[test]
+fn d72_optional_request_id_and_symmetric_delete_are_checked() {
+    let s = schema();
+    let ok = |doc: &str| {
+        let p: Program = from_yaml(doc).unwrap();
+        let req = check::request(&p).unwrap();
+        assert_eq!(req.fingerprint, None);
+        check::resolve(&s, &p).unwrap();
+    };
+    // D72: claim, settle, and lease-only renew may omit request_id.
+    ok("{statements: [{claim: {from: work, limit: 10, lease: 30s, worker: w}}]}");
+    ok("{statements: [{settle: {queue: work, outcome: complete, items: [{id: 1, token: t}]}}]}");
+    ok("{statements: [{renew: {queue: work, items: [{id: 1, token: t}], lease: 30s}}]}");
+    ok(
+        "{statements: [{claim: {from: work, limit: 1, lease: 30s, worker: w}}, {select: {from: work, where: {eq: [id, 1]}, fields: [id], limit: 1}}]}",
+    );
+
+    // Any other write without request_id is refused.
+    refused(
+        &[
+            (
+                "{statements: [{renew: {queue: work, items: [{id: 1, token: t}], lease: 30s, set: {step: 1}}}]}",
+                "a program that writes needs a request_id",
+            ),
+            (
+                "{statements: [{renew: {queue: work, items: [{id: 1, token: t}], body: [{set: /a, value: 1}]}}]}",
+                "a program that writes needs a request_id",
+            ),
+            (
+                "{statements: [{insert: {into: work, rows: [{key: a}]}}]}",
+                "a program that writes needs a request_id",
+            ),
+            (
+                "{statements: [{delete: {target: work, ids: [1]}}]}",
+                "a program that writes needs a request_id",
+            ),
+            (
+                "{statements: [{update: {target: work, ids: [1], set: {n: 1}}}]}",
+                "a program that writes needs a request_id",
+            ),
+        ],
+        |doc| check::resolve(&s, &from_yaml(doc)?),
+    );
+
+    // Symmetric delete: leased and on_limit: step.
+    refused(
+        &[
+            (
+                "delete: {target: slots, keys: [{contact: c, hour: 2030-01-01T00:00:00Z}], leased: skip}",
+                "leased is for queues",
+            ),
+            (
+                "delete: {target: work, where: {eq: [campaign, a]}, limit: 10, on_limit: step, expect: {min: 1}}",
+                "a stepped delete has no expect",
+            ),
+        ],
+        resolve,
+    );
+    accept(
+        "delete: {target: work, where: {eq: [campaign, a]}, leased: skip, limit: 10, on_limit: step}",
+    );
+}
+
+#[test]
+fn response_durability_and_typed_statement_results() {
+    use fireweed_dsl::*;
+    use serde_json::json;
+
+    let read_prog: Program = from_yaml(
+        "{statements: [{select: {from: work, where: {eq: [id, 1]}, fields: [id], limit: 1}}]}",
+    )
+    .unwrap();
+    let read_resp = Response {
+        request_id: None,
+        status: Status::Committed,
+        rejected: None,
+        results: vec![json!([{"id": 1}])],
+        durability: None,
+        replayed: false,
+    };
+    assert!(!read_resp.committed_at_least(Durability::FireAndForget));
+    assert!(!read_resp.committed_at_least(Durability::Tracked));
+    assert!(!read_resp.committed_at_least(Durability::Durable));
+    assert_eq!(
+        read_resp.statement_result(&read_prog, 0).unwrap(),
+        StatementResult::Rows(vec![std::collections::BTreeMap::from([(
+            "id".into(),
+            json!(1)
+        )])])
+    );
+
+    let write_prog: Program = from_yaml(
+        r#"
+request_id: r1
+issued_at: 2030-01-01T00:00:00Z
+statements:
+  - insert: {into: work, rows: [{key: a}]}
+  - claim: {from: work, limit: 1, lease: 30s, worker: w}
+  - renew: {queue: work, items: [{id: 1, token: t1}, {id: 2, token: t2}], lease: 30s}
+  - settle: {queue: work, outcome: complete, items: [{id: 1, token: t1}]}
+  - update: {target: work, ids: [1], set: {n: 1}}
+  - pause: {queue: work}
+"#,
+    )
+    .unwrap();
+    let tracked = Response {
+        request_id: Some("r1".into()),
+        status: Status::Committed,
+        rejected: None,
+        results: vec![
+            json!([{"id": 1, "key": "a", "status": "inserted"}]),
+            json!([{"id": 1, "key": "a", "token": "t1", "attempts": 1, "priority": 0, "version": 2, "body": null, "campaign": "c"}]),
+            json!([{"id": 1, "status": "ok", "version": 3}, {"id": 2, "status": "stale"}]),
+            json!([{"id": 1, "status": "ok"}]),
+            json!({"matched": 1}),
+            json!({}),
+        ],
+        durability: Some(Durability::Tracked),
+        replayed: false,
+    };
+    assert!(tracked.committed_at_least(Durability::FireAndForget));
+    assert!(tracked.committed_at_least(Durability::Tracked));
+    assert!(!tracked.committed_at_least(Durability::Durable));
+
+    assert!(matches!(
+        tracked.statement_result(&write_prog, 0).unwrap(),
+        StatementResult::Insert(v) if v.len() == 1 && v[0].status == InsertStatus::Inserted
+    ));
+    assert!(matches!(
+        tracked.statement_result(&write_prog, 1).unwrap(),
+        StatementResult::Claim(v) if v.len() == 1 && v[0].snapshot.as_ref().unwrap().version == 2
+    ));
+    assert_eq!(
+        tracked.statement_result(&write_prog, 2).unwrap(),
+        StatementResult::LeaseItems(vec![
+            LeaseItemResult {
+                id: 1,
+                status: LeaseStatus::Applied,
+                version: Some(3),
+            },
+            LeaseItemResult {
+                id: 2,
+                status: LeaseStatus::Stale,
+                version: None,
+            },
+        ])
+    );
+    assert_eq!(
+        tracked.statement_result(&write_prog, 3).unwrap(),
+        StatementResult::LeaseItems(vec![LeaseItemResult {
+            id: 1,
+            status: LeaseStatus::Applied,
+            version: None,
+        }])
+    );
+    assert_eq!(
+        tracked.statement_result(&write_prog, 4).unwrap(),
+        StatementResult::Affected(AffectedResult {
+            matched: 1,
+            met: None,
+            more: None,
+            last: None,
+        })
+    );
+    assert_eq!(
+        tracked.statement_result(&write_prog, 5).unwrap(),
+        StatementResult::Empty
+    );
+
+    // Replayed claim with deleted item decodes snapshot: None; fresh claim refuses missing snapshot.
+    let mut replay_deleted = tracked.clone();
+    replay_deleted.replayed = true;
+    replay_deleted.results[1] = json!([{"id": 1, "token": "t1"}]);
+    assert_eq!(
+        replay_deleted.statement_result(&write_prog, 1).unwrap(),
+        StatementResult::Claim(vec![ClaimItem {
+            id: 1,
+            token: "t1".into(),
+            snapshot: None,
+        }])
+    );
+    let mut fresh_deleted = replay_deleted.clone();
+    fresh_deleted.replayed = false;
+    assert!(fresh_deleted.statement_result(&write_prog, 1).is_err());
+
+    // Rejected response refuses committed_at_least and statement_result.
+    let rejected = Response {
+        request_id: Some("r1".into()),
+        status: Status::Rejected,
+        rejected: Some(Rejection {
+            statement: 0,
+            reason: RejectReason::KeyConflict,
+        }),
+        results: vec![],
+        durability: Some(Durability::Durable),
+        replayed: false,
+    };
+    assert!(!rejected.committed_at_least(Durability::FireAndForget));
+    assert!(rejected.statement_result(&write_prog, 0).is_err());
 }
 
 #[test]

@@ -54,7 +54,7 @@ impl<'de> Deserialize<'de> for Duration {
 }
 
 /// A field's type (API-008 §Documents).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FieldType {
     Text,
@@ -210,7 +210,7 @@ pub struct Program {
     pub statements: Vec<Statement>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Durability {
     FireAndForget,
@@ -241,6 +241,18 @@ impl Statement {
             self,
             Statement::Select(_) | Statement::Read(_) | Statement::Assert(_)
         )
+    }
+
+    /// True if this statement may appear in a program without a `request_id`
+    /// (ADR-027 D72): reads, `claim`, `settle`, or a `renew` with neither
+    /// `set` nor `body`.
+    pub fn allows_no_request_id(&self) -> bool {
+        match self {
+            Statement::Select(_) | Statement::Read(_) | Statement::Assert(_) => true,
+            Statement::Claim(_) | Statement::Settle(_) => true,
+            Statement::Renew(r) => r.set.is_empty() && r.body.is_empty(),
+            _ => false,
+        }
     }
 }
 
@@ -275,13 +287,18 @@ pub struct Claim {
     pub eligible_at: Option<Value>,
 }
 
-/// An item addressed by id and lease token; each may be a literal or a
-/// `{param: …}`.
+/// An item addressed by id, lease token, optional expected version, and
+/// optional per-item `params` (API-008 §Items of settle and renew).
+/// `id`, `token` and `version` may be literals or program `{param: …}`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ItemRef {
     pub id: Value,
     pub token: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, Value>,
 }
 
 /// How a `settle` ends a lease.
@@ -320,9 +337,22 @@ pub struct Settle {
 pub struct Renew {
     pub queue: String,
     pub items: Vec<ItemRef>,
-    pub lease: Duration,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<Duration>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub set: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body: Vec<Patch>,
     #[serde(default)]
     pub require_all: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeleteLeasedPolicy {
+    #[default]
+    Any,
+    Skip,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -406,8 +436,12 @@ pub struct Delete {
     pub ids: Option<Vec<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<Vec<Value>>,
+    #[serde(default)]
+    pub leased: DeleteLeasedPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
+    #[serde(default)]
+    pub on_limit: OnLimit,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect: Option<Expect>,
 }
@@ -567,7 +601,7 @@ pub struct Rejection {
 }
 
 /// A program's response. Each result is the JSON API-008 gives for its
-/// statement.
+/// statement; use [`Response::statement_result`] for typed decoding.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Response {
     pub request_id: Option<String>,
@@ -575,9 +609,238 @@ pub struct Response {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rejected: Option<Rejection>,
     pub results: Vec<Value>,
-    pub durability: Durability,
+    /// Achieved durability. Absent (`None`) for an unrecorded read-only program
+    /// that did not ask for `durable` (ADR-027 D73).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durability: Option<Durability>,
     #[serde(default)]
     pub replayed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InsertStatus {
+    Inserted,
+    Exists,
+    Updated,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InsertItem {
+    pub id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    pub status: InsertStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClaimSnapshot {
+    pub key: Option<String>,
+    pub attempts: i64,
+    pub priority: i64,
+    pub version: i64,
+    pub body: Value,
+    pub fields: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClaimItem {
+    pub id: i64,
+    pub token: String,
+    /// `None` only when a replayed claim's item no longer exists.
+    pub snapshot: Option<ClaimSnapshot>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaseStatus {
+    #[serde(rename = "ok")]
+    Applied,
+    Stale,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseItemResult {
+    pub id: i64,
+    pub status: LeaseStatus,
+    /// Present for items that `renew` applied to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AffectedResult {
+    pub matched: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub met: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<i64>,
+}
+
+/// Typed decoding of one statement's JSON result (API-008 §Typed results).
+#[derive(Clone, Debug, PartialEq)]
+pub enum StatementResult {
+    Insert(Vec<InsertItem>),
+    Claim(Vec<ClaimItem>),
+    LeaseItems(Vec<LeaseItemResult>),
+    Affected(AffectedResult),
+    Rows(Vec<BTreeMap<String, Value>>),
+    Empty,
+}
+
+impl Response {
+    /// True iff `status` is `Committed` and `durability` is present and at
+    /// least `minimum` (API-008 §Durability).
+    pub fn committed_at_least(&self, minimum: Durability) -> bool {
+        self.status == Status::Committed && self.durability.is_some_and(|d| d >= minimum)
+    }
+
+    /// Decodes `self.results[statement_index]` using the corresponding
+    /// statement in `program` (API-008 §Typed results).
+    pub fn statement_result(
+        &self,
+        program: &Program,
+        statement_index: usize,
+    ) -> crate::Result<StatementResult> {
+        if self.status != Status::Committed {
+            return crate::invalid("program was rejected; no statement results");
+        }
+        let st = program.statements.get(statement_index).ok_or_else(|| {
+            crate::Error::Invalid(format!("statement index {statement_index} out of range"))
+        })?;
+        let raw = self.results.get(statement_index).ok_or_else(|| {
+            crate::Error::Invalid(format!("missing result at statement {statement_index}"))
+        })?;
+        let bad =
+            |msg: String| crate::Error::Invalid(format!("statement {statement_index}: {msg}"));
+        match st {
+            Statement::Insert(_) => {
+                let items: Vec<InsertItem> =
+                    serde_json::from_value(raw.clone()).map_err(|e| bad(e.to_string()))?;
+                Ok(StatementResult::Insert(items))
+            }
+            Statement::Claim(_) => {
+                let arr = raw
+                    .as_array()
+                    .ok_or_else(|| bad("claim result is not a list".into()))?;
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let obj = item
+                        .as_object()
+                        .ok_or_else(|| bad("claim item is not an object".into()))?;
+                    let id = obj
+                        .get("id")
+                        .and_then(Value::as_i64)
+                        .ok_or_else(|| bad("claim item missing integer id".into()))?;
+                    let token = obj
+                        .get("token")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| bad("claim item missing string token".into()))?
+                        .to_owned();
+                    let snapshot = if obj.len() == 2 && !obj.contains_key("version") {
+                        if !self.replayed {
+                            return Err(bad("fresh claim item missing snapshot fields".into()));
+                        }
+                        None
+                    } else {
+                        let key = match obj.get("key") {
+                            None | Some(Value::Null) => None,
+                            Some(Value::String(s)) => Some(s.clone()),
+                            Some(_) => {
+                                return Err(bad("claim item key is not text or null".into()));
+                            }
+                        };
+                        let attempts = obj
+                            .get("attempts")
+                            .and_then(Value::as_i64)
+                            .ok_or_else(|| bad("claim item missing integer attempts".into()))?;
+                        let priority = obj
+                            .get("priority")
+                            .and_then(Value::as_i64)
+                            .ok_or_else(|| bad("claim item missing integer priority".into()))?;
+                        let version = obj
+                            .get("version")
+                            .and_then(Value::as_i64)
+                            .ok_or_else(|| bad("claim item missing integer version".into()))?;
+                        let body = obj.get("body").cloned().unwrap_or(Value::Null);
+                        let mut fields = BTreeMap::new();
+                        for (k, v) in obj {
+                            if !matches!(
+                                k.as_str(),
+                                "id" | "token"
+                                    | "key"
+                                    | "attempts"
+                                    | "priority"
+                                    | "version"
+                                    | "body"
+                            ) {
+                                fields.insert(k.clone(), v.clone());
+                            }
+                        }
+                        Some(ClaimSnapshot {
+                            key,
+                            attempts,
+                            priority,
+                            version,
+                            body,
+                            fields,
+                        })
+                    };
+                    out.push(ClaimItem {
+                        id,
+                        token,
+                        snapshot,
+                    });
+                }
+                Ok(StatementResult::Claim(out))
+            }
+            Statement::Settle(_) => {
+                let items: Vec<LeaseItemResult> =
+                    serde_json::from_value(raw.clone()).map_err(|e| bad(e.to_string()))?;
+                if items.iter().any(|i| i.version.is_some()) {
+                    return Err(bad("settle result must not carry version".into()));
+                }
+                Ok(StatementResult::LeaseItems(items))
+            }
+            Statement::Renew(_) => {
+                let items: Vec<LeaseItemResult> =
+                    serde_json::from_value(raw.clone()).map_err(|e| bad(e.to_string()))?;
+                for i in &items {
+                    match (i.status, i.version) {
+                        (LeaseStatus::Applied, Some(_)) | (LeaseStatus::Stale, None) => {}
+                        (LeaseStatus::Applied, None) => {
+                            return Err(bad("applied renew item missing version".into()));
+                        }
+                        (LeaseStatus::Stale, Some(_)) => {
+                            return Err(bad("stale renew item must not carry version".into()));
+                        }
+                    }
+                }
+                Ok(StatementResult::LeaseItems(items))
+            }
+            Statement::Update(_) | Statement::Delete(_) | Statement::Assert(_) => {
+                let aff: AffectedResult =
+                    serde_json::from_value(raw.clone()).map_err(|e| bad(e.to_string()))?;
+                Ok(StatementResult::Affected(aff))
+            }
+            Statement::Select(_) | Statement::Read(_) => {
+                let rows: Vec<BTreeMap<String, Value>> =
+                    serde_json::from_value(raw.clone()).map_err(|e| bad(e.to_string()))?;
+                Ok(StatementResult::Rows(rows))
+            }
+            Statement::Pause(_) | Statement::Resume(_) => {
+                let obj = raw
+                    .as_object()
+                    .ok_or_else(|| bad("pause/resume result is not an object".into()))?;
+                if !obj.is_empty() {
+                    return Err(bad("pause/resume result must be empty".into()));
+                }
+                Ok(StatementResult::Empty)
+            }
+        }
+    }
 }
 
 /// The result of `apply_schema`.

@@ -20,20 +20,6 @@ DSL and `Executor` trait. Every executor (`fireweed-postgres`,
 semantics defined here. Backend internals, consumer usage patterns and test
 checklists live in separate documents (§Related documents).
 
-**Implementation status (2026-12-07).** These revisions (ADR-027 D71 to D74)
-are specified below and not yet implemented in `fireweed-dsl`,
-`fireweed-postgres` and `fireweed-turso`:
-- `renew` with an optional `lease`, `set` and `body`, returning each item's
-  new `version`; this replaces the earlier `update.leases` draft;
-- `version` and `params` on the items of `settle` and `renew`, and each `id`
-  at most once per statement;
-- `request_id` optional when every write is a `claim`, a `settle` or a
-  `renew` that only extends leases;
-- read-only programs that wait for nothing unless they ask for `durable`;
-- `Response::committed_at_least`, an optional `Response::durability`, and
-  `Response::statement_result`;
-- `delete` with `on_limit: step` and `leased`.
-
 A consumer interacts with a space through two kinds of documents:
 - a **schema** declares a space's queues, tables, indexes and named reads;
 - a **program** is a list of typed statements that run in order as one

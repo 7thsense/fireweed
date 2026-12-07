@@ -38,11 +38,13 @@ pub fn encode(resp: &Response) -> String {
 pub fn decode(
     text: &str,
     request_id: Option<String>,
-    durability: Durability,
+    durability: Option<Durability>,
 ) -> Result<Response, String> {
     let mut v: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     if v.get("v").and_then(Value::as_u64) != Some(VERSION) {
-        return serde_json::from_value(v).map_err(|e| e.to_string());
+        let mut resp: Response = serde_json::from_value(v).map_err(|e| e.to_string())?;
+        resp.durability = durability;
+        return Ok(resp);
     }
     let status: Status = serde_json::from_value(v["status"].take()).map_err(|e| e.to_string())?;
     let rejected: Option<Rejection> = match v["rejected"].take() {
@@ -181,7 +183,7 @@ mod tests {
             status: Status::Committed,
             rejected: None,
             results,
-            durability: Durability::Durable,
+            durability: Some(Durability::Durable),
             replayed: false,
         }
     }
@@ -203,7 +205,7 @@ mod tests {
         ];
         let r = resp(results);
         let text = encode(&r);
-        let back = decode(&text, r.request_id.clone(), Durability::Durable).unwrap();
+        let back = decode(&text, r.request_id.clone(), Some(Durability::Durable)).unwrap();
         assert_eq!(back, r);
     }
 
@@ -212,7 +214,7 @@ mod tests {
         let r = resp(vec![json!([{"id": 1, "status": "ok"}])]);
         let old = serde_json::to_string(&r).unwrap();
         assert_eq!(
-            decode(&old, r.request_id.clone(), Durability::Durable).unwrap(),
+            decode(&old, r.request_id.clone(), Some(Durability::Durable)).unwrap(),
             r
         );
     }

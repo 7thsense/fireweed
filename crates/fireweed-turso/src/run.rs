@@ -14,12 +14,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use fireweed_dsl::check::{
     Agg, Column, Expr, Keys, Kind, Obj as DslObj, Operand, Output, QueueObj, RClaim, RInsertQueue,
-    RInsertTable, RPatch, RPred, RSelect, RStatement, RUpdate, Resolved, Selection, TableObj,
+    RInsertTable, RLeaseItem, RPatch, RPred, RSelect, RStatement, RUpdate, Resolved, Selection,
+    TableObj,
 };
 use fireweed_dsl::exec::{StatementOutcome as Outcome, unmet, with_met};
 use fireweed_dsl::{
-    Error, FieldType, LeasedPolicy, OnConflict, OnLimit, Outcome as Settle, PriorityOrder,
-    RejectReason, Response, Result, Schema, Swept,
+    DeleteLeasedPolicy, Error, FieldType, LeasedPolicy, OnConflict, OnLimit, Outcome as Settle,
+    PriorityOrder, RejectReason, Response, Result, Schema, Swept,
 };
 use serde_json::{Value, json};
 
@@ -122,6 +123,49 @@ fn ids_json(ids: &[i64]) -> Val {
     Val::T(Value::from(ids.to_vec()).to_string())
 }
 
+fn sqlite_cast(ty: FieldType) -> &'static str {
+    match ty {
+        FieldType::Float => "REAL",
+        FieldType::Text | FieldType::Json | FieldType::TextSet => "TEXT",
+        FieldType::Int | FieldType::Bool | FieldType::Timestamp => "INTEGER",
+    }
+}
+
+type ItemParamSlot = (String, FieldType);
+type ItemParamSlots = (Vec<ItemParamSlot>, HashMap<ItemParamSlot, usize>);
+
+/// Collects distinct `(param_name, FieldType)` slots referenced by `Operand::ItemParam`.
+fn item_param_slots(set: &[(Column, Expr)], body: &[RPatch]) -> ItemParamSlots {
+    let mut list = vec![];
+    let mut map = HashMap::new();
+    let mut add = |o: &Operand| {
+        if let Operand::ItemParam(name, ty) = o {
+            let key = (name.clone(), *ty);
+            if !map.contains_key(&key) {
+                let idx = list.len();
+                map.insert(key.clone(), idx);
+                list.push(key);
+            }
+        }
+    };
+    for (_, e) in set {
+        match e {
+            Expr::Operand(o) | Expr::SetAdd(o) | Expr::SetRemove(o) => add(o),
+            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Coalesce(a, b) => {
+                add(a);
+                add(b);
+            }
+        }
+    }
+    for p in body {
+        match p {
+            RPatch::Set(_, o) | RPatch::Append(_, o, _) | RPatch::Replace(o) => add(o),
+            RPatch::Remove(_) => {}
+        }
+    }
+    (list, map)
+}
+
 /// True for a claim filter made only of `not exists` lookups.
 fn exclusion_only(p: &RPred) -> bool {
     match p {
@@ -189,33 +233,60 @@ impl Run<'_> {
                 };
                 sets.push("lease_token = NULL".into());
                 sets.push("lease_owner = NULL".into());
-                let ids = self.lease_update(&ob, q, sets, &st.set, &st.items)?;
-                self.leased(&ob, &st.body, &st.set, &st.items, st.require_all, ids)
+                let done = self.lease_update(&ob, q, sets, &st.set, &st.items)?;
+                self.leased(
+                    &ob,
+                    &st.body,
+                    &st.set,
+                    &st.items,
+                    st.require_all,
+                    false,
+                    done,
+                )
             }
             RStatement::Renew(r) => {
                 let ob = Obj::queue(&r.queue, "").for_write();
                 let mut q = Q::new(self.now);
-                let now = q.now();
-                let until = format!("({now} + {})", q.int(r.lease_ms.saturating_mul(1000)));
-                let sets = vec![format!("due_at = {until}")];
-                let ids = self.lease_update(&ob, q, sets, &[], &r.items)?;
-                self.leased(&ob, &[], &[], &r.items, r.require_all, ids)
+                let mut sets = vec![];
+                if let Some(lease_ms) = r.lease_ms {
+                    let now = q.now();
+                    let until = format!("({now} + {})", q.int(lease_ms.saturating_mul(1000)));
+                    sets.push(format!("due_at = {until}"));
+                }
+                let done = self.lease_update(&ob, q, sets, &r.set, &r.items)?;
+                self.leased(&ob, &r.body, &r.set, &r.items, r.require_all, true, done)
             }
             RStatement::Update(u) => self.update(u),
             RStatement::Delete(d) => {
-                let ids = self.matching(&d.obj, &d.sel, None, d.limit as i64 + 1)?;
+                let skip_leased = |q: &mut Q| {
+                    let now = q.now();
+                    format!(" AND NOT (o.state = 'leased' AND o.due_at > {now})")
+                };
+                let extra: Option<&dyn Fn(&mut Q) -> String> =
+                    if d.obj.kind() == Kind::Queue && d.leased == DeleteLeasedPolicy::Skip {
+                        Some(&skip_leased)
+                    } else {
+                        None
+                    };
+                let ids = self.matching(&d.obj, &d.sel, extra, d.limit as i64 + 1)?;
                 let total = ids.len() as i64;
-                if total > d.limit as i64 {
+                let over = total > d.limit as i64;
+                if over && d.on_limit == OnLimit::Reject {
                     return Ok(Outcome::Rejected(RejectReason::LimitExceeded));
                 }
                 if let Some(u) = unmet(&d.expect, total) {
                     return Ok(u);
                 }
-                self.delete_rows(&Obj::new(&d.obj, "o"), &ids)?;
-                Ok(Outcome::Done(with_met(
-                    json!({"matched": total}),
-                    &d.expect,
-                )))
+                let take: Vec<i64> = ids.iter().copied().take(d.limit as usize).collect();
+                self.delete_rows(&Obj::new(&d.obj, "o"), &take)?;
+                let mut out = with_met(json!({"matched": total.min(d.limit as i64)}), &d.expect);
+                if d.on_limit == OnLimit::Step {
+                    out["last"] = json!(take.last());
+                    if over {
+                        out["more"] = json!(true);
+                    }
+                }
+                Ok(Outcome::Done(out))
             }
             RStatement::Assert(a) => {
                 let (sel, expect) = (&a.sel, &a.expect);
@@ -374,8 +445,14 @@ impl Run<'_> {
 
     /// Applies body patches to rows `ids`, in order: one statement per patch,
     /// so each reads what `set` and the patches before it left.
-    fn patch_bodies(&mut self, ob: &Obj<'_>, patches: &[RPatch], ids: &[i64]) -> Result<()> {
-        if ids.is_empty() {
+    fn patch_bodies(
+        &mut self,
+        ob: &Obj<'_>,
+        patches: &[RPatch],
+        ids: &[i64],
+        item_rows: Option<(&[(String, FieldType)], &Val)>,
+    ) -> Result<()> {
+        if ids.is_empty() || patches.is_empty() {
             return Ok(());
         }
         let b = format!("coalesce({}.body, '{{}}')", ob.alias);
@@ -439,11 +516,32 @@ impl Run<'_> {
                     q.sql = format!("body = {v}");
                 }
             }
-            let p = q.bind(ids_json(ids));
-            q.sql = format!(
-                "UPDATE \"{}\" SET {} WHERE id IN (SELECT value FROM json_each({p}))",
-                ob.table, q.sql
-            );
+            if let Some((slots, rows_val)) = item_rows {
+                let p = q.bind(rows_val.clone());
+                let extra_cols: String = slots
+                    .iter()
+                    .enumerate()
+                    .map(|(k, (_, ty))| {
+                        format!(
+                            ", CAST(j.value ->> {} AS {}) AS p{k}",
+                            k + 1,
+                            sqlite_cast(*ty)
+                        )
+                    })
+                    .collect();
+                q.sql = format!(
+                    "UPDATE \"{t}\" SET {set} FROM (SELECT j.value ->> 0 AS id{extra_cols} \
+                     FROM json_each({p}) AS j) AS i WHERE \"{t}\".id = i.id",
+                    t = ob.table,
+                    set = q.sql
+                );
+            } else {
+                let p = q.bind(ids_json(ids));
+                q.sql = format!(
+                    "UPDATE \"{}\" SET {} WHERE id IN (SELECT value FROM json_each({p}))",
+                    ob.table, q.sql
+                );
+            }
             self.query(&q)?;
         }
         Ok(())
@@ -551,67 +649,121 @@ impl Run<'_> {
         Ok(Outcome::Done(Value::Array(items)))
     }
 
-    /// Settle and renew: one `UPDATE` of the items whose token matches an
-    /// unexpired lease. Returns the ids updated.
+    /// Settle and renew: one `UPDATE` of the items whose token (and optional
+    /// version) matches an unexpired lease. Returns `id -> new version`.
     fn lease_update(
         &mut self,
         ob: &Obj<'_>,
         mut q: Q,
         mut sets: Vec<String>,
         set: &[(Column, Expr)],
-        items: &[(i64, String)],
-    ) -> Result<BTreeSet<i64>> {
+        items: &[RLeaseItem],
+    ) -> Result<BTreeMap<i64, i64>> {
+        let (slots, slot_map) = item_param_slots(set, &[]);
+        let ob_with;
+        let ob_ref = if slots.is_empty() {
+            ob
+        } else {
+            ob_with = ob.clone().with_item_params(&slot_map);
+            &ob_with
+        };
         for (c, e) in set {
-            let v = ob.assign(&mut q, c, e)?;
+            let v = ob_ref.assign(&mut q, c, e)?;
             sets.push(format!("{} = {v}", Obj::col_name(c)));
         }
         let version = self.version()?;
         sets.push(format!("version = {}", q.int(version)));
         let now = q.now();
         sets.push(format!("updated_at = {now}"));
-        // Items whose token matches an unexpired lease, in one statement
-        // joined to the (id, token) list.
         let t = ob.table.clone();
-        let pairs: Vec<Value> = items.iter().map(|(id, tok)| json!([id, tok])).collect();
-        let pairs_p = q.list(pairs);
+        let mut rows: Vec<Vec<Val>> = Vec::with_capacity(items.len());
+        for it in items {
+            let mut row = Vec::with_capacity(3 + slots.len());
+            row.push(Val::I(it.id));
+            row.push(Val::T(it.token.clone()));
+            row.push(it.version.map_or(Val::Null, Val::I));
+            for (name, ty) in &slots {
+                row.push(to_val(it.params.get(name).unwrap_or(&Value::Null), *ty)?);
+            }
+            rows.push(row);
+        }
+        let rows_p = q.bind(rows_json(&rows)?);
+        let extra_cols: String = slots
+            .iter()
+            .enumerate()
+            .map(|(k, (_, ty))| {
+                format!(
+                    ", CAST(j.value ->> {} AS {}) AS p{k}",
+                    3 + k,
+                    sqlite_cast(*ty)
+                )
+            })
+            .collect();
         q.sql = format!(
-            "UPDATE \"{t}\" SET {sets} FROM (SELECT DISTINCT j.value ->> 0 AS id, j.value ->> 1 AS tok \
-             FROM json_each({pairs_p}) AS j) AS i \
+            "UPDATE \"{t}\" SET {sets} FROM (SELECT j.value ->> 0 AS id, j.value ->> 1 AS tok, \
+             j.value ->> 2 AS ver{extra_cols} FROM json_each({rows_p}) AS j) AS i \
              WHERE \"{t}\".id = i.id AND \"{t}\".lease_token = i.tok \
-             AND \"{t}\".state = 'leased' AND \"{t}\".due_at > {now} RETURNING \"{t}\".id",
+             AND (i.ver IS NULL OR \"{t}\".version = i.ver) \
+             AND \"{t}\".state = 'leased' AND \"{t}\".due_at > {now} RETURNING \"{t}\".id, \"{t}\".version",
             sets = sets.join(", ")
         );
-        Ok(self
-            .query(&q)?
+        self.query(&q)?
             .iter()
-            .map(|r| r[0].int())
-            .collect::<std::result::Result<_, _>>()?)
+            .map(|r| Ok((r[0].int()?, r[1].int()?)))
+            .collect()
     }
 
     /// After a settle or renew updated `done`: a stale item rejects with
     /// `require_all`; otherwise bodies are patched and each item reported
-    /// `ok` or `stale` (ADR-027 D6).
+    /// `ok` or `stale` (ADR-027 D6, D71).
+    #[allow(clippy::too_many_arguments)]
     fn leased(
         &mut self,
         ob: &Obj<'_>,
         body: &[RPatch],
         set: &[(Column, Expr)],
-        items: &[(i64, String)],
+        items: &[RLeaseItem],
         require_all: bool,
-        done: BTreeSet<i64>,
+        include_version: bool,
+        done: BTreeMap<i64, i64>,
     ) -> Result<Outcome> {
-        if require_all && items.iter().any(|(id, _)| !done.contains(id)) {
+        if require_all && items.iter().any(|it| !done.contains_key(&it.id)) {
             return Ok(Outcome::Rejected(RejectReason::StaleLease));
         }
-        let ids: Vec<i64> = done.iter().copied().collect();
-        self.patch_bodies(ob, body, &ids)?;
+        let ids: Vec<i64> = done.keys().copied().collect();
+        if !body.is_empty() && !ids.is_empty() {
+            let (slots, slot_map) = item_param_slots(&[], body);
+            if slots.is_empty() {
+                self.patch_bodies(ob, body, &ids, None)?;
+            } else {
+                let mut rows: Vec<Vec<Val>> = Vec::with_capacity(ids.len());
+                for it in items {
+                    if !done.contains_key(&it.id) {
+                        continue;
+                    }
+                    let mut row = Vec::with_capacity(1 + slots.len());
+                    row.push(Val::I(it.id));
+                    for (name, ty) in &slots {
+                        row.push(to_val(it.params.get(name).unwrap_or(&Value::Null), *ty)?);
+                    }
+                    rows.push(row);
+                }
+                let rows_val = rows_json(&rows)?;
+                let ob_with = ob.clone().with_item_params(&slot_map);
+                self.patch_bodies(&ob_with, body, &ids, Some((&slots, &rows_val)))?;
+            }
+        }
         let fields = Self::set_fields(ob, set);
         self.reindex_sets(ob, &fields, &ids)?;
         Ok(Outcome::Done(Value::Array(
             items
                 .iter()
-                .map(|(id, _)| {
-                    json!({"id": id, "status": if done.contains(id) { "ok" } else { "stale" }})
+                .map(|it| match done.get(&it.id) {
+                    Some(&v) if include_version => {
+                        json!({"id": it.id, "status": "ok", "version": v})
+                    }
+                    Some(_) => json!({"id": it.id, "status": "ok"}),
+                    None => json!({"id": it.id, "status": "stale"}),
                 })
                 .collect(),
         )))
@@ -762,7 +914,7 @@ impl Run<'_> {
                 sets = sets.join(", ")
             );
             self.query(&q)?;
-            self.patch_bodies(&ob, body, &take)?;
+            self.patch_bodies(&ob, body, &take, None)?;
             let fields = Self::set_fields(&ob, set);
             self.reindex_sets(&ob, &fields, &take)?;
         }

@@ -67,7 +67,7 @@ fn stored(s: &Session) -> (BTreeSet<String>, BTreeSet<String>) {
             .map(|r| r[0].text().unwrap().to_owned())
             .collect()
     };
-    s.transaction(&key(), false, false, true, move |db, _, _| {
+    s.transaction(&key(), false, false, false, false, move |db, _, _| {
         let items = read(db, "SELECT key FROM q_work");
         let requests = read(db, "SELECT request_id FROM fw_requests");
         Ok(((items, requests), false))
@@ -126,13 +126,19 @@ impl Space {
         let p = insert(id);
         let request = check::request(&p).unwrap();
         let r = catch_unwind(AssertUnwindSafe(|| {
-            self.s
-                .transaction::<()>(&key(), false, true, true, move |db, now, counters| {
-                    program(db, now, &p, &request, Durability::Durable, counters)?;
+            self.s.transaction::<()>(
+                &key(),
+                false,
+                true,
+                true,
+                false,
+                move |db, now, counters| {
+                    program(db, now, &p, &request, Some(Durability::Durable), counters)?;
                     let n = db.query("SELECT 1 FROM q_work", &[])?.len();
                     assert_eq!(n, 2, "the program's row is written");
                     panic!("injected: in the program")
-                })
+                },
+            )
         }));
         let p = r.err().expect("the panic reaches the caller");
         assert_eq!(p.downcast_ref(), Some(&"injected: in the program"));
@@ -148,7 +154,7 @@ impl Space {
         } else {
             Durability::Tracked
         };
-        assert_eq!(r.durability, want);
+        assert_eq!(r.durability, Some(want));
         let all = set(&[ids, &["after"]].concat());
         assert_eq!(stored(&self.s), all);
         self.engine.close().unwrap();
@@ -183,7 +189,7 @@ fn a_panicked_schema_change_is_rolled_back() {
         );
         let stmts = crate::ddl::change(&sp.s.blocking_get_schema("t", "s").unwrap().unwrap(), &v2);
         let r = catch_unwind(AssertUnwindSafe(|| {
-            sp.s.transaction::<()>(&key(), true, true, true, move |db, _, _| {
+            sp.s.transaction::<()>(&key(), true, true, true, false, move |db, _, _| {
                 for s in &stmts {
                     db.batch(s)?;
                 }
@@ -213,11 +219,17 @@ fn a_failed_rollback_reopens_the_space() {
         sp.fault(Fault::RollbackFails);
         let p = insert("lost");
         let request = check::request(&p).unwrap();
-        let r =
-            sp.s.transaction::<()>(&key(), false, true, true, move |db, now, counters| {
-                program(db, now, &p, &request, Durability::Durable, counters)?;
+        let r = sp.s.transaction::<()>(
+            &key(),
+            false,
+            true,
+            true,
+            false,
+            move |db, now, counters| {
+                program(db, now, &p, &request, Some(Durability::Durable), counters)?;
                 Err(Error::Invalid("injected".into()))
-            });
+            },
+        );
         assert_eq!(r.err(), Some(Error::Invalid("injected".into())));
         assert!(!sp.db_is_open());
         // A read opens it too.
