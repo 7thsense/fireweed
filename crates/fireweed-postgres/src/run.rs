@@ -214,7 +214,7 @@ async fn claim(tx: &Transaction<'_>, sp: &Space, c: &RClaim) -> R {
 /// `set`, `body`, version and `updated_at` for rows aliased `o`.
 fn common_sets(ob: &Obj, q: &mut Q, set: &[(Column, Expr)], body: &[RPatch]) -> Vec<String> {
     let mut sets: Vec<String> = set.iter().map(|(c, e)| ob.assign(q, c, e)).collect();
-    sets.extend(ob.patches(q, body));
+    sets.extend(ob.patches(q, body, set));
     sets.push(format!("version = {}", ob.next_version()));
     sets.push(format!("updated_at = {NOW}"));
     sets

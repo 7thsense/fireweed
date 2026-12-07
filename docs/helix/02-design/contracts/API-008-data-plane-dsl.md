@@ -321,7 +321,12 @@ Applied in list order:
 | `{append: /a, value: v, keep_last: n}` | Appends to the array at the path (creating one if absent), optionally retaining only the last `n` elements. |
 | `{replace: v}` | Replaces the entire body. |
 
-A null value in `set` or `append`, including a `{path}` that isn't there, is
+**Order.** A statement's `set` applies first, with every value read from the
+item as it was. Then each patch applies in turn. Its value reads the fields
+as `set` left them and the body as the patches before it left it: after
+`{set: /a, value: 2}`, the value `{path: /a, type: json}` is 2.
+
+**Nulls.** A null value in `set` or `append`, including a `{path}` that isn't there, is
 written as a JSON null and leaves the rest of the body alone. `{replace: null}`
 clears the body.
 

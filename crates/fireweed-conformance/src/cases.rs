@@ -1346,6 +1346,113 @@ statements:
     assert_eq!(rows(&r, 1), vec![json!({"body": {"x": null, "y": null}})]);
 }
 
+/// `set` reads the item as it was. Then each patch reads what `set` and the
+/// patches before it left, and not its own effect.
+pub fn patches_apply_in_order<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "order");
+    let mut s: Schema = from_yaml(SCHEMA).unwrap();
+    s.version = 2;
+    let fields = &mut s.queues.get_mut("work").unwrap().fields;
+    fields.insert("meta".into(), from_yaml("{type: json}").unwrap());
+    c.apply_schema(TENANT, &sp, &s, Some(1)).unwrap();
+    let path = |p: &str| json!({"path": p, "type": "json"});
+    let cases = [
+        // A value set, appended or removed by an earlier patch.
+        (
+            json!({"a": 1}),
+            json!([{"set": "/a", "value": 2}, {"set": "/b", "value": path("/a")}]),
+            json!({"a": 2, "b": 2}),
+        ),
+        (
+            json!({"a": 1}),
+            json!([{"append": "/log", "value": path("/a")}, {"set": "/a", "value": 3},
+                {"append": "/log", "value": path("/a")}, {"set": "/copy", "value": path("/log")}]),
+            json!({"a": 3, "log": [1, 3], "copy": [1, 3]}),
+        ),
+        (
+            json!({"a": 1}),
+            json!([{"remove": "/a"}, {"set": "/b", "value": path("/a")}]),
+            json!({"b": null}),
+        ),
+        // The whole body, and a body replaced by part of itself.
+        (
+            json!({"a": 1}),
+            json!([{"set": "/a", "value": 2}, {"set": "/was", "value": {"field": "body"}}]),
+            json!({"a": 2, "was": {"a": 2}}),
+        ),
+        (
+            json!({"in": {"x": 1}}),
+            json!([{"set": "/in/y", "value": 2}, {"replace": path("/in")}, {"set": "/z", "value": path("/y")}]),
+            json!({"x": 1, "y": 2, "z": 2}),
+        ),
+        // A patch that replaces the value it reads with a parent.
+        (
+            json!({"s": 5}),
+            json!([{"set": "/s/t/u", "value": path("/s")}]),
+            json!({"s": {"t": {"u": 5}}}),
+        ),
+        (
+            json!({"s": {"t": 5}}),
+            json!([{"append": "/s/t/u", "value": path("/s/t")}]),
+            json!({"s": {"t": {"u": [5]}}}),
+        ),
+        // A field the same statement sets.
+        (
+            json!({}),
+            json!([{"set": "/m", "value": {"field": "meta"}}]),
+            json!({"m": {"new": true}}),
+        ),
+        // Many patches, each reading the one before.
+        (
+            json!({"v0": 1}),
+            (0..40)
+                .map(|i| json!({"set": format!("/v{}", i + 1), "value": path(&format!("/v{i}"))}))
+                .collect(),
+            (0..41).map(|i| (format!("v{i}"), json!(1))).collect(),
+        ),
+    ];
+    let execute = |c: &mut E::Conn, id: String, statements: Value| {
+        run(
+            c,
+            &sp,
+            &json!({"request_id": id, "statements": statements}).to_string(),
+        )
+    };
+    for (i, (before, patches, after)) in cases.iter().enumerate() {
+        // By `update`, then by `settle`.
+        for settle in [false, true] {
+            let key = format!("k{i}{settle}");
+            let set = json!({"meta": {"new": true}, "step": {"coalesce": [{"path": "/a", "type": "int"}, 0]}});
+            let r = execute(
+                &mut c,
+                format!("i{key}"),
+                json!([
+                    {"insert": {"into": "work", "rows": [{"key": key, "body": before, "meta": "old"}]}},
+                    {"claim": {"from": "work", "limit": 1, "lease": "1m", "worker": "w", "where": {"eq": ["key", key]}}},
+                ]),
+            );
+            let item = &rows(&r, 1)[0];
+            let write = if settle {
+                json!({"settle": {"queue": "work", "outcome": "complete",
+                    "items": [{"id": item["id"], "token": item["token"]}], "set": set, "body": patches}})
+            } else {
+                json!({"update": {"target": "work", "keys": [key], "leased": "preserve", "set": set, "body": patches}})
+            };
+            let r = execute(
+                &mut c,
+                format!("w{key}"),
+                json!([write, {"select": {"from": "work", "where": {"eq": ["key", key]}, "fields": ["body", "step"], "limit": 1}}]),
+            );
+            let step = before.get("a").cloned().unwrap_or(json!(0));
+            assert_eq!(
+                rows(&r, 1),
+                vec![json!({"body": after, "step": step})],
+                "settle: {settle}, {patches}"
+            );
+        }
+    }
+}
+
 /// The sweep deletes finished items past retention and expired table rows;
 /// before it runs, an insert already takes over such a key.
 pub fn sweep_deletes_what_retention_expired<E: Harness>(e: &E) {

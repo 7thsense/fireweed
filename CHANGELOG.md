@@ -28,6 +28,11 @@ whose timestamps are not RFC 3339.
 - `fireweed-postgres` (data loss): a body patch `{set: /path, value: null}` writes a JSON null at
   the path. It emptied the item's whole body, as did a null param, a null field or a `{path}`
   that isn't there. Upgrading the executor is enough; no schema change is needed.
+- `fireweed-postgres` (behaviour change): body patches apply in list order, as API-008 says and
+  Turso does. A patch whose value is a `{path}`, `{field: body}` or a `json` field that `set`
+  changes now reads the result so far. It read the item as it was before the statement.
+- `fireweed-turso`: a patch that creates a parent from the value it reads, such as
+  `{set: /s/t, value: {path: /s, type: json}}`, writes that value. It wrote `{}`.
 - `fireweed-turso`: a timestamp with a non-ASCII offset no longer panics. The panic left the
   space's transaction open, so every later request to the space failed.
 - `scripts/perf` (fireweed-397e4ee5): `queue.py` records the durability each claim reached and fails a

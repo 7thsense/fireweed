@@ -372,41 +372,45 @@ impl Run<'_> {
             .collect()
     }
 
-    /// Applies body patches to rows `ids`, one statement per patch.
+    /// Applies body patches to rows `ids`, in order: one statement per patch,
+    /// so each reads what `set` and the patches before it left.
     fn patch_bodies(&mut self, ob: &Obj<'_>, patches: &[RPatch], ids: &[i64]) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
         }
         let b = format!("coalesce({}.body, '{{}}')", ob.alias);
+        // The body with the first parent of `path` that isn't an object, if
+        // any, made one, as PostgreSQL's fireweed.json_set does. `json_set`
+        // creates the parents below it. In the patch's own statement, so the
+        // patch's value still reads the body from before it.
+        let with_parents = |q: &mut Q, path: &[String]| {
+            let whens: String = (1..path.len())
+                .map(|i| {
+                    let pp = q.text(json_path(&path[..i]));
+                    format!(" WHEN json_type({b}, {pp}) <> 'object' THEN json_set({b}, {pp}, json('{{}}'))")
+                })
+                .collect();
+            if whens.is_empty() {
+                b.clone()
+            } else {
+                format!("CASE{whens} ELSE {b} END")
+            }
+        };
         for p in patches {
-            let mut steps: Vec<Q> = vec![];
+            let mut q = Q::new(self.now);
             match p {
                 RPatch::Set(path, v) => {
-                    // Parents that exist but aren't objects become objects,
-                    // as PostgreSQL's fireweed.json_set does.
-                    for i in 1..path.len() {
-                        let mut q = Q::new(self.now);
-                        let pp = q.text(json_path(&path[..i]));
-                        q.sql = format!(
-                            "body = CASE WHEN json_type({b}, {pp}) IS NULL OR json_type({b}, {pp}) = 'object' \
-                             THEN {b} ELSE json_set({b}, {pp}, json('{{}}')) END"
-                        );
-                        steps.push(q);
-                    }
-                    let mut q = Q::new(self.now);
+                    let base = with_parents(&mut q, path);
                     let pp = q.text(json_path(path));
                     let v = ob.json_operand(&mut q, v)?;
-                    q.sql = format!("body = json_set({b}, {pp}, {v})");
-                    steps.push(q);
+                    q.sql = format!("body = json_set({base}, {pp}, {v})");
                 }
                 RPatch::Remove(path) => {
-                    let mut q = Q::new(self.now);
                     let pp = q.text(json_path(path));
                     q.sql = format!("body = json_remove({b}, {pp})");
-                    steps.push(q);
                 }
                 RPatch::Append(path, v, keep) => {
-                    let mut q = Q::new(self.now);
+                    let base = with_parents(&mut q, path);
                     let pp = q.text(json_path(path));
                     let v = ob.json_operand(&mut q, v)?;
                     let arr = format!(
@@ -425,36 +429,22 @@ impl Run<'_> {
                             )
                         }
                     };
-                    for i in 1..path.len() {
-                        let mut pq = Q::new(self.now);
-                        let ppp = pq.text(json_path(&path[..i]));
-                        pq.sql = format!(
-                            "body = CASE WHEN json_type({b}, {ppp}) IS NULL OR json_type({b}, {ppp}) = 'object' \
-                             THEN {b} ELSE json_set({b}, {ppp}, json('{{}}')) END"
-                        );
-                        steps.push(pq);
-                    }
-                    q.sql = format!("body = json_set({b}, {pp}, json({new}))");
-                    steps.push(q);
+                    q.sql = format!("body = json_set({base}, {pp}, json({new}))");
                 }
                 RPatch::Replace(v) => {
-                    let mut q = Q::new(self.now);
                     let v = match v {
                         Operand::Literal(Value::Null, _) => "NULL".to_string(),
                         other => ob.operand(&mut q, other)?,
                     };
                     q.sql = format!("body = {v}");
-                    steps.push(q);
                 }
             }
-            for mut q in steps {
-                let p = q.bind(ids_json(ids));
-                q.sql = format!(
-                    "UPDATE \"{}\" SET {} WHERE id IN (SELECT value FROM json_each({p}))",
-                    ob.table, q.sql
-                );
-                self.query(&q)?;
-            }
+            let p = q.bind(ids_json(ids));
+            q.sql = format!(
+                "UPDATE \"{}\" SET {} WHERE id IN (SELECT value FROM json_each({p}))",
+                ob.table, q.sql
+            );
+            self.query(&q)?;
         }
         Ok(())
     }

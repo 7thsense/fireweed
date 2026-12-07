@@ -231,6 +231,7 @@ macro_rules! suite {
             aggregates_and_percentiles,
             body_paths_and_patches,
             null_patches_keep_the_body,
+            patches_apply_in_order,
             sweep_deletes_what_retention_expired,
             priority_desc_and_eligible_at,
             fenced_renew_updates_only_under_a_live_lease,

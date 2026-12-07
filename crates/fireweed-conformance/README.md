@@ -52,6 +52,7 @@ message (`crates/fireweed-dsl/tests/check.rs`).
 - Aggregates (`count`, `sum`, `min`, `max`, `avg`, exact `percentile`).
 - Body paths read by type, and patches creating missing parents, enforcing
   `keep_last`, and writing nulls without losing the rest of the body.
+- `set` reading the old item, then each patch reading the result so far.
 - Sweep deleting finished items past retention and expired table rows, and
   inserts reclaiming expired keys before sweep runs.
 - Descending priority, relative `eligible_at`, and timely renewal.
