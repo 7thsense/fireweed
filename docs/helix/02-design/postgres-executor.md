@@ -51,10 +51,8 @@ every call reads what it needs from the database.
   - unique index on `key`;
   - partial claim index `(due_at, priority [DESC], id) WHERE state IN ('pending', 'leased')`;
   - partial retention index `(finished_at) WHERE finished_at IS NOT NULL`;
-  - when `state_index: true` (default), full btree `(state, due_at, attempts)`
-    (`q_<name>_state`); when `state_index: false`, partial btree
-    `(due_at, attempts) WHERE state = 'leased'::text COLLATE "C"`
-    (`q_<name>_leased`), matching [API-009](contracts/API-009-umf-space-documents.md);
+  - btree `(state, due_at, attempts)` (`q_<name>_state`), for sweeps and
+    counts by state;
   - per declared indexed field: btree `(f_<field>, id)` for scalar fields,
     or GIN for `text_set`.
 
@@ -100,6 +98,12 @@ and sub-program setup is pipelined inside one transaction with one commit.
 - **Durability.** PostgreSQL is assumed fully replicated (ADR-027 D14):
   `durable` and `tracked` use a normal commit (both reported as `durable`);
   `fire_and_forget` sets `SET LOCAL synchronous_commit = off`.
+- **`durable` reads.** A read-only commit flushes nothing, so it may have
+  read a `fire_and_forget` commit that isn't on disk yet. A read-only program
+  that names `durable` therefore ends with
+  `pg_logical_emit_message(true, 'fireweed', '')`: the transaction then has a
+  WAL record, and its commit flushes everything before it. Other reads skip
+  this.
 
 ## Statement SQL lowering
 
@@ -110,7 +114,7 @@ Identifiers are validated DSL names and quoted.
 |-----------|-----------|
 | `insert` | `INSERT … SELECT … FROM jsonb_to_recordset($rows) … ON CONFLICT … DO NOTHING / DO UPDATE … WHERE <expired or merge rules hold> RETURNING`, joined back to input rows |
 | `claim` | `UPDATE q SET … FROM (SELECT id FROM q WHERE <claimable> AND <where> ORDER BY due_at, priority, id LIMIT $n FOR UPDATE SKIP LOCKED) c WHERE q.id = c.id RETURNING …` |
-| `settle`, `renew` | `UPDATE q SET … FROM jsonb_to_recordset($items) i WHERE q.id = i.id AND q.lease_token = i.token AND (i.version IS NULL OR q.version = i.version) AND <unexpired> RETURNING q.id` |
+| `settle`, `renew` | `UPDATE q SET … FROM jsonb_to_recordset($items) i WHERE q.id = i.id AND q.lease_token = i.token AND (i.version IS NULL OR q.version = i.version) AND (<unexpired>) IS TRUE RETURNING q.id, q.version`. `IS TRUE` keeps the lease test out of the `(state, due_at, attempts)` index, so items are found by id even when statistics predate a burst of claims. Per-item `params` are further columns of `i` |
 | `update` | `WITH m AS (SELECT id, <old merge fields> … ORDER BY id LIMIT $limit + 1 FOR UPDATE), total AS (…), u AS (UPDATE … FROM <first $limit of m> WHERE <count passes> RETURNING <merge checks>) SELECT …` |
 | `delete` | The same shape with `DELETE … USING` (and optional `on_limit: step` / `leased: skip`) |
 | `assert` | `SELECT count(*) FROM (SELECT 1 … LIMIT $max + 1 FOR SHARE)` |

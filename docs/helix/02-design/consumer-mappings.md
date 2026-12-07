@@ -24,7 +24,7 @@ contract.
 | 3 | Waits and routing | `awaits: text_set, index: true`; changed with `set_add` and `set_remove`; routed by a declared read with `contains`. |
 | 4 | Effects | Items in an `effects` queue, inserted in the transition's program, which uses `durability: durable`. |
 | 5 | Handler idempotency | Table keyed by idempotency key, with `expire_after_write`. |
-| 6 | External events, 31-day dedupe | Items keyed by provider event id in a queue with `retention: 31d`; `insert` with `on_conflict: skip` (may omit `request_id` when duplicate-skip semantics suffice without result replay). |
+| 6 | External events, 31-day dedupe | Items keyed by provider event id in a queue with `retention: 31d`; `insert` with `on_conflict: skip`. |
 | 7 | Timeline | A sequenced table, inserted last in each transition's program. Full history goes to Niflheim. |
 | 8 | Definitions (up to 256 KiB, ADR-027 D31) | Table row keyed by digest, with a `text` field. |
 | 9 | Admission chunk | Table row keyed by run and chunk: `insert` with `on_conflict: reject`, then `update` by keys with `where: {eq: [version, v]}` and `expect: {min: 1, max: 1}`. |
@@ -41,49 +41,24 @@ stepped retirement meet the index rule and step through `(run, id)`.
 This flow follows the general consumer rules in
 [API-008 §Worked example: at-most-once dispatch](contracts/API-008-data-plane-dsl.md#worked-example-at-most-once-dispatch-snorri):
 
-1. **Claim at NVMe speed:** Snorri claims batches of effects with
-   `durability: tracked`, omitting `request_id` (lease expiry recovers a
-   lost claim response) and optionally passing `fields` to skip large
-   payloads while still receiving `id`, `token` and `version`. Results are
-   decoded with `Response::statement_result`.
-2. **Record dispatch intent at `durability: durable` with `request_id` +
-   `issued_at`:**
-   - When claimed effects share a mutation with no per-effect guards,
-     Snorri batches them into one `renew` statement
-     (`items: [{id, token, version}, …]`, `set`/`body`, optional `lease`).
-     Because `require_all` defaults to `false`, the batch can commit
-     durably while reporting `Stale` for individual items.
-   - When effects need distinct per-item intent payloads or per-effect
-     dispatch guards, Snorri submits one intent program per effect through
-     `execute_batch`, amortizing one commit, one fsync and one S3 log frame
-     across the batch. Each program runs `renew` with
-     `items: [{id, token, version}]`, `set`/`body`, `lease` and
-     `require_all: true`, followed by its dispatch guards so a rejected
-     guard rolls back the intent.
-3. **Gate external handler invocation on all three checks:** Commit
-   durability is separate from per-item success. For each item, Snorri
-   invokes the external handler **only** when:
-   - the item's `LeaseItemResult` is `Applied` (never `Stale`),
-   - `response.committed_at_least(Durability::Durable)` is `true`, and
-   - Snorri still holds the active lease.
-4. **Recover from `tracked` commits or lost responses:** If an intent
-   committed below `durable` (e.g., `tracked` during a slow S3 PUT), or
-   the response was lost after commit (an ambiguous outcome), the live
-   attempt resends the identical program with the same `request_id` and
-   `issued_at`. Replay waits only on that original commit's log sequence
-   without reapplying writes (preventing duplicate `body` appends or
-   double side effects), then rechecks all three conditions before
-   dispatch.
-5. **Heartbeats and settlement:** Pure deadline-extending heartbeats
-   (`renew` with `lease` only, no non-idempotent patches) run at
-   `durability: tracked` without `request_id`. Any `renew` carrying a
-   non-idempotent patch (such as `body` `append`) without a `version`
-   guard must include `request_id` + `issued_at`. After a restart, an
-   existing unsent or unconfirmed intent follows Snorri's at-most-once
-   recovery path. On a handler answer, Snorri settles the effect under its
-   lease token (carrying `request_id` + `issued_at` whenever the settle is
-   combined with cross-object workflow writes) and joins the result to its
-   owner when the owner awaits it.
+1. **Claim** a batch of effects at `tracked`, without a `request_id`.
+2. **Record the intents** at `durable`, with a `request_id` and `issued_at`.
+   Effects without dispatch guards share one `renew`, with per-item `params`
+   for values that differ. An effect with guards gets its own program in an
+   `execute_batch`: a `renew` with `require_all: true`, then the guards, so a
+   failed guard rolls back the intent.
+3. **Call the handler** for an effect only when its item is `Applied`,
+   `committed_at_least(Durability::Durable)` is `true` and Snorri still holds
+   the lease.
+4. **Recover** an intent that returned `tracked`, or whose response was lost,
+   by resending the identical program, then make the same three checks. After
+   a restart, an unsent or unconfirmed intent follows Snorri's at-most-once
+   recovery path.
+5. **Heartbeat** with a `renew` that only extends the lease, at `tracked` and
+   without a `request_id`.
+6. **Settle** the effect under its lease token when the handler answers, and
+   join the result to its owner when the owner awaits it. A settle that shares
+   a program with workflow writes carries a `request_id`.
 
 ## Cayce (draft)
 

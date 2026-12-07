@@ -44,7 +44,7 @@
         </div>
 
         <div class="callout">
-          <p><strong>Contract revision (2026-12-07):</strong> Reflects the 2026-12-07 API-008 contract revision: unified lease-fenced renew (optional lease, set, body, and version on ItemRef), optional request_id with explicit ambiguous-retry rules, read-only exemption from durability barriers (committed_at_least returns false), per-commit replay durability recheck, claim field projections (always returning id, token and version on surviving items), queue state_index opt-out (with API-009 UMF mapping), symmetric stepped delete, and typed Response::statement_result decoding over the existing wire format.</p>
+          <p><strong>Contract revision (2026-12-07):</strong> Reflects the 2026-12-07 API-008 revision, which is specified and not yet implemented: renew with optional lease, set and body; version checks and per-item params in settle and renew; request_id optional for claims, settles and lease-only renews; reads that wait for nothing unless they ask for durable; stepped delete; and Response::committed_at_least and Response::statement_result.</p>
         </div>
 
         <nav class="api-jump" aria-label="Contract sections">
@@ -223,11 +223,11 @@
             </div>
           </article>
 
-          <article class="stmt-card" id="stmt-claim" data-cats="queue" data-search="claim Leases up to 1,000 due items in (due_at, priority, id) order, skipping contended rows. claim: {from, limit, lease, worker, where?, eligible_at?, fields?} queue dequeue lease token priority eligible_at projection fields not_exists from Target queue name. limit Maximum items to lease. lease Lease duration (sets due_at = now + lease). worker Stored in lease_owner. where Must satisfy index rule, or consist solely of not exists exclusions. eligible_at Replaces now only for pending item due_at check (never for leases). fields Projection of columns returned alongside id, token and version (all three always returned for surviving items). Omit for full item.  [{id, token, version, ...fields}] StatementResult::Claim(ClaimResult)" data-tabgroup>
+          <article class="stmt-card" id="stmt-claim" data-cats="queue" data-search="claim Leases up to 1,000 due items in (due_at, priority, id) order, skipping contended rows. claim: {from, limit, lease, worker, where?, eligible_at?} queue dequeue lease token priority eligible_at not_exists from Target queue name. limit Maximum items to lease. lease Lease duration (sets due_at = now + lease). worker Stored in lease_owner. where Must satisfy index rule, or consist solely of not exists exclusions. eligible_at Replaces now only for pending item due_at check (never for leases).  [{id, key, token, attempts, priority, version, body, ...declared fields}] StatementResult::Claim(Vec&lt;ClaimItem&gt;)" data-tabgroup>
             <div class="stmt-head">
               <div class="stmt-title">
                 <h3>claim</h3>
-                <span class="stmt-sig">claim: {from, limit, lease, worker, where?, eligible_at?, fields?}</span>
+                <span class="stmt-sig">claim: {from, limit, lease, worker, where?, eligible_at?}</span>
               </div>
               <div class="stmt-badges">
                 <span class="badge warn">write</span>
@@ -237,7 +237,7 @@
             <p class="stmt-summary">Leases up to 1,000 due items in (due_at, priority, id) order, skipping contended rows.</p>
             <div class="api-tabs" role="tablist" aria-label="claim details">
               <button class="api-tab" type="button" role="tab" aria-selected="true" aria-controls="panel-claim-yaml">Syntax (YAML)</button>
-              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-claim-fields">Fields (7)</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-claim-fields">Fields (6)</button>
               <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-claim-rules">Result &amp; rules</button>
             </div>
             <div class="api-panel" id="panel-claim-yaml" role="tabpanel">
@@ -249,32 +249,31 @@
     lease: 30s
     worker: w1
     where:
-      not: {exists: {in: suppression, match: {address: {field: address}}}}
-    fields: [id, key, version, campaign, address]</pre>
+      not: {exists: {in: suppression, match: {address: {field: address}}}}</pre>
               </div>
               <div class="stmt-result-grid">
                 <div class="stmt-meta-box">
                   <strong>Wire result</strong>
-                  <code>[{id, token, version, ...fields}]</code>
+                  <code>[{id, key, token, attempts, priority, version, body, ...declared fields}]</code>
                 </div>
                 <div class="stmt-meta-box">
                   <strong>Rust <code>StatementResult</code></strong>
-                  <code>StatementResult::Claim(ClaimResult)</code>
+                  <code>StatementResult::Claim(Vec&lt;ClaimItem&gt;)</code>
                 </div>
               </div>
             </div>
             <div class="api-panel" id="panel-claim-fields" role="tabpanel">
               <div class="table-wrap"><table class="data">
                 <thead><tr><th>Field</th><th>Type</th><th>Required / default</th><th>Meaning</th></tr></thead>
-                <tbody><tr><td><code>from</code></td><td><code>name</code></td><td><code>required</code></td><td>Target queue name.</td></tr><tr><td><code>limit</code></td><td><code>int</code></td><td><code>1..1000</code></td><td>Maximum items to lease.</td></tr><tr><td><code>lease</code></td><td><code>duration</code></td><td><code>required</code></td><td>Lease duration (sets due_at = now + lease).</td></tr><tr><td><code>worker</code></td><td><code>text</code></td><td><code>required</code></td><td>Stored in lease_owner.</td></tr><tr><td><code>where</code></td><td><code>pred</code></td><td><code>optional</code></td><td>Must satisfy index rule, or consist solely of not exists exclusions.</td></tr><tr><td><code>eligible_at</code></td><td><code>operand</code></td><td><code>optional</code></td><td>Replaces now only for pending item due_at check (never for leases).</td></tr><tr><td><code>fields</code></td><td><code>list&lt;name&gt;</code></td><td><code>optional</code></td><td>Projection of columns returned alongside id, token and version (all three always returned for surviving items). Omit for full item.</td></tr></tbody>
+                <tbody><tr><td><code>from</code></td><td><code>name</code></td><td><code>required</code></td><td>Target queue name.</td></tr><tr><td><code>limit</code></td><td><code>int</code></td><td><code>1..1000</code></td><td>Maximum items to lease.</td></tr><tr><td><code>lease</code></td><td><code>duration</code></td><td><code>required</code></td><td>Lease duration (sets due_at = now + lease).</td></tr><tr><td><code>worker</code></td><td><code>text</code></td><td><code>required</code></td><td>Stored in lease_owner.</td></tr><tr><td><code>where</code></td><td><code>pred</code></td><td><code>optional</code></td><td>Must satisfy index rule, or consist solely of not exists exclusions.</td></tr><tr><td><code>eligible_at</code></td><td><code>operand</code></td><td><code>optional</code></td><td>Replaces now only for pending item due_at check (never for leases).</td></tr></tbody>
               </table></div>
             </div>
             <div class="api-panel" id="panel-claim-rules" role="tabpanel">
-              <ul class="stmt-rules"><li>Claims both pending items with due_at &lt;= now (or eligible_at) and expired leases with attempts &lt; max_attempts.</li><li>Skips items locked by concurrent transactions without waiting.</li><li>Paused queues return [].</li><li>Replayed claims always include version for surviving items ({id, token, version, ...}) and omit it for deleted items ({id, token}), even when fields: [] is requested; replay never grants a new lease.</li></ul>
+              <ul class="stmt-rules"><li>Claims both pending items with due_at &lt;= now (or eligible_at) and expired leases with attempts &lt; max_attempts.</li><li>Skips items locked by concurrent transactions without waiting.</li><li>Paused queues return [].</li><li>A replayed claim returns each item&#x27;s current fields with its original token, or only {id, token} for an item that no longer exists; it grants no new lease.</li></ul>
               <div class="stmt-result-grid">
                 <div class="stmt-meta-box">
                   <strong>Result shape</strong>
-                  <code>[{id, token, version, ...fields}]</code>
+                  <code>[{id, key, token, attempts, priority, version, body, ...declared fields}]</code>
                 </div>
                 <div class="stmt-meta-box">
                   <strong>Possible rejections</strong>
@@ -288,7 +287,7 @@
             </div>
           </article>
 
-          <article class="stmt-card" id="stmt-settle" data-cats="queue" data-search="settle Ends up to 1,000 active leases as complete, fail, retry or release, with optional field/body updates. settle: {queue, outcome, items, after?, set?, body?, require_all?} queue ack complete fail retry release token version lease queue Target queue name. outcome complete, fail, retry (charges attempt; fails at max_attempts), or release (refunds attempt). items Each entry has id, token and optional expected version (literals or {param}). after Delay before item becomes due again (retry and release only). set Declared field assignments applied atomically. body Body patches applied in order. require_all If true, any stale/mismatched item rejects the whole program with stale_lease. stale_lease [{id, status: ok | stale}] StatementResult::LeaseItems(Vec&lt;LeaseItemResult&gt;)" data-tabgroup>
+          <article class="stmt-card" id="stmt-settle" data-cats="queue" data-search="settle Ends up to 1,000 active leases as complete, fail, retry or release, with optional field/body updates. settle: {queue, outcome, items, after?, set?, body?, require_all?} queue ack complete fail retry release token version lease queue Target queue name. outcome complete, fail, retry (charges attempt; fails at max_attempts), or release (refunds attempt). items Each entry has id, token, optional expected version, and optional params for values that differ per item. Each id appears once. after Delay before item becomes due again (retry and release only). set Declared field assignments applied atomically. body Body patches applied in order. require_all If true, any stale/mismatched item rejects the whole program with stale_lease. stale_lease [{id, status: ok | stale}] StatementResult::LeaseItems(Vec&lt;LeaseItemResult&gt;)" data-tabgroup>
             <div class="stmt-head">
               <div class="stmt-title">
                 <h3>settle</h3>
@@ -331,7 +330,7 @@
             <div class="api-panel" id="panel-settle-fields" role="tabpanel">
               <div class="table-wrap"><table class="data">
                 <thead><tr><th>Field</th><th>Type</th><th>Required / default</th><th>Meaning</th></tr></thead>
-                <tbody><tr><td><code>queue</code></td><td><code>name</code></td><td><code>required</code></td><td>Target queue name.</td></tr><tr><td><code>outcome</code></td><td><code>enum</code></td><td><code>required</code></td><td>complete, fail, retry (charges attempt; fails at max_attempts), or release (refunds attempt).</td></tr><tr><td><code>items</code></td><td><code>list&lt;ItemRef&gt;</code></td><td><code>1..1000</code></td><td>Each entry has id, token and optional expected version (literals or {param}).</td></tr><tr><td><code>after</code></td><td><code>duration</code></td><td><code>0ms</code></td><td>Delay before item becomes due again (retry and release only).</td></tr><tr><td><code>set</code></td><td><code>map</code></td><td><code>optional</code></td><td>Declared field assignments applied atomically.</td></tr><tr><td><code>body</code></td><td><code>list&lt;patch&gt;</code></td><td><code>optional</code></td><td>Body patches applied in order.</td></tr><tr><td><code>require_all</code></td><td><code>bool</code></td><td><code>false</code></td><td>If true, any stale/mismatched item rejects the whole program with stale_lease.</td></tr></tbody>
+                <tbody><tr><td><code>queue</code></td><td><code>name</code></td><td><code>required</code></td><td>Target queue name.</td></tr><tr><td><code>outcome</code></td><td><code>enum</code></td><td><code>required</code></td><td>complete, fail, retry (charges attempt; fails at max_attempts), or release (refunds attempt).</td></tr><tr><td><code>items</code></td><td><code>list&lt;ItemRef&gt;</code></td><td><code>1..1000</code></td><td>Each entry has id, token, optional expected version, and optional params for values that differ per item. Each id appears once.</td></tr><tr><td><code>after</code></td><td><code>duration</code></td><td><code>0ms</code></td><td>Delay before item becomes due again (retry and release only).</td></tr><tr><td><code>set</code></td><td><code>map</code></td><td><code>optional</code></td><td>Declared field assignments applied atomically.</td></tr><tr><td><code>body</code></td><td><code>list&lt;patch&gt;</code></td><td><code>optional</code></td><td>Body patches applied in order.</td></tr><tr><td><code>require_all</code></td><td><code>bool</code></td><td><code>false</code></td><td>If true, any stale/mismatched item rejects the whole program with stale_lease.</td></tr></tbody>
               </table></div>
             </div>
             <div class="api-panel" id="panel-settle-rules" role="tabpanel">
@@ -353,7 +352,7 @@
             </div>
           </article>
 
-          <article class="stmt-card" id="stmt-renew" data-cats="queue" data-search="renew Lease-fenced heartbeat and/or field+body mutation for up to 1,000 leased items in one statement. renew: {queue, items, lease?, set?, body?, require_all?} queue heartbeat extend intent token version lease patch atomic queue Target queue name. items Distinct items with id, token and optional expected version. lease If set, extends due_at = now + lease. If omitted, due_at stays unchanged (no claim-index write). set Declared field assignments applied under the active lease. body Body patches applied in order. require_all If true, any mismatch rolls back the entire program with stale_lease. stale_lease [{id, status: ok | stale}] StatementResult::LeaseItems(Vec&lt;LeaseItemResult&gt;)" data-tabgroup>
+          <article class="stmt-card" id="stmt-renew" data-cats="queue" data-search="renew Lease-fenced heartbeat and/or field+body mutation for up to 1,000 leased items in one statement. renew: {queue, items, lease?, set?, body?, require_all?} queue heartbeat extend intent token version lease patch atomic queue Target queue name. items Each entry has id, token, optional expected version, and optional params for values that differ per item. Each id appears once. lease If set, extends due_at = now + lease. If omitted, due_at stays unchanged (no claim-index write). set Declared field assignments applied under the active lease. body Body patches applied in order. require_all If true, any mismatch rolls back the entire program with stale_lease. stale_lease [{id, status: ok, version} | {id, status: stale}] StatementResult::LeaseItems(Vec&lt;LeaseItemResult&gt;)" data-tabgroup>
             <div class="stmt-head">
               <div class="stmt-title">
                 <h3>renew</h3>
@@ -375,16 +374,17 @@
                 <div class="label"><span>renew statement</span></div>
                 <pre>- renew:
     queue: effects
-    items: [{id: 41, token: &quot;6f1c…&quot;, version: 7}]
+    items:
+      - {id: 41, token: &quot;6f1c…&quot;, params: {digest: &quot;sha256:a1…&quot;}}
+      - {id: 42, token: &quot;90be…&quot;, params: {digest: &quot;sha256:c7…&quot;}}
     lease: 30s       # optional: omit to preserve current deadline
     set: {step: 3}
-    body: [{set: /intent, value: {digest: &quot;sha256:…&quot;}}]
-    require_all: true</pre>
+    body: [{set: /digest, value: {param: digest}}]</pre>
               </div>
               <div class="stmt-result-grid">
                 <div class="stmt-meta-box">
                   <strong>Wire result</strong>
-                  <code>[{id, status: ok | stale}]</code>
+                  <code>[{id, status: ok, version} | {id, status: stale}]</code>
                 </div>
                 <div class="stmt-meta-box">
                   <strong>Rust <code>StatementResult</code></strong>
@@ -395,15 +395,15 @@
             <div class="api-panel" id="panel-renew-fields" role="tabpanel">
               <div class="table-wrap"><table class="data">
                 <thead><tr><th>Field</th><th>Type</th><th>Required / default</th><th>Meaning</th></tr></thead>
-                <tbody><tr><td><code>queue</code></td><td><code>name</code></td><td><code>required</code></td><td>Target queue name.</td></tr><tr><td><code>items</code></td><td><code>list&lt;ItemRef&gt;</code></td><td><code>1..1000</code></td><td>Distinct items with id, token and optional expected version.</td></tr><tr><td><code>lease</code></td><td><code>duration</code></td><td><code>optional</code></td><td>If set, extends due_at = now + lease. If omitted, due_at stays unchanged (no claim-index write).</td></tr><tr><td><code>set</code></td><td><code>map</code></td><td><code>optional</code></td><td>Declared field assignments applied under the active lease.</td></tr><tr><td><code>body</code></td><td><code>list&lt;patch&gt;</code></td><td><code>optional</code></td><td>Body patches applied in order.</td></tr><tr><td><code>require_all</code></td><td><code>bool</code></td><td><code>false</code></td><td>If true, any mismatch rolls back the entire program with stale_lease.</td></tr></tbody>
+                <tbody><tr><td><code>queue</code></td><td><code>name</code></td><td><code>required</code></td><td>Target queue name.</td></tr><tr><td><code>items</code></td><td><code>list&lt;ItemRef&gt;</code></td><td><code>1..1000</code></td><td>Each entry has id, token, optional expected version, and optional params for values that differ per item. Each id appears once.</td></tr><tr><td><code>lease</code></td><td><code>duration</code></td><td><code>optional</code></td><td>If set, extends due_at = now + lease. If omitted, due_at stays unchanged (no claim-index write).</td></tr><tr><td><code>set</code></td><td><code>map</code></td><td><code>optional</code></td><td>Declared field assignments applied under the active lease.</td></tr><tr><td><code>body</code></td><td><code>list&lt;patch&gt;</code></td><td><code>optional</code></td><td>Body patches applied in order.</td></tr><tr><td><code>require_all</code></td><td><code>bool</code></td><td><code>false</code></td><td>If true, any mismatch rolls back the entire program with stale_lease.</td></tr></tbody>
               </table></div>
             </div>
             <div class="api-panel" id="panel-renew-rules" role="tabpanel">
-              <ul class="stmt-rules"><li>At least one of lease, set or body must be provided.</li><li>Locks matched items in id order through commit; preserves state, lease_owner, lease_token and attempts; advances version once.</li><li>Commit durability is separate from per-item success: under require_all: false, a durable commit can contain stale items; verify Applied + committed_at_least + live lease before side effects, or set require_all: true.</li><li>A non-idempotent patch (e.g. body append) without a version check can apply twice if retried under the same live token; include request_id + issued_at whenever exact replay after an ambiguous outcome is needed.</li></ul>
+              <ul class="stmt-rules"><li>At least one of lease, set or body must be provided.</li><li>Locks matched items until commit; preserves state, lease_owner, lease_token and attempts; advances version once.</li><li>Commit durability is separate from per-item success: under require_all: false, a durable commit can contain stale items; verify Applied + committed_at_least + live lease before side effects, or set require_all: true.</li><li>Needs a request_id when it has set or body.</li><li>Returns each applied item&#x27;s new version. Every renew changes it, so a later version check uses the one returned last.</li></ul>
               <div class="stmt-result-grid">
                 <div class="stmt-meta-box">
                   <strong>Result shape</strong>
-                  <code>[{id, status: ok | stale}]</code>
+                  <code>[{id, status: ok, version} | {id, status: stale}]</code>
                 </div>
                 <div class="stmt-meta-box">
                   <strong>Possible rejections</strong>
@@ -650,7 +650,7 @@
               </table></div>
             </div>
             <div class="api-panel" id="panel-select-rules" role="tabpanel">
-              <ul class="stmt-rules"><li>Whole-queue aggregates over state without where require state_index: true on the queue.</li><li>Read-only programs without request_id skip fsync, checkpoints and S3 waits.</li></ul>
+              <ul class="stmt-rules"><li>A read-only program skips fsync, checkpoints and S3 waits unless it names durable.</li></ul>
               <div class="stmt-result-grid">
                 <div class="stmt-meta-box">
                   <strong>Result shape</strong>
@@ -857,14 +857,14 @@
               low latency, low cost, occasional local-disk loss) with <strong>S3</strong>
               (high throughput, high durability, low cost, higher per-PUT latency amortized
               across batches). Pick the lowest durability level an operation requires, omit
-              <code>request_id</code> when an operation is already naturally fenced or idempotent,
-              and batch at the statement level whenever possible.
+              <code>request_id</code> on claims, settles and heartbeats that don't need
+              their first response back, and batch at the statement level whenever possible.
             </p>
           </div>
           <div class="advisor" data-advisor>
             <p class="advisor-label">Workload advisor — select an operation to see recommended settings</p>
             <div class="advisor-pills" role="group" aria-label="Workload presets">
-              <button type="button" class="filter-btn" data-advisor-btn aria-pressed="true" data-dur="durable" data-rid="Optional if keyed with on_conflict: skip; set request_id if unkeyed or multi-statement." data-batch="Single insert statement (up to 1,000 rows per S3 frame)." data-why="Caller discards source payload after ack, so commit must survive NVMe loss.">External ingress enqueue (cannot be re-fetched)</button><button type="button" class="filter-btn" data-advisor-btn aria-pressed="false" data-dur="tracked" data-rid="Omit (lease expiry automatically recovers lost claim responses)." data-batch="Single claim statement (limit up to 1,000; use fields projection if body is large)." data-why="Stays at NVMe speed with zero fw_requests bloat; if NVMe fails, unshipped leases simply stay pending in S3.">Worker claim loop</button><button type="button" class="filter-btn" data-advisor-btn aria-pressed="false" data-dur="tracked" data-rid="May omit when only extending lease (no non-idempotent patches); include request_id + issued_at if appending to body or mutating non-idempotently without a version check." data-batch="Single renew statement (up to 1,000 items)." data-why="Pure deadline extension is idempotent under a live token; non-idempotent patches without version can re-apply on retry.">Pure lease heartbeat (deadline extension only)</button><button type="button" class="filter-btn" data-advisor-btn aria-pressed="false" data-dur="durable" data-rid="Required (enables exact replay after a lost response or tracked commit, waiting only on that original commit&#x27;s S3 sequence)." data-batch="Single renew (require_all: false can commit durably with Stale items) or execute_batch (up to 64 programs with require_all: true and per-item guards) — one S3 PUT for the whole batch." data-why="Before calling a handler, confirm all three: item status is Applied (not Stale), committed_at_least(Durable) is true, and the lease still holds.">At-most-once external dispatch intent</button><button type="button" class="filter-btn" data-advisor-btn aria-pressed="false" data-dur="tracked (retry/release) or durable (final complete)" data-rid="May omit only if lost response / stale retry on a single-queue settle is harmless; include request_id + issued_at on multi-statement transitions or whenever exact replay is needed." data-batch="Single settle statement (up to 1,000 items)." data-why="Separate commit durability from per-item Applied/Stale status; never decide request_id solely by statement name.">Terminal settle (single-queue completion or retry)</button><button type="button" class="filter-btn" data-advisor-btn aria-pressed="false" data-dur="tracked" data-rid="May omit when the mutation is idempotent across stepped {gt: [id, last]} cursors." data-batch="Stepped update or delete with limit: 1000 and on_limit: step." data-why="Keeps each transaction bounded so single-writer NVMe claims never stall behind a large cleanup.">Bulk cancel, reschedule, or run retirement</button><button type="button" class="filter-btn" data-advisor-btn aria-pressed="false" data-dur="none (unrecorded read-only: committed_at_least returns false)" data-rid="Omit (unrecorded reads establish no write durability and never touch fw_requests, fsync, checkpoints or S3)." data-batch="Combine related reads in one program." data-why="Runs directly against local indexed state at NVMe latency.">Live dashboard counts or lookups (select / read / assert)</button>
+              <button type="button" class="filter-btn" data-advisor-btn aria-pressed="true" data-dur="durable" data-rid="Required." data-batch="Single insert statement (up to 1,000 rows per S3 frame)." data-why="Caller discards source payload after ack, so commit must survive NVMe loss.">External ingress enqueue (cannot be re-fetched)</button><button type="button" class="filter-btn" data-advisor-btn aria-pressed="false" data-dur="tracked" data-rid="Omit (lease expiry automatically recovers lost claim responses)." data-batch="Single claim statement (limit up to 1,000)." data-why="Stays at NVMe speed with zero fw_requests bloat; if NVMe fails, unshipped leases simply stay pending in S3.">Worker claim loop</button><button type="button" class="filter-btn" data-advisor-btn aria-pressed="false" data-dur="tracked" data-rid="Omit. A renew with set or body needs one." data-batch="Single renew statement (up to 1,000 items)." data-why="Extending a lease twice is harmless; a body append sent twice would apply twice.">Pure lease heartbeat (deadline extension only)</button><button type="button" class="filter-btn" data-advisor-btn aria-pressed="false" data-dur="durable" data-rid="Required. Resend the same program after a lost response or a tracked commit." data-batch="One renew for the batch, with per-item params for values that differ. Use execute_batch, one program per item, only when items need their own guards." data-why="Before calling a handler, confirm all three: item status is Applied (not Stale), committed_at_least(Durable) is true, and the lease still holds.">At-most-once external dispatch intent</button><button type="button" class="filter-btn" data-advisor-btn aria-pressed="false" data-dur="tracked (retry/release) or durable (final complete)" data-rid="Optional for a settle on its own; required when the program makes other writes." data-batch="Single settle statement (up to 1,000 items)." data-why="Without a request_id, a resent settle reports stale for items the first send settled, so treat stale after a resend as unknown.">Terminal settle (single-queue completion or retry)</button><button type="button" class="filter-btn" data-advisor-btn aria-pressed="false" data-dur="tracked" data-rid="Required, a new one for each step." data-batch="Stepped update or delete with limit: 1000 and on_limit: step." data-why="Keeps each transaction bounded so single-writer NVMe claims never stall behind a large cleanup.">Bulk cancel, reschedule, or run retirement</button><button type="button" class="filter-btn" data-advisor-btn aria-pressed="false" data-dur="none; name durable only to check that what was read is durable" data-rid="Omit." data-batch="Combine related reads in one program." data-why="Runs directly against local indexed state at NVMe latency.">Live dashboard counts or lookups (select / read / assert)</button>
             </div>
             <div class="advisor-out">
               <div class="stmt-meta-box">
@@ -873,7 +873,7 @@
               </div>
               <div class="stmt-meta-box">
                 <strong><code>request_id</code></strong>
-                <span data-advisor-rid>Optional if keyed with on_conflict: skip; set request_id if unkeyed or multi-statement.</span>
+                <span data-advisor-rid>Required.</span>
               </div>
               <div class="stmt-meta-box">
                 <strong>Batching</strong>
@@ -895,12 +895,12 @@
               <code>require_all: false</code> can still contain <code>Stale</code> items —
               confirm <code>Applied</code>, <code>committed_at_least</code> and an active
               lease before invoking external handlers, or set <code>require_all: true</code>.
-              An unrecorded read-only program establishes no write durability (never fsyncs,
-              checkpoints or waits on S3) and returns <code>committed_at_least == false</code>.
-              When a recorded write has an ambiguous outcome or returns <code>tracked</code>,
-              resending the identical <code>request_id</code> + <code>issued_at</code>
-              replays without reapplying writes and waits only on <strong>that original
-              commit's</strong> log sequence.
+              A read-only program waits for nothing and reports no level, unless it names
+              <code>durable</code>: then it waits until every commit it could have read is
+              durable. When a write's response is lost or reports <code>tracked</code>,
+              resend the identical program with the same <code>request_id</code> and
+              <code>issued_at</code>. The replay applies nothing and waits for the log as it
+              stood when the replay ran, which includes the original commit.
             </p>
           </div>
         </section>
@@ -914,7 +914,7 @@
               <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="expr-assignments">Assignments (<code>set</code>)</button>
               <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="expr-patches">Body patches (<code>body</code>)</button>
             </div>
-            <div class="api-panel" id="expr-operands" role="tabpanel"><div class="table-wrap"><table class="data"><thead><tr><th>Form</th><th>Meaning</th></tr></thead><tbody><tr><td><code>&quot;col&quot;</code></td><td>Column of the target object (first operand of a comparison).</td></tr><tr><td><code>literal</code></td><td>Typed literal value (second operand of a comparison). No implicit casts.</td></tr><tr><td><code>{field: name}</code></td><td>Column reference in any operand position.</td></tr><tr><td><code>{param: name}</code></td><td>Program parameter from program.params.</td></tr><tr><td><code>{value: v}</code></td><td>Explicit literal (disambiguates JSON objects like {param: 1}).</td></tr><tr><td><code>{now: {}} or {now: &quot;-5m&quot;}</code></td><td>Authoritative transaction clock, optionally offset by a signed duration.</td></tr><tr><td><code>{path: /a/b, type: text}</code></td><td>Typed read from a queue item&#x27;s JSON body.</td></tr></tbody></table></div></div>
+            <div class="api-panel" id="expr-operands" role="tabpanel"><div class="table-wrap"><table class="data"><thead><tr><th>Form</th><th>Meaning</th></tr></thead><tbody><tr><td><code>&quot;col&quot;</code></td><td>Column of the target object (first operand of a comparison).</td></tr><tr><td><code>literal</code></td><td>Typed literal value (second operand of a comparison). No implicit casts.</td></tr><tr><td><code>{field: name}</code></td><td>Column reference in any operand position.</td></tr><tr><td><code>{param: name}</code></td><td>Program parameter from program.params, or an item&#x27;s own params in settle and renew.</td></tr><tr><td><code>{value: v}</code></td><td>Explicit literal (disambiguates JSON objects like {param: 1}).</td></tr><tr><td><code>{now: {}} or {now: &quot;-5m&quot;}</code></td><td>Authoritative transaction clock, optionally offset by a signed duration.</td></tr><tr><td><code>{path: /a/b, type: text}</code></td><td>Typed read from a queue item&#x27;s JSON body.</td></tr></tbody></table></div></div>
             <div class="api-panel" id="expr-predicates" role="tabpanel"><div class="table-wrap"><table class="data"><thead><tr><th>Form</th><th>Meaning</th></tr></thead><tbody><tr><td><code>{and: [p, ...]}, {or: [p, ...]}, {not: p}</code></td><td>Boolean combinators.</td></tr><tr><td><code>{eq|ne|lt|le|gt|ge: [a, b]}</code></td><td>Typed comparisons (null comparisons are false).</td></tr><tr><td><code>{in: [a, [v, ...]]}</code></td><td>Set membership (up to 1,000 values or a list param).</td></tr><tr><td><code>{contains: [set_field, v]}</code></td><td>Membership test on a text_set column.</td></tr><tr><td><code>{is_null: a}, {not_null: a}</code></td><td>Null checks.</td></tr><tr><td><code>{exists: {in: obj, match: {...}, where?: p}}</code></td><td>Indexed cross-object existence lookup within the same space (no joins).</td></tr></tbody></table></div></div>
             <div class="api-panel" id="expr-assignments" role="tabpanel"><div class="table-wrap"><table class="data"><thead><tr><th>Form</th><th>Meaning</th></tr></thead><tbody><tr><td><code>literal | null | operand</code></td><td>Direct field assignment.</td></tr><tr><td><code>{add: [a, b]}, {sub: [a, b]}</code></td><td>Arithmetic on int or float.</td></tr><tr><td><code>{coalesce: [a, b]}</code></td><td>First non-null operand.</td></tr><tr><td><code>{set_add: [values]}, {set_remove: [values]}</code></td><td>Set union / difference on text_set fields.</td></tr></tbody></table></div></div>
             <div class="api-panel" id="expr-patches" role="tabpanel"><div class="table-wrap"><table class="data"><thead><tr><th>Form</th><th>Meaning</th></tr></thead><tbody><tr><td><code>{set: /a/b, value: v}</code></td><td>Set value at JSON pointer path, creating parent objects.</td></tr><tr><td><code>{remove: /a/b}</code></td><td>Remove key at path.</td></tr><tr><td><code>{append: /a, value: v, keep_last?: n}</code></td><td>Append to JSON array at path, optionally keeping only the last n elements.</td></tr><tr><td><code>{replace: v}</code></td><td>Replace entire body.</td></tr></tbody></table></div></div>
@@ -943,7 +943,7 @@
           </div>
           <div class="table-wrap"><table class="data">
             <thead><tr><th>Key</th><th>Default</th><th>Meaning</th></tr></thead>
-            <tbody><tr><td><code>version</code></td><td><code>—</code></td><td>Strictly increasing integer (starts at 1). Passed as expected version to apply_schema.</td></tr><tr><td><code>request_retention</code></td><td><code>1d</code></td><td>How long request_id replay records are retained before sweep advances the horizon. May only grow.</td></tr><tr><td><code>queues.&lt;name&gt;</code></td><td><code>{}</code></td><td>Work queue declaration: max_attempts (default 10 or &#x27;unlimited&#x27;), retention (default 7d), priority (asc | desc), state_index (default true; false keeps leased-only sweep index), fields.</td></tr><tr><td><code>tables.&lt;name&gt;</code></td><td><code>{}</code></td><td>Keyed (key: [field, ...]) or sequenced (sequenced: true) table with optional expire_after_write and fields.</td></tr><tr><td><code>fields.&lt;name&gt;</code></td><td><code>{}</code></td><td>Typed column: type, index: true (on new objects only), merge (tables only: add_only for text_set, non_decreasing for int/float/timestamp).</td></tr><tr><td><code>reads</code></td><td><code>[]</code></td><td>Named, versioned select queries with typed params. Immutable once declared; add a new version to evolve.</td></tr></tbody>
+            <tbody><tr><td><code>version</code></td><td><code>—</code></td><td>Strictly increasing integer (starts at 1). Passed as expected version to apply_schema.</td></tr><tr><td><code>request_retention</code></td><td><code>1d</code></td><td>How long request_id replay records are retained before sweep advances the horizon. May only grow.</td></tr><tr><td><code>queues.&lt;name&gt;</code></td><td><code>{}</code></td><td>Work queue declaration: max_attempts (default 10 or &#x27;unlimited&#x27;), retention (default 7d), priority (asc | desc), fields.</td></tr><tr><td><code>tables.&lt;name&gt;</code></td><td><code>{}</code></td><td>Keyed (key: [field, ...]) or sequenced (sequenced: true) table with optional expire_after_write and fields.</td></tr><tr><td><code>fields.&lt;name&gt;</code></td><td><code>{}</code></td><td>Typed column: type, index: true (on new objects only), merge (tables only: add_only for text_set, non_decreasing for int/float/timestamp).</td></tr><tr><td><code>reads</code></td><td><code>[]</code></td><td>Named, versioned select queries with typed params. Immutable once declared; add a new version to evolve.</td></tr></tbody>
           </table></div>
           <div class="prose"><h3>Field types</h3></div>
           <div class="table-wrap"><table class="data">
@@ -961,7 +961,7 @@
           <h2>Program document</h2>
           <div class="table-wrap"><table class="data">
             <thead><tr><th>Key</th><th>Default</th><th>Meaning</th></tr></thead>
-            <tbody><tr><td><code>request_id</code></td><td><code>none</code></td><td>Optional idempotency key. Include whenever guaranteed replay after an ambiguous outcome (timeout/lost response), durability recheck, multi-statement transition, or non-idempotent patch (e.g. body append under a live token without a version check) is needed. Omit only when duplicate execution or a lost response is safe for that specific program.</td></tr><tr><td><code>issued_at</code></td><td><code>none</code></td><td>RFC 3339 timestamp when the caller minted request_id; resent unchanged on retries. Refused if &gt;5m ahead (invalid) or older than horizon/retention (request_expired).</td></tr><tr><td><code>durability</code></td><td><code>durable (writes)</code></td><td>fire_and_forget, tracked or durable. Applies to writing programs only; unrecorded read-only programs establish no write durability (committed_at_least returns false) and never fsync, checkpoint or wait on S3.</td></tr><tr><td><code>params</code></td><td><code>{}</code></td><td>Named values substituted wherever {param: name} appears.</td></tr><tr><td><code>statements</code></td><td><code>—</code></td><td>1 to 64 statements run in order inside one atomic transaction.</td></tr></tbody>
+            <tbody><tr><td><code>request_id</code></td><td><code>none</code></td><td>Makes the program safe to resend: a second send returns the first response. May be omitted by read-only programs and by programs whose every write is a claim, a settle, or a renew without set or body. Any other write without one is invalid.</td></tr><tr><td><code>issued_at</code></td><td><code>none</code></td><td>RFC 3339 timestamp when the caller minted request_id; resent unchanged on retries. Refused if &gt;5m ahead (invalid) or older than horizon/retention (request_expired).</td></tr><tr><td><code>durability</code></td><td><code>durable (writes)</code></td><td>fire_and_forget, tracked or durable. A read-only program waits for nothing unless it names durable; then it waits until every commit it could have read is durable.</td></tr><tr><td><code>params</code></td><td><code>{}</code></td><td>Named values substituted wherever {param: name} appears.</td></tr><tr><td><code>statements</code></td><td><code>—</code></td><td>1 to 64 statements run in order inside one atomic transaction.</td></tr></tbody>
           </table></div>
         </section>
 
@@ -982,7 +982,7 @@
           </div>
           <div class="table-wrap"><table class="data">
             <thead><tr><th>Error</th><th>Retryable</th><th>Rust classifier</th><th>Meaning</th></tr></thead>
-            <tbody><tr><td><code>invalid</code></td><td>No</td><td><code>—</code></td><td>Schema or program validation failed (grammar, type, index rule, limit, or issued_at &gt;5m ahead).</td></tr><tr><td><code>space_not_found</code></td><td>No</td><td><code>—</code></td><td>Target space has no applied schema.</td></tr><tr><td><code>schema_conflict</code></td><td>No</td><td><code>—</code></td><td>apply_schema expected version did not match stored version.</td></tr><tr><td><code>request_id_conflict</code></td><td>No</td><td><code>—</code></td><td>request_id already exists with a different program fingerprint.</td></tr><tr><td><code>request_expired</code></td><td>No</td><td><code>—</code></td><td>issued_at is older than the space&#x27;s horizon or request_retention.</td></tr><tr><td><code>contention</code></td><td>Yes</td><td><code>is_retryable</code></td><td>Lock or deadlock contention persisted after 5 retries.</td></tr><tr><td><code>not_owner</code></td><td>Recheck placement</td><td><code>is_busy / is_superseded</code></td><td>Local executor does not hold the space or was fenced by a newer epoch.</td></tr><tr><td><code>retry_later</code></td><td>Yes (after_ms)</td><td><code>is_retryable / is_rate_limited</code></td><td>Backpressure — log shipping is behind max_unshipped_bytes.</td></tr><tr><td><code>unavailable</code></td><td>Yes</td><td><code>is_retryable</code></td><td>Storage, pool or transport failure.</td></tr></tbody>
+            <tbody><tr><td><code>invalid</code></td><td>No</td><td><code>—</code></td><td>Schema or program validation failed (grammar, type, index rule, limit, or issued_at &gt;5m ahead).</td></tr><tr><td><code>space_not_found</code></td><td>No</td><td><code>—</code></td><td>Target space has no applied schema.</td></tr><tr><td><code>schema_conflict</code></td><td>No</td><td><code>—</code></td><td>apply_schema expected version did not match stored version.</td></tr><tr><td><code>request_id_conflict</code></td><td>No</td><td><code>—</code></td><td>request_id already exists with a different program fingerprint.</td></tr><tr><td><code>request_expired</code></td><td>No</td><td><code>—</code></td><td>issued_at is older than the space&#x27;s horizon or request_retention.</td></tr><tr><td><code>contention</code></td><td>Yes</td><td><code>is_retryable</code></td><td>Lock or deadlock contention persisted after 5 retries.</td></tr><tr><td><code>not_owner</code></td><td>Recheck placement</td><td><code>is_busy / is_superseded</code></td><td>Local executor does not hold the space or was fenced by a newer epoch. A durable write may have committed locally first, so its outcome is unknown.</td></tr><tr><td><code>retry_later</code></td><td>Yes (after_ms)</td><td><code>is_retryable / is_rate_limited</code></td><td>Backpressure — log shipping is behind max_unshipped_bytes.</td></tr><tr><td><code>unavailable</code></td><td>Yes</td><td><code>is_retryable</code></td><td>Storage, pool or transport failure. The outcome of a write is unknown; resend it with the same request_id.</td></tr></tbody>
           </table></div>
         </section>
 

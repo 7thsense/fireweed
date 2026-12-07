@@ -129,6 +129,10 @@ The owner's statements of intent, in order:
 | D68 | Asked how executors share an interface without leaking their storage: the trait "Async, published"; refusals as "NotOwner + RetryLater"; "Durable everywhere" as the default; and of the SQLite backend, "Drop sqlite in favor of turso. Do we really need it?" When this met D67 on main: "Keep Executor, drop Engine", "Typed variants + keep is_*", and SQLite "Drop it in 0.37.0". | Owner, 2026-12-01 | Adopted in 0.37.0 (§4, §6, §10). D67's `Executor` is the one interface; no second trait. `Error` gains `NotOwner` (another engine holds the space, or a later owner fenced it) and `RetryLater { after_ms }` (shipping is behind), replacing `unavailable` messages with fixed prefixes; `is_retryable`, `is_rate_limited`, `is_busy` and `is_superseded` stay as methods over the variants. A program that names no level asks for `durable` on every backend. The local executor runs on Turso only; consumers' tests use Turso in a temporary directory. Executors expose nothing of their storage: the local executor's SQL, DDL and error types are private. |
 | D69 | Asked why the DSL looked different for the local engine: "There's a dsl, and there are engines that run the dsl." Of the proposed names, "Yes, do it" for `fireweed-postgres` and `fireweed-turso`; and "scrub the microsite and align it with the dsl, crate names", with "a bunch of worked examples showing actual usage of the dsl to create a queue and operate on it." | Owner, 2026-12-01 | Adopted in 0.38.0 (§4). `fireweed-dsl` is the only crate that defines the language; executors are named for their database. `fireweed-dsl-postgres` becomes `fireweed-postgres`, `fireweed-dsl-local` becomes `fireweed-turso` (its `Local` becomes `TursoExecutor`), and the unpublished `fireweed-dsl-conformance` becomes `fireweed-conformance`. The old crates stay on crates.io at their last versions and get no new ones. The microsite's worked examples run in the conformance suite on every executor (API-008 §Conformance). |
 | D70 | Asked "Shouldn't both of those executors live behind an \"Executor\" facade?"; told each host would otherwise write its own backend selection: "Yes, add the crate", since "We'd need that crate for a cli or server interface anyway." | Owner, 2026-12-03 | Adopted. The `fireweed` crate reads a config (`backend: turso` with `dir` and optional `ship` to a directory or S3, or `backend: postgres` with `url`) and opens it as `Arc<dyn Executor>`; features `turso` and `postgres` (default) and `s3`. Application code still depends on `fireweed-dsl` alone (D67); the binary that starts it, the `fireweed` command or a server, depends on `fireweed`. Published with the other crates; its first version is published by the owner (D66). |
+| D71 | Asked whether to make the review's changes to API-008 and this ADR: "Yes, revise both". The change: one lease-fenced write for a whole batch. | Owner, 2026-12-07 | Adopted (§4, §8). `renew` takes an optional `lease`, `set` and `body`, and returns each item's new `version`. Items of `settle` and `renew` take an optional `version` check and their own `params`, so one statement can write different values. Measured with a prototype over 20,000 items in claims of 500, four workers, recording a dispatch intent per item (median items/s): `update` and `renew` in a program per item, 1,467 on PostgreSQL; one `renew` per item, 2,147 on PostgreSQL and 1,803 on Turso; one `renew` per claim, 18,214 and 4,944 (Turso with a simulated 40 ms object-store write). Per-item `params` were not part of the prototype. |
+| D72 | Asked whether to make the review's changes to API-008 and this ADR: "Yes, revise both". The change: which writes may omit a request id. | Owner, 2026-12-07 | Adopted (§5). A program may omit it when every write is a `claim`, a `settle`, or a `renew` without `set` or `body`; the checker refuses any other write without one. Those three can be resent without repeating a change to a field or body. A `renew` that appends to a body, or an insert without a key, could apply twice. Omitting the id saved about 22% of log bytes for programs of one item and 1% to 4% for batches. |
+| D73 | Asked whether to make the review's changes to API-008 and this ADR: "Yes, revise both". The change: what a read and a replay wait for. | Owner, 2026-12-07 | Adopted (§6). A read waits for nothing unless it asks for `durable`; then it waits until every commit it could have read is durable. A replay waits for the log as it stood when the replay ran. Waiting for the original commit's own sequence instead would mean storing that sequence with each request, for a wait that is already bounded. |
+| D74 | Asked whether to make the review's changes to API-008 and this ADR: "Yes, revise both". The change: options left out. | Owner, 2026-12-07 | Adopted (§3). No `state_index: false`: dropping the full `(state, due_at, attempts)` index saved about 5% of log bytes on PostgreSQL and 2% on Turso over insert, claim and complete of 20,000 items, for a setting a live queue could never change. Larger queues were not measured. No field list on `claim`: no consumer needs one, since Snorri's dispatch reads the whole body. |
 
 ## Decision
 
@@ -227,13 +231,11 @@ Queue tables leave 20% free space per page (`fillfactor = 80`). That helps
 updates of unindexed fields — including lease-fenced `renew` patches that
 omit `lease` — stay on their page. Claims, settles and deadline-extending
 renews change `state` or `due_at`, so they write every index on the item
-(question 40). By default (`state_index: true`), an index on `(state,
-due_at, attempts)` lets the sweep find expired leases without a scan and
-lets a whole-queue count by state read only the index; a queue may set
-`state_index: false` to replace it with a partial `(due_at, attempts) WHERE
-state = 'leased'` sweep index and avoid that full-index write on every
-transition. Indexes come only with new objects. A field added to a live
-object is unindexed, because an index build would block the object's writes.
+(question 40). An index on `(state, due_at, attempts)` lets the sweep find
+expired leases without a scan, and lets a whole-queue count by state read
+only the index (D74). Indexes come only with new objects. A field added to a
+live object is unindexed, because an index build would block the object's
+writes.
 
 Whether each space gets its own PostgreSQL tables, or spaces share tables
 keyed by space id, is decided by measurement (question 31). The v1
@@ -302,18 +304,19 @@ Each call reads the space's schema row, checks the program, and runs it.
 |-----------|-------------------|
 | `insert` | `INSERT … SELECT … FROM jsonb_to_recordset($rows) … ON CONFLICT (key) DO NOTHING / DO UPDATE … WHERE <expired or merge rules hold> RETURNING`, joined back to the rows in the same statement |
 | `claim` | `UPDATE q SET state='leased', lease_token=gen_random_uuid(), due_at=now+lease, attempts=attempts+1, version=version+1 FROM (SELECT id FROM q WHERE <claimable> AND <where> ORDER BY due_at, priority, id LIMIT $n FOR UPDATE SKIP LOCKED) c WHERE q.id=c.id RETURNING …` |
-| `settle`, `renew` | `UPDATE q SET … FROM jsonb_to_recordset($items) i WHERE q.id=i.id AND q.lease_token=i.token AND (i.version IS NULL OR q.version=i.version) AND <lease unexpired> RETURNING q.id` |
+| `settle`, `renew` | `UPDATE q SET … FROM jsonb_to_recordset($items) i WHERE q.id=i.id AND q.lease_token=i.token AND (i.version IS NULL OR q.version=i.version) AND <lease unexpired> RETURNING q.id, q.version`. The lease test is written so that only the id can use an index: a planner with old statistics would otherwise read every lease in the queue |
 | `update` | One statement: a `FOR UPDATE` CTE of up to `limit + 1` rows in id order, their count, and `UPDATE … FROM` the first `limit` when the count allows, returning merge-rule checks |
 | `delete` | The same shape with `DELETE … USING` (with optional `on_limit: step` and `leased: skip`) |
 | `assert` | `SELECT count(*) FROM (SELECT 1 FROM obj WHERE <where> LIMIT $max+1 FOR SHARE)` |
 | `select`, `read` | `SELECT jsonb_build_object(…) FROM obj WHERE … LIMIT $n`; sorted or aggregating selects add `GROUP BY` and `ORDER BY` |
 | `pause`, `resume` | `INSERT … ON CONFLICT DO UPDATE` on the space's queue-state row |
 
-Only `claim`, `settle` and `renew` write lease columns; `renew` accepts
-optional `lease`, `set` and `body` (and optional `version` on `items`,
-shared with `settle`) so a lease-fenced mutation and optional renewal run
-in one SQL statement. Set-based `update` and `delete` remain separate
-([API-008](../contracts/API-008-data-plane-dsl.md#renew)).
+Only `claim`, `settle` and `renew` write lease columns. `renew` accepts an
+optional `lease`, `set` and `body`, so a lease-fenced change and a renewal
+run in one SQL statement. Items of `settle` and `renew` may carry their own
+`params`, which become columns of the statement's item list, so a batch with
+different values per item is still one statement (D71). Set-based `update`
+and `delete` remain separate ([API-008](../contracts/API-008-data-plane-dsl.md#renew)).
 
 Each statement is one round trip. Queries are sent unprepared with text
 parameters, so nothing is prepared or cached per connection. A program
@@ -337,17 +340,15 @@ an unmet `expect`, a merge-rule break, a key conflict under `reject`, a
 `limit` overrun, or a stale lease under `require_all`. Then every
 statement rolls back and the response names the statement and reason.
 
-Request ids give opt-in idempotent replay. They are optional on writes so
-callers can avoid request-table write amplification when a specific
-program's semantics already make duplicate delivery or a lost response
-harmless, while keeping guaranteed replay after ambiguous outcomes
-(timeouts, dropped responses, non-idempotent patches, multi-statement
-transitions, and durability rechecks).
+A request id makes a program safe to resend: the second send returns the
+first response. A writing program carries one unless every write is a
+`claim`, a `settle`, or a `renew` without `set` or `body`, which can be
+resent without repeating a change to a field or body (D72).
 [API-008](../contracts/API-008-data-plane-dsl.md#transactions-and-request-ids)
-defines the normative rules for confirmed rollbacks, ambiguous retries, and
-`request_id`/`issued_at` retention. When a program carries a `request_id`,
-the space's `fw_requests` table holds (`request_id`, `fingerprint`,
-`response`, `issued_at`) (D61).
+defines what a resend returns in each case, and which errors leave the
+outcome unknown. When a program carries a `request_id`, the space's
+`fw_requests` table holds (`request_id`, `fingerprint`, `response`,
+`issued_at`) (D61).
 
 1. `fireweed.open_space` refuses a request issued more than 5 minutes
    ahead of the clock (`invalid`), or before the space's horizon or
@@ -412,11 +413,13 @@ level it needs, and the response reports the level it reached.
 | Local engine (Turso, S3 log) | All three | `durable` | `tracked` after the NVMe fsync; `durable` once the commit's log frame and every earlier one is in S3. Without a shipped log, or when the wait runs out, a `durable` program reaches `tracked`. |
 
 A writing program that names no level asks for `durable` on every backend
-(D68). Unrecorded read-only programs establish no write durability and
-never trigger fsync, checkpoints or shipping waits.
-[API-008](../contracts/API-008-data-plane-dsl.md#durability) defines the
-normative rules for `committed_at_least`, separating commit durability from
-per-item success, and per-commit durability rechecks on replay.
+(D68). A read-only program waits for nothing, unless it asks for `durable`:
+then it waits until every commit it could have read is durable (D73). A
+replay that asks for `durable` waits for the log as it stood when the replay
+ran, which includes the original commit.
+[API-008](../contracts/API-008-data-plane-dsl.md#durability) defines
+`committed_at_least` and separates a commit's durability from each item's
+success.
 
 ### 7. Time is the database's clock
 
@@ -449,7 +452,9 @@ whatever the clocks say.
 ### 8. Leases
 
 `settle` and `renew` address an item by id and lease token (D6), and bump
-its `version` (D18). Only `claim` returns a token.
+its `version` (D18). Either may also check the item's `version`; `renew`
+returns the new one, since a heartbeat changes it too (D71). Only `claim`
+returns a token.
 
 Each claim charges an attempt. When a lease expires with attempts used up,
 the item fails (D17). A queue may opt out with `max_attempts: unlimited`,
@@ -497,9 +502,11 @@ granted: a request for any other space fails `not_owner` without touching
 the log, and releasing a grant ships the space's log and closes that space
 alone. It writes S3 log keys with
 `If-None-Match: *`, so a stale writer's next upload fails and no `durable`
-commit is lost or forked. Fencing is per space. Clients recheck placement
-on an interval and after a refusal. A space stays on the backend it starts
-on (D26).
+commit is lost or forked. A `durable` program waiting on a fenced space
+fails `not_owner` although it committed locally, so its outcome is unknown
+until the new owner answers a resend (API-008). Fencing is per space.
+Clients recheck placement on an interval and after a refusal. A space stays
+on the backend it starts on (D26).
 
 ### 11. Conformance
 

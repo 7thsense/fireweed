@@ -5,14 +5,12 @@
 version: v1
 revision_date: "2026-12-07"
 pending_note: >
-  Reflects the 2026-12-07 API-008 contract revision: unified lease-fenced renew
-  (optional lease, set, body, and version on ItemRef), optional request_id with
-  explicit ambiguous-retry rules, read-only exemption from durability barriers
-  (committed_at_least returns false), per-commit replay durability recheck,
-  claim field projections (always returning id, token and version on surviving
-  items), queue state_index opt-out (with API-009 UMF mapping), symmetric
-  stepped delete, and typed Response::statement_result decoding over the existing
-  wire format.
+  Reflects the 2026-12-07 API-008 revision, which is specified and not yet
+  implemented: renew with optional lease, set and body; version checks and
+  per-item params in settle and renew; request_id optional for claims, settles
+  and lease-only renews; reads that wait for nothing unless they ask for
+  durable; stepped delete; and Response::committed_at_least and
+  Response::statement_result.
 
 types:
   - name: text
@@ -56,7 +54,7 @@ schema_keys:
   - key: queues.<name>
     required: false
     default: "{}"
-    meaning: "Work queue declaration: max_attempts (default 10 or 'unlimited'), retention (default 7d), priority (asc | desc), state_index (default true; false keeps leased-only sweep index), fields."
+    meaning: "Work queue declaration: max_attempts (default 10 or 'unlimited'), retention (default 7d), priority (asc | desc), fields."
   - key: tables.<name>
     required: false
     default: "{}"
@@ -86,9 +84,9 @@ queue_columns:
 
 program_keys:
   - key: request_id
-    required: false
+    required: "for most writes"
     default: "none"
-    meaning: "Optional idempotency key. Include whenever guaranteed replay after an ambiguous outcome (timeout/lost response), durability recheck, multi-statement transition, or non-idempotent patch (e.g. body append under a live token without a version check) is needed. Omit only when duplicate execution or a lost response is safe for that specific program."
+    meaning: "Makes the program safe to resend: a second send returns the first response. May be omitted by read-only programs and by programs whose every write is a claim, a settle, or a renew without set or body. Any other write without one is invalid."
   - key: issued_at
     required: "when request_id set"
     default: "none"
@@ -96,7 +94,7 @@ program_keys:
   - key: durability
     required: false
     default: "durable (writes)"
-    meaning: "fire_and_forget, tracked or durable. Applies to writing programs only; unrecorded read-only programs establish no write durability (committed_at_least returns false) and never fsync, checkpoint or wait on S3."
+    meaning: "fire_and_forget, tracked or durable. A read-only program waits for nothing unless it names durable; then it waits until every commit it could have read is durable."
   - key: params
     required: false
     default: "{}"
@@ -127,43 +125,43 @@ durability_advisor:
   - id: ingress
     label: External ingress enqueue (cannot be re-fetched)
     durability: durable
-    request_id: "Optional if keyed with on_conflict: skip; set request_id if unkeyed or multi-statement."
+    request_id: "Required."
     batching: "Single insert statement (up to 1,000 rows per S3 frame)."
     why: "Caller discards source payload after ack, so commit must survive NVMe loss."
   - id: claim
     label: Worker claim loop
     durability: tracked
     request_id: "Omit (lease expiry automatically recovers lost claim responses)."
-    batching: "Single claim statement (limit up to 1,000; use fields projection if body is large)."
+    batching: "Single claim statement (limit up to 1,000)."
     why: "Stays at NVMe speed with zero fw_requests bloat; if NVMe fails, unshipped leases simply stay pending in S3."
   - id: heartbeat
     label: Pure lease heartbeat (deadline extension only)
     durability: tracked
-    request_id: "May omit when only extending lease (no non-idempotent patches); include request_id + issued_at if appending to body or mutating non-idempotently without a version check."
+    request_id: "Omit. A renew with set or body needs one."
     batching: "Single renew statement (up to 1,000 items)."
-    why: "Pure deadline extension is idempotent under a live token; non-idempotent patches without version can re-apply on retry."
+    why: "Extending a lease twice is harmless; a body append sent twice would apply twice."
   - id: intent
     label: At-most-once external dispatch intent
     durability: durable
-    request_id: "Required (enables exact replay after a lost response or tracked commit, waiting only on that original commit's S3 sequence)."
-    batching: "Single renew (require_all: false can commit durably with Stale items) or execute_batch (up to 64 programs with require_all: true and per-item guards) — one S3 PUT for the whole batch."
+    request_id: "Required. Resend the same program after a lost response or a tracked commit."
+    batching: "One renew for the batch, with per-item params for values that differ. Use execute_batch, one program per item, only when items need their own guards."
     why: "Before calling a handler, confirm all three: item status is Applied (not Stale), committed_at_least(Durable) is true, and the lease still holds."
   - id: settle_fast
     label: Terminal settle (single-queue completion or retry)
     durability: "tracked (retry/release) or durable (final complete)"
-    request_id: "May omit only if lost response / stale retry on a single-queue settle is harmless; include request_id + issued_at on multi-statement transitions or whenever exact replay is needed."
+    request_id: "Optional for a settle on its own; required when the program makes other writes."
     batching: "Single settle statement (up to 1,000 items)."
-    why: "Separate commit durability from per-item Applied/Stale status; never decide request_id solely by statement name."
+    why: "Without a request_id, a resent settle reports stale for items the first send settled, so treat stale after a resend as unknown."
   - id: bulk_retire
     label: Bulk cancel, reschedule, or run retirement
     durability: tracked
-    request_id: "May omit when the mutation is idempotent across stepped {gt: [id, last]} cursors."
+    request_id: "Required, a new one for each step."
     batching: "Stepped update or delete with limit: 1000 and on_limit: step."
     why: "Keeps each transaction bounded so single-writer NVMe claims never stall behind a large cleanup."
   - id: read_query
     label: Live dashboard counts or lookups (select / read / assert)
-    durability: "none (unrecorded read-only: committed_at_least returns false)"
-    request_id: "Omit (unrecorded reads establish no write durability and never touch fw_requests, fsync, checkpoints or S3)."
+    durability: "none; name durable only to check that what was read is durable"
+    request_id: "Omit."
     batching: "Combine related reads in one program."
     why: "Runs directly against local indexed state at NVMe latency."
 
@@ -198,11 +196,11 @@ statements:
   - name: claim
     categories: [queue]
     writes: true
-    signature: "claim: {from, limit, lease, worker, where?, eligible_at?, fields?}"
+    signature: "claim: {from, limit, lease, worker, where?, eligible_at?}"
     summary: Leases up to 1,000 due items in (due_at, priority, id) order, skipping contended rows.
     example_slug: filtered-claim
     example_title: Filtered claim
-    tags: [dequeue, lease, token, priority, eligible_at, projection, fields, not_exists]
+    tags: [dequeue, lease, token, priority, eligible_at, not_exists]
     yaml: |
       - claim:
           from: sends
@@ -211,7 +209,6 @@ statements:
           worker: w1
           where:
             not: {exists: {in: suppression, match: {address: {field: address}}}}
-          fields: [id, key, version, campaign, address]
     fields:
       - {name: from, type: name, req: required, desc: Target queue name.}
       - {name: limit, type: int, req: "1..1000", desc: Maximum items to lease.}
@@ -219,14 +216,13 @@ statements:
       - {name: worker, type: text, req: required, desc: Stored in lease_owner.}
       - {name: where, type: pred, req: optional, desc: "Must satisfy index rule, or consist solely of not exists exclusions."}
       - {name: eligible_at, type: operand, req: optional, desc: Replaces now only for pending item due_at check (never for leases).}
-      - {name: fields, type: "list<name>", req: optional, desc: "Projection of columns returned alongside id, token and version (all three always returned for surviving items). Omit for full item."}
     rules:
       - Claims both pending items with due_at <= now (or eligible_at) and expired leases with attempts < max_attempts.
       - Skips items locked by concurrent transactions without waiting.
       - Paused queues return [].
-      - "Replayed claims always include version for surviving items ({id, token, version, ...}) and omit it for deleted items ({id, token}), even when fields: [] is requested; replay never grants a new lease."
-    result_wire: "[{id, token, version, ...fields}]"
-    result_rust: "StatementResult::Claim(ClaimResult)"
+      - "A replayed claim returns each item's current fields with its original token, or only {id, token} for an item that no longer exists; it grants no new lease."
+    result_wire: "[{id, key, token, attempts, priority, version, body, ...declared fields}]"
+    result_rust: "StatementResult::Claim(Vec<ClaimItem>)"
     rejections: []
 
   - name: settle
@@ -249,7 +245,7 @@ statements:
     fields:
       - {name: queue, type: name, req: required, desc: Target queue name.}
       - {name: outcome, type: enum, req: required, desc: "complete, fail, retry (charges attempt; fails at max_attempts), or release (refunds attempt)."}
-      - {name: items, type: "list<ItemRef>", req: "1..1000", desc: "Each entry has id, token and optional expected version (literals or {param})."}
+      - {name: items, type: "list<ItemRef>", req: "1..1000", desc: "Each entry has id, token, optional expected version, and optional params for values that differ per item. Each id appears once."}
       - {name: after, type: duration, req: "0ms", desc: Delay before item becomes due again (retry and release only).}
       - {name: set, type: map, req: optional, desc: Declared field assignments applied atomically.}
       - {name: body, type: "list<patch>", req: optional, desc: Body patches applied in order.}
@@ -273,24 +269,26 @@ statements:
     yaml: |
       - renew:
           queue: effects
-          items: [{id: 41, token: "6f1c…", version: 7}]
+          items:
+            - {id: 41, token: "6f1c…", params: {digest: "sha256:a1…"}}
+            - {id: 42, token: "90be…", params: {digest: "sha256:c7…"}}
           lease: 30s       # optional: omit to preserve current deadline
           set: {step: 3}
-          body: [{set: /intent, value: {digest: "sha256:…"}}]
-          require_all: true
+          body: [{set: /digest, value: {param: digest}}]
     fields:
       - {name: queue, type: name, req: required, desc: Target queue name.}
-      - {name: items, type: "list<ItemRef>", req: "1..1000", desc: "Distinct items with id, token and optional expected version."}
+      - {name: items, type: "list<ItemRef>", req: "1..1000", desc: "Each entry has id, token, optional expected version, and optional params for values that differ per item. Each id appears once."}
       - {name: lease, type: duration, req: optional, desc: "If set, extends due_at = now + lease. If omitted, due_at stays unchanged (no claim-index write)."}
       - {name: set, type: map, req: optional, desc: Declared field assignments applied under the active lease.}
       - {name: body, type: "list<patch>", req: optional, desc: Body patches applied in order.}
       - {name: require_all, type: bool, req: "false", desc: "If true, any mismatch rolls back the entire program with stale_lease."}
     rules:
       - At least one of lease, set or body must be provided.
-      - Locks matched items in id order through commit; preserves state, lease_owner, lease_token and attempts; advances version once.
+      - Locks matched items until commit; preserves state, lease_owner, lease_token and attempts; advances version once.
       - "Commit durability is separate from per-item success: under require_all: false, a durable commit can contain stale items; verify Applied + committed_at_least + live lease before side effects, or set require_all: true."
-      - "A non-idempotent patch (e.g. body append) without a version check can apply twice if retried under the same live token; include request_id + issued_at whenever exact replay after an ambiguous outcome is needed."
-    result_wire: "[{id, status: ok | stale}]"
+      - "Needs a request_id when it has set or body."
+      - "Returns each applied item's new version. Every renew changes it, so a later version check uses the one returned last."
+    result_wire: "[{id, status: ok, version} | {id, status: stale}]"
     result_rust: "StatementResult::LeaseItems(Vec<LeaseItemResult>)"
     rejections: [stale_lease]
 
@@ -406,8 +404,7 @@ statements:
       - {name: order_by, type: "list<{field, desc?}>", req: optional, desc: Sort order over output columns.}
       - {name: limit, type: int, req: "1..10000", desc: Maximum rows returned (required).}
     rules:
-      - "Whole-queue aggregates over state without where require state_index: true on the queue."
-      - Read-only programs without request_id skip fsync, checkpoints and S3 waits.
+      - A read-only program skips fsync, checkpoints and S3 waits unless it names durable.
     result_wire: "[{col: val, ...}]"
     result_rust: "StatementResult::Rows(Vec<BTreeMap<String, Value>>)"
     rejections: []
@@ -478,7 +475,7 @@ expressions:
     - {form: '"col"', meaning: "Column of the target object (first operand of a comparison)."}
     - {form: literal, meaning: "Typed literal value (second operand of a comparison). No implicit casts."}
     - {form: "{field: name}", meaning: "Column reference in any operand position."}
-    - {form: "{param: name}", meaning: "Program parameter from program.params."}
+    - {form: "{param: name}", meaning: "Program parameter from program.params, or an item's own params in settle and renew."}
     - {form: "{value: v}", meaning: "Explicit literal (disambiguates JSON objects like {param: 1})."}
     - {form: '{now: {}} or {now: "-5m"}', meaning: "Authoritative transaction clock, optionally offset by a signed duration."}
     - {form: "{path: /a/b, type: text}", meaning: "Typed read from a queue item's JSON body."}
@@ -514,9 +511,9 @@ errors:
   - {code: request_id_conflict, retryable: "No", classifier: "—", meaning: "request_id already exists with a different program fingerprint."}
   - {code: request_expired, retryable: "No", classifier: "—", meaning: "issued_at is older than the space's horizon or request_retention."}
   - {code: contention, retryable: "Yes", classifier: is_retryable, meaning: "Lock or deadlock contention persisted after 5 retries."}
-  - {code: not_owner, retryable: "Recheck placement", classifier: "is_busy / is_superseded", meaning: "Local executor does not hold the space or was fenced by a newer epoch."}
+  - {code: not_owner, retryable: "Recheck placement", classifier: "is_busy / is_superseded", meaning: "Local executor does not hold the space or was fenced by a newer epoch. A durable write may have committed locally first, so its outcome is unknown."}
   - {code: retry_later, retryable: "Yes (after_ms)", classifier: "is_retryable / is_rate_limited", meaning: "Backpressure — log shipping is behind max_unshipped_bytes."}
-  - {code: unavailable, retryable: "Yes", classifier: is_retryable, meaning: "Storage, pool or transport failure."}
+  - {code: unavailable, retryable: "Yes", classifier: is_retryable, meaning: "Storage, pool or transport failure. The outcome of a write is unknown; resend it with the same request_id."}
 
 limits:
   - {name: Statements per program, value: "64"}
