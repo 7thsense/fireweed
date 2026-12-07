@@ -85,7 +85,7 @@
           <tbody>
             <tr><td><code>from_yaml&lt;T&gt;(&amp;str)</code></td><td>Reads a YAML or JSON document into a <code>Schema</code> or <code>Program</code>.</td></tr>
             <tr><td><code>Schema</code>, <code>Program</code>, <code>Statement</code></td><td>The documents, with serde names matching the YAML keys.</td></tr>
-            <tr><td><code>Response</code></td><td><code>request_id</code>, <code>status</code> (<code>Committed</code> or <code>Rejected</code>), <code>rejected</code>, <code>results</code>, <code>durability</code>, <code>replayed</code>.</td></tr>
+            <tr><td><code>Response</code></td><td><code>request_id</code>, <code>status</code> (<code>Committed</code> or <code>Rejected</code>), <code>rejected</code>, typed <code>results: Vec&lt;StatementResult&gt;</code>, <code>durability</code>, <code>replayed</code>, and <code>committed_at_least(Durability)</code>.</td></tr>
             <tr><td><code>Applied</code></td><td><code>version</code> and whether the schema <code>changed</code>.</td></tr>
             <tr><td><code>Error</code></td><td><code>Invalid</code>, <code>SpaceNotFound</code>, <code>SchemaConflict</code>, <code>RequestIdConflict</code>, <code>RequestExpired</code>, <code>Contention</code>, <code>NotOwner</code>, <code>RetryLater</code>, <code>Unavailable</code>. Non-exhaustive. <code>is_retryable()</code> says whether sending the same program again may succeed; <code>is_rate_limited()</code>, <code>is_busy()</code> and <code>is_superseded()</code> classify the rest the same way on every executor.</td></tr>
             <tr><td><code>check::resolve(&amp;Schema, &amp;Program)</code></td><td>Checks a program against a schema without a database.</td></tr>

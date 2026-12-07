@@ -32,6 +32,7 @@ xdg-open docs/site/index.html   # or open / start as appropriate
 | `contribute.html` | Issues-only policy |
 | `_meta/site-meta.json` | Name, descriptor, status, repository |
 | `_meta/example-manifest.yaml` | Examples: titles, documents, notes |
+| `_meta/api-contract.yaml` | Structured API-008 contract rendered into the interactive `api/index.html` reference |
 | `assets/` | Shared CSS and JS |
 
 ## Regenerate and check

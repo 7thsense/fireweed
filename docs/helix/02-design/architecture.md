@@ -52,8 +52,9 @@ runs the same programs on Turso. Both implement one `Executor` trait
 4. The response is recorded with the request id, and the transaction
    commits.
 
-API-008 §The PostgreSQL executor gives the layout (one PostgreSQL schema per
-space, one table per queue and table) and each statement's SQL.
+[postgres-executor.md](postgres-executor.md) gives the PostgreSQL layout
+(one PostgreSQL schema per space, one table per queue and table) and each
+statement's SQL.
 
 ## Quality attributes
 

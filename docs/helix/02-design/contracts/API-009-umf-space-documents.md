@@ -80,8 +80,8 @@ The other members of each Field:
 - **Keys.** A Record's primary Key is `id`. A table's key is its alternate
   Key `key`.
 
-The `umf.tables` declaration is the executor's layout (API-008 §The
-PostgreSQL executor):
+The `umf.tables` declaration is the PostgreSQL executor's layout
+([postgres-executor.md](../postgres-executor.md)):
 - **Tables.** Each queue is the table `q_<name>`, with `fillfactor` 80.
   Each table is `t_<name>`.
 - **Columns.** System columns keep their names, and declared fields are

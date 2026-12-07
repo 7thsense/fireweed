@@ -1,0 +1,526 @@
+# Structured API-008 contract data for the interactive microsite reference.
+# Rendered to docs/site/api/index.html by scripts/site/render_site.py.
+# Normative specification: docs/helix/02-design/contracts/API-008-data-plane-dsl.md.
+
+version: v1
+revision_date: "2026-12-07"
+pending_note: >
+  Reflects the 2026-12-07 API-008 contract revision: unified lease-fenced renew
+  (optional lease, set, body, and version on ItemRef), optional request_id on
+  writes, read-only exemption from durability barriers, per-commit replay
+  durability recheck, claim field projections, queue state_index opt-out,
+  symmetric stepped delete, and typed StatementResult on Response.
+
+types:
+  - name: text
+    semantics: UTF-8 string, compared and ordered in Unicode code-point order.
+    nullable: true
+    indexable: true
+  - name: int
+    semantics: Signed 64-bit integer.
+    nullable: true
+    indexable: true
+  - name: float
+    semantics: Finite IEEE-754 64-bit float (NaN and ±Inf refused).
+    nullable: true
+    indexable: true
+  - name: bool
+    semantics: "true or false."
+    nullable: true
+    indexable: true
+  - name: timestamp
+    semantics: UTC instant in RFC 3339 format, stored to microsecond precision.
+    nullable: true
+    indexable: true
+  - name: json
+    semantics: Any valid JSON value. Cannot be indexed or used in a table key.
+    nullable: true
+    indexable: false
+  - name: text_set
+    semantics: Array of strings, stored deduplicated and sorted in code-point order. Cannot be a table key.
+    nullable: true
+    indexable: true
+
+schema_keys:
+  - key: version
+    required: true
+    default: "—"
+    meaning: Strictly increasing integer (starts at 1). Passed as expected version to apply_schema.
+  - key: request_retention
+    required: false
+    default: 1d
+    meaning: How long request_id replay records are retained before sweep advances the horizon. May only grow.
+  - key: queues.<name>
+    required: false
+    default: "{}"
+    meaning: "Work queue declaration: max_attempts (default 10 or 'unlimited'), retention (default 7d), priority (asc | desc), state_index (default true; false keeps leased-only sweep index), fields."
+  - key: tables.<name>
+    required: false
+    default: "{}"
+    meaning: "Keyed (key: [field, ...]) or sequenced (sequenced: true) table with optional expire_after_write and fields."
+  - key: fields.<name>
+    required: false
+    default: "{}"
+    meaning: "Typed column: type, index: true (on new objects only), merge (tables only: add_only for text_set, non_decreasing for int/float/timestamp)."
+  - key: reads
+    required: false
+    default: "[]"
+    meaning: Named, versioned select queries with typed params. Immutable once declared; add a new version to evolve.
+
+queue_columns:
+  - {name: id, type: int, writable: "assigned", meaning: "Monotonic id within the queue; never reused."}
+  - {name: key, type: text, writable: "insert", meaning: "Optional client key, unique among live items."}
+  - {name: state, type: text, writable: "claim/settle/update", meaning: "Effective state: pending, leased, complete or failed (computed lazily from due_at and attempts)."}
+  - {name: priority, type: int, writable: "insert/update", meaning: "Breaks ties among items due at the same instant (asc or desc)."}
+  - {name: due_at, type: timestamp, writable: "insert/claim/renew/settle/update", meaning: "Claimable time when pending; lease deadline when leased."}
+  - {name: attempts, type: int, writable: "claim/settle", meaning: "Claims charged so far (decremented by settle release)."}
+  - {name: version, type: int, writable: "auto", meaning: "Monotonic per-space version; never repeats even across delete and reinsert."}
+  - {name: lease_owner, type: text, writable: "claim/settle", meaning: "Worker holding the active lease, or null."}
+  - {name: created_at, type: timestamp, writable: "auto", meaning: "Insert timestamp."}
+  - {name: updated_at, type: timestamp, writable: "auto", meaning: "Last mutation timestamp."}
+  - {name: finished_at, type: timestamp, writable: "settle", meaning: "Completion or failure timestamp (drives retention)."}
+  - {name: body, type: json, writable: "insert/settle/renew/update", meaning: "Optional JSON document, updated via ordered body patches."}
+
+program_keys:
+  - key: request_id
+    required: false
+    default: "none"
+    meaning: Optional idempotency key. When set, records fingerprint and response for exact replay. Omit on naturally fenced/idempotent hot-path ops to save index writes, WAL/S3 bytes and sweep load.
+  - key: issued_at
+    required: "when request_id set"
+    default: "none"
+    meaning: RFC 3339 timestamp when the caller minted request_id; resent unchanged on retries. Refused if >5m ahead (invalid) or older than horizon/retention (request_expired).
+  - key: durability
+    required: false
+    default: "durable (writes)"
+    meaning: "fire_and_forget, tracked or durable. Applies to writing programs only; read-only programs never fsync, checkpoint or wait on S3."
+  - key: params
+    required: false
+    default: "{}"
+    meaning: "Named values substituted wherever {param: name} appears."
+  - key: statements
+    required: true
+    default: "—"
+    meaning: 1 to 64 statements run in order inside one atomic transaction.
+
+durability_tiers:
+  - level: fire_and_forget
+    order: 1
+    latency: Lowest (no fsync, no S3 wait)
+    guarantee: Visible immediately; lost on process or machine failure.
+    use: Ephemeral or best-effort writes where loss on crash is harmless.
+  - level: tracked
+    order: 2
+    latency: Sub-ms (local NVMe fsync; async batched S3 shipping)
+    guarantee: Survives process restart and reopen; unshipped tail may be lost on local-disk failure.
+    use: High-frequency, lease-recoverable or re-derivable ops (claim, heartbeat renew, intermediate retries).
+  - level: durable
+    order: 3
+    latency: Amortized S3 PUT (or replicated PG commit)
+    guarantee: Survives loss of local storage (log frame and all prior frames in S3). Default for writes.
+    use: Irreversible or externally visible boundaries (external ingress insert, at-most-once dispatch intent, terminal completion).
+
+durability_advisor:
+  - id: ingress
+    label: External ingress enqueue (cannot be re-fetched)
+    durability: durable
+    request_id: "Optional if keyed with on_conflict: skip; set request_id if unkeyed or multi-statement."
+    batching: "Single insert statement (up to 1,000 rows per S3 frame)."
+    why: "Caller discards source payload after ack, so commit must survive NVMe loss."
+  - id: claim
+    label: Worker claim loop
+    durability: tracked
+    request_id: "Omit (lease expiry automatically recovers lost claim responses)."
+    batching: "Single claim statement (limit up to 1,000; use fields projection if body is large)."
+    why: "Stays at NVMe speed with zero fw_requests bloat; if NVMe fails, unshipped leases simply stay pending in S3."
+  - id: heartbeat
+    label: Lease heartbeat or progress checkpoint (retryable)
+    durability: tracked
+    request_id: "Omit (already fenced by id + token + optional version)."
+    batching: "Single renew statement (up to 1,000 items; omit lease if only patching body/fields)."
+    why: "Naturally idempotent via lease token; keeps high-frequency heartbeats off the S3 critical path."
+  - id: intent
+    label: At-most-once external dispatch intent
+    durability: durable
+    request_id: "Required (enables exact replay to recheck that commit's S3 sequence if tracked returned)."
+    batching: "Single renew for uniform patches, or execute_batch (up to 64 programs) for per-effect payloads/guards — one S3 PUT for the whole batch."
+    why: "Must verify committed_at_least(Durable) before calling an external side-effecting handler."
+  - id: settle_fast
+    label: Terminal settle (single-queue completion or retry)
+    durability: "tracked (retry/release) or durable (final complete)"
+    request_id: "Omit when settling a single queue (fenced by token); set on multi-object workflow transitions."
+    batching: "Single settle statement (up to 1,000 items)."
+    why: "Lease tokens prevent double-settle without paying fw_requests index/log overhead."
+  - id: bulk_retire
+    label: Bulk cancel, reschedule, or run retirement
+    durability: tracked
+    request_id: "Omit (stepped cursor {gt: [id, last]} is idempotent)."
+    batching: "Stepped update or delete with limit: 1000 and on_limit: step."
+    why: "Keeps each transaction bounded so single-writer NVMe claims never stall behind a large cleanup."
+  - id: read_query
+    label: Live dashboard counts or lookups (select / read / assert)
+    durability: "none (read-only exempt)"
+    request_id: "Omit (reads without request_id never touch fw_requests, fsync, checkpoints or S3)."
+    batching: "Combine related reads in one program."
+    why: "Runs directly against local indexed state at NVMe latency."
+
+statements:
+  - name: insert
+    categories: [queue, table]
+    writes: true
+    signature: "insert: {into, rows, on_conflict?}"
+    summary: Adds up to 1,000 queue items or table rows in one batched write.
+    example_slug: enqueue-once
+    example_title: Enqueue exactly once
+    tags: [enqueue, dedupe, key, conflict, sequenced, batch]
+    yaml: |
+      - insert:
+          into: sends
+          rows:
+            - {key: c1-ana, priority: 1, after: 5m, campaign: c1, body: {template: welcome}}
+            - {key: c1-bo,  priority: 5, due: "2026-12-07T15:00:00Z", campaign: c1}
+          on_conflict: skip   # skip (default) | reject | update (tables only)
+    fields:
+      - {name: into, type: name, req: required, desc: Target queue or table name.}
+      - {name: rows, type: "list<object>", req: "1..1000", desc: "Queue rows take key?, priority? (0), due? or after? (now), body?, declared fields. Table rows require all key fields."}
+      - {name: on_conflict, type: enum, req: "skip", desc: "skip (report exists), reject (key_conflict), or update (tables only; obeys merge rules)."}
+    rules:
+      - A client key may appear at most once within a single insert statement.
+      - Finished queue items past retention and expired table rows yield their keys even before sweep runs.
+      - Inserts into a sequenced table must appear after all other writing statements in the program.
+    result_wire: "[{id, key?, status: inserted | exists | updated}]"
+    result_rust: "StatementResult::Insert(Vec<InsertItem>)"
+    rejections: [key_conflict, merge_violation]
+
+  - name: claim
+    categories: [queue]
+    writes: true
+    signature: "claim: {from, limit, lease, worker, where?, eligible_at?, fields?}"
+    summary: Leases up to 1,000 due items in (due_at, priority, id) order, skipping contended rows.
+    example_slug: filtered-claim
+    example_title: Filtered claim
+    tags: [dequeue, lease, token, priority, eligible_at, projection, fields, not_exists]
+    yaml: |
+      - claim:
+          from: sends
+          limit: 100
+          lease: 30s
+          worker: w1
+          where:
+            not: {exists: {in: suppression, match: {address: {field: address}}}}
+          fields: [id, key, version, campaign, address]
+    fields:
+      - {name: from, type: name, req: required, desc: Target queue name.}
+      - {name: limit, type: int, req: "1..1000", desc: Maximum items to lease.}
+      - {name: lease, type: duration, req: required, desc: Lease duration (sets due_at = now + lease).}
+      - {name: worker, type: text, req: required, desc: Stored in lease_owner.}
+      - {name: where, type: pred, req: optional, desc: "Must satisfy index rule, or consist solely of not exists exclusions."}
+      - {name: eligible_at, type: operand, req: optional, desc: Replaces now only for pending item due_at check (never for leases).}
+      - {name: fields, type: "list<name>", req: optional, desc: Projection of columns returned alongside id and token. Omit for full item.}
+    rules:
+      - Claims both pending items with due_at <= now (or eligible_at) and expired leases with attempts < max_attempts.
+      - Skips items locked by concurrent transactions without waiting.
+      - Paused queues return [].
+      - Replayed claims re-read current fields with original tokens (or return id + token if deleted) and never grant a new lease.
+    result_wire: "[{id, token, ...fields}]"
+    result_rust: "StatementResult::Claim(Vec<ClaimItem>)"
+    rejections: []
+
+  - name: settle
+    categories: [queue]
+    writes: true
+    signature: "settle: {queue, outcome, items, after?, set?, body?, require_all?}"
+    summary: Ends up to 1,000 active leases as complete, fail, retry or release, with optional field/body updates.
+    example_slug: retries
+    example_title: Retry, fail and release
+    tags: [ack, complete, fail, retry, release, token, version, lease]
+    yaml: |
+      - settle:
+          queue: sends
+          outcome: retry   # complete | fail | retry | release
+          items: [{id: 41, token: "6f1c…", version: 7}]
+          after: 1m
+          set: {step: 2}
+          body: [{set: /last_err, value: "timeout"}]
+          require_all: false
+    fields:
+      - {name: queue, type: name, req: required, desc: Target queue name.}
+      - {name: outcome, type: enum, req: required, desc: "complete, fail, retry (charges attempt; fails at max_attempts), or release (refunds attempt)."}
+      - {name: items, type: "list<ItemRef>", req: "1..1000", desc: "Each entry has id, token and optional expected version (literals or {param})."}
+      - {name: after, type: duration, req: "0ms", desc: Delay before item becomes due again (retry and release only).}
+      - {name: set, type: map, req: optional, desc: Declared field assignments applied atomically.}
+      - {name: body, type: "list<patch>", req: optional, desc: Body patches applied in order.}
+      - {name: require_all, type: bool, req: "false", desc: "If true, any stale/mismatched item rejects the whole program with stale_lease."}
+    rules:
+      - Verifies matching lease_token, unexpired lease, and optional version; mismatches are left alone and reported stale.
+      - Clears lease_token and lease_owner and advances version once.
+      - Naturally fenced by token — omit request_id when settling a single queue without cross-object replay needs.
+    result_wire: "[{id, status: ok | stale}]"
+    result_rust: "StatementResult::LeaseItems(Vec<LeaseItemResult>)"
+    rejections: [stale_lease]
+
+  - name: renew
+    categories: [queue]
+    writes: true
+    signature: "renew: {queue, items, lease?, set?, body?, require_all?}"
+    summary: Lease-fenced heartbeat and/or field+body mutation for up to 1,000 leased items in one statement.
+    example_slug: long-work
+    example_title: Keep a lease while working
+    tags: [heartbeat, extend, intent, token, version, lease, patch, atomic]
+    yaml: |
+      - renew:
+          queue: effects
+          items: [{id: 41, token: "6f1c…", version: 7}]
+          lease: 30s       # optional: omit to preserve current deadline
+          set: {step: 3}
+          body: [{set: /intent, value: {digest: "sha256:…"}}]
+          require_all: true
+    fields:
+      - {name: queue, type: name, req: required, desc: Target queue name.}
+      - {name: items, type: "list<ItemRef>", req: "1..1000", desc: "Distinct items with id, token and optional expected version."}
+      - {name: lease, type: duration, req: optional, desc: "If set, extends due_at = now + lease. If omitted, due_at stays unchanged (no claim-index write)."}
+      - {name: set, type: map, req: optional, desc: Declared field assignments applied under the active lease.}
+      - {name: body, type: "list<patch>", req: optional, desc: Body patches applied in order.}
+      - {name: require_all, type: bool, req: "false", desc: "If true, any mismatch rolls back the entire program with stale_lease."}
+    rules:
+      - At least one of lease, set or body must be provided.
+      - Locks matched items in id order through commit; preserves state, lease_owner, lease_token and attempts; advances version once.
+      - Replaces the old two-statement update + renew pattern with one write and one index pass.
+    result_wire: "[{id, status: ok | stale}]"
+    result_rust: "StatementResult::LeaseItems(Vec<LeaseItemResult>)"
+    rejections: [stale_lease]
+
+  - name: update
+    categories: [queue, table, guard]
+    writes: true
+    signature: "update: {target, where|ids|keys, set?, body?, leased?, limit?, on_limit?, expect?, override_merge?}"
+    summary: Set-based, guarded, or stepped mutation over matched queue items or table rows.
+    example_slug: guarded-update
+    example_title: Guarded update
+    tags: [cas, version, expect, step, bulk, merge, reschedule, reprioritise, cancel]
+    yaml: |
+      - update:
+          target: chunks
+          keys: [{run: r1, chunk: 3}]
+          where: {eq: [version, 7]}
+          set: {cursor: 1200}
+          expect: {min: 1, max: 1}
+    fields:
+      - {name: target, type: name, req: required, desc: Target queue or keyed table (sequenced tables are immutable).}
+      - {name: "where / ids / keys", type: selector, req: "at least one", desc: where must satisfy the index rule.}
+      - {name: set, type: map, req: optional, desc: "Declared fields (plus priority, due_at, state on queues when leased != preserve)."}
+      - {name: body, type: "list<patch>", req: optional, desc: Body patches (queues only).}
+      - {name: leased, type: enum, req: "skip", desc: "Queues only: skip (default), preserve (keep lease), or break (clear lease to pending)."}
+      - {name: limit, type: int, req: "1000 (max 10000)", desc: Maximum rows updated in one statement.}
+      - {name: on_limit, type: enum, req: "reject", desc: "reject (limit_exceeded) or step (update first limit in id order; return more, last)."}
+      - {name: expect, type: object, req: optional, desc: "{min?, max?, on_unmet: reject | report}. Enables CAS and batched guards."}
+      - {name: override_merge, type: bool, req: "false", desc: "Explicitly bypass field merge rules (e.g., lifting a suppression)."}
+    rules:
+      - Locks up to limit + 1 matched rows in id order before mutating.
+      - For lease-fenced updates (validating token and optionally extending lease), use renew instead.
+      - "Resume stepped updates with {gt: [id, last]} in a new program."
+    result_wire: "{matched, met?, more?, last?}"
+    result_rust: "StatementResult::Affected { matched, met, more, last }"
+    rejections: [limit_exceeded, expect_unmet, merge_violation]
+
+  - name: delete
+    categories: [queue, table, guard]
+    writes: true
+    signature: "delete: {target, where|ids|keys, leased?, limit?, on_limit?, expect?}"
+    summary: Bounded, guarded, or stepped deletion over matched queue items or table rows.
+    example_slug: operate
+    example_title: Pause, reschedule and cancel
+    tags: [remove, retire, step, cleanup, leased, expect]
+    yaml: |
+      - delete:
+          target: sends
+          where: {and: [{eq: [campaign, old_run]}, {gt: [id, 0]}]}
+          leased: skip
+          limit: 1000
+          on_limit: step
+    fields:
+      - {name: target, type: name, req: required, desc: Target queue or table name.}
+      - {name: "where / ids / keys", type: selector, req: "at least one", desc: where must satisfy the index rule.}
+      - {name: leased, type: enum, req: "any", desc: "Queues only: any (default, delete in any state) or skip (leave unexpired leased items alone)."}
+      - {name: limit, type: int, req: "1000 (max 10000)", desc: Maximum rows deleted in one statement.}
+      - {name: on_limit, type: enum, req: "reject", desc: "reject (limit_exceeded) or step (delete first limit in id order; return more, last)."}
+      - {name: expect, type: object, req: optional, desc: "{min?, max?, on_unmet: reject | report}."}
+    rules:
+      - "Symmetric with update: locks up to limit + 1 rows in id order before deleting."
+      - "Use on_limit: step for run retirement so bulk deletes never stall single-writer NVMe claims."
+    result_wire: "{matched, met?, more?, last?}"
+    result_rust: "StatementResult::Affected { matched, met, more, last }"
+    rejections: [limit_exceeded, expect_unmet]
+
+  - name: assert
+    categories: [guard, read]
+    writes: false
+    signature: "assert: {target, where|ids|keys, expect}"
+    summary: Counts matched rows under shared row locks and verifies expect without writing.
+    example_slug: guarded-update
+    example_title: Guarded update
+    tags: [guard, suppression, check, lock, expect, on_unmet]
+    yaml: |
+      - assert:
+          target: suppression
+          keys: [{address: "ana@example.com"}]
+          where: {is_null: lifted_at}
+          expect: {max: 0, on_unmet: reject}
+    fields:
+      - {name: target, type: name, req: required, desc: Target queue or table name.}
+      - {name: "where / ids / keys", type: selector, req: "at least one", desc: where must satisfy the index rule.}
+      - {name: expect, type: object, req: required, desc: "{min?, max?, on_unmet: reject | report}."}
+    rules:
+      - Holds shared locks on matched rows until commit so concurrent updates/deletes wait.
+      - "With on_unmet: report, returns met: false and lets subsequent statements commit."
+      - Does not write; a program containing only assert/select/read without request_id is read-only.
+    result_wire: "{matched, met}"
+    result_rust: "StatementResult::Affected { matched, met, more: None, last: None }"
+    rejections: [expect_unmet]
+
+  - name: select
+    categories: [read]
+    writes: false
+    signature: "select: {from, where?, fields?|aggregate, group_by?, order_by?, limit}"
+    summary: Index-backed row query or grouped aggregate (count, sum, min, max, avg, exact percentile).
+    example_slug: indexed-count
+    example_title: Count by state and field
+    tags: [query, aggregate, count, group_by, percentile, order_by, index]
+    yaml: |
+      - select:
+          from: sends
+          aggregate: {n: count}
+          group_by: [state]
+          order_by: [{field: state}]
+          limit: 4
+    fields:
+      - {name: from, type: name, req: required, desc: Target queue or table name.}
+      - {name: where, type: pred, req: optional, desc: Required (with an access term) unless an ordered index covers the entire aggregate.}
+      - {name: fields, type: "list<name>", req: "fields or aggregate", desc: Columns to return per row.}
+      - {name: aggregate, type: map, req: "fields or aggregate", desc: "count, {sum|min|max|avg: field}, or {percentile: [field, p]}."}
+      - {name: group_by, type: "list<name>", req: optional, desc: Grouping columns (requires aggregate).}
+      - {name: order_by, type: "list<{field, desc?}>", req: optional, desc: Sort order over output columns.}
+      - {name: limit, type: int, req: "1..10000", desc: Maximum rows returned (required).}
+    rules:
+      - "Whole-queue aggregates over state without where require state_index: true on the queue."
+      - Read-only programs without request_id skip fsync, checkpoints and S3 waits.
+    result_wire: "[{col: val, ...}]"
+    result_rust: "StatementResult::Rows(Vec<BTreeMap<String, Value>>)"
+    rejections: []
+
+  - name: read
+    categories: [read]
+    writes: false
+    signature: "read: {name, version, params?}"
+    summary: Runs a named, versioned select declared in the space's schema.
+    example_slug: indexed-count
+    example_title: Count by state and field
+    tags: [declared, versioned, view, query, params]
+    yaml: |
+      - read:
+          name: campaign_depth
+          version: 1
+          params: {campaign: c7}
+    fields:
+      - {name: name, type: name, req: required, desc: Declared read name from schema.reads.}
+      - {name: version, type: int, req: required, desc: Exact immutable read version.}
+      - {name: params, type: map, req: optional, desc: Typed parameters declared on the read.}
+    rules:
+      - Checked at schema apply time; callers never need to know internal table structure.
+      - Read-only; exempt from durability barriers when no writing statement or request_id is present.
+    result_wire: "[{col: val, ...}]"
+    result_rust: "StatementResult::Rows(Vec<BTreeMap<String, Value>>)"
+    rejections: []
+
+  - name: pause
+    categories: [queue, control]
+    writes: true
+    signature: "pause: {queue}"
+    summary: Pauses claiming on a queue without touching queued items or active leases.
+    example_slug: operate
+    example_title: Pause, reschedule and cancel
+    tags: [control, halt, drain, queue]
+    yaml: |
+      - pause: {queue: sends}
+    fields:
+      - {name: queue, type: name, req: required, desc: Target queue name.}
+    rules:
+      - Claims on a paused queue return [] immediately.
+      - Inserts, settles, renews, updates and selects continue normally.
+    result_wire: "{}"
+    result_rust: "StatementResult::Empty"
+    rejections: []
+
+  - name: resume
+    categories: [queue, control]
+    writes: true
+    signature: "resume: {queue}"
+    summary: Re-enables claiming on a paused queue.
+    example_slug: operate
+    example_title: Pause, reschedule and cancel
+    tags: [control, unpause, queue]
+    yaml: |
+      - resume: {queue: sends}
+    fields:
+      - {name: queue, type: name, req: required, desc: Target queue name.}
+    rules:
+      - Idempotent; resuming a non-paused queue is a no-op.
+    result_wire: "{}"
+    result_rust: "StatementResult::Empty"
+    rejections: []
+
+expressions:
+  operands:
+    - {form: '"col"', meaning: "Column of the target object (first operand of a comparison)."}
+    - {form: literal, meaning: "Typed literal value (second operand of a comparison). No implicit casts."}
+    - {form: "{field: name}", meaning: "Column reference in any operand position."}
+    - {form: "{param: name}", meaning: "Program parameter from program.params."}
+    - {form: "{value: v}", meaning: "Explicit literal (disambiguates JSON objects like {param: 1})."}
+    - {form: '{now: {}} or {now: "-5m"}', meaning: "Authoritative transaction clock, optionally offset by a signed duration."}
+    - {form: "{path: /a/b, type: text}", meaning: "Typed read from a queue item's JSON body."}
+  predicates:
+    - {form: "{and: [p, ...]}, {or: [p, ...]}, {not: p}", meaning: "Boolean combinators."}
+    - {form: "{eq|ne|lt|le|gt|ge: [a, b]}", meaning: "Typed comparisons (null comparisons are false)."}
+    - {form: "{in: [a, [v, ...]]}", meaning: "Set membership (up to 1,000 values or a list param)."}
+    - {form: "{contains: [set_field, v]}", meaning: "Membership test on a text_set column."}
+    - {form: "{is_null: a}, {not_null: a}", meaning: "Null checks."}
+    - {form: "{exists: {in: obj, match: {...}, where?: p}}", meaning: "Indexed cross-object existence lookup within the same space (no joins)."}
+  assignments:
+    - {form: "literal | null | operand", meaning: "Direct field assignment."}
+    - {form: "{add: [a, b]}, {sub: [a, b]}", meaning: "Arithmetic on int or float."}
+    - {form: "{coalesce: [a, b]}", meaning: "First non-null operand."}
+    - {form: "{set_add: [values]}, {set_remove: [values]}", meaning: "Set union / difference on text_set fields."}
+  patches:
+    - {form: "{set: /a/b, value: v}", meaning: "Set value at JSON pointer path, creating parent objects."}
+    - {form: "{remove: /a/b}", meaning: "Remove key at path."}
+    - {form: "{append: /a, value: v, keep_last?: n}", meaning: "Append to JSON array at path, optionally keeping only the last n elements."}
+    - {form: "{replace: v}", meaning: "Replace entire body."}
+
+rejections:
+  - {code: key_conflict, cause: "insert with on_conflict: reject hit an existing live key."}
+  - {code: stale_lease, cause: "settle or renew with require_all: true found a wrong token, expired lease, or version mismatch."}
+  - {code: limit_exceeded, cause: "update or delete with on_limit: reject matched more than limit rows."}
+  - {code: expect_unmet, cause: "update, delete or assert matched outside expect.min..=max under on_unmet: reject."}
+  - {code: merge_violation, cause: "Table update or conflict-update violated add_only or non_decreasing without override_merge: true."}
+
+errors:
+  - {code: invalid, retryable: "No", classifier: "—", meaning: "Schema or program validation failed (grammar, type, index rule, limit, or issued_at >5m ahead)."}
+  - {code: space_not_found, retryable: "No", classifier: "—", meaning: "Target space has no applied schema."}
+  - {code: schema_conflict, retryable: "No", classifier: "—", meaning: "apply_schema expected version did not match stored version."}
+  - {code: request_id_conflict, retryable: "No", classifier: "—", meaning: "request_id already exists with a different program fingerprint."}
+  - {code: request_expired, retryable: "No", classifier: "—", meaning: "issued_at is older than the space's horizon or request_retention."}
+  - {code: contention, retryable: "Yes", classifier: is_retryable, meaning: "Lock or deadlock contention persisted after 5 retries."}
+  - {code: not_owner, retryable: "Recheck placement", classifier: "is_busy / is_superseded", meaning: "Local executor does not hold the space or was fenced by a newer epoch."}
+  - {code: retry_later, retryable: "Yes (after_ms)", classifier: "is_retryable / is_rate_limited", meaning: "Backpressure — log shipping is behind max_unshipped_bytes."}
+  - {code: unavailable, retryable: "Yes", classifier: is_retryable, meaning: "Storage, pool or transport failure."}
+
+limits:
+  - {name: Statements per program, value: "64"}
+  - {name: Rows per insert; items per settle or renew, value: "1,000"}
+  - {name: Items per claim, value: "1,000"}
+  - {name: update and delete limit, value: "10,000 (default 1,000)"}
+  - {name: select limit, value: "10,000"}
+  - {name: Values per in predicate, value: "1,000"}
+  - {name: Program size (canonical JSON), value: "8 MiB"}
+  - {name: Programs per execute_batch, value: "64"}
+  - {name: Statement timeout, value: "5 s"}
