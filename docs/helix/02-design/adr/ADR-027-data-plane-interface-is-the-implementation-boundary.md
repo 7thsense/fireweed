@@ -306,12 +306,9 @@ Each call reads the space's schema row, checks the program, and runs it.
 | `select`, `read` | `SELECT jsonb_build_object(…) FROM obj WHERE … LIMIT $n`; sorted or aggregating selects add `GROUP BY` and `ORDER BY` |
 | `pause`, `resume` | `INSERT … ON CONFLICT DO UPDATE` on the space's queue-state row |
 
-Only `claim`, `settle` and `renew` write an item's lease columns. An
-`update` may set `priority`, `due_at` and `state` on items that aren't
-leased, which gives bulk reschedule, reprioritise and cancel. A `settle` or
-`renew` whose token is stale, or whose lease has expired, reports that item
-`stale` and leaves the others alone (D6). `update` on a queue skips leased
-items unless it asks to preserve or break the lease.
+[API-008](../contracts/API-008-data-plane-dsl.md#update) defines how
+queue updates reschedule, reprioritise and cancel work, and the lease
+checks and policies for changing a leased item.
 
 Each statement is one round trip. Queries are sent unprepared with text
 parameters, so nothing is prepared or cached per connection. A program
@@ -397,8 +394,9 @@ needs, and the response reports the level it reached.
 | PostgreSQL | `fire_and_forget`, `durable` | `durable` | The server is assumed fully replicated, so a commit is `durable`. `fire_and_forget` uses `SET LOCAL synchronous_commit = off`. |
 | Local engine (Turso, S3 log) | All three | `durable` | `tracked` after the fsync; `durable` once the commit's log frame and every earlier one is in S3. Without a shipped log, or when the wait runs out, a `durable` program reaches `tracked`. |
 
-A program that names no level asks for `durable` on every backend (D68), so
-moving a space between backends never weakens what a program gets.
+A program that names no level asks for `durable` on every backend (D68).
+[API-008](../contracts/API-008-data-plane-dsl.md#durability) defines how
+the caller checks the achieved level.
 
 ### 7. Time is the database's clock
 
