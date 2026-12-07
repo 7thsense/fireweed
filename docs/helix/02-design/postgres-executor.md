@@ -51,8 +51,10 @@ every call reads what it needs from the database.
   - unique index on `key`;
   - partial claim index `(due_at, priority [DESC], id) WHERE state IN ('pending', 'leased')`;
   - partial retention index `(finished_at) WHERE finished_at IS NOT NULL`;
-  - when `state_index: true` (default), `(state, due_at, attempts)`; when
-    `state_index: false`, partial `(due_at, attempts) WHERE state = 'leased'`;
+  - when `state_index: true` (default), full btree `(state, due_at, attempts)`
+    (`q_<name>_state`); when `state_index: false`, partial btree
+    `(due_at, attempts) WHERE state = 'leased'::text COLLATE "C"`
+    (`q_<name>_leased`), matching [API-009](contracts/API-009-umf-space-documents.md);
   - per declared indexed field: btree `(f_<field>, id)` for scalar fields,
     or GIN for `text_set`.
 

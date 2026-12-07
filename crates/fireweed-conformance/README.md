@@ -54,23 +54,48 @@ PostgreSQL table/index statistics on PostgreSQL and query-plan inspection
 
 ## Pending 2026-12-07 contract revision coverage
 
-- Unified `renew` with `set`/`body` preserving `due_at` when `lease` is
-  omitted and extending it when `lease` is present, preserving `state`,
-  `lease_owner`, `lease_token` and `attempts` and advancing `version` once.
-- Optional `version` checks on `ItemRef` in both `settle` and `renew`,
-  reporting `stale` under `require_all: false` and rolling back with
+- **Unified `renew` and `ItemRef.version`:** `renew` with `set`/`body`
+  preserving `due_at` when `lease` is omitted and extending it when `lease`
+  is present, preserving `state`, `lease_owner`, `lease_token` and
+  `attempts` and advancing `version` once; optional `version` checks on
+  `ItemRef` in both `settle` and `renew`, reporting `stale` under
+  `require_all: false` and rolling back the entire program with
   `stale_lease` under `require_all: true`.
-- Writing programs without `request_id` committing with no `fw_requests`
-  row written.
-- Read-only programs completing without fsync, checkpointing or S3 shipping
-  waits even while shipping is paused.
-- A `durable` write whose below-minimum committed response fails
-  `committed_at_least`, and a replay that meets `durable` once **that
-  original commit's** log sequence ships (even while newer commits remain
-  unshipped), without reapplying writes.
-- Native typed `StatementResult` values on `Response` for all statements
-  (preserving wire JSON), including `claim` with `fields` projections and
-  replays with changed or deleted items.
-- `state_index: false` queues using the partial leased-only index for sweeps
-  and rejecting unindexed whole-queue `state` aggregates.
-- `delete` with `on_limit: step` and `leased: skip`.
+- **Durable batch with a stale item:** a `durable` `renew` (or `settle`)
+  batch under `require_all: false` containing one live item and one stale
+  or version-mismatched item commits with `committed_at_least(Durable) ==
+  true` while returning `Applied` for the live item and `Stale` for the
+  mismatched item (proving commit durability is separate from per-item
+  success).
+- **Lost response after commit (ambiguous retry):** a recorded write
+  (`request_id` + `issued_at`) with a non-idempotent mutation (such as
+  `renew` with `body` `append`) commits, its response is discarded, and
+  resending the identical program with the same `request_id` and
+  `issued_at` replays the stored result without appending a second time;
+  contrasted with an unrecorded write (no `request_id`), which writes no
+  `fw_requests` row.
+- **Read-only durability check:** an unrecorded read-only program
+  (`select`, `read` or `assert` without `request_id`) runs without fsync,
+  checkpointing or S3 shipping waits even while shipping is held, and
+  returns `Response::committed_at_least(level) == false` for every
+  `Durability` level (`FireAndForget`, `Tracked`, `Durable`).
+- **Per-commit durability recheck on replay:** a `durable` recorded write
+  whose below-minimum committed response (`tracked`) fails
+  `committed_at_least(Durable)`, and a replay of the identical `request_id`
+  + `issued_at` that meets `Durable` once **that original commit's** log
+  sequence ships (even while newer commits remain unshipped), without
+  reapplying writes.
+- **Typed `Response::statement_result` and projected `claim` replays:**
+  decoding every statement through `Response::statement_result(&program,
+  index)` while preserving exact wire JSON; distinguishing fresh claims
+  from replays; and replaying a projected `claim` (including `fields: []`
+  and partial `fields: [...]`) for both a **surviving item** (returns `id`,
+  `token`, `version` and requested fields → `Some(snapshot)`) and a
+  **deleted item** (returns only `id` and `token` without `version` →
+  `None`).
+- **`state_index: false` (separate from dispatch):** queues with
+  `state_index: false` use the partial leased-only index for sweeps, reject
+  unindexed whole-queue `state` aggregates, survive an API-009 UMF
+  `export` -> `load` round trip, and produce the identical PostgreSQL 18
+  index layout between `fireweed-postgres` and `fireweed-umf`.
+- **Symmetric `delete`:** `delete` with `on_limit: step` and `leased: skip`.

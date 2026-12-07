@@ -337,15 +337,17 @@ an unmet `expect`, a merge-rule break, a key conflict under `reject`, a
 `limit` overrun, or a stale lease under `require_all`. Then every
 statement rolls back and the response names the statement and reason.
 
-Request ids give opt-in idempotent replay. They are optional even on
-writing programs: operations that are already naturally fenced or
-idempotent (lease-fenced `settle`/`renew`, keyed `insert` with
-`on_conflict: skip`, worker `claim` loops) can omit `request_id` to skip
-`fw_requests` reads, writes, index maintenance and S3 log bytes. When a
-program carries a `request_id`, the space's `fw_requests` table holds
-(`request_id`, `fingerprint`, `response`, `issued_at`), and the program
-carries `issued_at`, the time the caller created the id, sent unchanged on
-every retry (D61).
+Request ids give opt-in idempotent replay. They are optional on writes so
+callers can avoid request-table write amplification when a specific
+program's semantics already make duplicate delivery or a lost response
+harmless, while keeping guaranteed replay after ambiguous outcomes
+(timeouts, dropped responses, non-idempotent patches, multi-statement
+transitions, and durability rechecks).
+[API-008](../contracts/API-008-data-plane-dsl.md#transactions-and-request-ids)
+defines the normative rules for confirmed rollbacks, ambiguous retries, and
+`request_id`/`issued_at` retention. When a program carries a `request_id`,
+the space's `fw_requests` table holds (`request_id`, `fingerprint`,
+`response`, `issued_at`) (D61).
 
 1. `fireweed.open_space` refuses a request issued more than 5 minutes
    ahead of the clock (`invalid`), or before the space's horizon or
@@ -410,11 +412,11 @@ level it needs, and the response reports the level it reached.
 | Local engine (Turso, S3 log) | All three | `durable` | `tracked` after the NVMe fsync; `durable` once the commit's log frame and every earlier one is in S3. Without a shipped log, or when the wait runs out, a `durable` program reaches `tracked`. |
 
 A writing program that names no level asks for `durable` on every backend
-(D68). Read-only programs without a `request_id` have no durability
-barrier and never trigger fsync, checkpoints or shipping waits.
-[API-008](../contracts/API-008-data-plane-dsl.md#durability) defines how
-the caller checks the achieved level and how a replay waits on that
-original commit's log sequence.
+(D68). Unrecorded read-only programs establish no write durability and
+never trigger fsync, checkpoints or shipping waits.
+[API-008](../contracts/API-008-data-plane-dsl.md#durability) defines the
+normative rules for `committed_at_least`, separating commit durability from
+per-item success, and per-commit durability rechecks on replay.
 
 ### 7. Time is the database's clock
 

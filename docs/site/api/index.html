@@ -44,7 +44,7 @@
         </div>
 
         <div class="callout">
-          <p><strong>Contract revision (2026-12-07):</strong> Reflects the 2026-12-07 API-008 contract revision: unified lease-fenced renew (optional lease, set, body, and version on ItemRef), optional request_id on writes, read-only exemption from durability barriers, per-commit replay durability recheck, claim field projections, queue state_index opt-out, symmetric stepped delete, and typed StatementResult on Response.</p>
+          <p><strong>Contract revision (2026-12-07):</strong> Reflects the 2026-12-07 API-008 contract revision: unified lease-fenced renew (optional lease, set, body, and version on ItemRef), optional request_id with explicit ambiguous-retry rules, read-only exemption from durability barriers (committed_at_least returns false), per-commit replay durability recheck, claim field projections (always returning id, token and version on surviving items), queue state_index opt-out (with API-009 UMF mapping), symmetric stepped delete, and typed Response::statement_result decoding over the existing wire format.</p>
         </div>
 
         <nav class="api-jump" aria-label="Contract sections">
@@ -223,7 +223,7 @@
             </div>
           </article>
 
-          <article class="stmt-card" id="stmt-claim" data-cats="queue" data-search="claim Leases up to 1,000 due items in (due_at, priority, id) order, skipping contended rows. claim: {from, limit, lease, worker, where?, eligible_at?, fields?} queue dequeue lease token priority eligible_at projection fields not_exists from Target queue name. limit Maximum items to lease. lease Lease duration (sets due_at = now + lease). worker Stored in lease_owner. where Must satisfy index rule, or consist solely of not exists exclusions. eligible_at Replaces now only for pending item due_at check (never for leases). fields Projection of columns returned alongside id and token. Omit for full item.  [{id, token, ...fields}] StatementResult::Claim(Vec&lt;ClaimItem&gt;)" data-tabgroup>
+          <article class="stmt-card" id="stmt-claim" data-cats="queue" data-search="claim Leases up to 1,000 due items in (due_at, priority, id) order, skipping contended rows. claim: {from, limit, lease, worker, where?, eligible_at?, fields?} queue dequeue lease token priority eligible_at projection fields not_exists from Target queue name. limit Maximum items to lease. lease Lease duration (sets due_at = now + lease). worker Stored in lease_owner. where Must satisfy index rule, or consist solely of not exists exclusions. eligible_at Replaces now only for pending item due_at check (never for leases). fields Projection of columns returned alongside id, token and version (all three always returned for surviving items). Omit for full item.  [{id, token, version, ...fields}] StatementResult::Claim(ClaimResult)" data-tabgroup>
             <div class="stmt-head">
               <div class="stmt-title">
                 <h3>claim</h3>
@@ -255,26 +255,26 @@
               <div class="stmt-result-grid">
                 <div class="stmt-meta-box">
                   <strong>Wire result</strong>
-                  <code>[{id, token, ...fields}]</code>
+                  <code>[{id, token, version, ...fields}]</code>
                 </div>
                 <div class="stmt-meta-box">
                   <strong>Rust <code>StatementResult</code></strong>
-                  <code>StatementResult::Claim(Vec&lt;ClaimItem&gt;)</code>
+                  <code>StatementResult::Claim(ClaimResult)</code>
                 </div>
               </div>
             </div>
             <div class="api-panel" id="panel-claim-fields" role="tabpanel">
               <div class="table-wrap"><table class="data">
                 <thead><tr><th>Field</th><th>Type</th><th>Required / default</th><th>Meaning</th></tr></thead>
-                <tbody><tr><td><code>from</code></td><td><code>name</code></td><td><code>required</code></td><td>Target queue name.</td></tr><tr><td><code>limit</code></td><td><code>int</code></td><td><code>1..1000</code></td><td>Maximum items to lease.</td></tr><tr><td><code>lease</code></td><td><code>duration</code></td><td><code>required</code></td><td>Lease duration (sets due_at = now + lease).</td></tr><tr><td><code>worker</code></td><td><code>text</code></td><td><code>required</code></td><td>Stored in lease_owner.</td></tr><tr><td><code>where</code></td><td><code>pred</code></td><td><code>optional</code></td><td>Must satisfy index rule, or consist solely of not exists exclusions.</td></tr><tr><td><code>eligible_at</code></td><td><code>operand</code></td><td><code>optional</code></td><td>Replaces now only for pending item due_at check (never for leases).</td></tr><tr><td><code>fields</code></td><td><code>list&lt;name&gt;</code></td><td><code>optional</code></td><td>Projection of columns returned alongside id and token. Omit for full item.</td></tr></tbody>
+                <tbody><tr><td><code>from</code></td><td><code>name</code></td><td><code>required</code></td><td>Target queue name.</td></tr><tr><td><code>limit</code></td><td><code>int</code></td><td><code>1..1000</code></td><td>Maximum items to lease.</td></tr><tr><td><code>lease</code></td><td><code>duration</code></td><td><code>required</code></td><td>Lease duration (sets due_at = now + lease).</td></tr><tr><td><code>worker</code></td><td><code>text</code></td><td><code>required</code></td><td>Stored in lease_owner.</td></tr><tr><td><code>where</code></td><td><code>pred</code></td><td><code>optional</code></td><td>Must satisfy index rule, or consist solely of not exists exclusions.</td></tr><tr><td><code>eligible_at</code></td><td><code>operand</code></td><td><code>optional</code></td><td>Replaces now only for pending item due_at check (never for leases).</td></tr><tr><td><code>fields</code></td><td><code>list&lt;name&gt;</code></td><td><code>optional</code></td><td>Projection of columns returned alongside id, token and version (all three always returned for surviving items). Omit for full item.</td></tr></tbody>
               </table></div>
             </div>
             <div class="api-panel" id="panel-claim-rules" role="tabpanel">
-              <ul class="stmt-rules"><li>Claims both pending items with due_at &lt;= now (or eligible_at) and expired leases with attempts &lt; max_attempts.</li><li>Skips items locked by concurrent transactions without waiting.</li><li>Paused queues return [].</li><li>Replayed claims re-read current fields with original tokens (or return id + token if deleted) and never grant a new lease.</li></ul>
+              <ul class="stmt-rules"><li>Claims both pending items with due_at &lt;= now (or eligible_at) and expired leases with attempts &lt; max_attempts.</li><li>Skips items locked by concurrent transactions without waiting.</li><li>Paused queues return [].</li><li>Replayed claims always include version for surviving items ({id, token, version, ...}) and omit it for deleted items ({id, token}), even when fields: [] is requested; replay never grants a new lease.</li></ul>
               <div class="stmt-result-grid">
                 <div class="stmt-meta-box">
                   <strong>Result shape</strong>
-                  <code>[{id, token, ...fields}]</code>
+                  <code>[{id, token, version, ...fields}]</code>
                 </div>
                 <div class="stmt-meta-box">
                   <strong>Possible rejections</strong>
@@ -335,7 +335,7 @@
               </table></div>
             </div>
             <div class="api-panel" id="panel-settle-rules" role="tabpanel">
-              <ul class="stmt-rules"><li>Verifies matching lease_token, unexpired lease, and optional version; mismatches are left alone and reported stale.</li><li>Clears lease_token and lease_owner and advances version once.</li><li>Naturally fenced by token — omit request_id when settling a single queue without cross-object replay needs.</li></ul>
+              <ul class="stmt-rules"><li>Verifies matching lease_token, unexpired lease, and optional version; mismatches are left alone and reported stale.</li><li>Clears lease_token and lease_owner and advances version once.</li><li>Commit durability is separate from per-item success: a durable batch with require_all: false can still contain stale items.</li></ul>
               <div class="stmt-result-grid">
                 <div class="stmt-meta-box">
                   <strong>Result shape</strong>
@@ -399,7 +399,7 @@
               </table></div>
             </div>
             <div class="api-panel" id="panel-renew-rules" role="tabpanel">
-              <ul class="stmt-rules"><li>At least one of lease, set or body must be provided.</li><li>Locks matched items in id order through commit; preserves state, lease_owner, lease_token and attempts; advances version once.</li><li>Replaces the old two-statement update + renew pattern with one write and one index pass.</li></ul>
+              <ul class="stmt-rules"><li>At least one of lease, set or body must be provided.</li><li>Locks matched items in id order through commit; preserves state, lease_owner, lease_token and attempts; advances version once.</li><li>Commit durability is separate from per-item success: under require_all: false, a durable commit can contain stale items; verify Applied + committed_at_least + live lease before side effects, or set require_all: true.</li><li>A non-idempotent patch (e.g. body append) without a version check can apply twice if retried under the same live token; include request_id + issued_at whenever exact replay after an ambiguous outcome is needed.</li></ul>
               <div class="stmt-result-grid">
                 <div class="stmt-meta-box">
                   <strong>Result shape</strong>
@@ -864,7 +864,7 @@
           <div class="advisor" data-advisor>
             <p class="advisor-label">Workload advisor — select an operation to see recommended settings</p>
             <div class="advisor-pills" role="group" aria-label="Workload presets">
-              <button type="button" class="filter-btn" data-advisor-btn aria-pressed="true" data-dur="durable" data-rid="Optional if keyed with on_conflict: skip; set request_id if unkeyed or multi-statement." data-batch="Single insert statement (up to 1,000 rows per S3 frame)." data-why="Caller discards source payload after ack, so commit must survive NVMe loss.">External ingress enqueue (cannot be re-fetched)</button><button type="button" class="filter-btn" data-advisor-btn aria-pressed="false" data-dur="tracked" data-rid="Omit (lease expiry automatically recovers lost claim responses)." data-batch="Single claim statement (limit up to 1,000; use fields projection if body is large)." data-why="Stays at NVMe speed with zero fw_requests bloat; if NVMe fails, unshipped leases simply stay pending in S3.">Worker claim loop</button><button type="button" class="filter-btn" data-advisor-btn aria-pressed="false" data-dur="tracked" data-rid="Omit (already fenced by id + token + optional version)." data-batch="Single renew statement (up to 1,000 items; omit lease if only patching body/fields)." data-why="Naturally idempotent via lease token; keeps high-frequency heartbeats off the S3 critical path.">Lease heartbeat or progress checkpoint (retryable)</button><button type="button" class="filter-btn" data-advisor-btn aria-pressed="false" data-dur="durable" data-rid="Required (enables exact replay to recheck that commit&#x27;s S3 sequence if tracked returned)." data-batch="Single renew for uniform patches, or execute_batch (up to 64 programs) for per-effect payloads/guards — one S3 PUT for the whole batch." data-why="Must verify committed_at_least(Durable) before calling an external side-effecting handler.">At-most-once external dispatch intent</button><button type="button" class="filter-btn" data-advisor-btn aria-pressed="false" data-dur="tracked (retry/release) or durable (final complete)" data-rid="Omit when settling a single queue (fenced by token); set on multi-object workflow transitions." data-batch="Single settle statement (up to 1,000 items)." data-why="Lease tokens prevent double-settle without paying fw_requests index/log overhead.">Terminal settle (single-queue completion or retry)</button><button type="button" class="filter-btn" data-advisor-btn aria-pressed="false" data-dur="tracked" data-rid="Omit (stepped cursor {gt: [id, last]} is idempotent)." data-batch="Stepped update or delete with limit: 1000 and on_limit: step." data-why="Keeps each transaction bounded so single-writer NVMe claims never stall behind a large cleanup.">Bulk cancel, reschedule, or run retirement</button><button type="button" class="filter-btn" data-advisor-btn aria-pressed="false" data-dur="none (read-only exempt)" data-rid="Omit (reads without request_id never touch fw_requests, fsync, checkpoints or S3)." data-batch="Combine related reads in one program." data-why="Runs directly against local indexed state at NVMe latency.">Live dashboard counts or lookups (select / read / assert)</button>
+              <button type="button" class="filter-btn" data-advisor-btn aria-pressed="true" data-dur="durable" data-rid="Optional if keyed with on_conflict: skip; set request_id if unkeyed or multi-statement." data-batch="Single insert statement (up to 1,000 rows per S3 frame)." data-why="Caller discards source payload after ack, so commit must survive NVMe loss.">External ingress enqueue (cannot be re-fetched)</button><button type="button" class="filter-btn" data-advisor-btn aria-pressed="false" data-dur="tracked" data-rid="Omit (lease expiry automatically recovers lost claim responses)." data-batch="Single claim statement (limit up to 1,000; use fields projection if body is large)." data-why="Stays at NVMe speed with zero fw_requests bloat; if NVMe fails, unshipped leases simply stay pending in S3.">Worker claim loop</button><button type="button" class="filter-btn" data-advisor-btn aria-pressed="false" data-dur="tracked" data-rid="May omit when only extending lease (no non-idempotent patches); include request_id + issued_at if appending to body or mutating non-idempotently without a version check." data-batch="Single renew statement (up to 1,000 items)." data-why="Pure deadline extension is idempotent under a live token; non-idempotent patches without version can re-apply on retry.">Pure lease heartbeat (deadline extension only)</button><button type="button" class="filter-btn" data-advisor-btn aria-pressed="false" data-dur="durable" data-rid="Required (enables exact replay after a lost response or tracked commit, waiting only on that original commit&#x27;s S3 sequence)." data-batch="Single renew (require_all: false can commit durably with Stale items) or execute_batch (up to 64 programs with require_all: true and per-item guards) — one S3 PUT for the whole batch." data-why="Before calling a handler, confirm all three: item status is Applied (not Stale), committed_at_least(Durable) is true, and the lease still holds.">At-most-once external dispatch intent</button><button type="button" class="filter-btn" data-advisor-btn aria-pressed="false" data-dur="tracked (retry/release) or durable (final complete)" data-rid="May omit only if lost response / stale retry on a single-queue settle is harmless; include request_id + issued_at on multi-statement transitions or whenever exact replay is needed." data-batch="Single settle statement (up to 1,000 items)." data-why="Separate commit durability from per-item Applied/Stale status; never decide request_id solely by statement name.">Terminal settle (single-queue completion or retry)</button><button type="button" class="filter-btn" data-advisor-btn aria-pressed="false" data-dur="tracked" data-rid="May omit when the mutation is idempotent across stepped {gt: [id, last]} cursors." data-batch="Stepped update or delete with limit: 1000 and on_limit: step." data-why="Keeps each transaction bounded so single-writer NVMe claims never stall behind a large cleanup.">Bulk cancel, reschedule, or run retirement</button><button type="button" class="filter-btn" data-advisor-btn aria-pressed="false" data-dur="none (unrecorded read-only: committed_at_least returns false)" data-rid="Omit (unrecorded reads establish no write durability and never touch fw_requests, fsync, checkpoints or S3)." data-batch="Combine related reads in one program." data-why="Runs directly against local indexed state at NVMe latency.">Live dashboard counts or lookups (select / read / assert)</button>
             </div>
             <div class="advisor-out">
               <div class="stmt-meta-box">
@@ -890,9 +890,17 @@
             <p>
               Levels are ordered <code>fire_and_forget &lt; tracked &lt; durable</code>.
               In Rust, check <code>Response::committed_at_least(Durability::Durable)</code>.
-              Replaying a recorded <code>request_id</code> waits only on <strong>that original
-              commit's</strong> log sequence — never on newer unrelated commits. Read-only
-              programs without a <code>request_id</code> never fsync, checkpoint or wait on S3.
+              <strong>Commit durability is separate from per-item success:</strong> a
+              durable <code>renew</code> or <code>settle</code> batch with
+              <code>require_all: false</code> can still contain <code>Stale</code> items —
+              confirm <code>Applied</code>, <code>committed_at_least</code> and an active
+              lease before invoking external handlers, or set <code>require_all: true</code>.
+              An unrecorded read-only program establishes no write durability (never fsyncs,
+              checkpoints or waits on S3) and returns <code>committed_at_least == false</code>.
+              When a recorded write has an ambiguous outcome or returns <code>tracked</code>,
+              resending the identical <code>request_id</code> + <code>issued_at</code>
+              replays without reapplying writes and waits only on <strong>that original
+              commit's</strong> log sequence.
             </p>
           </div>
         </section>
@@ -953,7 +961,7 @@
           <h2>Program document</h2>
           <div class="table-wrap"><table class="data">
             <thead><tr><th>Key</th><th>Default</th><th>Meaning</th></tr></thead>
-            <tbody><tr><td><code>request_id</code></td><td><code>none</code></td><td>Optional idempotency key. When set, records fingerprint and response for exact replay. Omit on naturally fenced/idempotent hot-path ops to save index writes, WAL/S3 bytes and sweep load.</td></tr><tr><td><code>issued_at</code></td><td><code>none</code></td><td>RFC 3339 timestamp when the caller minted request_id; resent unchanged on retries. Refused if &gt;5m ahead (invalid) or older than horizon/retention (request_expired).</td></tr><tr><td><code>durability</code></td><td><code>durable (writes)</code></td><td>fire_and_forget, tracked or durable. Applies to writing programs only; read-only programs never fsync, checkpoint or wait on S3.</td></tr><tr><td><code>params</code></td><td><code>{}</code></td><td>Named values substituted wherever {param: name} appears.</td></tr><tr><td><code>statements</code></td><td><code>—</code></td><td>1 to 64 statements run in order inside one atomic transaction.</td></tr></tbody>
+            <tbody><tr><td><code>request_id</code></td><td><code>none</code></td><td>Optional idempotency key. Include whenever guaranteed replay after an ambiguous outcome (timeout/lost response), durability recheck, multi-statement transition, or non-idempotent patch (e.g. body append under a live token without a version check) is needed. Omit only when duplicate execution or a lost response is safe for that specific program.</td></tr><tr><td><code>issued_at</code></td><td><code>none</code></td><td>RFC 3339 timestamp when the caller minted request_id; resent unchanged on retries. Refused if &gt;5m ahead (invalid) or older than horizon/retention (request_expired).</td></tr><tr><td><code>durability</code></td><td><code>durable (writes)</code></td><td>fire_and_forget, tracked or durable. Applies to writing programs only; unrecorded read-only programs establish no write durability (committed_at_least returns false) and never fsync, checkpoint or wait on S3.</td></tr><tr><td><code>params</code></td><td><code>{}</code></td><td>Named values substituted wherever {param: name} appears.</td></tr><tr><td><code>statements</code></td><td><code>—</code></td><td>1 to 64 statements run in order inside one atomic transaction.</td></tr></tbody>
           </table></div>
         </section>
 

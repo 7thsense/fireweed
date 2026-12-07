@@ -1171,9 +1171,17 @@ def page_api_index(meta: dict, contract: dict) -> str:
             <p>
               Levels are ordered <code>fire_and_forget &lt; tracked &lt; durable</code>.
               In Rust, check <code>Response::committed_at_least(Durability::Durable)</code>.
-              Replaying a recorded <code>request_id</code> waits only on <strong>that original
-              commit's</strong> log sequence — never on newer unrelated commits. Read-only
-              programs without a <code>request_id</code> never fsync, checkpoint or wait on S3.
+              <strong>Commit durability is separate from per-item success:</strong> a
+              durable <code>renew</code> or <code>settle</code> batch with
+              <code>require_all: false</code> can still contain <code>Stale</code> items —
+              confirm <code>Applied</code>, <code>committed_at_least</code> and an active
+              lease before invoking external handlers, or set <code>require_all: true</code>.
+              An unrecorded read-only program establishes no write durability (never fsyncs,
+              checkpoints or waits on S3) and returns <code>committed_at_least == false</code>.
+              When a recorded write has an ambiguous outcome or returns <code>tracked</code>,
+              resending the identical <code>request_id</code> + <code>issued_at</code>
+              replays without reapplying writes and waits only on <strong>that original
+              commit's</strong> log sequence.
             </p>
           </div>
         </section>
@@ -1332,7 +1340,7 @@ def page_api_rust(meta: dict) -> str:
           <tbody>
             <tr><td><code>from_yaml&lt;T&gt;(&amp;str)</code></td><td>Reads a YAML or JSON document into a <code>Schema</code> or <code>Program</code>.</td></tr>
             <tr><td><code>Schema</code>, <code>Program</code>, <code>Statement</code></td><td>The documents, with serde names matching the YAML keys.</td></tr>
-            <tr><td><code>Response</code></td><td><code>request_id</code>, <code>status</code> (<code>Committed</code> or <code>Rejected</code>), <code>rejected</code>, typed <code>results: Vec&lt;StatementResult&gt;</code>, <code>durability</code>, <code>replayed</code>, and <code>committed_at_least(Durability)</code>.</td></tr>
+            <tr><td><code>Response</code></td><td><code>request_id</code>, <code>status</code> (<code>Committed</code> or <code>Rejected</code>), <code>rejected</code>, <code>results: Vec&lt;Value&gt;</code> (wire format preserved), <code>durability</code>, <code>replayed</code>, <code>statement_result(&amp;Program, usize) -&gt; Result&lt;StatementResult&gt;</code>, and <code>committed_at_least(Durability)</code> (false for unrecorded read-only programs).</td></tr>
             <tr><td><code>Applied</code></td><td><code>version</code> and whether the schema <code>changed</code>.</td></tr>
             <tr><td><code>Error</code></td><td><code>Invalid</code>, <code>SpaceNotFound</code>, <code>SchemaConflict</code>, <code>RequestIdConflict</code>, <code>RequestExpired</code>, <code>Contention</code>, <code>NotOwner</code>, <code>RetryLater</code>, <code>Unavailable</code>. Non-exhaustive. <code>is_retryable()</code> says whether sending the same program again may succeed; <code>is_rate_limited()</code>, <code>is_busy()</code> and <code>is_superseded()</code> classify the rest the same way on every executor.</td></tr>
             <tr><td><code>check::resolve(&amp;Schema, &amp;Program)</code></td><td>Checks a program against a schema without a database.</td></tr>

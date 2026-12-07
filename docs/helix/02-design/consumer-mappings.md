@@ -24,7 +24,7 @@ contract.
 | 3 | Waits and routing | `awaits: text_set, index: true`; changed with `set_add` and `set_remove`; routed by a declared read with `contains`. |
 | 4 | Effects | Items in an `effects` queue, inserted in the transition's program, which uses `durability: durable`. |
 | 5 | Handler idempotency | Table keyed by idempotency key, with `expire_after_write`. |
-| 6 | External events, 31-day dedupe | Items keyed by provider event id in a queue with `retention: 31d`; `insert` with `on_conflict: skip` (no `request_id` needed). |
+| 6 | External events, 31-day dedupe | Items keyed by provider event id in a queue with `retention: 31d`; `insert` with `on_conflict: skip` (may omit `request_id` when duplicate-skip semantics suffice without result replay). |
 | 7 | Timeline | A sequenced table, inserted last in each transition's program. Full history goes to Niflheim. |
 | 8 | Definitions (up to 256 KiB, ADR-027 D31) | Table row keyed by digest, with a `text` field. |
 | 9 | Admission chunk | Table row keyed by run and chunk: `insert` with `on_conflict: reject`, then `update` by keys with `where: {eq: [version, v]}` and `expect: {min: 1, max: 1}`. |
@@ -38,18 +38,21 @@ stepped retirement meet the index rule and step through `(run, id)`.
 
 ### At-most-once effect dispatch
 
-Snorri exploits Fireweed's NVMe (`tracked`) and S3 (`durable`) tiers to
-maximize dispatch throughput per cost while preserving at-most-once
-external side effects:
+This flow follows the general consumer rules in
+[API-008 §Worked example: at-most-once dispatch](contracts/API-008-data-plane-dsl.md#worked-example-at-most-once-dispatch-snorri):
 
 1. **Claim at NVMe speed:** Snorri claims batches of effects with
-   `durability: tracked`, omitting `request_id` (lease expiry recovers lost
-   claim responses) and projecting `fields` when full payloads aren't needed
-   for routing.
-2. **Record dispatch intent at `durable`:**
+   `durability: tracked`, omitting `request_id` (lease expiry recovers a
+   lost claim response) and optionally passing `fields` to skip large
+   payloads while still receiving `id`, `token` and `version`. Results are
+   decoded with `Response::statement_result`.
+2. **Record dispatch intent at `durability: durable` with `request_id` +
+   `issued_at`:**
    - When claimed effects share a mutation with no per-effect guards,
      Snorri batches them into one `renew` statement
      (`items: [{id, token, version}, …]`, `set`/`body`, optional `lease`).
+     Because `require_all` defaults to `false`, the batch can commit
+     durably while reporting `Stale` for individual items.
    - When effects need distinct per-item intent payloads or per-effect
      dispatch guards, Snorri submits one intent program per effect through
      `execute_batch`, amortizing one commit, one fsync and one S3 log frame
@@ -57,27 +60,38 @@ external side effects:
      `items: [{id, token, version}]`, `set`/`body`, `lease` and
      `require_all: true`, followed by its dispatch guards so a rejected
      guard rolls back the intent.
-3. **Gate external handler invocation on durability:** Snorri calls the
-   external handler only when `committed_at_least(Durability::Durable)` is
-   true and it still holds the lease. If an intent committed below
-   `durable` (for example, `tracked` during a slow S3 PUT), the live
-   attempt replays the identical `request_id` to wait on that original
-   commit's log sequence without reapplying writes, then rechecks its
-   lease before dispatch.
-4. **Heartbeats and settlement:** Periodic lease heartbeats run with
-   `durability: tracked` and no `request_id`. After a restart, an existing
-   unsent or unconfirmed intent follows Snorri's at-most-once recovery
-   path. On a handler answer, Snorri settles the effect (fenced by `token`,
-   omitting `request_id` when no cross-object transition needs replay) and
-   joins the result to its owner when the owner awaits it.
+3. **Gate external handler invocation on all three checks:** Commit
+   durability is separate from per-item success. For each item, Snorri
+   invokes the external handler **only** when:
+   - the item's `LeaseItemResult` is `Applied` (never `Stale`),
+   - `response.committed_at_least(Durability::Durable)` is `true`, and
+   - Snorri still holds the active lease.
+4. **Recover from `tracked` commits or lost responses:** If an intent
+   committed below `durable` (e.g., `tracked` during a slow S3 PUT), or
+   the response was lost after commit (an ambiguous outcome), the live
+   attempt resends the identical program with the same `request_id` and
+   `issued_at`. Replay waits only on that original commit's log sequence
+   without reapplying writes (preventing duplicate `body` appends or
+   double side effects), then rechecks all three conditions before
+   dispatch.
+5. **Heartbeats and settlement:** Pure deadline-extending heartbeats
+   (`renew` with `lease` only, no non-idempotent patches) run at
+   `durability: tracked` without `request_id`. Any `renew` carrying a
+   non-idempotent patch (such as `body` `append`) without a `version`
+   guard must include `request_id` + `issued_at`. After a restart, an
+   existing unsent or unconfirmed intent follows Snorri's at-most-once
+   recovery path. On a handler answer, Snorri settles the effect under its
+   lease token (carrying `request_id` + `issued_at` whenever the settle is
+   combined with cross-object workflow writes) and joins the result to its
+   owner when the owner awaits it.
 
 ## Cayce (draft)
 
 | State | In the DSL |
 |-------|-----------|
-| Per-recipient lifecycle | Queue items with indexed fields (`campaign`, `step`, `domain`, `status`); high-throughput queues that don't run whole-queue `GROUP BY state` counts may set `state_index: false`. |
+| Per-recipient lifecycle | Queue items with indexed fields (`campaign`, `step`, `domain`, `status`). |
 | Suppression | A copy in each workflow space (ADR-027 D54): a `suppression` table (`reasons` `add_only`, `lifted_at`, `seq` `non_decreasing`) and a `host_cursors` table, kept current by Cayce's background propagation (ADR-027 §14). A send's claim excludes suppressed contacts with `not exists`, or a send's program runs `assert` on the address with `expect: {max: 0}`. |
 | Dedupe by resolved entity | Cayce stamps an indexed `entity` field at admission. Guard: `not exists` an item with the same entity in a done state (ADR-027 §14). |
 | Caps and rate windows | Not Fireweed's (ADR-027 D49). |
-| Delivery and engagement events | Queue items keyed by provider id (`on_conflict: skip`, no `request_id`); a sequenced table for timelines. |
+| Delivery and engagement events | Queue items keyed by provider id (`on_conflict: skip`); a sequenced table for timelines. |
 | UI counts and lists | Declared reads. |

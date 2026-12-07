@@ -22,17 +22,20 @@ checklists live in separate documents (§Related documents).
 
 **Implementation status (2026-12-07).** The following interface revisions
 specified below are pending implementation across `fireweed-dsl`,
-`fireweed-postgres` and `fireweed-turso`:
+`fireweed-postgres`, `fireweed-turso` and `fireweed-umf`:
 - unified `renew` (optional `lease`, `set`, `body`, and optional `version` on
   `ItemRef` for `settle` and `renew`), replacing the earlier `update.leases`
   draft;
-- optional `request_id` on writing programs;
-- read-only programs exempted from durability barriers and checkpoints;
+- optional `request_id` on writing programs with explicit ambiguous-retry
+  rules;
+- read-only programs exempted from durability barriers and checkpoints, with
+  `committed_at_least` returning `false` for unrecorded read-only programs;
 - exact per-request commit-sequence durability recheck on replay;
-- `Response::committed_at_least` and native typed `StatementResult` values on
-  `Response`;
-- `claim` field projections (`fields`), queue `state_index: false` opt-out,
-  and symmetric `delete` (`on_limit: step`, `leased`).
+- `Response::committed_at_least` and typed `Response::statement_result`
+  decoding over the existing wire format;
+- `claim` field projections (`fields`, always returning `id`, `token` and
+  `version` for surviving items), queue `state_index: false` opt-out (with
+  API-009 UMF mapping), and symmetric `delete` (`on_limit: step`, `leased`).
 
 A consumer interacts with a space through two kinds of documents:
 - a **schema** declares a space's queues, tables, indexes and named reads;
@@ -378,12 +381,17 @@ held by concurrent transactions without waiting. Each claimed item becomes
   is due; lease expiry, attempt exhaustion and lease deadlines always use
   `now`.
 - A paused queue returns `[]`.
-- `fields` optionally selects which columns are returned alongside `id` and
-  `token` (which are always included). Omitting `fields` returns `id`,
-  `key`, `token`, `attempts`, `priority`, `version`, `body`, and all
+- `fields` optionally selects which columns are returned alongside `id`,
+  `token` and `version` (all three are always included for every fresh or
+  surviving replayed item). Always returning `version` on surviving items
+  lets a replayed claim unambiguously distinguish a surviving item
+  (`{id, token, version, …}`) from a deleted item (`{id, token}` with no
+  `version`), even when `fields: []` is requested. Omitting `fields` returns
+  `id`, `key`, `token`, `attempts`, `priority`, `version`, `body`, and all
   declared fields.
 
-Result: `[{id, token, …}]` in claim order.
+Result: `[{id, token, version, …}]` in claim order (on replay, deleted items
+return `{id, token}`).
 
 ### `settle`
 
@@ -443,7 +451,12 @@ For each matched item, `renew` preserves `state`, `lease_owner`,
 `now + lease`; when omitted, `due_at` is unchanged (avoiding claim-index
 writes).
 
-Result: `[{id, status: ok | stale}]` in input order.
+Result: `[{id, status: ok | stale}]` in input order. Commit durability is
+separate from per-item success: a durable batch with `require_all: false`
+can commit durably while still reporting `stale` for individual items.
+Callers that gate side effects on an item write must verify both the
+item's `ok` (`Applied`) status and the commit's durability, or set
+`require_all: true` for all-or-nothing rejection.
 
 ### `update`
 
@@ -561,14 +574,36 @@ A program runs as one atomic transaction:
   wait. A concurrent `insert` of a previously nonexistent row cannot be
   locked in advance and orders as if the guard ran first. Multi-writer
   executors retry deadlocks up to 5 times before returning `contention`.
-- **Opt-in idempotency (`request_id`).** `request_id` (paired with
-  `issued_at`) is optional on all programs, including writes.
-  - **When omitted**, the executor computes no fingerprint and reads/writes
-    no request record. Naturally fenced or idempotent hot-path operations
-    (`settle` and `renew` fenced by lease token and optional version, keyed
-    `insert` with `on_conflict: skip`, worker `claim` loops recovered by
-    lease expiry, stepped bulk `update`/`delete`) should omit `request_id`
-    to minimize index churn, WAL/S3 bytes, round trips and sweep work.
+- **Opt-in idempotency (`request_id`) and ambiguous retries.** `request_id`
+  (paired with `issued_at`) is optional on all programs, including writes.
+  Callers must distinguish a **confirmed rollback** from an **ambiguous
+  commit outcome**:
+  - **Confirmed rollback:** a `Rejected` response, or an error returned
+    before commit (`invalid`, `space_not_found`, `schema_conflict`,
+    `request_id_conflict`, `request_expired`, `contention`, `not_owner`,
+    `retry_later`), guarantees that nothing committed.
+  - **Ambiguous outcome:** a dropped connection, client timeout, or
+    `unavailable` error after submitting a write leaves whether the program
+    committed unknown.
+  - **When to include `request_id` + `issued_at`:** include them whenever
+    the caller needs guaranteed idempotent replay after an ambiguous write,
+    needs to recheck durability after a commit returned below `durable`,
+    runs a multi-statement transition, or applies a non-idempotent mutation.
+    Do **not** omit `request_id` solely by statement name: for example, a
+    token-fenced `renew` that appends to `body` (or increments a field)
+    without a `version` check can apply twice if retried after a lost
+    response while the same lease token is still live. To retry an ambiguous
+    recorded write safely, resend the identical program with the same
+    `request_id` and `issued_at`.
+  - **When `request_id` may be omitted:** omit `request_id` only when the
+    specific program's semantics make duplicate execution or a lost response
+    safe for the caller (for example, an idempotent overwrite, an
+    `on_conflict: skip` keyed insert whose result needs no replay, a pure
+    deadline-extending `renew` with no non-idempotent patches, a `claim`
+    poll where lease expiry recovers a lost response, or a `version`-fenced
+    single-item CAS where the caller handles `stale` on retry). When
+    omitted, the executor computes no fingerprint and reads/writes no
+    request record.
   - **When present**, the program is recorded with its SHA-256 canonical
     JSON fingerprint (computed in the same pass as the size check) and
     response:
@@ -578,9 +613,10 @@ A program runs as one atomic transaction:
     - A concurrent program with the same `request_id` waits for the first
       to finish (bounded by the statement timeout), then replays.
     - Claim records store only `id` and `token` (no bodies). Replay
-      re-reads current item fields and returns them with the original
-      tokens; an item that no longer exists returns its recorded `id` and
-      `token`. Replaying a claim grants no new lease.
+      re-reads current item fields — always including `version` for
+      surviving items — and returns them with the original tokens; an item
+      that no longer exists returns only its recorded `id` and `token`.
+      Replaying a claim grants no new lease.
     - `issued_at` is when the caller minted the id, resent unchanged on
       every retry (part of the fingerprint). An `issued_at` more than 5
       minutes ahead of the store clock fails with `invalid`.
@@ -680,25 +716,40 @@ executor (ADR-027 D68).
 | `durable` (default) | Survives loss of local storage (replicated DB commit, or log frame and all prior frames persisted in S3). | Irreversible or externally visible boundaries (external ingress `insert`, at-most-once dispatch intent, terminal completion). |
 
 **Read-only programs.** A program with no writing statements (`select`,
-`read`, `assert`) and no `request_id` has no durability barrier: executors
-must not fsync, trigger a checkpoint or wait on S3 shipping.
+`read`, `assert`) and no `request_id` establishes **no write durability**:
+executors must not fsync, trigger a checkpoint or wait on S3 shipping, and
+`Response::committed_at_least` returns `false` for it for every `Durability`
+level.
 
-The response's `durability` reports the level achieved, ordered
-`fire_and_forget < tracked < durable`. A backend that satisfies `tracked`
-at `durable` (such as replicated PostgreSQL) reports `durable`. A `durable`
-write on a local engine may return `status: committed` with
-`durability: tracked` when shipping is disabled or the wait times out.
+For writing and recorded programs, the response's `durability` reports the
+level achieved, ordered `fire_and_forget < tracked < durable`. A backend
+that satisfies `tracked` at `durable` (such as replicated PostgreSQL)
+reports `durable`. A `durable` write on a local engine may return
+`status: committed` with `durability: tracked` when shipping is disabled or
+the wait times out.
 
 In Rust, `Response::committed_at_least(&self, minimum: Durability) -> bool`
-returns `true` iff `status == Status::Committed` and `durability >= minimum`.
+returns `true` iff the program committed a write (or recorded request) and
+achieved `durability >= minimum`. It returns `false` for rejected programs,
+for unrecorded read-only programs, and for writes that committed below
+`minimum`.
+
+**Commit durability vs. per-item success.** `committed_at_least` reports
+only that the transaction committed at or above `minimum`; it does **not**
+imply that every item in a `settle` or `renew` batch succeeded. Under
+`require_all: false`, a durable commit can contain `Stale` items alongside
+`Applied` items. Any caller gating an external side effect on a batch item
+must confirm all three: that item's status is `Applied` (wire `ok`),
+`committed_at_least(required)` is `true`, and the lease still holds.
 
 **Durability recheck on replay.** For a recorded write (`request_id`), the
 executor associates the request with **that commit's log sequence** (never
 the space's moving head watermark). If a `durable` write returned
-`tracked`, replaying the identical `request_id` + `issued_at` waits only
-until that original commit's sequence reaches durable storage — without
-reapplying writes, mutating state, triggering a checkpoint, or blocking on
-newer unrelated commits — and reports the achieved level.
+`tracked`, or its response was lost after commit, resending the identical
+program with the same `request_id` and `issued_at` while replayable waits
+only until that original commit's sequence reaches durable storage —
+without reapplying writes, mutating state, triggering a checkpoint, or
+blocking on newer unrelated commits — and reports the achieved level.
 
 ## Limits
 
@@ -746,19 +797,65 @@ classifiers:
 - `is_busy()` / `is_superseded()` — `not_owner` (stop serving the space and
   recheck placement)
 
-### Typed results (`StatementResult`)
+### Typed results (`Response::statement_result`)
 
-`Response.results` carries `Vec<StatementResult>` directly in Rust while
-preserving the exact JSON/YAML wire representation via serde:
+The existing wire format is preserved (`Response.results` remains
+`Vec<Value>`). In Rust, `Response::statement_result(&self, program:
+&Program, statement_index: usize) -> Result<StatementResult>` decodes
+`self.results[statement_index]` using `program.statements[statement_index]`
+(returning a decoding error if the index is out of range, the program was
+rejected, or the result is malformed). Commit status and achieved
+durability remain on `Response`.
 
 | Statement | `StatementResult` variant |
 |-----------|---------------------------|
 | `insert` | `Insert(Vec<InsertItem>)` — `id`, optional `key`, `InsertStatus` (`Inserted`, `Exists`, `Updated`) |
-| `claim` | `Claim(Vec<ClaimItem>)` — fresh grant (`id`, `token`, typed metadata + JSON `body`/fields honoring `fields` projection); replay (`id`, `token`, `Option<ClaimSnapshot>`, `None` if item was deleted) |
+| `claim` | `Claim(ClaimResult)` — distinguishes fresh grants (`replayed == false`, each item carrying `id`, `token`, typed `version` and requested/full metadata + JSON `body`/fields) from replays (`replayed == true`, each item carrying `id`, `token` and `Option<ClaimSnapshot>`, where presence of `version` identifies a surviving item and its absence identifies a deleted item) |
 | `settle`, `renew` | `LeaseItems(Vec<LeaseItemResult>)` — `id`, `LeaseStatus` (`Applied` — wire `ok` — or `Stale`) |
 | `update`, `delete`, `assert` | `Affected { matched, met, more, last }` |
 | `select`, `read` | `Rows(Vec<BTreeMap<String, Value>>)` |
 | `pause`, `resume` | `Empty` (wire `{}`) |
+
+## Worked example: at-most-once dispatch (Snorri)
+
+These rules apply to any queue consumer that executes external side
+effects; Snorri's effect dispatch illustrates how they fit together:
+
+1. **Claim a batch** at NVMe speed (`durability: tracked`, omitting
+   `request_id` because lease expiry recovers a lost claim response, and
+   optionally passing `fields` to skip large payloads while still receiving
+   `id`, `token` and `version`). Decode the result with
+   `Response::statement_result`.
+2. **Record dispatch intent at `durability: durable` with `request_id` +
+   `issued_at`:**
+   - When items share an intent patch and have no per-item guards, submit
+     one batched `renew` (`items: [{id, token, version}, …]`, `set`/`body`,
+     optional `lease`). Because `require_all` defaults to `false`, the
+     commit may succeed durably while individual items come back `Stale`.
+   - When items carry distinct per-item payloads or per-item dispatch
+     guards, submit one program per item via `execute_batch`, each using
+     `renew` with `items: [{id, token, version}]` and `require_all: true`
+     followed by its guards, amortizing one commit, fsync and S3 PUT across
+     the batch.
+3. **Verify before calling the external handler:** for each item, invoke
+   the handler **only** when all three hold:
+   - the item's `LeaseItemResult` status is `Applied` (never `Stale`),
+   - `response.committed_at_least(Durability::Durable)` is `true`, and
+   - the worker still holds the active lease.
+4. **Recover from `tracked` or ambiguous outcomes:** if the intent commit
+   returned `durability: tracked`, or the response was lost after commit,
+   resend the identical program with the same `request_id` and `issued_at`.
+   Replay waits only on that original commit's log sequence without
+   reapplying writes (preventing duplicate `body` appends or side effects),
+   then re-checks the three conditions above before dispatch.
+5. **Heartbeats and settlement:** pure deadline-extending heartbeats
+   (`renew` with `lease` only, no non-idempotent patches) run at
+   `durability: tracked` without `request_id`. Any `renew` that appends to
+   `body` or mutates non-idempotently without a `version` check must carry
+   `request_id` + `issued_at` (or a `version` guard when replay isn't
+   needed). Once the handler completes, settle the item under its lease
+   token (with `request_id` + `issued_at` whenever the settle shares a
+   program with cross-object workflow writes).
 
 ## Not in v1
 
