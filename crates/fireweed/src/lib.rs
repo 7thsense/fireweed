@@ -31,8 +31,11 @@
 //!
 //! ```yaml
 //! backend: postgres
-//! url: postgres://user:pass@host/db   # without TLS
+//! url: postgres://user:pass@host/db
 //! max_idle: 16              # the default: idle connections kept
+//! tls:                      # optional; omit or mode: disable for plaintext
+//!   mode: verify            # disable | require | verify (default: verify)
+//!   ca_cert: /etc/ssl/ca.pem  # optional PEM CA bundle (verify mode); defaults to system roots
 //! ```
 //!
 //! ```no_run
@@ -131,15 +134,47 @@ pub struct S3Config {
     pub path_style: bool,
 }
 
+/// TLS mode for PostgreSQL connections.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostgresTlsMode {
+    /// Plaintext connections (`NoTls`).
+    #[default]
+    Disable,
+    /// Require encrypted TLS without verifying the server certificate (libpq `require`).
+    Require,
+    /// Require TLS and verify the server certificate and hostname against `ca_cert`
+    /// or the system root store (libpq `verify-full`).
+    Verify,
+}
+
+fn default_tls_mode() -> PostgresTlsMode {
+    PostgresTlsMode::Verify
+}
+
+/// TLS settings for [`PostgresConfig`].
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostgresTlsConfig {
+    /// Defaults to `verify` when a `tls` block is present.
+    #[serde(default = "default_tls_mode")]
+    pub mode: PostgresTlsMode,
+    /// Optional PEM file of trusted root CA certificates (valid only with `mode: verify`).
+    /// When omitted, the operating system's root certificate store is loaded.
+    #[serde(default)]
+    pub ca_cert: Option<PathBuf>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PostgresConfig {
-    /// A libpq-style URL or key=value string. Connections are made
-    /// without TLS; for TLS, build `fireweed_postgres::PgExecutor` with
-    /// `with_connector`.
+    /// A libpq-style URL or key=value string.
     pub url: String,
     #[serde(default)]
     pub max_idle: Option<usize>,
+    /// Optional TLS configuration. Omit (or set `mode: disable`) for plaintext.
+    #[serde(default)]
+    pub tls: Option<PostgresTlsConfig>,
 }
 
 fn default_prefix() -> String {
@@ -238,7 +273,39 @@ pub fn open(config: &Config) -> Result<Backend, Error> {
 
 #[cfg(feature = "postgres")]
 fn open_postgres(c: &PostgresConfig) -> Result<Backend, Error> {
-    let mut pg = fireweed_postgres::PgExecutor::new(c.url.parse().map_err(err)?);
+    let mut cfg: tokio_postgres::Config = c.url.parse().map_err(err)?;
+    let mut pg = match &c.tls {
+        None
+        | Some(PostgresTlsConfig {
+            mode: PostgresTlsMode::Disable,
+            ca_cert: None,
+        }) => fireweed_postgres::PgExecutor::new(cfg),
+        Some(PostgresTlsConfig {
+            mode: PostgresTlsMode::Disable,
+            ca_cert: Some(_),
+        }) => {
+            return Err(err("postgres.tls: ca_cert requires mode: verify"));
+        }
+        Some(tls) => {
+            if cfg.get_ssl_mode() == tokio_postgres::config::SslMode::Disable {
+                return Err(err(
+                    "postgres.tls: url sets sslmode=disable, which conflicts with tls",
+                ));
+            }
+            cfg.ssl_mode(tokio_postgres::config::SslMode::Require);
+            let client_cfg = pg_tls::client_config(tls)?;
+            let connector = tokio_postgres_rustls::MakeRustlsConnect::new(client_cfg);
+            fireweed_postgres::PgExecutor::with_connector(move || {
+                let cfg = cfg.clone();
+                let connector = connector.clone();
+                async move {
+                    let (client, conn) = cfg.connect(connector).await?;
+                    tokio::spawn(conn);
+                    Ok(client)
+                }
+            })
+        }
+    };
     if let Some(n) = c.max_idle {
         pg = pg.max_idle(n);
     }
@@ -247,6 +314,136 @@ fn open_postgres(c: &PostgresConfig) -> Result<Backend, Error> {
         #[cfg(feature = "turso")]
         turso: None,
     })
+}
+
+#[cfg(feature = "postgres")]
+mod pg_tls {
+    use std::sync::Arc;
+
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+
+    use crate::{Error, PostgresTlsConfig, PostgresTlsMode, err};
+
+    pub(crate) fn client_config(tls: &PostgresTlsConfig) -> Result<ClientConfig, Error> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        match tls.mode {
+            PostgresTlsMode::Disable => unreachable!("handled by caller"),
+            PostgresTlsMode::Require => {
+                if tls.ca_cert.is_some() {
+                    return Err(err("postgres.tls: ca_cert is only used with mode: verify"));
+                }
+                let verifier = Arc::new(AcceptAnyServerCert(provider.clone()));
+                ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .map_err(err)?
+                    .dangerous()
+                    .with_custom_certificate_verifier(verifier)
+                    .with_no_client_auth()
+                    .pipe(Ok)
+            }
+            PostgresTlsMode::Verify => {
+                let mut roots = RootCertStore::empty();
+                match &tls.ca_cert {
+                    Some(path) => {
+                        let certs = CertificateDer::pem_file_iter(path)
+                            .map_err(|e| err(format!("postgres.tls.ca_cert: {e}")))?
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|e| err(format!("postgres.tls.ca_cert: {e}")))?;
+                        if certs.is_empty() {
+                            return Err(err("postgres.tls.ca_cert: file contains no certificates"));
+                        }
+                        let (added, _) = roots.add_parsable_certificates(certs);
+                        if added == 0 {
+                            return Err(err("postgres.tls.ca_cert: no valid certificates loaded"));
+                        }
+                    }
+                    None => {
+                        let native = rustls_native_certs::load_native_certs();
+                        let (added, _) = roots.add_parsable_certificates(native.certs);
+                        if added == 0 {
+                            let detail = native
+                                .errors
+                                .into_iter()
+                                .map(|e| e.to_string())
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            return Err(err(format!(
+                                "postgres.tls: no system root certificates loaded ({detail})"
+                            )));
+                        }
+                    }
+                }
+                ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .map_err(err)?
+                    .with_root_certificates(roots)
+                    .with_no_client_auth()
+                    .pipe(Ok)
+            }
+        }
+    }
+
+    trait Pipe: Sized {
+        fn pipe<T>(self, f: impl FnOnce(Self) -> T) -> T {
+            f(self)
+        }
+    }
+    impl<T> Pipe for T {}
+
+    /// Accepts any server certificate for libpq `sslmode=require` (encryption
+    /// without CA/hostname verification), while still verifying TLS handshake
+    /// signatures.
+    #[derive(Debug)]
+    struct AcceptAnyServerCert(Arc<CryptoProvider>);
+
+    impl ServerCertVerifier for AcceptAnyServerCert {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            verify_tls12_signature(
+                message,
+                cert,
+                dss,
+                &self.0.signature_verification_algorithms,
+            )
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            verify_tls13_signature(
+                message,
+                cert,
+                dss,
+                &self.0.signature_verification_algorithms,
+            )
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
 }
 
 #[cfg(not(feature = "postgres"))]

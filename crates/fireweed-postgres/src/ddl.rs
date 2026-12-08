@@ -20,7 +20,14 @@ CREATE TABLE IF NOT EXISTS fireweed.spaces (
   -- issued before it are refused (API-008 §Request ids).
   horizon timestamptz,
   UNIQUE (tenant, space));
-ALTER TABLE fireweed.spaces ADD COLUMN IF NOT EXISTS horizon timestamptz;
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'fireweed' AND table_name = 'spaces' AND column_name = 'horizon'
+  ) THEN
+    ALTER TABLE fireweed.spaces ADD COLUMN horizon timestamptz;
+  END IF;
+END $$;
 CREATE OR REPLACE FUNCTION fireweed.open_space(p_tenant text, p_space text, p_request text, p_fingerprint text,
   p_issued timestamptz,
   OUT space_id bigint, OUT schema_doc text, OUT fingerprint text, OUT response text, OUT fresh boolean,

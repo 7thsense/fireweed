@@ -26,6 +26,7 @@ pub fn scratch(tag: &str) -> std::path::PathBuf {
 pub struct LocalExec {
     engine: TursoExecutor,
     probe: Arc<ScanProbe>,
+    shipping: bool,
 }
 
 pub struct LocalConn {
@@ -50,6 +51,7 @@ pub fn make(shipping: bool) -> Option<LocalExec> {
     Some(LocalExec {
         engine: TursoExecutor::open(cfg).expect("open"),
         probe,
+        shipping,
     })
 }
 
@@ -60,6 +62,13 @@ impl Harness for LocalExec {
             rt: runtime(),
             s: self.engine.session(),
             probe: self.probe.clone(),
+        }
+    }
+    fn expected_durable(&self) -> fireweed_dsl::Durability {
+        if self.shipping {
+            fireweed_dsl::Durability::Durable
+        } else {
+            fireweed_dsl::Durability::Tracked
         }
     }
 }
@@ -80,6 +89,9 @@ impl Conn for LocalConn {
     }
     fn table_scans(&mut self, _t: &str, _sp: &str) -> i64 {
         self.probe.scans() as i64
+    }
+    fn index_reads(&mut self, _t: &str, _sp: &str) -> Option<i64> {
+        Some(self.probe.index_reads() as i64)
     }
 }
 

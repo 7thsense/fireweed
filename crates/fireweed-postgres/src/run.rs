@@ -968,12 +968,10 @@ pub async fn sweep(
     batch: i64,
 ) -> std::result::Result<Swept, tokio_postgres::Error> {
     let mut out = Swept::default();
-    // (counts as expired leases, SQL, the retention bound as $2 if any)
-    let mut work: Vec<(bool, String, Option<i64>)> = vec![];
+    // (counts as expired leases, pick CTE, write SQL using `s`, retention bound as $2 if any)
+    let mut work: Vec<(bool, String, String, Option<i64>)> = vec![];
     let pick = |t: &str, cond: &str, id: &str| {
-        format!(
-            "(SELECT {id} FROM {t} o WHERE {cond} LIMIT $1::text::bigint FOR UPDATE SKIP LOCKED)"
-        )
+        format!("SELECT {id} FROM {t} o WHERE {cond} LIMIT $1::text::bigint FOR UPDATE SKIP LOCKED")
     };
     let aged =
         |col: &str| format!("o.{col} <= {NOW} - $2::text::bigint * interval '1 millisecond'");
@@ -990,12 +988,12 @@ pub async fn sweep(
         let expired = format!("o.state = 'leased' AND o.due_at <= {NOW}");
         work.push((
             true,
+            pick(&t, &expired, "id"),
             format!(
                 "UPDATE {t} o SET state = CASE WHEN {exhausted} THEN 'failed' ELSE 'pending' END,
                    finished_at = CASE WHEN {exhausted} THEN o.due_at END,
                    lease_token = NULL, lease_owner = NULL, version = {ver}
-                 FROM {s} s WHERE o.id = s.id AND {expired}",
-                s = pick(&t, &expired, "id"),
+                 FROM s WHERE o.id = s.id AND {expired}",
                 ver = ob.next_version(),
             ),
             None,
@@ -1003,10 +1001,8 @@ pub async fn sweep(
         let done = aged("finished_at");
         work.push((
             false,
-            format!(
-                "DELETE FROM {t} o USING {s} s WHERE o.id = s.id AND {done}",
-                s = pick(&t, &done, "id")
-            ),
+            pick(&t, &done, "id"),
+            format!("DELETE FROM {t} o USING s WHERE o.id = s.id AND {done}"),
             Some(decl.retention.0),
         ));
     }
@@ -1018,10 +1014,8 @@ pub async fn sweep(
         let gone = format!("o.expires_at <= {NOW}");
         work.push((
             false,
-            format!(
-                "DELETE FROM {t} o USING {s} s WHERE o.id = s.id AND {gone}",
-                s = pick(&t, &gone, "id")
-            ),
+            pick(&t, &gone, "id"),
+            format!("DELETE FROM {t} o USING s WHERE o.id = s.id AND {gone}"),
             None,
         ));
     }
@@ -1044,17 +1038,17 @@ pub async fn sweep(
     );
     work.push((
         false,
-        format!(
-            "DELETE FROM {r} o USING {s} s WHERE o.request_id = s.request_id AND {old}",
-            s = pick(&r, &old, "request_id")
-        ),
+        pick(&r, &old, "request_id"),
+        format!("DELETE FROM {r} o USING s WHERE o.request_id = s.request_id AND {old}"),
         None,
     ));
-    for (leases, sql, bound) in work {
+    for (leases, sel, sql, bound) in work {
         let mut params = vec![Some(batch.to_string())];
         params.extend(bound.map(|b| Some(b.to_string())));
         let q = Q {
-            sql: format!("WITH x AS ({sql} RETURNING 1) SELECT count(*) FROM x"),
+            sql: format!(
+                "WITH s AS MATERIALIZED ({sel}), x AS ({sql} RETURNING 1) SELECT count(*) FROM x"
+            ),
             params,
         };
         let n = rows(tx, &q).await?[0].get::<_, i64>(0) as u64;

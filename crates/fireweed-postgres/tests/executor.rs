@@ -356,3 +356,205 @@ async fn durable_read_flushes_fire_and_forget_write() {
     assert!(rr.committed_at_least(fireweed_dsl::Durability::Durable));
     assert_eq!(rr.results[0][0]["key"], "k1");
 }
+
+/// PostgreSQL retries deadlock (`40P01`) up to 5 times, committing if a retry
+/// succeeds and returning `Error::Contention` when all retries fail (API-008 §Transactions).
+#[tokio::test]
+async fn deadlock_retry_then_contention() {
+    let Some(pg) = Pg::from_env() else { return };
+    let (mut c, conn) = tokio_postgres::connect(&pg.url, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let sp = space("deadlock-retry");
+    let s: Schema = from_yaml(SCHEMA).unwrap();
+    fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
+        .await
+        .unwrap();
+    let schema: String = c
+        .query_one(
+            "SELECT 'fws_' || id FROM fireweed.spaces WHERE tenant = 't' AND space = $1",
+            &[&sp],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    // Sequence survives transaction rollback, so each retried attempt bumps it once.
+    c.batch_execute(&format!(
+        r#"
+        CREATE SEQUENCE "{schema}".dl_attempts START 1;
+        CREATE TABLE "{schema}".dl_cfg (fail_until bigint NOT NULL);
+        INSERT INTO "{schema}".dl_cfg VALUES (2);
+        CREATE FUNCTION "{schema}".dl_inject() RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE n bigint; lim bigint;
+        BEGIN
+            n := nextval('"{schema}".dl_attempts');
+            SELECT fail_until INTO lim FROM "{schema}".dl_cfg;
+            IF n <= lim THEN
+                RAISE EXCEPTION 'simulated deadlock' USING ERRCODE = '40P01';
+            END IF;
+            RETURN NEW;
+        END $$;
+        CREATE TRIGGER dl_trg BEFORE INSERT ON "{schema}".q_work
+            FOR EACH ROW EXECUTE FUNCTION "{schema}".dl_inject();
+        "#
+    ))
+    .await
+    .unwrap();
+    let at: String = c
+        .query_one("SELECT to_json(now()) #>> '{}'", &[])
+        .await
+        .unwrap()
+        .get(0);
+
+    // 2 deadlocks followed by success on attempt 3 -> commits cleanly.
+    let p1: Program = from_yaml(&format!(
+        "request_id: dl-ok\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: work, rows: [{{key: k1}}]}}\n"
+    ))
+    .unwrap();
+    let r = fireweed_postgres::execute(&mut c, "t", &sp, &p1)
+        .await
+        .unwrap();
+    assert_eq!(r.status, Status::Committed);
+
+    // Fail for more than RETRIES (5) attempts -> returns Error::Contention.
+    c.batch_execute(&format!("UPDATE \"{schema}\".dl_cfg SET fail_until = 100"))
+        .await
+        .unwrap();
+    let p2: Program = from_yaml(&format!(
+        "request_id: dl-fail\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: work, rows: [{{key: k2}}]}}\n"
+    ))
+    .unwrap();
+    let err = fireweed_postgres::execute(&mut c, "t", &sp, &p2)
+        .await
+        .unwrap_err();
+    assert_eq!(err, fireweed_dsl::Error::Contention);
+}
+
+/// Guarded `assert` holds shared locks on matched rows so a concurrent update
+/// past `max` serializes cleanly, and a dropped `PgExecutor` future never
+/// returns a mid-transaction connection to the pool (API-008 §Transactions).
+#[tokio::test]
+async fn dropped_call_never_returns_mid_transaction_connection() {
+    use fireweed_dsl::Executor;
+
+    let Some(pg) = Pg::from_env() else { return };
+    let exec = fireweed_postgres::PgExecutor::new(pg.url.parse().unwrap()).max_idle(1);
+    let sp = space("drop-mid-tx");
+    let s: Schema = from_yaml(SCHEMA).unwrap();
+    exec.apply_schema("t", &sp, &s, None).await.unwrap();
+
+    let (mut blocker, conn) = tokio_postgres::connect(&pg.url, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let schema: String = blocker
+        .query_one(
+            "SELECT 'fws_' || id FROM fireweed.spaces WHERE tenant = 't' AND space = $1",
+            &[&sp],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let at: String = blocker
+        .query_one("SELECT to_json(now()) #>> '{}'", &[])
+        .await
+        .unwrap()
+        .get(0);
+
+    // Seed one row so we can lock it from `blocker`.
+    let seed: Program = from_yaml(&format!(
+        "request_id: seed\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: work, rows: [{{key: k1, step: 0}}]}}\n"
+    ))
+    .unwrap();
+    exec.execute("t", &sp, &seed).await.unwrap();
+
+    // Hold FOR UPDATE lock on k1, then start an execute() on `exec` and drop it mid-tx.
+    let tx = blocker.transaction().await.unwrap();
+    tx.query_one(
+        &format!("SELECT id FROM \"{schema}\".q_work WHERE key = 'k1' FOR UPDATE"),
+        &[],
+    )
+    .await
+    .unwrap();
+
+    let blocked: Program = from_yaml(&format!(
+        "request_id: drop-me\nissued_at: \"{at}\"\nstatements:\n  - update: {{target: work, keys: [k1], set: {{step: 1}}, expect: {{min: 1, max: 1}}}}\n"
+    ))
+    .unwrap();
+    let timed_out = tokio::time::timeout(
+        std::time::Duration::from_millis(150),
+        exec.execute("t", &sp, &blocked),
+    )
+    .await;
+    assert!(timed_out.is_err(), "expected blocked execute to time out");
+
+    tx.commit().await.unwrap();
+
+    // Subsequent call on the same max_idle(1) pool must succeed on a fresh connection.
+    let after: Program = from_yaml(&format!(
+        "request_id: after-drop\nissued_at: \"{at}\"\nstatements:\n  - update: {{target: work, keys: [k1], set: {{step: 2}}, expect: {{min: 1, max: 1}}}}\n"
+    ))
+    .unwrap();
+    let resp = exec.execute("t", &sp, &after).await.unwrap();
+    assert_eq!(resp.status, Status::Committed);
+}
+
+/// A guarded `assert` holds shared locks on matched rows so a concurrent
+/// `update` waiting on the same rows serializes cleanly and a later guard
+/// past `max` rejects with `expect_unmet` (API-008 §Transactions).
+#[tokio::test]
+async fn guard_race_past_max_rejects() {
+    let Some(pg) = Pg::from_env() else { return };
+    let connect = || async {
+        let (c, conn) = tokio_postgres::connect(&pg.url, NoTls).await.unwrap();
+        tokio::spawn(conn);
+        c
+    };
+    let mut c = connect().await;
+    let sp = space("guard-race");
+    let s: Schema = from_yaml(SCHEMA).unwrap();
+    fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
+        .await
+        .unwrap();
+    let at: String = c
+        .query_one("SELECT to_json(now()) #>> '{}'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let seed: Program = from_yaml(&format!(
+        "request_id: seed\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: work, rows: [{{key: k1, campaign: g, step: 0}}, {{key: k2, campaign: g, step: 0}}]}}\n"
+    ))
+    .unwrap();
+    fireweed_postgres::execute(&mut c, "t", &sp, &seed)
+        .await
+        .unwrap();
+
+    // Two concurrent programs each guard `step == 0` with `min: 2, max: 2` and flip `step: 1`.
+    // Row locks serialize them: exactly one commits, the other rejects with ExpectUnmet.
+    let mut c1 = connect().await;
+    let mut c2 = connect().await;
+    let make = |rid: &str| -> Program {
+        from_yaml(&format!(
+            "request_id: {rid}\nissued_at: \"{at}\"\nstatements:\n  - update: {{target: work, where: {{and: [{{eq: [campaign, g]}}, {{eq: [step, 0]}}]}}, set: {{step: 1}}, expect: {{min: 2, max: 2}}}}\n"
+        ))
+        .unwrap()
+    };
+    let (p1, p2) = (make("race-1"), make("race-2"));
+    let (sp1, sp2) = (sp.clone(), sp.clone());
+    let (r1, r2) = tokio::join!(
+        fireweed_postgres::execute(&mut c1, "t", &sp1, &p1),
+        fireweed_postgres::execute(&mut c2, "t", &sp2, &p2),
+    );
+    let (r1, r2) = (r1.unwrap(), r2.unwrap());
+    let committed = [r1.status, r2.status]
+        .into_iter()
+        .filter(|s| *s == Status::Committed)
+        .count();
+    let rejected = [&r1, &r2]
+        .into_iter()
+        .filter(|r| {
+            r.status == Status::Rejected
+                && r.rejected
+                    .as_ref()
+                    .is_some_and(|j| j.reason == fireweed_dsl::RejectReason::ExpectUnmet)
+        })
+        .count();
+    assert_eq!((committed, rejected), (1, 1), "r1={r1:?} r2={r2:?}");
+}
