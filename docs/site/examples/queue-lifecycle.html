@@ -26,6 +26,7 @@
         <a href="../concepts.html">Concepts</a>
         <a href="../get-started.html">Get started</a>
         <a href="index.html" aria-current="page">Examples</a>
+        <a href="../performance.html">Performance</a>
         <a href="../api/index.html">Reference</a>
         <a href="../support.html">Support</a>
         </nav>
@@ -41,6 +42,15 @@
           <span>Schema: <a href="src/schema.yaml"><code>schema.yaml</code></a></span>
         </div>
         <div class="tag-list" style="margin-bottom:16px"><span class="tag">queue</span><span class="tag">claim</span><span class="tag">settle</span><span class="tag">retry</span></div>
+        
+        <div class="callout" style="margin-bottom:20px">
+          <p><strong>Performance profile</strong> (<a href="../performance.html">full benchmarks</a>)</p>
+          <p>
+            <strong>Index path:</strong> <code>q_sends_claim (due_at, priority, id) + PK (id)</code> ·
+            <strong>Durability:</strong> durable ingress · tracked claim &amp; settle (omit request_id on hot path)
+          </p>
+          <p>End-to-end 4-worker queue pass (batch 100): 15,831 items/s on NVMe and 13,716 items/s (p50 9.7 ms) with 40 ms S3 shipping.</p>
+        </div>
         
         <div class="code-block">
   <div class="label"><span>docs/site/examples/src/queue-lifecycle/1-enqueue.yaml</span><span>yaml · program</span></div>

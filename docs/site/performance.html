@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content="Measured Fireweed throughput and latency across local NVMe, S3 log shipping, and PostgreSQL for every core DSL pattern." />
+    <title>Performance — Fireweed</title>
+    <link rel="stylesheet" href="assets/site.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="site-header">
+        <a class="brand" href="index.html">
+          <svg class="brand-mark" viewBox="0 0 80 80" role="img" aria-label="Fireweed branch signal mark">
+            <path d="M40 70V10M40 25 18 38m22 4 22-13M40 51 13 66m27-6 27-16" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="square"/>
+            <circle cx="40" cy="10" r="8" fill="#c13d74"/>
+            <circle cx="18" cy="38" r="5" fill="#0f766e"/>
+            <circle cx="62" cy="29" r="5" fill="#92ad61"/>
+          </svg>
+          <h1>Fireweed</h1>
+          <span>data-plane DSL</span>
+        </a>
+        <nav class="site-nav" aria-label="Primary">
+        <a href="index.html">Home</a>
+        <a href="why.html">Why</a>
+        <a href="concepts.html">Concepts</a>
+        <a href="get-started.html">Get started</a>
+        <a href="examples/index.html">Examples</a>
+        <a href="performance.html" aria-current="page">Performance</a>
+        <a href="api/index.html">Reference</a>
+        <a href="support.html">Support</a>
+        </nav>
+      </header>
+      <main>
+
+        <div class="page-intro">
+          <h2>Performance &amp; NVMe/S3 durability</h2>
+          <p>
+            Fireweed pairs <strong>local NVMe</strong> (high throughput, sub-10 ms
+            latency, occasional disk loss) with <strong>S3</strong> (high
+            throughput, high durability, ~40 ms PUT latency amortized across
+            batched frames). Matching each statement's durability tier,
+            <code>request_id</code>, and batch size to its actual recovery
+            requirement is the primary lever for throughput per dollar.
+          </p>
+        </div>
+
+        <div class="callout">
+          <p>
+            <strong>Measurement basis (2026-12-08, v0.40.0):</strong>
+            Apple M2 Ultra (24 cores, macOS, local NVMe) · 400 B item body + 1 KB sequenced audit row (queue.py); shared schema.yaml (dsl_patterns.py).
+            Every figure below is produced by committed scripts in
+            <code>scripts/perf/</code>.
+          </p>
+        </div>
+
+        <div class="section-title"><h2>End-to-end queue throughput</h2></div>
+        <div class="prose">
+          <p>10,000 items, batch 100, 4 concurrent workers, claim + settle + audit row per item (scripts/perf/queue.py).</p>
+        </div>
+        <div class="table-wrap"><table class="data">
+          <thead>
+            <tr>
+              <th>Configuration</th>
+              <th>Claim durability</th>
+              <th>Throughput (items/s)</th>
+              <th>Claim p50</th>
+              <th>Claim p99</th>
+              <th>Settle p50</th>
+              <th>Takeaway</th>
+            </tr>
+          </thead>
+          <tbody><tr><td><strong>Turso (local NVMe)</strong></td><td><code>tracked</code></td><td><code>15,831</code></td><td><code>9.5 ms</code></td><td><code>39.3 ms</code></td><td><code>8.7 ms</code></td><td>Baseline local NVMe throughput (fsync per commit, no S3 shipping).</td></tr><tr><td><strong>Turso + S3 log (10 ms interval, 40 ms PUT)</strong></td><td><code>tracked</code></td><td><code>13,716</code></td><td><code>9.7 ms</code></td><td><code>44.1 ms</code></td><td><code>9.3 ms</code></td><td>87% of local NVMe throughput: claims stay at NVMe speed while frames ship asynchronously.</td></tr><tr><td><strong>Turso + S3 log (10 ms interval, 40 ms PUT)</strong></td><td><code>durable</code></td><td><code>3,213</code></td><td><code>103.9 ms</code></td><td><code>173.7 ms</code></td><td><code>5.8 ms</code></td><td>Every claim waits for S3 PUT (104/104 durable, 0 downgrades). Use tracked for claims and reserve durable for irreversible boundaries.</td></tr></tbody>
+        </table></div>
+
+        <div class="section-title"><h2>Per-DSL-pattern performance</h2></div>
+        <div class="prose">
+          <p>
+            5,000 items on the microsite&#x27;s shared schema.yaml, single sequential CLI client, batch 100 (delete step 500) (scripts/perf/dsl_patterns.py). Each pattern corresponds directly
+            to the worked examples under <a href="examples/index.html">Examples</a>
+            (especially <a href="examples/batch-dispatch.html">At-most-once batch dispatch</a>).
+          </p>
+        </div>
+        <div class="table-wrap"><table class="data">
+          <thead>
+            <tr>
+              <th>DSL pattern</th>
+              <th>Durability / rid</th>
+              <th>Index path</th>
+              <th>Turso NVMe</th>
+              <th>Turso + 40 ms S3</th>
+              <th>Notes</th>
+            </tr>
+          </thead>
+          <tbody><tr><td><strong>Batched insert (100 rows)</strong></td><td><code>durable</code><br/><span class='thin'>rid: required</span></td><td><code>q_sends_key (unique)</code></td><td><code>40,838 items/s</code><br/><span class='thin'>p50 2.1 ms</span></td><td><code>1,717 items/s (1 worker)</code><br/><span class='thin'>p50 57.1 ms</span></td><td>Batch up to 1,000 rows per statement so one S3 PUT or PG commit covers the whole ingress batch.</td></tr><tr><td><strong>Unrecorded claim (100 items)</strong></td><td><code>tracked</code><br/><span class='thin'>rid: omitted</span></td><td><code>q_sends_claim (due_at, priority, id)</code></td><td><code>18,392 items/s</code><br/><span class='thin'>p50 4.5 ms</span></td><td><code>17,457 items/s</code><br/><span class='thin'>p50 4.8 ms</span></td><td>Zero S3 wait and zero fw_requests writes; lease expiry recovers lost responses.</td></tr><tr><td><strong>Unified batch renew intent (100 items, per-item params)</strong></td><td><code>durable</code><br/><span class='thin'>rid: required</span></td><td><code>PRIMARY KEY (id)</code></td><td><code>73,837 items/s</code><br/><span class='thin'>p50 1.3 ms</span></td><td><code>955 items/s (1 worker)</code><br/><span class='thin'>p50 103.8 ms</span></td><td>Omitting lease avoids touching the claim index. With 4 workers and batches of 500 (ADR-027 D71), batch renew hits 4,944 items/s on Turso+40ms S3 and 18,214 items/s on PostgreSQL (12x faster than per-item update+renew).</td></tr><tr><td><strong>Unrecorded batch settle (100 items, per-item params)</strong></td><td><code>tracked</code><br/><span class='thin'>rid: omitted</span></td><td><code>PRIMARY KEY (id)</code></td><td><code>45,379 items/s</code><br/><span class='thin'>p50 2.2 ms</span></td><td><code>35,698 items/s</code><br/><span class='thin'>p50 2.6 ms</span></td><td>Direct id lookup; no request record needed for standalone settle.</td></tr><tr><td><strong>Read-only declared read (campaign_depth over 5,000 rows)</strong></td><td><code>none (zero-wait)</code><br/><span class='thin'>rid: omitted</span></td><td><code>q_sends_f_campaign (campaign, id)</code></td><td><code>315 ops/s</code><br/><span class='thin'>p50 3.1 ms</span></td><td><code>340 ops/s</code><br/><span class='thin'>p50 2.9 ms</span></td><td>No fsync, no checkpoint, no S3 wait; returns durability: None.</td></tr><tr><td><strong>Stepped delete (limit 500, leased: skip, on_limit: step)</strong></td><td><code>tracked</code><br/><span class='thin'>rid: required</span></td><td><code>q_sends_f_campaign (campaign, id)</code></td><td><code>58,878 items/s</code><br/><span class='thin'>p50 8.3 ms / step</span></td><td><code>52,068 items/s</code><br/><span class='thin'>p50 9.6 ms / step</span></td><td>Bounded step keeps single-writer NVMe claims responsive during bulk campaign retirement.</td></tr></tbody>
+        </table></div>
+
+        <div class="section-title"><h2>Why unified batch <code>renew</code> matters (ADR-027 D71)</h2></div>
+        <div class="prose">
+          <p>ADR-027 D71 batching comparison: 20,000 items, claims of 500, 4 workers, recording durable dispatch intent per item.</p>
+        </div>
+        <div class="table-wrap"><table class="data">
+          <thead>
+            <tr><th>Program shape</th><th>PostgreSQL 18</th><th>Turso + 40 ms S3</th><th>Speedup</th></tr>
+          </thead>
+          <tbody><tr><td>Per-item update + renew (1 program per item)</td><td><code>1,467 items/s</code></td><td><code>—</code></td><td><strong>1.0x baseline</strong></td></tr><tr><td>Single renew per item (1 program per item)</td><td><code>2,147 items/s</code></td><td><code>1,803 items/s</code></td><td><strong>1.5x on PG</strong></td></tr><tr><td>One unified renew per claim batch (500 items)</td><td><code>18,214 items/s</code></td><td><code>4,944 items/s</code></td><td><strong>12.4x on PG / 2.7x on Turso+S3</strong></td></tr></tbody>
+        </table></div>
+
+        <div class="section-title"><h2>Four rules for peak throughput</h2></div>
+        <div class="grid-2">
+          <article class="card card-body">
+            <h3>1. Keep claims &amp; heartbeats <code>tracked</code></h3>
+            <p>
+              Claims and lease-only heartbeats recover automatically on lease
+              expiry. Running them at <code>tracked</code> without
+              <code>request_id</code> delivers <strong>4.3×</strong> higher
+              throughput and <strong>10×</strong> lower p50 latency than waiting
+              on S3 per claim, with zero <code>fw_requests</code> write amplification.
+            </p>
+          </article>
+          <article class="card card-body">
+            <h3>2. Batch at the statement level</h3>
+            <p>
+              Insert, claim, settle and renew up to 1,000 items per statement
+              (using per-item <code>params</code> for item-specific values). One
+              S3 frame or PostgreSQL commit covers the entire batch.
+            </p>
+          </article>
+          <article class="card card-body">
+            <h3>3. Omit <code>lease</code> when patching intent</h3>
+            <p>
+              A unified <code>renew</code> without <code>lease</code> leaves
+              <code>due_at</code> untouched, skipping claim-index rewrites while
+              still fencing on token and <code>version</code>.
+            </p>
+          </article>
+          <article class="card card-body">
+            <h3>4. Keep reads unrecorded and bulk ops stepped</h3>
+            <p>
+              Unrecorded reads skip fsync, checkpoints and S3 waits completely
+              (p50 ~3 ms even during delayed shipping). Step bulk
+              <code>update</code> / <code>delete</code> with
+              <code>on_limit: step</code> so single-writer NVMe claims never stall.
+            </p>
+          </article>
+        </div>
+
+        <div class="section-title"><h2>Reproduce on your hardware</h2></div>
+        <div class="code-block">
+  <div class="label"><span>Run benchmarks</span><span>sh</span></div>
+  <pre><code>cargo build --release -p fireweed-cli
+# End-to-end queue throughput (B1/B2/B5, 400 B body + 1 KB audit row)
+ITEMS=10000 CLAIMS=&quot;tracked durable&quot; scripts/perf/run.sh \
+  turso &quot;turso-ship SHIP_MS=10 PUT_DELAY_MS=40&quot;
+# Per-DSL-pattern latency and throughput on the microsite schema
+python3 scripts/perf/dsl_patterns.py --items 5000 --batch 100</code></pre>
+</div>
+
+      </main>
+      <footer class="site-footer">
+        <p>
+          Fireweed · pre-1.0, on crates.io ·
+          issues welcome · code contributions not accepted ·
+          MIT OR Apache-2.0.
+        </p>
+        <p>
+          Source and documents:
+          <a href="https://github.com/7thsense/fireweed">github.com/7thsense/fireweed</a>.
+          Full DSL reference: <a href="https://github.com/7thsense/fireweed/blob/main/docs/helix/02-design/contracts/API-008-data-plane-dsl.md">API-008</a>.
+          Voice and style: <a href="DESIGN.md">DESIGN.md</a>.
+          See <a href="contribute.html">contribute</a> and
+          <a href="support.html">support</a>.
+        </p>
+      </footer>
+    </div>
+    <script src="assets/site.js"></script>
+  </body>
+</html>

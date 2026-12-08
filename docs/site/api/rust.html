@@ -26,6 +26,7 @@
         <a href="../concepts.html">Concepts</a>
         <a href="../get-started.html">Get started</a>
         <a href="../examples/index.html">Examples</a>
+        <a href="../performance.html">Performance</a>
         <a href="index.html" aria-current="page">Reference</a>
         <a href="../support.html">Support</a>
         </nav>
@@ -56,6 +57,7 @@
         <div class="table-wrap"><table class="data">
           <thead><tr><th>Executor</th><th>Start it with</th></tr></thead>
           <tbody>
+            <tr><td><code>fireweed</code> (config facade)</td><td><code>fireweed::open(&amp;Config::from_yaml(text)?)</code>: selects PostgreSQL 18 or Turso (+ optional S3 log) from one YAML document, returning a <code>Backend</code> whose <code>executor()</code> is an <code>Arc&lt;dyn Executor&gt;</code>.</td></tr>
             <tr><td><code>fireweed_postgres::PgExecutor</code></td><td><code>PgExecutor::new(config)</code> without TLS, or <code>with_connector</code> for TLS. Calls share a pool of connections.</td></tr>
             <tr><td><code>fireweed_turso::TursoExecutor</code></td><td><code>TursoExecutor::open(Config::new(dir))</code>: one database per space under <code>dir</code>. Set <code>Config::shipping</code> to ship each space's log to S3 (<code>S3LogStore</code>, feature <code>s3</code>). Each call runs on Tokio's blocking pool; <code>session()</code> gives a <code>Session</code> whose <code>blocking_*</code> methods run on the calling thread.</td></tr>
           </tbody>

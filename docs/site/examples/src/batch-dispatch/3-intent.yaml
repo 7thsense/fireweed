@@ -1,0 +1,23 @@
+# Record at-most-once dispatch intent for the whole batch in one durable `renew`.
+# Per-item `params` write distinct digests; omitting `lease` leaves `due_at`
+# untouched (no claim-index write). Before calling external handlers, verify
+# each item's `Applied` status, `committed_at_least(Durable)`, and live lease.
+request_id: w1-intent-c16-1
+issued_at: 2026-11-16T11:00:01Z
+durability: durable
+params:
+  ana: 1
+  ana_token: "<token from the claim>"
+  ana_version: 2
+  bo: 2
+  bo_token: "<token from the claim>"
+  bo_version: 2
+statements:
+  - renew:
+      queue: sends
+      items:
+        - {id: {param: ana}, token: {param: ana_token}, version: {param: ana_version}, params: {digest: "sha256:aaa"}}
+        - {id: {param: bo},  token: {param: bo_token},  version: {param: bo_version},  params: {digest: "sha256:bbb"}}
+      set: {step: 1}
+      body:
+        - {set: /intent_digest, value: {param: digest}}

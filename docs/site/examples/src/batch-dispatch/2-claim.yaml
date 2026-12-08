@@ -1,0 +1,11 @@
+# Worker claim: stay at NVMe speed (`tracked`) and omit `request_id`.
+# If the response is lost or the machine dies, the lease expires and another
+# worker claims the items without writing any request record.
+durability: tracked
+statements:
+  - claim:
+      from: sends
+      where: {eq: [campaign, c16]}
+      limit: 100
+      lease: 30s
+      worker: w1

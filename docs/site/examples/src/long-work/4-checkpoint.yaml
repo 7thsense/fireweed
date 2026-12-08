@@ -1,20 +1,17 @@
-# Record progress only while the lease holds. The renew checks the token and
-# the lease; if either fails, the update rolls back with it.
+# Record progress and extend the lease in one lease-fenced `renew` statement.
+# If the token is wrong or the lease lapsed, `require_all: true` rejects with
+# `stale_lease` and nothing is written.
 request_id: w3-checkpoint-1
 issued_at: 2026-11-16T10:00:40Z
 params:
   export: 1
   export_token: "<token from the claim>"
 statements:
-  - update:
-      target: sends
-      keys: [c10-export]
-      leased: preserve
-      set: {step: 1}
-      body:
-        - {set: /rows_done, value: 5000}
   - renew:
       queue: sends
       items: [{id: {param: export}, token: {param: export_token}}]
       lease: 30s
+      set: {step: 1}
+      body:
+        - {set: /rows_done, value: 5000}
       require_all: true

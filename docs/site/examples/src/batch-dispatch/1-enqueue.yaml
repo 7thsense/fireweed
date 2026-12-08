@@ -1,0 +1,12 @@
+# Ingress: external work that cannot be re-fetched must survive local-disk loss.
+# Ask for `durable` (the default for writes) and carry a `request_id`.
+request_id: ingress-c16-1
+issued_at: 2026-11-16T11:00:00Z
+durability: durable
+statements:
+  - insert:
+      into: sends
+      rows:
+        - {key: c16-ana, campaign: c16, address: ana@example.com, step: 0, body: {template: invoice}}
+        - {key: c16-bo,  campaign: c16, address: bo@example.com,  step: 0, body: {template: invoice}}
+        - {key: c16-cy,  campaign: c16, address: cy@example.com,  step: 0, body: {template: invoice}}

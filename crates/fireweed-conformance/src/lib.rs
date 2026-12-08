@@ -248,7 +248,8 @@ macro_rules! suite {
             site_retries,
             site_filtered_claim,
             site_operate,
-            site_schema_change
+            site_schema_change,
+            site_batch_dispatch
         );
     };
     (@cases $make:expr; $($name:ident),* $(,)?) => {

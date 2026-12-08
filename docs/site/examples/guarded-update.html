@@ -26,6 +26,7 @@
         <a href="../concepts.html">Concepts</a>
         <a href="../get-started.html">Get started</a>
         <a href="index.html" aria-current="page">Examples</a>
+        <a href="../performance.html">Performance</a>
         <a href="../api/index.html">Reference</a>
         <a href="../support.html">Support</a>
         </nav>
@@ -41,6 +42,15 @@
           <span>Schema: <a href="src/schema.yaml"><code>schema.yaml</code></a></span>
         </div>
         <div class="tag-list" style="margin-bottom:16px"><span class="tag">table</span><span class="tag">expect</span><span class="tag">assert</span><span class="tag">guard</span></div>
+        
+        <div class="callout" style="margin-bottom:20px">
+          <p><strong>Performance profile</strong> (<a href="../performance.html">full benchmarks</a>)</p>
+          <p>
+            <strong>Index path:</strong> <code>t_chunks_key / t_suppression_key (unique)</code> ·
+            <strong>Durability:</strong> durable · request_id required
+          </p>
+          <p>Single keyed lookup + row lock per statement; ~1–2 ms on local NVMe, one S3 frame when durable.</p>
+        </div>
         
         <div class="code-block">
   <div class="label"><span>docs/site/examples/src/guarded-update/1-create-chunk.yaml</span><span>yaml · program</span></div>

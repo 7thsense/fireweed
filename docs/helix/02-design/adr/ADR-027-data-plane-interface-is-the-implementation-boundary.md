@@ -143,8 +143,8 @@ of change: work items, workflow state, per-recipient state, admission
 chunk state, operational events and timelines. Large payloads are
 not stored (D16); a field holds a reference.
 
-Fireweed is the data plane's space scope: one run, campaign or family,
-with transactional writes. State a tenant shares across all its spaces,
+Fireweed is the data plane's space scope: one workflow or campaign (D50,
+D51), with transactional writes. State a tenant shares across all its spaces,
 such as Cayce's send caps, is not Fireweed's. Fireweed holds none of it,
 and nothing in these specs describes it (D45–D49).
 

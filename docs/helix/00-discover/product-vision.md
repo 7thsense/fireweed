@@ -46,8 +46,8 @@ interface:
 - leases are fenced by tokens, and the database's clock decides what is
   due.
 
-PostgreSQL 18 is the first executor. A local engine (Turso on NVMe with an
-S3 log, and SQLite) follows and runs the same conformance documents.
+PostgreSQL 18 is the first executor. A local engine (Turso MVCC on NVMe
+with an S3 log) runs the same conformance documents (ADR-027 D68).
 Consumers never write SQL or manage storage transactions.
 
 ## Users

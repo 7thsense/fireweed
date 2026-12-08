@@ -26,6 +26,7 @@
         <a href="../concepts.html">Concepts</a>
         <a href="../get-started.html">Get started</a>
         <a href="index.html" aria-current="page">Examples</a>
+        <a href="../performance.html">Performance</a>
         <a href="../api/index.html">Reference</a>
         <a href="../support.html">Support</a>
         </nav>
@@ -41,6 +42,15 @@
           <span>Schema: <a href="src/schema.yaml"><code>schema.yaml</code></a></span>
         </div>
         <div class="tag-list" style="margin-bottom:16px"><span class="tag">select</span><span class="tag">aggregate</span><span class="tag">read</span></div>
+        
+        <div class="callout" style="margin-bottom:20px">
+          <p><strong>Performance profile</strong> (<a href="../performance.html">full benchmarks</a>)</p>
+          <p>
+            <strong>Index path:</strong> <code>q_sends_state (state, due_at, attempts) · q_sends_f_campaign (campaign, id)</code> ·
+            <strong>Durability:</strong> none (zero-wait read-only) · omit request_id
+          </p>
+          <p>p50 2.9–3.1 ms over 5,000 rows (~315–340 ops/s), even while S3 shipping is active or delayed.</p>
+        </div>
         
         <div class="code-block">
   <div class="label"><span>docs/site/examples/src/indexed-count/1-counts.yaml</span><span>yaml · program</span></div>

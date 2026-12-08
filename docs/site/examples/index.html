@@ -26,6 +26,7 @@
         <a href="../concepts.html">Concepts</a>
         <a href="../get-started.html">Get started</a>
         <a href="index.html" aria-current="page">Examples</a>
+        <a href="../performance.html">Performance</a>
         <a href="../api/index.html">Reference</a>
         <a href="../support.html">Support</a>
         </nav>
@@ -68,8 +69,8 @@
           </article>
           <article class="card card-body">
             <h3><a href="long-work.html">Keep a lease while working</a></h3>
-            <p>Renew a lease during long work, record progress only while the lease holds, and complete the item.</p>
-            <div class="tag-list"><span class="tag">claim</span><span class="tag">renew</span><span class="tag">update</span><span class="tag">settle</span><span class="tag">lease</span></div>
+            <p>Renew a lease during long work, record lease-fenced progress in a single <code>renew</code> statement, and complete the item.</p>
+            <div class="tag-list"><span class="tag">claim</span><span class="tag">renew</span><span class="tag">settle</span><span class="tag">lease</span></div>
           </article>
           <article class="card card-body">
             <h3><a href="retries.html">Retry, fail and release</a></h3>
@@ -100,6 +101,11 @@
             <h3><a href="schema-change.html">Add a field and a read</a></h3>
             <p>Change a live space&#x27;s schema: add an unindexed field to the queue and a new declared read, then use both.</p>
             <div class="tag-list"><span class="tag">schema</span><span class="tag">apply_schema</span><span class="tag">read</span></div>
+          </article>
+          <article class="card card-body">
+            <h3><a href="batch-dispatch.html">At-most-once batch dispatch &amp; retirement</a></h3>
+            <p>Combine durability tiers, optional <code>request_id</code>, unified batch <code>renew</code> with per-item <code>params</code> and <code>version</code> checks, and stepped <code>delete</code> skipping active leases (ADR-027 D71–D73).</p>
+            <div class="tag-list"><span class="tag">durability</span><span class="tag">renew</span><span class="tag">params</span><span class="tag">version</span><span class="tag">delete</span><span class="tag">step</span></div>
           </article>
         </div>
         <div class="section-title"><h2>Shared schema</h2></div>

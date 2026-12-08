@@ -53,4 +53,10 @@ docs! {
 
     SCHEMA_V2 = "schema-change/1-schema-v2.yaml";
     SCHEMA_V2_USE = "schema-change/2-use.yaml";
+
+    BATCH_ENQUEUE = "batch-dispatch/1-enqueue.yaml";
+    BATCH_CLAIM = "batch-dispatch/2-claim.yaml";
+    BATCH_INTENT = "batch-dispatch/3-intent.yaml";
+    BATCH_SETTLE = "batch-dispatch/4-settle.yaml";
+    BATCH_RETIRE = "batch-dispatch/5-retire.yaml";
 }

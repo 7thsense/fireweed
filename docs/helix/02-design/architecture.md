@@ -42,6 +42,8 @@ runs the same programs on Turso. Both implement one `Executor` trait
 | `fireweed-turso` | The Turso executor: one database per space, a single writer per space, the log shipped to object storage | `TursoExecutor`, `Session` (each an `Executor`), `Config`, `ship`, `s3` (feature) | `fireweed-dsl`, `turso_core`, `tokio` (blocking pool); the AWS SDK with `s3` | Any other database driver; loaded rows between statements |
 | `fireweed-conformance` (not published) | The cases every executor runs, through its `Executor` | `suite!`, `Conn`, `Harness`, `interface` | `fireweed-dsl`, `tokio` | Any executor |
 | `fireweed-umf` | Space schemas as UMF documents (API-009) | `resources`, `export`, `load`, `derive`, `deployment`, `Semantics` | `fireweed-dsl`, UMF | Any executor |
+| `fireweed` | Config-driven host facade selecting an executor (ADR-027 D70) | `Config`, `Backend`, `open` | `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso` | — |
+| `fireweed-cli` (binary) | Stdin/stdout JSON-lines runner (`fireweed`) for scripting and perf benchmarks | CLI binary | `fireweed`, `fireweed-dsl`, `tokio` | — |
 
 ## Running a program
 

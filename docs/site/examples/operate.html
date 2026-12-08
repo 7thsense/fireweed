@@ -26,6 +26,7 @@
         <a href="../concepts.html">Concepts</a>
         <a href="../get-started.html">Get started</a>
         <a href="index.html" aria-current="page">Examples</a>
+        <a href="../performance.html">Performance</a>
         <a href="../api/index.html">Reference</a>
         <a href="../support.html">Support</a>
         </nav>
@@ -41,6 +42,15 @@
           <span>Schema: <a href="src/schema.yaml"><code>schema.yaml</code></a></span>
         </div>
         <div class="tag-list" style="margin-bottom:16px"><span class="tag">pause</span><span class="tag">resume</span><span class="tag">update</span><span class="tag">step</span><span class="tag">operations</span></div>
+        
+        <div class="callout" style="margin-bottom:20px">
+          <p><strong>Performance profile</strong> (<a href="../performance.html">full benchmarks</a>)</p>
+          <p>
+            <strong>Index path:</strong> <code>q_sends_f_campaign (campaign, id)</code> ·
+            <strong>Durability:</strong> tracked per step · new request_id per step
+          </p>
+          <p>Stepped bulk mutations (500 rows/step): 52,068–58,878 items/s (~8–10 ms/step), keeping claims unstalled.</p>
+        </div>
         
         <div class="code-block">
   <div class="label"><span>docs/site/examples/src/operate/1-enqueue.yaml</span><span>yaml · program</span></div>

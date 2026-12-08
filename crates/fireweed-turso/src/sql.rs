@@ -13,8 +13,12 @@ use std::path::Path;
 use std::sync::Arc;
 #[cfg(feature = "probe")]
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use crate::err::{DataPlaneError, DpResult};
+
+/// Per-statement execution timeout (API-008 §Limits).
+pub const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A bound parameter.
 #[derive(Clone, Debug, PartialEq)]
@@ -158,6 +162,7 @@ pub struct Db {
     conn: Arc<turso_core::Connection>,
     _db: Arc<turso_core::Database>,
     sync: Option<bool>,
+    timeout: Duration,
     /// A call into Turso is running; still set after one that panicked.
     in_call: bool,
     #[cfg(test)]
@@ -209,11 +214,13 @@ impl Db {
         let conn = db
             .connect(ConnectOpts::new(SessionRole::Superuser))
             .map_err(unavailable)?;
+        conn.set_query_timeout(STATEMENT_TIMEOUT);
         let mut s = Self {
             cache: HashMap::new(),
             conn,
             _db: db,
             sync: None,
+            timeout: STATEMENT_TIMEOUT,
             in_call: false,
             #[cfg(test)]
             fault: None,
@@ -377,13 +384,24 @@ impl Db {
     /// Runs a `TRUNCATE` checkpoint, outside a transaction.
     pub fn checkpoint(&mut self) -> DpResult<()> {
         self.call(|db| {
-            db.conn
+            // Checkpoints are maintenance work, not a DSL statement.
+            db.conn.set_query_timeout(Duration::ZERO);
+            let res = db
+                .conn
                 .checkpoint(turso_core::CheckpointMode::Truncate {
                     upper_bound_inclusive: None,
                 })
-                .map_err(unavailable)?;
+                .map_err(unavailable);
+            db.conn.set_query_timeout(db.timeout);
+            res?;
             Ok(())
         })
+    }
+
+    #[cfg(test)]
+    pub fn set_query_timeout(&mut self, d: Duration) {
+        self.timeout = d;
+        self.conn.set_query_timeout(d);
     }
 
     /// Starts a write transaction.
@@ -407,5 +425,44 @@ impl Db {
             self.sync = Some(fsync);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn statement_timeout_defaults_to_5s_and_cancels_slow_queries() {
+        let dir = std::env::temp_dir().join(format!("fw-sql-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut db = Db::open(
+            &dir.join("space.db"),
+            #[cfg(feature = "probe")]
+            None,
+        )
+        .unwrap();
+        assert_eq!(db.conn.get_query_timeout_ms(), 5_000);
+
+        // Shrink timeout to 10 ms and run an unbounded recursive CTE: must fail
+        // as Unavailable (retryable per API-008 §Errors) and keep db usable.
+        db.set_query_timeout(Duration::from_millis(10));
+        let err = db
+            .query(
+                "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt) SELECT sum(x) FROM cnt",
+                &[],
+            )
+            .unwrap_err();
+        assert!(matches!(err, DataPlaneError::Unavailable(_)), "{err:?}");
+        let dsl_err: fireweed_dsl::Error = err.into();
+        assert!(dsl_err.is_retryable(), "{dsl_err:?}");
+
+        // Restore timeout and verify the connection still serves normal queries.
+        db.set_query_timeout(STATEMENT_TIMEOUT);
+        let rows = db.query("SELECT 42", &[]).unwrap();
+        assert_eq!(rows[0][0].int().unwrap(), 42);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -26,6 +26,7 @@
         <a href="../concepts.html">Concepts</a>
         <a href="../get-started.html">Get started</a>
         <a href="../examples/index.html">Examples</a>
+        <a href="../performance.html">Performance</a>
         <a href="index.html" aria-current="page">Reference</a>
         <a href="../support.html">Support</a>
         </nav>
@@ -44,7 +45,7 @@
         </div>
 
         <div class="callout">
-          <p><strong>Contract revision (2026-12-07):</strong> Reflects the 2026-12-07 API-008 revision, which is specified and not yet implemented: renew with optional lease, set and body; version checks and per-item params in settle and renew; request_id optional for claims, settles and lease-only renews; reads that wait for nothing unless they ask for durable; stepped delete; and Response::committed_at_least and Response::statement_result.</p>
+          <p><strong>Contract revision (v0.40.0):</strong> Implemented across fireweed-dsl, fireweed-postgres, and fireweed-turso in v0.40.0 (ADR-027 D71–D74): unified renew with optional lease, set and body; version checks and per-item params in settle and renew; optional request_id for claims, settles and lease-only renews; zero-wait unrecorded reads unless durable is requested; stepped delete with leased: skip; and Response::committed_at_least and Response::statement_result.</p>
         </div>
 
         <nav class="api-jump" aria-label="Contract sections">

@@ -119,8 +119,8 @@ pub async fn apply_schema(
         .map_err(db)?;
     tx.batch_execute(CATALOG).await.map_err(db)?;
     // ALTER TABLE waits for an exclusive lock, and claims would queue behind
-    // that wait: bound it.
-    tx.batch_execute("SET LOCAL lock_timeout = '5s'")
+    // that wait: bound both lock wait and statement duration (API-008 §Limits).
+    tx.batch_execute("SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '5s';")
         .await
         .map_err(db)?;
     let doc = serde_json::to_string(schema).expect("schemas serialize");
@@ -512,6 +512,9 @@ pub async fn sweep(c: &mut Client, tenant: &str, space: &str, batch: u32) -> Res
         schema,
     };
     let tx = c.transaction().await.map_err(db)?;
+    tx.batch_execute("SET LOCAL TimeZone = 'UTC'; SET LOCAL statement_timeout = '5s';")
+        .await
+        .map_err(db)?;
     let out = run::sweep(&tx, &sp, batch as i64).await.map_err(db)?;
     tx.commit().await.map_err(db)?;
     Ok(out)

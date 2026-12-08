@@ -26,6 +26,7 @@
         <a href="concepts.html">Concepts</a>
         <a href="get-started.html" aria-current="page">Get started</a>
         <a href="examples/index.html">Examples</a>
+        <a href="performance.html">Performance</a>
         <a href="api/index.html">Reference</a>
         <a href="support.html">Support</a>
         </nav>
@@ -73,50 +74,56 @@ FIREWEED_PG_TEST_URL=postgres://postgres:fireweed@127.0.0.1:5432/postgres \
         <div class="section-title"><h2>2. Run a program from Rust</h2></div>
         <div class="prose">
           <p>
-            Depend on the crates from crates.io. Code that runs programs needs
-            only <code>fireweed-dsl</code>; the binary that starts it adds the
-            executor it uses.
+            Application code depends only on <code>fireweed-dsl</code> and holds
+            an <code>Arc&lt;dyn Executor&gt;</code>; the host binary uses the
+            <code>fireweed</code> facade (or constructs <code>PgExecutor</code> /
+            <code>TursoExecutor</code> directly) from YAML config.
           </p>
         </div>
         <div class="code-block">
   <div class="label"><span>Cargo.toml</span><span>toml</span></div>
   <pre><code>[dependencies]
-fireweed-dsl = &quot;0.39&quot;
-fireweed-postgres = &quot;0.39&quot;  # PostgreSQL 18
-fireweed-turso = &quot;0.39&quot;     # Turso; features = [&quot;s3&quot;] ships its log to S3
+fireweed = &quot;0.40&quot;      # config-driven facade (PostgreSQL 18 + Turso; feature &quot;s3&quot; for S3 log shipping)
+fireweed-dsl = &quot;0.40&quot;  # Schema, Program, Response, Executor trait (no I/O)
 serde_json = &quot;1&quot;
 tokio = { version = &quot;1&quot;, features = [&quot;rt-multi-thread&quot;, &quot;macros&quot;] }</code></pre>
 </div>
         <div class="code-block">
   <div class="label"><span>docs/site/examples/src/embed.rs</span><span>rust</span></div>
-  <pre><code>use std::sync::Arc;
-
-use fireweed_dsl::{Executor, Program, Schema, from_yaml};
-use fireweed_postgres::PgExecutor;
-use fireweed_turso::{Config, TursoExecutor};
+  <pre><code>use fireweed::{Config, open};
+use fireweed_dsl::{Durability, Program, Schema, StatementResult, from_yaml};
 
 #[tokio::main]
 async fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
-    // The host picks the executor; the rest of the code sees only `Executor`.
-    let engine: Arc&lt;dyn Executor&gt; = match std::env::var(&quot;DATABASE_URL&quot;) {
-        // PostgreSQL 18.
-        Ok(url) =&gt; Arc::new(PgExecutor::new(url.parse()?)),
-        // Turso: one database per space under ./fireweed-data. Set
-        // `Config::shipping` to ship each space&#x27;s log to S3 (feature `s3`).
-        Err(_) =&gt; Arc::new(TursoExecutor::open(Config::new(&quot;fireweed-data&quot;))?),
+    // One YAML config selects the executor (Turso + optional S3 log, or PostgreSQL 18).
+    // Application code holds only `Arc&lt;dyn Executor&gt;`.
+    let cfg = match std::env::var(&quot;DATABASE_URL&quot;) {
+        Ok(url) =&gt; Config::from_yaml(&amp;format!(&quot;backend: postgres\nurl: {url}\n&quot;))?,
+        Err(_) =&gt; Config::from_yaml(&quot;backend: turso\ndir: fireweed-data\n&quot;)?,
     };
+    let backend = open(&amp;cfg)?;
+    let engine = backend.executor();
 
-    // Create the space, apply a newer version, or leave it as it is.
+    // Create the space, apply an additive schema update, or leave it unchanged.
     let schema: Schema = from_yaml(&amp;std::fs::read_to_string(&quot;schema.yaml&quot;)?)?;
     let current = engine.get_schema(&quot;acme&quot;, &quot;campaign-c7&quot;).await?;
     engine
         .apply_schema(&quot;acme&quot;, &quot;campaign-c7&quot;, &amp;schema, current.map(|s| s.version))
         .await?;
 
-    // Run one program as one transaction.
+    // Run one program as one atomic transaction.
     let program: Program = from_yaml(&amp;std::fs::read_to_string(&quot;program.yaml&quot;)?)?;
     let response = engine.execute(&quot;acme&quot;, &quot;campaign-c7&quot;, &amp;program).await?;
-    println!(&quot;{}&quot;, serde_json::to_string_pretty(&amp;response)?);
+
+    // Check commit durability and decode typed statement results without changing the wire JSON.
+    if response.committed_at_least(Durability::Tracked) {
+        match response.statement_result(&amp;program, 0)? {
+            StatementResult::Claim(items) =&gt; println!(&quot;claimed {} item(s)&quot;, items.len()),
+            StatementResult::LeaseItems(items) =&gt; println!(&quot;updated {} lease(s)&quot;, items.len()),
+            other =&gt; println!(&quot;{other:?}&quot;),
+        }
+    }
+    backend.close()?;
     Ok(())
 }</code></pre>
 </div>
@@ -128,17 +135,47 @@ async fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
             <a href="examples/src/schema.yaml">shared schema</a>; for
             <code>program.yaml</code>, any program from the
             <a href="examples/index.html">examples</a>, starting with
-            <a href="examples/create-queue.html">Create a queue</a>. Set <code>issued_at</code>
-            to the current time: a request issued more than
-            <code>request_retention</code> (default one day) ago fails with
+            <a href="examples/create-queue.html">Create a queue</a> or
+            <a href="examples/batch-dispatch.html">At-most-once batch dispatch</a>.
+            Set <code>issued_at</code> to the current UTC RFC 3339 time whenever
+            <code>request_id</code> is present: a request older than
+            <code>request_retention</code> (default one day) fails with
             <code>request_expired</code>, and one more than 5 minutes ahead of the
-            executor's clock is <code>invalid</code>.
+            executor's clock is <code>invalid</code>. Standalone
+            <code>claim</code>, <code>settle</code>, lease-only <code>renew</code>
+            and read-only programs can omit <code>request_id</code>.
           </p>
+          <p>
+            Run <code>engine.sweep(tenant, space, 1000)</code> periodically in a
+            background task to materialize lapsed leases and delete items past
+            <code>retention</code> or <code>expire_after_write</code>.
+          </p>
+        </div>
+        <div class="section-title"><h2>3. Script or benchmark with the CLI</h2></div>
+        <div class="prose">
+          <p>
+            <code>fireweed-cli</code> exposes the same <code>Executor</code>
+            over newline-delimited JSON on stdin/stdout (used by
+            <code>scripts/perf/run.sh</code> and <code>scripts/perf/dsl_patterns.py</code>).
+          </p>
+        </div>
+        <div class="code-block">
+  <div class="label"><span>fireweed CLI</span><span>sh</span></div>
+  <pre><code># Build the CLI runner (reads JSON-lines requests on stdin, writes responses on stdout)
+cargo build --release -p fireweed-cli
+cat &lt;&lt;&#x27;EOF&#x27; | ./target/release/fireweed --config scripts/perf/configs/turso.yaml
+{&quot;id&quot;: 1, &quot;op&quot;: &quot;apply_schema&quot;, &quot;tenant&quot;: &quot;acme&quot;, &quot;space&quot;: &quot;demo&quot;, &quot;schema&quot;: {&quot;version&quot;: 1, &quot;queues&quot;: {&quot;work&quot;: {}}}}
+{&quot;id&quot;: 2, &quot;op&quot;: &quot;execute&quot;, &quot;tenant&quot;: &quot;acme&quot;, &quot;space&quot;: &quot;demo&quot;, &quot;program&quot;: {&quot;statements&quot;: [{&quot;select&quot;: {&quot;from&quot;: &quot;work&quot;, &quot;aggregate&quot;: {&quot;n&quot;: &quot;count&quot;}, &quot;group_by&quot;: [&quot;state&quot;], &quot;limit&quot;: 4}}]}}
+EOF</code></pre>
+</div>
+        <div class="prose">
           <h2>Next</h2>
           <ul>
-            <li><a href="concepts.html">Concepts</a>: shapes, leases, time and request ids</li>
-            <li><a href="api/index.html">Reference</a>: every key, statement and limit</li>
-            <li><a href="api/rust.html">Rust crates</a>: the executor's functions and types</li>
+            <li><a href="examples/batch-dispatch.html">At-most-once batch dispatch</a>: NVMe + S3 durability, unified <code>renew</code>, and stepped <code>delete</code></li>
+            <li><a href="performance.html">Performance</a>: measured throughput and latency for every pattern</li>
+            <li><a href="concepts.html">Concepts</a>: shapes, leases, durability tiers and request ids</li>
+            <li><a href="api/index.html">Reference</a>: interactive contract explorer for every statement and limit</li>
+            <li><a href="api/rust.html">Rust crates</a>: the <code>Executor</code> trait and typed results</li>
           </ul>
         </div>
 

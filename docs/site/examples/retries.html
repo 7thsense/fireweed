@@ -26,6 +26,7 @@
         <a href="../concepts.html">Concepts</a>
         <a href="../get-started.html">Get started</a>
         <a href="index.html" aria-current="page">Examples</a>
+        <a href="../performance.html">Performance</a>
         <a href="../api/index.html">Reference</a>
         <a href="../support.html">Support</a>
         </nav>
@@ -41,6 +42,15 @@
           <span>Schema: <a href="src/schema.yaml"><code>schema.yaml</code></a></span>
         </div>
         <div class="tag-list" style="margin-bottom:16px"><span class="tag">settle</span><span class="tag">retry</span><span class="tag">fail</span><span class="tag">release</span><span class="tag">attempts</span></div>
+        
+        <div class="callout" style="margin-bottom:20px">
+          <p><strong>Performance profile</strong> (<a href="../performance.html">full benchmarks</a>)</p>
+          <p>
+            <strong>Index path:</strong> <code>PRIMARY KEY (id)</code> ·
+            <strong>Durability:</strong> tracked (retry/release) or durable (terminal fail) · request_id optional
+          </p>
+          <p>Batched settle (100 items): 45,379 items/s (p50 2.2 ms) on NVMe and 35,698 items/s (p50 2.6 ms) with 40 ms S3 shipping.</p>
+        </div>
         
         <div class="code-block">
   <div class="label"><span>docs/site/examples/src/retries/1-enqueue.yaml</span><span>yaml · program</span></div>

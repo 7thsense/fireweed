@@ -15,9 +15,16 @@ struct Pg {
 
 impl Pg {
     fn from_env() -> Option<Pg> {
-        Some(Pg {
-            url: std::env::var("FIREWEED_PG_TEST_URL").ok()?,
-        })
+        static NOTICED: std::sync::Once = std::sync::Once::new();
+        match std::env::var("FIREWEED_PG_TEST_URL") {
+            Ok(url) => Some(Pg { url }),
+            Err(_) => {
+                NOTICED.call_once(|| {
+                    eprintln!("FIREWEED_PG_TEST_URL is not set; skipping fireweed-postgres tests");
+                });
+                None
+            }
+        }
     }
 }
 
@@ -246,9 +253,8 @@ fn schema_creates_tables_and_indexes() {
 /// winner's id, not null.
 #[tokio::test]
 async fn insert_racing_the_same_key_reports_its_id() {
-    let Ok(url) = std::env::var("FIREWEED_PG_TEST_URL") else {
-        return;
-    };
+    let Some(pg) = Pg::from_env() else { return };
+    let url = pg.url;
     let connect = || async {
         let (c, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
         tokio::spawn(conn);
@@ -318,9 +324,8 @@ async fn through_the_executor_trait() {
 /// after an earlier `fire_and_forget` write and reports `Durable` (API-008 §Durability).
 #[tokio::test]
 async fn durable_read_flushes_fire_and_forget_write() {
-    let Ok(url) = std::env::var("FIREWEED_PG_TEST_URL") else {
-        return;
-    };
+    let Some(pg) = Pg::from_env() else { return };
+    let url = pg.url;
     let (mut c, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
     tokio::spawn(conn);
     let sp = space("dur-read");

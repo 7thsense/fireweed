@@ -3,14 +3,14 @@
 # Normative specification: docs/helix/02-design/contracts/API-008-data-plane-dsl.md.
 
 version: v1
-revision_date: "2026-12-07"
+revision_date: "v0.40.0"
 pending_note: >
-  Reflects the 2026-12-07 API-008 revision, which is specified and not yet
-  implemented: renew with optional lease, set and body; version checks and
-  per-item params in settle and renew; request_id optional for claims, settles
-  and lease-only renews; reads that wait for nothing unless they ask for
-  durable; stepped delete; and Response::committed_at_least and
-  Response::statement_result.
+  Implemented across fireweed-dsl, fireweed-postgres, and fireweed-turso in
+  v0.40.0 (ADR-027 D71–D74): unified renew with optional lease, set and body;
+  version checks and per-item params in settle and renew; optional request_id
+  for claims, settles and lease-only renews; zero-wait unrecorded reads unless
+  durable is requested; stepped delete with leased: skip; and
+  Response::committed_at_least and Response::statement_result.
 
 types:
   - name: text

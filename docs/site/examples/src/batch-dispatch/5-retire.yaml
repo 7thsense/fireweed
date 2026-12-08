@@ -1,0 +1,13 @@
+# Retire finished campaign rows in bounded steps without touching active leases.
+# `leased: skip` leaves c16-cy (still leased) alone; `on_limit: step` deletes
+# up to `limit` rows in id order and returns `more: true` and `last`.
+request_id: retire-c16-1
+issued_at: 2026-11-16T11:00:05Z
+durability: tracked
+statements:
+  - delete:
+      target: sends
+      where: {eq: [campaign, c16]}
+      leased: skip
+      limit: 1
+      on_limit: step

@@ -26,6 +26,7 @@
         <a href="concepts.html" aria-current="page">Concepts</a>
         <a href="get-started.html">Get started</a>
         <a href="examples/index.html">Examples</a>
+        <a href="performance.html">Performance</a>
         <a href="api/index.html">Reference</a>
         <a href="support.html">Support</a>
         </nav>
@@ -79,8 +80,9 @@
             order, so priority breaks ties among items due at the same instant.
           </p>
           <ul>
-            <li>Each claim charges an attempt and returns a random lease token.</li>
-            <li><code>settle</code> and <code>renew</code> address an item by id and token. A wrong token or a lapsed lease reports <code>stale</code> and leaves the item alone.</li>
+            <li>Each claim charges an attempt and returns a random lease token and the item's current <code>version</code>.</li>
+            <li><code>settle</code> and <code>renew</code> address up to 1,000 items by <code>id</code> and <code>token</code>, with an optional expected <code>version</code> and per-item <code>params</code> for values that differ across items. A wrong token, version mismatch or lapsed lease reports <code>stale</code> and leaves the item alone (or rejects the program with <code>stale_lease</code> when <code>require_all: true</code>).</li>
+            <li>Unified <code>renew</code> takes any combination of <code>lease</code> (extending <code>due_at</code>), <code>set</code> and <code>body</code>, keeping <code>state</code>, <code>lease_owner</code>, <code>lease_token</code> and <code>attempts</code> intact, advancing <code>version</code> once, and returning each applied item's new <code>version</code>. Omitting <code>lease</code> leaves <code>due_at</code> untouched and avoids rewriting the claim index.</li>
             <li>A lapsed lease makes the item claimable again if it has attempts left; otherwise it counts as <code>failed</code>. <code>max_attempts: unlimited</code> turns the bound off.</li>
             <li><code>release</code> gives the claim's attempt back, so a timer that charges nothing is a <code>release</code> settle with <code>after</code>.</li>
             <li>Every change gives the item a new <code>version</code> from a sequence per space, so a key's versions never repeat, even after a delete and a reinsert.</li>
@@ -125,24 +127,41 @@
             programs one at a time.
           </p>
           <p>
-            A program that writes carries a <code>request_id</code> and the
-            <code>issued_at</code> time the caller created it, both resent unchanged
-            on every retry. A replay returns the recorded response, rejections
-            included. A request issued before <code>now - request_retention</code>
-            fails with <code>request_expired</code> and has no effect, so a request
-            whose record may be gone is refused, never run twice.
+            A program carrying a <code>request_id</code> and the
+            <code>issued_at</code> time the caller created it is safe to resend:
+            a replay returns the recorded response, rejections included, without
+            re-applying writes. A request issued before
+            <code>now - request_retention</code> fails with
+            <code>request_expired</code> and has no effect. To keep hot-path
+            writes free of <code>fw_requests</code> overhead, read-only programs
+            and programs whose every write is a <code>claim</code>, a
+            <code>settle</code> or a lease-only <code>renew</code> (without
+            <code>set</code> or <code>body</code>) may omit
+            <code>request_id</code>; every other write requires one.
           </p>
 
-          <h2>Durability</h2>
+          <h2>Durability (NVMe vs. S3)</h2>
           <p>
-            A program asks for <code>durable</code> (the default) or
-            <code>fire_and_forget</code>, and the response reports the level it
-            reached. On PostgreSQL, <code>durable</code> is a normal commit to a
-            server assumed fully replicated, and <code>fire_and_forget</code>
-            commits with <code>synchronous_commit = off</code>. On Turso,
-            <code>durable</code> waits until the commit's log reaches S3; without
-            a shipped log, or when the wait runs out, the response reports
-            <code>tracked</code>.
+            Every writing program asks for one of three levels, ordered
+            <code>fire_and_forget &lt; tracked &lt; durable</code> (default
+            <code>durable</code>):
+          </p>
+          <ul>
+            <li><code>fire_and_forget</code>: visible locally without fsync or WAL flush; may be lost on crash.</li>
+            <li><code>tracked</code>: survives local storage reopen (fsync on NVMe); streamed asynchronously in batched frames to S3. Ideal for high-throughput, lease-recoverable work (<code>claim</code>, heartbeats, intermediate retries).</li>
+            <li><code>durable</code>: survives loss of local storage (replicated PostgreSQL commit, or log frame and all prior frames stored in S3). Use at irreversible boundaries (external ingress <code>insert</code>, at-most-once dispatch intent, terminal completion).</li>
+          </ul>
+          <p>
+            Unrecorded read-only programs wait for nothing by default (no fsync,
+            checkpoint or S3 wait) and return no <code>durability</code>; naming
+            <code>durable</code> on a read waits until every commit it could have
+            read is durable. In Rust, check
+            <code>response.committed_at_least(Durability::Durable)</code>.
+            Commit durability is separate from per-item success: under
+            <code>require_all: false</code>, a durable batch can still contain
+            <code>Stale</code> items alongside <code>Applied</code> ones. See
+            <a href="performance.html">Performance</a> for measured throughput
+            and latency across tiers.
           </p>
 
           <h2>Executors</h2>

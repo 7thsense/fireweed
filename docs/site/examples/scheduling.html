@@ -26,6 +26,7 @@
         <a href="../concepts.html">Concepts</a>
         <a href="../get-started.html">Get started</a>
         <a href="index.html" aria-current="page">Examples</a>
+        <a href="../performance.html">Performance</a>
         <a href="../api/index.html">Reference</a>
         <a href="../support.html">Support</a>
         </nav>
@@ -41,6 +42,15 @@
           <span>Schema: <a href="src/schema.yaml"><code>schema.yaml</code></a></span>
         </div>
         <div class="tag-list" style="margin-bottom:16px"><span class="tag">insert</span><span class="tag">after</span><span class="tag">due</span><span class="tag">priority</span><span class="tag">claim</span></div>
+        
+        <div class="callout" style="margin-bottom:20px">
+          <p><strong>Performance profile</strong> (<a href="../performance.html">full benchmarks</a>)</p>
+          <p>
+            <strong>Index path:</strong> <code>q_sends_claim (due_at, priority, id)</code> ·
+            <strong>Durability:</strong> tracked claim · omit request_id
+          </p>
+          <p>18,392 items/s on NVMe (p50 4.5 ms) and 17,457 items/s with 40 ms S3 shipping; reads &lt;50 index entries even with 5,000 sleeping items.</p>
+        </div>
         
         <div class="code-block">
   <div class="label"><span>docs/site/examples/src/scheduling/1-schedule.yaml</span><span>yaml · program</span></div>

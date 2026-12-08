@@ -26,6 +26,7 @@
         <a href="concepts.html">Concepts</a>
         <a href="get-started.html">Get started</a>
         <a href="examples/index.html">Examples</a>
+        <a href="performance.html">Performance</a>
         <a href="api/index.html">Reference</a>
         <a href="support.html" aria-current="page">Support</a>
         </nav>
@@ -35,16 +36,18 @@
         <div class="page-intro">
           <h2>Status and support</h2>
           <p>
-            Fireweed is four published crates in one repository: the DSL, two
-            executors and the UMF schema mapping. All four share one version.
+            Fireweed is five published crates in one repository (plus the
+            <code>fireweed-cli</code> binary): the config facade, the DSL, two
+            executors and the UMF schema mapping. All share one version.
           </p>
         </div>
         <div class="table-wrap"><table class="data">
           <thead><tr><th>Component</th><th>Status</th><th>Notes</th></tr></thead>
           <tbody>
-            <tr><td><code>fireweed-dsl</code></td><td><span class="badge ok">on crates.io</span></td><td>The language: schema and program types, YAML and JSON reading, the checker, and the <code>Executor</code> trait. No I/O.</td></tr>
-            <tr><td><code>fireweed-postgres</code></td><td><span class="badge ok">on crates.io</span></td><td>The executor for PostgreSQL 18: DDL from a schema, and one SQL statement per DSL statement. <code>PgExecutor</code> runs over a pool of connections.</td></tr>
-            <tr><td><code>fireweed-turso</code></td><td><span class="badge ok">on crates.io</span></td><td>The executor for Turso MVCC: one database per space on local disk, one writer per space, and the log shipped to S3 with feature <code>s3</code>. <code>TursoExecutor</code>.</td></tr>
+            <tr><td><code>fireweed</code></td><td><span class="badge ok">on crates.io</span></td><td>Host facade: opens <code>PgExecutor</code> or <code>TursoExecutor</code> from one YAML config (<code>Config</code>, <code>Backend</code>, <code>open</code>).</td></tr>
+            <tr><td><code>fireweed-dsl</code></td><td><span class="badge ok">on crates.io</span></td><td>The language: schema and program types, YAML and JSON reading, the checker, typed results (<code>StatementResult</code>), and the <code>Executor</code> trait. No I/O.</td></tr>
+            <tr><td><code>fireweed-postgres</code></td><td><span class="badge ok">on crates.io</span></td><td>The executor for PostgreSQL 18: DDL from a schema, one SQL statement per DSL statement, amortized batch execution. <code>PgExecutor</code> runs over a pool of connections.</td></tr>
+            <tr><td><code>fireweed-turso</code></td><td><span class="badge ok">on crates.io</span></td><td>The executor for Turso MVCC: one database per space on local NVMe, one writer per space, 5 s statement timeout, and log shipping to S3 with feature <code>s3</code>. <code>TursoExecutor</code>.</td></tr>
             <tr><td><code>fireweed-umf</code></td><td><span class="badge ok">on crates.io</span></td><td>Space schemas as UMF core 0.10 documents with the <code>fireweed.space</code> extension (API-009).</td></tr>
           </tbody>
         </table></div>
@@ -58,9 +61,12 @@
           <ul>
             <li>The DDL and indexes each schema creates, and additive changes.</li>
             <li>Every statement, rejections rolling back while keeping the request record, replay and fingerprint conflicts.</li>
+            <li>Unified <code>renew</code> (optional <code>lease</code>, <code>set</code>, <code>body</code>, returning new <code>version</code>), <code>version</code> checks and per-item <code>params</code> across every field type and JSON null.</li>
+            <li>Optional <code>request_id</code> for <code>claim</code>, <code>settle</code> and lease-only <code>renew</code>, and lost-response replay on recorded body appends.</li>
+            <li>Durability tiers (<code>fire_and_forget</code>, <code>tracked</code>, <code>durable</code>), zero-wait unrecorded reads, durable batches with <code>Stale</code> items, and <code>Response::statement_result</code>.</li>
             <li>Concurrent claims from several tasks never leasing an item twice.</li>
             <li>Lease expiry, reclaim and attempt exhaustion under a fixed request time.</li>
-            <li>Merge rules, expectations and stepped updates.</li>
+            <li>Merge rules, expectations, stepped updates and stepped deletes with <code>leased: skip</code>.</li>
             <li>That claims, indexed selects, keyed updates, grouped counts and sweeps over 5,000 items never read a whole table.</li>
             <li>That requests issued before the space's horizon are refused, also after their records are swept.</li>
             <li>That programs in a batch commit, reject or fail independently.</li>
@@ -72,7 +78,6 @@
             <li>Dynamic gates and metadata blockers.</li>
             <li>Recurrence beyond <code>release</code> with <code>after</code>.</li>
             <li>Joins.</li>
-            <li>Maintained counts by state: an aggregate over a whole queue needs an index-backed condition.</li>
           </ul>
           <h2>Support</h2>
           <p>

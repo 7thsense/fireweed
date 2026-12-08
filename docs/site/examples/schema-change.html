@@ -26,6 +26,7 @@
         <a href="../concepts.html">Concepts</a>
         <a href="../get-started.html">Get started</a>
         <a href="index.html" aria-current="page">Examples</a>
+        <a href="../performance.html">Performance</a>
         <a href="../api/index.html">Reference</a>
         <a href="../support.html">Support</a>
         </nav>
@@ -41,6 +42,15 @@
           <span>Schema: <a href="src/schema.yaml"><code>schema.yaml</code></a></span>
         </div>
         <div class="tag-list" style="margin-bottom:16px"><span class="tag">schema</span><span class="tag">apply_schema</span><span class="tag">read</span></div>
+        
+        <div class="callout" style="margin-bottom:20px">
+          <p><strong>Performance profile</strong> (<a href="../performance.html">full benchmarks</a>)</p>
+          <p>
+            <strong>Index path:</strong> <code>Metadata-only ALTER TABLE ADD COLUMN (5 s lock_timeout on PG)</code> ·
+            <strong>Durability:</strong> durable schema commit
+          </p>
+          <p>Additive changes take milliseconds and never rewrite existing rows or build blocking indexes.</p>
+        </div>
         
         <div class="code-block">
   <div class="label"><span>docs/site/examples/src/schema-change/1-schema-v2.yaml</span><span>yaml · schema</span></div>
@@ -117,7 +127,7 @@ statements:
           </p>
           <p>
             <a href="index.html">All examples</a> ·
-            Next: <a href="create-queue.html">Create a queue</a>
+            Next: <a href="batch-dispatch.html">At-most-once batch dispatch &amp; retirement</a>
           </p>
         </div>
 

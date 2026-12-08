@@ -28,6 +28,10 @@ examples:
       `apply_schema`, then insert the first item and read it back.
     tags: [schema, apply_schema, insert, select]
     category: queue
+    perf:
+      index: "q_sends_key (unique key index)"
+      durability: "durable (write) · request_id required"
+      measured: "Batched inserts (100 rows): 40,838 items/s (p50 2.1 ms) on local NVMe; 1,717 items/s single-worker (p50 57.1 ms) with 40 ms S3 PUT."
     documents:
       - path: schema.yaml
         kind: schema
@@ -51,6 +55,10 @@ examples:
       and retry the other in the same program.
     tags: [queue, claim, settle, retry]
     category: queue
+    perf:
+      index: "q_sends_claim (due_at, priority, id) + PK (id)"
+      durability: "durable ingress · tracked claim & settle (omit request_id on hot path)"
+      measured: "End-to-end 4-worker queue pass (batch 100): 15,831 items/s on NVMe and 13,716 items/s (p50 9.7 ms) with 40 ms S3 shipping."
     documents:
       - path: queue-lifecycle/1-enqueue.yaml
         note: >
@@ -78,6 +86,10 @@ examples:
       a rejection, and a request id makes a resent program a replay.
     tags: [insert, key, request_id, replay]
     category: queue
+    perf:
+      index: "q_sends_key + fw_requests PK (request_id)"
+      durability: "durable · request_id required"
+      measured: "40,838 items/s (p50 2.1 ms) on NVMe for 100-row batches; batch up to 1,000 rows to amortize one S3 PUT or PG commit."
     documents:
       - path: enqueue-once/1-enqueue.yaml
         note: >
@@ -102,6 +114,10 @@ examples:
       take them in due order, with priority breaking ties.
     tags: [insert, after, due, priority, claim]
     category: queue
+    perf:
+      index: "q_sends_claim (due_at, priority, id)"
+      durability: "tracked claim · omit request_id"
+      measured: "18,392 items/s on NVMe (p50 4.5 ms) and 17,457 items/s with 40 ms S3 shipping; reads <50 index entries even with 5,000 sleeping items."
     documents:
       - path: scheduling/1-schedule.yaml
         note: >
@@ -123,29 +139,35 @@ examples:
   - slug: long-work
     title: Keep a lease while working
     summary: >
-      Renew a lease during long work, record progress only while the lease
-      holds, and complete the item.
-    tags: [claim, renew, update, settle, lease]
+      Renew a lease during long work, record lease-fenced progress in a single
+      `renew` statement, and complete the item.
+    tags: [claim, renew, settle, lease]
     category: queue
+    perf:
+      index: "PRIMARY KEY (id)"
+      durability: "tracked heartbeat (omit request_id) · durable checkpoint (request_id required)"
+      measured: "Unified batch renew (100 items): 73,837 items/s (p50 1.3 ms) on NVMe; 12.4x faster than separate update+renew per item on PostgreSQL."
     documents:
       - path: long-work/1-enqueue.yaml
         note: >
-          One item with a body. A body is a JSON document that settles and
-          updates can patch.
+          One item with a body. A body is a JSON document that settles, renews
+          and updates can patch.
       - path: long-work/2-claim.yaml
         note: >
           Returns the item with its `id` and lease `token`. The lease runs out
           at 10:00:31; after that another worker could claim it.
       - path: long-work/3-renew.yaml
         note: >
-          Returns `status: ok` and moves the lease to 30 seconds from now. A
+          Returns `status: ok` and the item's new `version`, moving the lease to
+          30 seconds from now. A lease-only `renew` may omit `request_id`. A
           wrong token or a lapsed lease reports `stale` and changes nothing.
       - path: long-work/4-checkpoint.yaml
         note: >
-          The update returns `matched: 1`, and the renew `status: ok`.
-          `leased: preserve` lets the update change a leased item and keep its
-          lease. With a wrong token or a lapsed lease, the renew rejects the
-          program with `stale_lease`, and the update rolls back with it.
+          A single unified `renew` extends the lease, sets `step: 1`, patches
+          `/rows_done` to `5000`, and returns `{id, status: ok, version}`. With a
+          wrong token or a lapsed lease, `require_all: true` rejects the program
+          with `stale_lease` and writes nothing. Because this `renew` carries
+          `set` and `body`, `request_id` is required.
       - path: long-work/5-complete.yaml
         note: >
           The item is `complete`, with `step: 2` and `rows_done: 9120`, and is
@@ -158,6 +180,10 @@ examples:
       release for an hour without charging an attempt.
     tags: [settle, retry, fail, release, attempts]
     category: queue
+    perf:
+      index: "PRIMARY KEY (id)"
+      durability: "tracked (retry/release) or durable (terminal fail) · request_id optional"
+      measured: "Batched settle (100 items): 45,379 items/s (p50 2.2 ms) on NVMe and 35,698 items/s (p50 2.6 ms) with 40 ms S3 shipping."
     documents:
       - path: retries/1-enqueue.yaml
         note: >
@@ -185,6 +211,10 @@ examples:
       the suppression table.
     tags: [claim, where, exists, suppression]
     category: queue
+    perf:
+      index: "q_sends_f_campaign + t_suppression_key (unique)"
+      durability: "tracked · omit request_id"
+      measured: "17,457–18,392 items/s (p50 4.5–4.8 ms) for 100-item claims with zero sequential scans."
     documents:
       - path: filtered-claim/1-enqueue.yaml
         note: >
@@ -207,6 +237,10 @@ examples:
       cancel the campaign in bounded steps.
     tags: [pause, resume, update, step, operations]
     category: queue
+    perf:
+      index: "q_sends_f_campaign (campaign, id)"
+      durability: "tracked per step · new request_id per step"
+      measured: "Stepped bulk mutations (500 rows/step): 52,068–58,878 items/s (~8–10 ms/step), keeping claims unstalled."
     documents:
       - path: operate/1-enqueue.yaml
         note: >
@@ -238,6 +272,10 @@ examples:
       and enqueue a send only when a guard finds no suppression row.
     tags: [table, expect, assert, guard]
     category: table
+    perf:
+      index: "t_chunks_key / t_suppression_key (unique)"
+      durability: "durable · request_id required"
+      measured: "Single keyed lookup + row lock per statement; ~1–2 ms on local NVMe, one S3 frame when durable."
     documents:
       - path: guarded-update/1-create-chunk.yaml
         note: >
@@ -262,6 +300,10 @@ examples:
       same count for one campaign through a declared read.
     tags: [select, aggregate, read]
     category: read
+    perf:
+      index: "q_sends_state (state, due_at, attempts) · q_sends_f_campaign (campaign, id)"
+      durability: "none (zero-wait read-only) · omit request_id"
+      measured: "p50 2.9–3.1 ms over 5,000 rows (~315–340 ops/s), even while S3 shipping is active or delayed."
     documents:
       - path: indexed-count/1-counts.yaml
         note: >
@@ -281,6 +323,10 @@ examples:
       new declared read, then use both.
     tags: [schema, apply_schema, read]
     category: schema
+    perf:
+      index: "Metadata-only ALTER TABLE ADD COLUMN (5 s lock_timeout on PG)"
+      durability: "durable schema commit"
+      measured: "Additive changes take milliseconds and never rewrite existing rows or build blocking indexes."
     documents:
       - path: schema-change/1-schema-v2.yaml
         kind: schema
@@ -295,3 +341,46 @@ examples:
           The insert sets the new field, and the read returns
           `[{key: c15-gus, campaign: c15, state: pending, channel: sms}]`.
           Items inserted before the change have `channel: null`.
+
+  - slug: batch-dispatch
+    title: At-most-once batch dispatch & retirement
+    summary: >
+      Combine durability tiers, optional `request_id`, unified batch `renew`
+      with per-item `params` and `version` checks, and stepped `delete`
+      skipping active leases (ADR-027 D71–D73).
+    tags: [durability, renew, params, version, delete, step]
+    category: queue
+    perf:
+      index: "q_sends_claim + PK (id) + q_sends_f_campaign"
+      durability: "durable ingress & intent · tracked claim, settle & retire"
+      measured: "Batch renew hits 73,837 items/s on NVMe and 4,944 items/s on Turso+40ms S3 (18,214 items/s on PG, 4 workers, batch 500)."
+    documents:
+      - path: batch-dispatch/1-enqueue.yaml
+        note: >
+          External ingress writes at `durability: durable` with a `request_id`
+          so all three items survive local-disk loss before acknowledging the
+          caller.
+      - path: batch-dispatch/2-claim.yaml
+        note: >
+          The worker claims at `durability: tracked` and omits `request_id`: no
+          S3 wait and no `fw_requests` row. Returns `c16-ana`, `c16-bo` and
+          `c16-cy`, each with its lease `token` and `version`.
+      - path: batch-dispatch/3-intent.yaml
+        note: >
+          One durable `renew` records distinct per-item `intent_digest` values
+          for `c16-ana` and `c16-bo`, checks their `version`, and omits `lease`
+          to keep `due_at` untouched (avoiding a claim-index write). Returns
+          `[{id, status: ok, version}]`. Before calling an external provider,
+          confirm `LeaseStatus::Applied`, `committed_at_least(Durability::Durable)`,
+          and an unexpired lease.
+      - path: batch-dispatch/4-settle.yaml
+        note: >
+          Settles both items with the new `version` returned by `renew` and
+          distinct per-item `provider_id` values. Because this is a standalone
+          `settle`, `request_id` is optional.
+      - path: batch-dispatch/5-retire.yaml
+        note: >
+          Deletes finished rows in bounded steps (`limit: 1`, `on_limit: step`)
+          while `leased: skip` leaves `c16-cy` (still leased) untouched.
+          Returns `{matched: 1, more: true, last: <id>}`; resume with
+          `{gt: [id, last]}` until `more` is absent.

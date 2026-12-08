@@ -1,0 +1,20 @@
+# Settle the dispatched batch with the new `version` returned by `renew`
+# and per-item provider ids. A standalone `settle` may omit `request_id`.
+durability: durable
+params:
+  ana: 1
+  ana_token: "<token from the claim>"
+  ana_version: 3
+  bo: 2
+  bo_token: "<token from the claim>"
+  bo_version: 3
+statements:
+  - settle:
+      queue: sends
+      outcome: complete
+      items:
+        - {id: {param: ana}, token: {param: ana_token}, version: {param: ana_version}, params: {msg_id: "m-101"}}
+        - {id: {param: bo},  token: {param: bo_token},  version: {param: bo_version},  params: {msg_id: "m-102"}}
+      set: {step: 2}
+      body:
+        - {set: /provider_id, value: {param: msg_id}}

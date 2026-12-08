@@ -322,7 +322,13 @@ mod pg {
     use tokio_postgres::{Client, NoTls};
 
     async fn connect() -> Option<Client> {
-        let url = std::env::var("FIREWEED_PG_TEST_URL").ok()?;
+        static NOTICED: std::sync::Once = std::sync::Once::new();
+        let Ok(url) = std::env::var("FIREWEED_PG_TEST_URL") else {
+            NOTICED.call_once(|| {
+                eprintln!("FIREWEED_PG_TEST_URL is not set; skipping fireweed-umf postgres tests");
+            });
+            return None;
+        };
         let (c, conn) = tokio_postgres::connect(&url, NoTls).await.expect("connect");
         tokio::spawn(conn);
         Some(c)

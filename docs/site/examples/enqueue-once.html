@@ -26,6 +26,7 @@
         <a href="../concepts.html">Concepts</a>
         <a href="../get-started.html">Get started</a>
         <a href="index.html" aria-current="page">Examples</a>
+        <a href="../performance.html">Performance</a>
         <a href="../api/index.html">Reference</a>
         <a href="../support.html">Support</a>
         </nav>
@@ -41,6 +42,15 @@
           <span>Schema: <a href="src/schema.yaml"><code>schema.yaml</code></a></span>
         </div>
         <div class="tag-list" style="margin-bottom:16px"><span class="tag">insert</span><span class="tag">key</span><span class="tag">request_id</span><span class="tag">replay</span></div>
+        
+        <div class="callout" style="margin-bottom:20px">
+          <p><strong>Performance profile</strong> (<a href="../performance.html">full benchmarks</a>)</p>
+          <p>
+            <strong>Index path:</strong> <code>q_sends_key + fw_requests PK (request_id)</code> ·
+            <strong>Durability:</strong> durable · request_id required
+          </p>
+          <p>40,838 items/s (p50 2.1 ms) on NVMe for 100-row batches; batch up to 1,000 rows to amortize one S3 PUT or PG commit.</p>
+        </div>
         
         <div class="code-block">
   <div class="label"><span>docs/site/examples/src/enqueue-once/1-enqueue.yaml</span><span>yaml · program</span></div>

@@ -1009,6 +1009,7 @@ dependencies = [
 name = "fireweed-conformance"
 version = "0.39.0"
 dependencies = [
+ "fireweed",
  "fireweed-dsl",
  "fireweed-postgres",
  "fireweed-turso",

@@ -94,7 +94,7 @@ pub struct ShipConfig {
     pub prefix: String,
     /// Own every space at this epoch, for a single engine with no control
     /// plane. Without it, the engine serves only the spaces granted with
-    /// [`Backend::acquire`] (ADR-027 §10, API-006 §Local engine rule 3);
+    /// [`Backend::acquire`] (ADR-027 §10);
     /// a request for any other space fails with `NotOwner`.
     #[serde(default)]
     pub epoch: Option<u64>,

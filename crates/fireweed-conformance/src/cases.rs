@@ -1920,10 +1920,10 @@ pub fn site_long_work<E: Harness>(e: &E) {
     let checkpoint = with_items(site_doc(LONG_CHECKPOINT), &export);
     let r = site_run(&mut c, &sp, &checkpoint, "");
     assert_eq!(r.status, Status::Committed, "{r:?}");
-    assert_eq!(r.results[0], json!({"matched": 1}));
-    assert_eq!(statuses(&r, 1), ["ok"]);
+    assert_eq!(statuses(&r, 0), ["ok"]);
+    assert!(rows(&r, 0)[0]["version"].is_i64());
 
-    // With a wrong token the renew rejects, and the update rolls back.
+    // With a wrong token the renew rejects with stale_lease and writes nothing.
     let mut forged = resent(
         checkpoint,
         "w3-checkpoint-forged",
@@ -1933,7 +1933,7 @@ pub fn site_long_work<E: Harness>(e: &E) {
         .params
         .insert("export_token".into(), json!("not-the-token"));
     let r = site_run(&mut c, &sp, &forged, "");
-    assert_eq!(site_rejected(&r), Some((1, RejectReason::StaleLease)));
+    assert_eq!(site_rejected(&r), Some((0, RejectReason::StaleLease)));
 
     let r = site_run(
         &mut c,
@@ -2071,6 +2071,76 @@ pub fn site_schema_change<E: Harness>(e: &E) {
     assert_eq!(
         rows(&r, 1),
         vec![json!({"key": "c15-gus", "campaign": "c15", "state": "pending", "channel": "sms"})]
+    );
+}
+
+/// At-most-once batch dispatch: durable ingress, unrecorded tracked claim,
+/// unified batch `renew` with per-item params and version check, unrecorded
+/// `settle`, and stepped `delete` skipping live leases.
+pub fn site_batch_dispatch<E: Harness>(e: &E) {
+    use crate::site::*;
+    let (mut c, sp) = site_space(e, "site-batch-dispatch");
+
+    let r = site_run(&mut c, &sp, &site_doc(BATCH_ENQUEUE), "");
+    assert_eq!(statuses(&r, 0), ["inserted"; 3]);
+
+    let r = site_run(&mut c, &sp, &site_doc(BATCH_CLAIM), "2026-11-16T11:00:00Z");
+    assert_eq!(keys(&r, 0), ["c16-ana", "c16-bo", "c16-cy"]);
+    let items = rows(&r, 0);
+
+    let mut intent = with_items(
+        site_doc(BATCH_INTENT),
+        &[("ana", &items[0]), ("bo", &items[1])],
+    );
+    intent
+        .params
+        .insert("ana_version".into(), items[0]["version"].clone());
+    intent
+        .params
+        .insert("bo_version".into(), items[1]["version"].clone());
+    let r = site_run(&mut c, &sp, &intent, "");
+    assert!(r.committed_at_least(Durability::Tracked));
+    let StatementResult::LeaseItems(res) = r.statement_result(&intent, 0).unwrap() else {
+        panic!("expected LeaseItems");
+    };
+    assert_eq!(res.len(), 2);
+    assert_eq!(res[0].status, LeaseStatus::Applied);
+    assert_eq!(res[1].status, LeaseStatus::Applied);
+    let ana_v2 = res[0].version.unwrap();
+    let bo_v2 = res[1].version.unwrap();
+
+    let mut settle = with_items(
+        site_doc(BATCH_SETTLE),
+        &[("ana", &items[0]), ("bo", &items[1])],
+    );
+    settle.params.insert("ana_version".into(), json!(ana_v2));
+    settle.params.insert("bo_version".into(), json!(bo_v2));
+    let r = site_run(&mut c, &sp, &settle, "2026-11-16T11:00:02Z");
+    assert_eq!(statuses(&r, 0), ["ok", "ok"]);
+
+    let retire = site_doc(BATCH_RETIRE);
+    let r = site_run(&mut c, &sp, &retire, "");
+    let StatementResult::Affected(a) = r.statement_result(&retire, 0).unwrap() else {
+        panic!("expected Affected");
+    };
+    assert_eq!((a.matched, a.more), (1, Some(true)));
+    assert!(a.last.is_some());
+
+    // c16-cy is still leased; c16-bo (the second finished row) remains until step 2.
+    let rem = site_run(
+        &mut c,
+        &sp,
+        &site_doc(
+            "statements:\n  - select: {from: sends, where: {eq: [campaign, c16]}, fields: [key, state], order_by: [{field: key}], limit: 5}\n",
+        ),
+        "2026-11-16T11:00:06Z",
+    );
+    assert_eq!(
+        rows(&rem, 0),
+        vec![
+            json!({"key": "c16-bo", "state": "complete"}),
+            json!({"key": "c16-cy", "state": "leased"}),
+        ]
     );
 }
 

@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="description" content="Renew a lease during long work, record progress only while the lease holds, and complete the item." />
+    <meta name="description" content="Renew a lease during long work, record lease-fenced progress in a single `renew` statement, and complete the item." />
     <title>Keep a lease while working — Fireweed</title>
     <link rel="stylesheet" href="../assets/site.css" />
   </head>
@@ -26,6 +26,7 @@
         <a href="../concepts.html">Concepts</a>
         <a href="../get-started.html">Get started</a>
         <a href="index.html" aria-current="page">Examples</a>
+        <a href="../performance.html">Performance</a>
         <a href="../api/index.html">Reference</a>
         <a href="../support.html">Support</a>
         </nav>
@@ -34,13 +35,22 @@
 
         <div class="page-intro">
           <h2>Keep a lease while working</h2>
-          <p>Renew a lease during long work, record progress only while the lease holds, and complete the item.</p>
+          <p>Renew a lease during long work, record lease-fenced progress in a single <code>renew</code> statement, and complete the item.</p>
         </div>
         <div class="example-meta">
           <span class="badge neutral">queue</span>
           <span>Schema: <a href="src/schema.yaml"><code>schema.yaml</code></a></span>
         </div>
-        <div class="tag-list" style="margin-bottom:16px"><span class="tag">claim</span><span class="tag">renew</span><span class="tag">update</span><span class="tag">settle</span><span class="tag">lease</span></div>
+        <div class="tag-list" style="margin-bottom:16px"><span class="tag">claim</span><span class="tag">renew</span><span class="tag">settle</span><span class="tag">lease</span></div>
+        
+        <div class="callout" style="margin-bottom:20px">
+          <p><strong>Performance profile</strong> (<a href="../performance.html">full benchmarks</a>)</p>
+          <p>
+            <strong>Index path:</strong> <code>PRIMARY KEY (id)</code> ·
+            <strong>Durability:</strong> tracked heartbeat (omit request_id) · durable checkpoint (request_id required)
+          </p>
+          <p>Unified batch renew (100 items): 73,837 items/s (p50 1.3 ms) on NVMe; 12.4x faster than separate update+renew per item on PostgreSQL.</p>
+        </div>
         
         <div class="code-block">
   <div class="label"><span>docs/site/examples/src/long-work/1-enqueue.yaml</span><span>yaml · program</span></div>
@@ -53,7 +63,7 @@ statements:
       rows: [{key: c10-export, campaign: c10, step: 0, body: {rows_done: 0}}]</code></pre>
 </div>
         <div class="prose">
-          <p>One item with a body. A body is a JSON document that settles and updates can patch.</p>
+          <p>One item with a body. A body is a JSON document that settles, renews and updates can patch.</p>
         </div>
         <div class="code-block">
   <div class="label"><span>docs/site/examples/src/long-work/2-claim.yaml</span><span>yaml · program</span></div>
@@ -81,33 +91,30 @@ statements:
       lease: 30s</code></pre>
 </div>
         <div class="prose">
-          <p>Returns <code>status: ok</code> and moves the lease to 30 seconds from now. A wrong token or a lapsed lease reports <code>stale</code> and changes nothing.</p>
+          <p>Returns <code>status: ok</code> and the item&#x27;s new <code>version</code>, moving the lease to 30 seconds from now. A lease-only <code>renew</code> may omit <code>request_id</code>. A wrong token or a lapsed lease reports <code>stale</code> and changes nothing.</p>
         </div>
         <div class="code-block">
   <div class="label"><span>docs/site/examples/src/long-work/4-checkpoint.yaml</span><span>yaml · program</span></div>
-  <pre><code># Record progress only while the lease holds. The renew checks the token and
-# the lease; if either fails, the update rolls back with it.
+  <pre><code># Record progress and extend the lease in one lease-fenced `renew` statement.
+# If the token is wrong or the lease lapsed, `require_all: true` rejects with
+# `stale_lease` and nothing is written.
 request_id: w3-checkpoint-1
 issued_at: 2026-11-16T10:00:40Z
 params:
   export: 1
   export_token: &quot;&lt;token from the claim&gt;&quot;
 statements:
-  - update:
-      target: sends
-      keys: [c10-export]
-      leased: preserve
-      set: {step: 1}
-      body:
-        - {set: /rows_done, value: 5000}
   - renew:
       queue: sends
       items: [{id: {param: export}, token: {param: export_token}}]
       lease: 30s
+      set: {step: 1}
+      body:
+        - {set: /rows_done, value: 5000}
       require_all: true</code></pre>
 </div>
         <div class="prose">
-          <p>The update returns <code>matched: 1</code>, and the renew <code>status: ok</code>. <code>leased: preserve</code> lets the update change a leased item and keep its lease. With a wrong token or a lapsed lease, the renew rejects the program with <code>stale_lease</code>, and the update rolls back with it.</p>
+          <p>A single unified <code>renew</code> extends the lease, sets <code>step: 1</code>, patches <code>/rows_done</code> to <code>5000</code>, and returns <code>{id, status: ok, version}</code>. With a wrong token or a lapsed lease, <code>require_all: true</code> rejects the program with <code>stale_lease</code> and writes nothing. Because this <code>renew</code> carries <code>set</code> and <code>body</code>, <code>request_id</code> is required.</p>
         </div>
         <div class="code-block">
   <div class="label"><span>docs/site/examples/src/long-work/5-complete.yaml</span><span>yaml · program</span></div>

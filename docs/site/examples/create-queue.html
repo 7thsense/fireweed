@@ -26,6 +26,7 @@
         <a href="../concepts.html">Concepts</a>
         <a href="../get-started.html">Get started</a>
         <a href="index.html" aria-current="page">Examples</a>
+        <a href="../performance.html">Performance</a>
         <a href="../api/index.html">Reference</a>
         <a href="../support.html">Support</a>
         </nav>
@@ -41,6 +42,15 @@
           <span>Schema: <a href="src/schema.yaml"><code>schema.yaml</code></a></span>
         </div>
         <div class="tag-list" style="margin-bottom:16px"><span class="tag">schema</span><span class="tag">apply_schema</span><span class="tag">insert</span><span class="tag">select</span></div>
+        
+        <div class="callout" style="margin-bottom:20px">
+          <p><strong>Performance profile</strong> (<a href="../performance.html">full benchmarks</a>)</p>
+          <p>
+            <strong>Index path:</strong> <code>q_sends_key (unique key index)</code> ·
+            <strong>Durability:</strong> durable (write) · request_id required
+          </p>
+          <p>Batched inserts (100 rows): 40,838 items/s (p50 2.1 ms) on local NVMe; 1,717 items/s single-worker (p50 57.1 ms) with 40 ms S3 PUT.</p>
+        </div>
         
         <div class="code-block">
   <div class="label"><span>docs/site/examples/src/schema.yaml</span><span>yaml · schema</span></div>

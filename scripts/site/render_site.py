@@ -22,6 +22,7 @@ SITE = ROOT / "docs/site"
 META_PATH = SITE / "_meta/site-meta.json"
 MANIFEST = SITE / "_meta/example-manifest.yaml"
 CONTRACT = SITE / "_meta/api-contract.yaml"
+PERF = SITE / "_meta/perf-results.yaml"
 EX_SRC = SITE / "examples/src"
 
 NAV = [
@@ -30,6 +31,7 @@ NAV = [
     ("concepts.html", "Concepts", "concepts"),
     ("get-started.html", "Get started", "get-started"),
     ("examples/index.html", "Examples", "examples"),
+    ("performance.html", "Performance", "performance"),
     ("api/index.html", "Reference", "api"),
     ("support.html", "Support", "support"),
 ]
@@ -56,6 +58,10 @@ def load_manifest() -> dict:
 
 def load_contract() -> dict:
     return yaml.safe_load(CONTRACT.read_text(encoding="utf-8"))
+
+
+def load_perf() -> dict:
+    return yaml.safe_load(PERF.read_text(encoding="utf-8"))
 
 
 def gh(meta: dict, key: str) -> str:
@@ -206,8 +212,9 @@ def page_home(meta: dict, examples: list[dict]) -> str:
           </p>
           <div class="hero-actions">
             <a class="btn" href="get-started.html">Get started</a>
-            <a class="btn secondary" href="why.html">Why Fireweed</a>
             <a class="btn secondary" href="examples/index.html">Browse examples</a>
+            <a class="btn secondary" href="performance.html">Performance</a>
+            <a class="btn secondary" href="api/index.html">DSL reference</a>
           </div>
           </div>
           <aside class="signal-panel" aria-label="From documents to SQL">
@@ -433,8 +440,9 @@ def page_concepts(meta: dict) -> str:
             order, so priority breaks ties among items due at the same instant.
           </p>
           <ul>
-            <li>Each claim charges an attempt and returns a random lease token.</li>
-            <li><code>settle</code> and <code>renew</code> address an item by id and token. A wrong token or a lapsed lease reports <code>stale</code> and leaves the item alone.</li>
+            <li>Each claim charges an attempt and returns a random lease token and the item's current <code>version</code>.</li>
+            <li><code>settle</code> and <code>renew</code> address up to 1,000 items by <code>id</code> and <code>token</code>, with an optional expected <code>version</code> and per-item <code>params</code> for values that differ across items. A wrong token, version mismatch or lapsed lease reports <code>stale</code> and leaves the item alone (or rejects the program with <code>stale_lease</code> when <code>require_all: true</code>).</li>
+            <li>Unified <code>renew</code> takes any combination of <code>lease</code> (extending <code>due_at</code>), <code>set</code> and <code>body</code>, keeping <code>state</code>, <code>lease_owner</code>, <code>lease_token</code> and <code>attempts</code> intact, advancing <code>version</code> once, and returning each applied item's new <code>version</code>. Omitting <code>lease</code> leaves <code>due_at</code> untouched and avoids rewriting the claim index.</li>
             <li>A lapsed lease makes the item claimable again if it has attempts left; otherwise it counts as <code>failed</code>. <code>max_attempts: unlimited</code> turns the bound off.</li>
             <li><code>release</code> gives the claim's attempt back, so a timer that charges nothing is a <code>release</code> settle with <code>after</code>.</li>
             <li>Every change gives the item a new <code>version</code> from a sequence per space, so a key's versions never repeat, even after a delete and a reinsert.</li>
@@ -479,24 +487,41 @@ def page_concepts(meta: dict) -> str:
             programs one at a time.
           </p>
           <p>
-            A program that writes carries a <code>request_id</code> and the
-            <code>issued_at</code> time the caller created it, both resent unchanged
-            on every retry. A replay returns the recorded response, rejections
-            included. A request issued before <code>now - request_retention</code>
-            fails with <code>request_expired</code> and has no effect, so a request
-            whose record may be gone is refused, never run twice.
+            A program carrying a <code>request_id</code> and the
+            <code>issued_at</code> time the caller created it is safe to resend:
+            a replay returns the recorded response, rejections included, without
+            re-applying writes. A request issued before
+            <code>now - request_retention</code> fails with
+            <code>request_expired</code> and has no effect. To keep hot-path
+            writes free of <code>fw_requests</code> overhead, read-only programs
+            and programs whose every write is a <code>claim</code>, a
+            <code>settle</code> or a lease-only <code>renew</code> (without
+            <code>set</code> or <code>body</code>) may omit
+            <code>request_id</code>; every other write requires one.
           </p>
 
-          <h2>Durability</h2>
+          <h2>Durability (NVMe vs. S3)</h2>
           <p>
-            A program asks for <code>durable</code> (the default) or
-            <code>fire_and_forget</code>, and the response reports the level it
-            reached. On PostgreSQL, <code>durable</code> is a normal commit to a
-            server assumed fully replicated, and <code>fire_and_forget</code>
-            commits with <code>synchronous_commit = off</code>. On Turso,
-            <code>durable</code> waits until the commit's log reaches S3; without
-            a shipped log, or when the wait runs out, the response reports
-            <code>tracked</code>.
+            Every writing program asks for one of three levels, ordered
+            <code>fire_and_forget &lt; tracked &lt; durable</code> (default
+            <code>durable</code>):
+          </p>
+          <ul>
+            <li><code>fire_and_forget</code>: visible locally without fsync or WAL flush; may be lost on crash.</li>
+            <li><code>tracked</code>: survives local storage reopen (fsync on NVMe); streamed asynchronously in batched frames to S3. Ideal for high-throughput, lease-recoverable work (<code>claim</code>, heartbeats, intermediate retries).</li>
+            <li><code>durable</code>: survives loss of local storage (replicated PostgreSQL commit, or log frame and all prior frames stored in S3). Use at irreversible boundaries (external ingress <code>insert</code>, at-most-once dispatch intent, terminal completion).</li>
+          </ul>
+          <p>
+            Unrecorded read-only programs wait for nothing by default (no fsync,
+            checkpoint or S3 wait) and return no <code>durability</code>; naming
+            <code>durable</code> on a read waits until every commit it could have
+            read is durable. In Rust, check
+            <code>response.committed_at_least(Durability::Durable)</code>.
+            Commit durability is separate from per-item success: under
+            <code>require_all: false</code>, a durable batch can still contain
+            <code>Stale</code> items alongside <code>Applied</code> ones. See
+            <a href="performance.html">Performance</a> for measured throughput
+            and latency across tiers.
           </p>
 
           <h2>Executors</h2>
@@ -533,11 +558,16 @@ docker run --rm -d --name fireweed-pg -e POSTGRES_PASSWORD=fireweed \\
 FIREWEED_PG_TEST_URL=postgres://postgres:fireweed@127.0.0.1:5432/postgres \\
   cargo test --workspace"""
     deps = """[dependencies]
-fireweed-dsl = "0.39"
-fireweed-postgres = "0.39"  # PostgreSQL 18
-fireweed-turso = "0.39"     # Turso; features = ["s3"] ships its log to S3
+fireweed = "0.40"      # config-driven facade (PostgreSQL 18 + Turso; feature "s3" for S3 log shipping)
+fireweed-dsl = "0.40"  # Schema, Program, Response, Executor trait (no I/O)
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }"""
+    cli_usage = """# Build the CLI runner (reads JSON-lines requests on stdin, writes responses on stdout)
+cargo build --release -p fireweed-cli
+cat <<'EOF' | ./target/release/fireweed --config scripts/perf/configs/turso.yaml
+{"id": 1, "op": "apply_schema", "tenant": "acme", "space": "demo", "schema": {"version": 1, "queues": {"work": {}}}}
+{"id": 2, "op": "execute", "tenant": "acme", "space": "demo", "program": {"statements": [{"select": {"from": "work", "aggregate": {"n": "count"}, "group_by": ["state"], "limit": 4}}]}}
+EOF"""
     snippet = manifest["snippets"][0]
     schema = manifest["schema"]
     body = f"""
@@ -572,9 +602,10 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }"""
         <div class="section-title"><h2>2. Run a program from Rust</h2></div>
         <div class="prose">
           <p>
-            Depend on the crates from crates.io. Code that runs programs needs
-            only <code>fireweed-dsl</code>; the binary that starts it adds the
-            executor it uses.
+            Application code depends only on <code>fireweed-dsl</code> and holds
+            an <code>Arc&lt;dyn Executor&gt;</code>; the host binary uses the
+            <code>fireweed</code> facade (or constructs <code>PgExecutor</code> /
+            <code>TursoExecutor</code> directly) from YAML config.
           </p>
         </div>
         {code_block("Cargo.toml", deps, "toml")}
@@ -587,17 +618,39 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }"""
             <a href="examples/src/{html.escape(schema)}">shared schema</a>; for
             <code>program.yaml</code>, any program from the
             <a href="examples/index.html">examples</a>, starting with
-            <a href="examples/create-queue.html">Create a queue</a>. Set <code>issued_at</code>
-            to the current time: a request issued more than
-            <code>request_retention</code> (default one day) ago fails with
+            <a href="examples/create-queue.html">Create a queue</a> or
+            <a href="examples/batch-dispatch.html">At-most-once batch dispatch</a>.
+            Set <code>issued_at</code> to the current UTC RFC 3339 time whenever
+            <code>request_id</code> is present: a request older than
+            <code>request_retention</code> (default one day) fails with
             <code>request_expired</code>, and one more than 5 minutes ahead of the
-            executor's clock is <code>invalid</code>.
+            executor's clock is <code>invalid</code>. Standalone
+            <code>claim</code>, <code>settle</code>, lease-only <code>renew</code>
+            and read-only programs can omit <code>request_id</code>.
           </p>
+          <p>
+            Run <code>engine.sweep(tenant, space, 1000)</code> periodically in a
+            background task to materialize lapsed leases and delete items past
+            <code>retention</code> or <code>expire_after_write</code>.
+          </p>
+        </div>
+        <div class="section-title"><h2>3. Script or benchmark with the CLI</h2></div>
+        <div class="prose">
+          <p>
+            <code>fireweed-cli</code> exposes the same <code>Executor</code>
+            over newline-delimited JSON on stdin/stdout (used by
+            <code>scripts/perf/run.sh</code> and <code>scripts/perf/dsl_patterns.py</code>).
+          </p>
+        </div>
+        {code_block("fireweed CLI", cli_usage, "sh")}
+        <div class="prose">
           <h2>Next</h2>
           <ul>
-            <li><a href="concepts.html">Concepts</a>: shapes, leases, time and request ids</li>
-            <li><a href="api/index.html">Reference</a>: every key, statement and limit</li>
-            <li><a href="api/rust.html">Rust crates</a>: the executor's functions and types</li>
+            <li><a href="examples/batch-dispatch.html">At-most-once batch dispatch</a>: NVMe + S3 durability, unified <code>renew</code>, and stepped <code>delete</code></li>
+            <li><a href="performance.html">Performance</a>: measured throughput and latency for every pattern</li>
+            <li><a href="concepts.html">Concepts</a>: shapes, leases, durability tiers and request ids</li>
+            <li><a href="api/index.html">Reference</a>: interactive contract explorer for every statement and limit</li>
+            <li><a href="api/rust.html">Rust crates</a>: the <code>Executor</code> trait and typed results</li>
           </ul>
         </div>
 """
@@ -615,16 +668,18 @@ def page_support(meta: dict) -> str:
         <div class="page-intro">
           <h2>Status and support</h2>
           <p>
-            Fireweed is four published crates in one repository: the DSL, two
-            executors and the UMF schema mapping. All four share one version.
+            Fireweed is five published crates in one repository (plus the
+            <code>fireweed-cli</code> binary): the config facade, the DSL, two
+            executors and the UMF schema mapping. All share one version.
           </p>
         </div>
         <table class="data">
           <thead><tr><th>Component</th><th>Status</th><th>Notes</th></tr></thead>
           <tbody>
-            <tr><td><code>fireweed-dsl</code></td><td><span class="badge ok">on crates.io</span></td><td>The language: schema and program types, YAML and JSON reading, the checker, and the <code>Executor</code> trait. No I/O.</td></tr>
-            <tr><td><code>fireweed-postgres</code></td><td><span class="badge ok">on crates.io</span></td><td>The executor for PostgreSQL 18: DDL from a schema, and one SQL statement per DSL statement. <code>PgExecutor</code> runs over a pool of connections.</td></tr>
-            <tr><td><code>fireweed-turso</code></td><td><span class="badge ok">on crates.io</span></td><td>The executor for Turso MVCC: one database per space on local disk, one writer per space, and the log shipped to S3 with feature <code>s3</code>. <code>TursoExecutor</code>.</td></tr>
+            <tr><td><code>fireweed</code></td><td><span class="badge ok">on crates.io</span></td><td>Host facade: opens <code>PgExecutor</code> or <code>TursoExecutor</code> from one YAML config (<code>Config</code>, <code>Backend</code>, <code>open</code>).</td></tr>
+            <tr><td><code>fireweed-dsl</code></td><td><span class="badge ok">on crates.io</span></td><td>The language: schema and program types, YAML and JSON reading, the checker, typed results (<code>StatementResult</code>), and the <code>Executor</code> trait. No I/O.</td></tr>
+            <tr><td><code>fireweed-postgres</code></td><td><span class="badge ok">on crates.io</span></td><td>The executor for PostgreSQL 18: DDL from a schema, one SQL statement per DSL statement, amortized batch execution. <code>PgExecutor</code> runs over a pool of connections.</td></tr>
+            <tr><td><code>fireweed-turso</code></td><td><span class="badge ok">on crates.io</span></td><td>The executor for Turso MVCC: one database per space on local NVMe, one writer per space, 5 s statement timeout, and log shipping to S3 with feature <code>s3</code>. <code>TursoExecutor</code>.</td></tr>
             <tr><td><code>fireweed-umf</code></td><td><span class="badge ok">on crates.io</span></td><td>Space schemas as UMF core 0.10 documents with the <code>fireweed.space</code> extension (API-009).</td></tr>
           </tbody>
         </table>
@@ -638,9 +693,12 @@ def page_support(meta: dict) -> str:
           <ul>
             <li>The DDL and indexes each schema creates, and additive changes.</li>
             <li>Every statement, rejections rolling back while keeping the request record, replay and fingerprint conflicts.</li>
+            <li>Unified <code>renew</code> (optional <code>lease</code>, <code>set</code>, <code>body</code>, returning new <code>version</code>), <code>version</code> checks and per-item <code>params</code> across every field type and JSON null.</li>
+            <li>Optional <code>request_id</code> for <code>claim</code>, <code>settle</code> and lease-only <code>renew</code>, and lost-response replay on recorded body appends.</li>
+            <li>Durability tiers (<code>fire_and_forget</code>, <code>tracked</code>, <code>durable</code>), zero-wait unrecorded reads, durable batches with <code>Stale</code> items, and <code>Response::statement_result</code>.</li>
             <li>Concurrent claims from several tasks never leasing an item twice.</li>
             <li>Lease expiry, reclaim and attempt exhaustion under a fixed request time.</li>
-            <li>Merge rules, expectations and stepped updates.</li>
+            <li>Merge rules, expectations, stepped updates and stepped deletes with <code>leased: skip</code>.</li>
             <li>That claims, indexed selects, keyed updates, grouped counts and sweeps over 5,000 items never read a whole table.</li>
             <li>That requests issued before the space's horizon are refused, also after their records are swept.</li>
             <li>That programs in a batch commit, reject or fail independently.</li>
@@ -652,7 +710,6 @@ def page_support(meta: dict) -> str:
             <li>Dynamic gates and metadata blockers.</li>
             <li>Recurrence beyond <code>release</code> with <code>after</code>.</li>
             <li>Joins.</li>
-            <li>Maintained counts by state: an aggregate over a whole queue needs an index-backed condition.</li>
           </ul>
           <h2>Support</h2>
           <p>
@@ -785,6 +842,18 @@ def page_example(meta: dict, example: dict, manifest: dict) -> str:
         </div>"""
         )
     schema = manifest["schema"]
+    perf = example.get("perf")
+    perf_html = ""
+    if perf:
+        perf_html = f"""
+        <div class="callout" style="margin-bottom:20px">
+          <p><strong>Performance profile</strong> (<a href="../performance.html">full benchmarks</a>)</p>
+          <p>
+            <strong>Index path:</strong> <code>{html.escape(perf["index"])}</code> ·
+            <strong>Durability:</strong> {inline(perf["durability"])}
+          </p>
+          <p>{inline(perf["measured"])}</p>
+        </div>"""
     body = f"""
         <div class="page-intro">
           <h2>{html.escape(example["title"])}</h2>
@@ -795,6 +864,7 @@ def page_example(meta: dict, example: dict, manifest: dict) -> str:
           <span>Schema: <a href="src/{html.escape(schema)}"><code>{html.escape(schema)}</code></a></span>
         </div>
         <div class="tag-list" style="margin-bottom:16px">{tags}</div>
+        {perf_html}
         {"".join(steps)}
         <div class="prose">
           <p>
@@ -1311,6 +1381,7 @@ def page_api_rust(meta: dict) -> str:
         <table class="data">
           <thead><tr><th>Executor</th><th>Start it with</th></tr></thead>
           <tbody>
+            <tr><td><code>fireweed</code> (config facade)</td><td><code>fireweed::open(&amp;Config::from_yaml(text)?)</code>: selects PostgreSQL 18 or Turso (+ optional S3 log) from one YAML document, returning a <code>Backend</code> whose <code>executor()</code> is an <code>Arc&lt;dyn Executor&gt;</code>.</td></tr>
             <tr><td><code>fireweed_postgres::PgExecutor</code></td><td><code>PgExecutor::new(config)</code> without TLS, or <code>with_connector</code> for TLS. Calls share a pool of connections.</td></tr>
             <tr><td><code>fireweed_turso::TursoExecutor</code></td><td><code>TursoExecutor::open(Config::new(dir))</code>: one database per space under <code>dir</code>. Set <code>Config::shipping</code> to ship each space's log to S3 (<code>S3LogStore</code>, feature <code>s3</code>). Each call runs on Tokio's blocking pool; <code>session()</code> gives a <code>Session</code> whose <code>blocking_*</code> methods run on the calling thread.</td></tr>
           </tbody>
@@ -1364,16 +1435,177 @@ def page_api_rust(meta: dict) -> str:
     )
 
 
+def page_performance(meta: dict, perf: dict) -> str:
+    e2e_rows = "".join(
+        f"<tr><td><strong>{html.escape(r['config'])}</strong></td>"
+        f"<td><code>{html.escape(r['claims'])}</code></td>"
+        f"<td><code>{html.escape(r['items_per_s'])}</code></td>"
+        f"<td><code>{html.escape(r['claim_p50_ms'])} ms</code></td>"
+        f"<td><code>{html.escape(r['claim_p99_ms'])} ms</code></td>"
+        f"<td><code>{html.escape(r['settle_p50_ms'])} ms</code></td>"
+        f"<td>{inline(r['note'])}</td></tr>"
+        for r in perf["end_to_end"]["rows"]
+    )
+    pat_rows = "".join(
+        f"<tr><td><strong>{html.escape(r['pattern'])}</strong></td>"
+        f"<td><code>{html.escape(r['durability'])}</code><br/><span class='thin'>rid: {html.escape(r['request_id'])}</span></td>"
+        f"<td><code>{html.escape(r['index'])}</code></td>"
+        f"<td><code>{html.escape(r['nvme_rate'])}</code><br/><span class='thin'>p50 {html.escape(r['nvme_p50'])}</span></td>"
+        f"<td><code>{html.escape(r['ship40_rate'])}</code><br/><span class='thin'>p50 {html.escape(r['ship40_p50'])}</span></td>"
+        f"<td>{inline(r['note'])}</td></tr>"
+        for r in perf["patterns"]["rows"]
+    )
+    d71_rows = "".join(
+        f"<tr><td>{html.escape(r['shape'])}</td>"
+        f"<td><code>{html.escape(r['postgres'])}</code></td>"
+        f"<td><code>{html.escape(r['turso_ship_40ms'])}</code></td>"
+        f"<td><strong>{html.escape(r['gain'])}</strong></td></tr>"
+        for r in perf["d71_comparison"]["rows"]
+    )
+    repro = """cargo build --release -p fireweed-cli
+# End-to-end queue throughput (B1/B2/B5, 400 B body + 1 KB audit row)
+ITEMS=10000 CLAIMS="tracked durable" scripts/perf/run.sh \\
+  turso "turso-ship SHIP_MS=10 PUT_DELAY_MS=40"
+# Per-DSL-pattern latency and throughput on the microsite schema
+python3 scripts/perf/dsl_patterns.py --items 5000 --batch 100"""
+    body = f"""
+        <div class="page-intro">
+          <h2>Performance &amp; NVMe/S3 durability</h2>
+          <p>
+            Fireweed pairs <strong>local NVMe</strong> (high throughput, sub-10 ms
+            latency, occasional disk loss) with <strong>S3</strong> (high
+            throughput, high durability, ~40 ms PUT latency amortized across
+            batched frames). Matching each statement's durability tier,
+            <code>request_id</code>, and batch size to its actual recovery
+            requirement is the primary lever for throughput per dollar.
+          </p>
+        </div>
+
+        <div class="callout">
+          <p>
+            <strong>Measurement basis ({html.escape(perf["measured_on"])}, v{html.escape(perf["version"])}):</strong>
+            {html.escape(perf["host"])} · {html.escape(perf["payload_spec"])}.
+            Every figure below is produced by committed scripts in
+            <code>scripts/perf/</code>.
+          </p>
+        </div>
+
+        <div class="section-title"><h2>End-to-end queue throughput</h2></div>
+        <div class="prose">
+          <p>{inline(perf["end_to_end"]["summary"])}.</p>
+        </div>
+        <table class="data">
+          <thead>
+            <tr>
+              <th>Configuration</th>
+              <th>Claim durability</th>
+              <th>Throughput (items/s)</th>
+              <th>Claim p50</th>
+              <th>Claim p99</th>
+              <th>Settle p50</th>
+              <th>Takeaway</th>
+            </tr>
+          </thead>
+          <tbody>{e2e_rows}</tbody>
+        </table>
+
+        <div class="section-title"><h2>Per-DSL-pattern performance</h2></div>
+        <div class="prose">
+          <p>
+            {inline(perf["patterns"]["summary"])}. Each pattern corresponds directly
+            to the worked examples under <a href="examples/index.html">Examples</a>
+            (especially <a href="examples/batch-dispatch.html">At-most-once batch dispatch</a>).
+          </p>
+        </div>
+        <table class="data">
+          <thead>
+            <tr>
+              <th>DSL pattern</th>
+              <th>Durability / rid</th>
+              <th>Index path</th>
+              <th>Turso NVMe</th>
+              <th>Turso + 40 ms S3</th>
+              <th>Notes</th>
+            </tr>
+          </thead>
+          <tbody>{pat_rows}</tbody>
+        </table>
+
+        <div class="section-title"><h2>Why unified batch <code>renew</code> matters (ADR-027 D71)</h2></div>
+        <div class="prose">
+          <p>{inline(perf["d71_comparison"]["summary"])}.</p>
+        </div>
+        <table class="data">
+          <thead>
+            <tr><th>Program shape</th><th>PostgreSQL 18</th><th>Turso + 40 ms S3</th><th>Speedup</th></tr>
+          </thead>
+          <tbody>{d71_rows}</tbody>
+        </table>
+
+        <div class="section-title"><h2>Four rules for peak throughput</h2></div>
+        <div class="grid-2">
+          <article class="card card-body">
+            <h3>1. Keep claims &amp; heartbeats <code>tracked</code></h3>
+            <p>
+              Claims and lease-only heartbeats recover automatically on lease
+              expiry. Running them at <code>tracked</code> without
+              <code>request_id</code> delivers <strong>4.3×</strong> higher
+              throughput and <strong>10×</strong> lower p50 latency than waiting
+              on S3 per claim, with zero <code>fw_requests</code> write amplification.
+            </p>
+          </article>
+          <article class="card card-body">
+            <h3>2. Batch at the statement level</h3>
+            <p>
+              Insert, claim, settle and renew up to 1,000 items per statement
+              (using per-item <code>params</code> for item-specific values). One
+              S3 frame or PostgreSQL commit covers the entire batch.
+            </p>
+          </article>
+          <article class="card card-body">
+            <h3>3. Omit <code>lease</code> when patching intent</h3>
+            <p>
+              A unified <code>renew</code> without <code>lease</code> leaves
+              <code>due_at</code> untouched, skipping claim-index rewrites while
+              still fencing on token and <code>version</code>.
+            </p>
+          </article>
+          <article class="card card-body">
+            <h3>4. Keep reads unrecorded and bulk ops stepped</h3>
+            <p>
+              Unrecorded reads skip fsync, checkpoints and S3 waits completely
+              (p50 ~3 ms even during delayed shipping). Step bulk
+              <code>update</code> / <code>delete</code> with
+              <code>on_limit: step</code> so single-writer NVMe claims never stall.
+            </p>
+          </article>
+        </div>
+
+        <div class="section-title"><h2>Reproduce on your hardware</h2></div>
+        {code_block("Run benchmarks", repro, "sh")}
+"""
+    return layout(
+        page="performance.html",
+        active="performance",
+        title="Performance — Fireweed",
+        body=body,
+        meta=meta,
+        description="Measured Fireweed throughput and latency across local NVMe, S3 log shipping, and PostgreSQL for every core DSL pattern.",
+    )
+
+
 def render_all() -> dict[str, str]:
     """Every page, keyed by its path under docs/site/."""
     meta = load_meta()
     manifest = load_manifest()
     contract = load_contract()
+    perf = load_perf()
     pages = {
         "index.html": page_home(meta, manifest["examples"]),
         "why.html": page_why(meta),
         "concepts.html": page_concepts(meta),
         "get-started.html": page_get_started(meta, manifest),
+        "performance.html": page_performance(meta, perf),
         "support.html": page_support(meta),
         "contribute.html": page_contribute(meta),
         "examples/index.html": page_examples_index(meta, manifest),
