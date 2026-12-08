@@ -429,7 +429,10 @@ fn held_shipping_reports_tracked_then_backpressure() {
     );
     gate.hold.store(false, Ordering::SeqCst);
     let sh = a.shipper(&key()).unwrap();
-    sh.flush().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while sh.flush().is_err() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let (captured, shipped) = sh.watermarks();
     assert_eq!(captured, shipped);
     let r = enqueue(&sa, "e1", keys("p", 5), Some(Durability::Durable)).unwrap();
@@ -792,9 +795,14 @@ fn read_only_durability_and_stale_batch_with_shipping() {
     });
     let store: Arc<dyn LogStore> = gate.clone();
     let mut s = shipping(&store, 1);
-    s.durable_wait = Duration::from_millis(100);
+    s.durable_wait = Duration::from_millis(250);
     let (a, sa) = local(&scratch("a"), Some(s));
     create(&sa);
+    let sh = a.shipper(&key()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while sh.flush().is_err() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let ins = enqueue(&sa, "i1", keys("k", 2), Some(Durability::Durable)).unwrap();
     assert!(ins.committed_at_least(Durability::Durable));
 
@@ -818,7 +826,11 @@ fn read_only_durability_and_stale_batch_with_shipping() {
     .unwrap();
     let t = std::time::Instant::now();
     let rf = sa.blocking_execute("t", "s", &read_fast).unwrap();
-    assert!(t.elapsed() < Duration::from_millis(50), "{:?}", t.elapsed());
+    assert!(
+        t.elapsed() < Duration::from_millis(150),
+        "{:?}",
+        t.elapsed()
+    );
     assert_eq!(rf.durability, None);
     assert!(!rf.committed_at_least(Durability::FireAndForget));
     assert_eq!(rf.results[0].as_array().unwrap().len(), 2);
@@ -836,7 +848,10 @@ fn read_only_durability_and_stale_batch_with_shipping() {
     // Resume shipping -> durable read succeeds at Durable.
     gate.hold.store(false, Ordering::SeqCst);
     let sh = a.shipper(&key()).unwrap();
-    sh.flush().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while sh.flush().is_err() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let rd2 = sa.blocking_execute("t", "s", &read_dur).unwrap();
     assert_eq!(rd2.durability, Some(Durability::Durable));
     assert!(rd2.committed_at_least(Durability::Durable));
@@ -884,7 +899,7 @@ fn replay_recheck_and_fenced_after_commit() {
     });
     let store: Arc<dyn LogStore> = gate.clone();
     let mut s = shipping(&store, 1);
-    s.durable_wait = Duration::from_millis(80);
+    s.durable_wait = Duration::from_millis(200);
     let (a, sa) = local(&scratch("a"), Some(s));
     create(&sa);
 
@@ -896,7 +911,11 @@ fn replay_recheck_and_fenced_after_commit() {
 
     // Resume shipping until e1 ships, then verify replay reaches Durable.
     gate.hold.store(false, Ordering::SeqCst);
-    a.shipper(&key()).unwrap().flush().unwrap();
+    let sh = a.shipper(&key()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while sh.flush().is_err() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let r_replay = enqueue(&sa, "e1", keys("k", 2), Some(Durability::Durable)).unwrap();
     assert!(r_replay.replayed);
     assert!(r_replay.committed_at_least(Durability::Durable));

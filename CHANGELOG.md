@@ -6,11 +6,20 @@ tests the crates against PostgreSQL 18, publishes `fireweed-dsl`, `fireweed-post
 creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-postgres` was
 `fireweed-dsl-postgres` and `fireweed-turso` was `fireweed-dsl-local`.
 
-## [Unreleased]
+## [0.40.0] - 2026-12-08
 
 Breaking for `fireweed-dsl` (`Response.durability` is now `Option<Durability>` and
 `Renew.lease` is `Option<Duration>`), for `fireweed-turso`, for `fireweed` configs
 that ship the log, and for programs whose timestamps are not RFC 3339.
+
+- `fireweed-turso`, `fireweed-postgres`: enforce the 5 s statement timeout
+  (API-008 §Limits) on Turso (`turso_core` query timeout, disabled during
+  checkpoints) and in PostgreSQL `sweep` and `apply_schema`.
+- Microsite (`docs/site/`): added the interactive DSL reference (`api/index.html`),
+  the Performance page (`performance.html`) with measured NVMe/S3 throughput and
+  per-pattern benchmarks (`scripts/perf/dsl_patterns.py`), per-example performance
+  profiles, and the `batch-dispatch` worked example; updated `get-started`, `embed.rs`,
+  `long-work`, `concepts`, and `support` for v0.40.
 
 - `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso` (ADR-027 D71–D73, API-008):
   - Unified `renew` with optional `lease`, `set`, and `body`, returning each applied
