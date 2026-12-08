@@ -4,15 +4,15 @@ ddx:
   depends_on:
     - adr-data-plane-interface-implementation-boundary
     - api-data-plane-dsl
-  status: proposed
+  status: accepted
 ---
 
 # API-009: Space schemas as UMF documents
 
 **Type**: Document mapping and UMF extension (`fireweed.space` 0.1.0)
 **Version**: v1
-**Status**: proposed. Resolves ADR-027 question 39 (D34, D43, D44).
-**Related**: ADR-027, API-008, UMF CONTRACT-081 (`umf.tables`), UMF CONTRACT-084 (JSON values and sets)
+**Status**: accepted. Resolves ADR-027 question 39 (D34, D43, D44).
+**Related**: ADR-027, API-008, API-010, UMF CONTRACT-081 (`umf.tables`), UMF CONTRACT-084 (JSON values and sets)
 
 A space schema (API-008 §Schema documents) can be written as a UMF core
 0.10.0 document. Fireweed has no separate schema language for it:
@@ -187,12 +187,15 @@ code point: `fireweed.text_set` sorts with `COLLATE "C"`.
 
 ## Dependencies
 
-`fireweed-umf` depends on `umf-core` and `umf-codegen` 0.10.15 from
-crates.io, the first UMF release with what it needs:
+`fireweed-umf` depends on `umf-core` and `umf-codegen` 0.10.16 from
+crates.io, which adds `umf_codegen::actions::tx_v2` (API-010) on top of
+the 0.10.15 baseline:
 - core `json` and `set`;
 - `jsonb`, arrays, GIN and partial indexes;
 - `float8`, `fillfactor` and identity columns on insert-allowed tables;
-- building without `umf-core`'s embedded adapters.
+- building without `umf-core`'s embedded adapters;
+- `umf.actions.tx/2`, `umf.actions.sets/1`, and `umf.actions.emit/1`
+  admission and validation (`CONTRACT-911`, `CONTRACT-912`, `CONTRACT-913`).
 
 Both are built with default features off. Fireweed needs none of the
 JSON-LD and RDF adapters, and `deny.toml` rejects their dependencies.

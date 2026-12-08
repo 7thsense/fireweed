@@ -6,6 +6,18 @@ tests the crates against PostgreSQL 18, publishes `fireweed-dsl`, `fireweed-post
 creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-postgres` was
 `fireweed-dsl-postgres` and `fireweed-turso` was `fireweed-dsl-local`.
 
+## [Unreleased]
+
+- `fireweed-umf`: bumped `umf-core` and `umf-codegen` to `0.10.16`, added
+  `fireweed_umf::actions` (`pg_capabilities`, `turso_capabilities`,
+  `check_admission`, `validate_sets_where`, `validate_sets_effect`,
+  `parse_issued_at_ms`, `indexed_fields_for_table`) for `umf.actions.tx/2`,
+  `umf.actions.sets/1`, and `umf.actions.emit/1` (`CONTRACT-911`–`913`, API-010),
+  and qualified `fireweed-turso`, `fireweed-turso` with shipping, and
+  `fireweed-postgres` against all four canonical UMF `actions-tx` fixtures.
+- Accepted API-009 (`docs/helix/02-design/contracts/API-009-umf-space-documents.md`,
+  ADR-027 Q39) and added API-010 (`docs/helix/02-design/contracts/API-010-umf-actions-qualification.md`).
+
 ## [0.40.0] - 2026-12-08
 
 Breaking for `fireweed-dsl` (`Response.durability` is now `Option<Durability>` and

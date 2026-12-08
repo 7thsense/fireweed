@@ -1064,6 +1064,7 @@ version = "0.40.0"
 dependencies = [
  "fireweed-dsl",
  "fireweed-postgres",
+ "fireweed-turso",
  "serde_json",
  "sha2 0.11.1",
  "tokio",
@@ -2422,6 +2423,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04d056b875a9d2e6cb9a61d127afee9ac5999b9f87bcb32079d1318e505be714"
 
 [[package]]
+name = "saphyr-parser"
+version = "0.1.0"
+source = "git+https://github.com/DocumentDrivenDX/umf?tag=umf-v0.10.16#f2b6ada48afc81d1157faa020ac6ec70f7eecdd6"
+dependencies = [
+ "arraydeque",
+ "thiserror",
+]
+
+[[package]]
 name = "schannel"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3138,9 +3148,8 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "umf-codegen"
-version = "0.10.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09d989ce17560e5bc796a4000688649282d939f1f7f41364e69ee759abf02f24"
+version = "0.10.16"
+source = "git+https://github.com/DocumentDrivenDX/umf?tag=umf-v0.10.16#f2b6ada48afc81d1157faa020ac6ec70f7eecdd6"
 dependencies = [
  "num-bigint",
  "sha2 0.10.9",
@@ -3149,30 +3158,19 @@ dependencies = [
 
 [[package]]
 name = "umf-core"
-version = "0.10.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "604cdc8d118d8aa3025616667f3eba10682aadd4eb291de377d5acbe07b97b54"
+version = "0.10.16"
+source = "git+https://github.com/DocumentDrivenDX/umf?tag=umf-v0.10.16#f2b6ada48afc81d1157faa020ac6ec70f7eecdd6"
 dependencies = [
  "base64 0.22.1",
  "num-bigint",
  "num-traits",
  "regress",
  "ryu-js",
+ "saphyr-parser",
  "serde_json",
  "sha2 0.10.9",
  "subtle",
- "umf-saphyr-parser",
  "url",
-]
-
-[[package]]
-name = "umf-saphyr-parser"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "101907d8ffd707e56d5d5811b51878feb1f7d31f727c599271a1501e6fdbe5ba"
-dependencies = [
- "arraydeque",
- "thiserror",
 ]
 
 [[package]]

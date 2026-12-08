@@ -727,7 +727,8 @@ contact-keyed inbound events) is resolved by D59: they go to Niflheim.
 38. **Time ordering.** Request time isn't ordered across conflicting
     programs (§7). Draft: accept, since tokens
     fence leases.
-39. **UMF schema documents.** Proposed in API-009. A space schema can be a
+39. **UMF schema documents.** Accepted in API-009 (and extended with UMF
+    `umf.actions.tx/2` qualification in API-010). A space schema can be a
     UMF core 0.10 document: core Records and Fields, `umf.tables` for the
     physical tables, and Fireweed's `fireweed.space` extension, registered
     through `umf-codegen`'s registry (D34, D43, D44). `fireweed-umf` exports

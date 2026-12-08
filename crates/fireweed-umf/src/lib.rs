@@ -16,6 +16,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod actions;
+
 use std::collections::BTreeMap;
 
 use fireweed_dsl::check::TABLE_COLUMNS;
@@ -902,7 +904,7 @@ fn first_difference(a: &Json, b: &Json, path: &str) -> Option<String> {
 
 // -------------------------------------------------------------- UMF bridge
 
-fn to_umf(v: &Json) -> Result<umf_core::Value> {
+pub(crate) fn to_umf(v: &Json) -> Result<umf_core::Value> {
     let text = serde_json::to_string(v).map_err(|e| Error::Umf(e.to_string()))?;
     umf_core::serialization::read_json_value(
         &text.encode_utf16().collect::<Vec<_>>(),
