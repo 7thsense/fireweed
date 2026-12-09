@@ -1317,6 +1317,9 @@ fn statement(s: &Schema, st: &Statement, params: &Params) -> Result<RStatement> 
                     if i.on_conflict == OnConflict::Update {
                         return invalid("on_conflict: update is for tables");
                     }
+                    if i.on_conflict == OnConflict::Merge {
+                        return invalid("on_conflict: merge is for tables");
+                    }
                     let rows: Vec<QueueRow> = i
                         .rows
                         .iter()
@@ -1375,12 +1378,17 @@ fn statement(s: &Schema, st: &Statement, params: &Params) -> Result<RStatement> 
                     {
                         return invalid("a key appears twice in one insert");
                     }
-                    if i.on_conflict == OnConflict::Update
+                    if matches!(i.on_conflict, OnConflict::Update | OnConflict::Merge)
                         && rows.windows(2).any(|w| !w[0].keys().eq(w[1].keys()))
                     {
-                        return invalid(
-                            "with on_conflict: update, every row gives the same fields",
-                        );
+                        let mode = if i.on_conflict == OnConflict::Merge {
+                            "merge"
+                        } else {
+                            "update"
+                        };
+                        return invalid(format!(
+                            "with on_conflict: {mode}, every row gives the same fields"
+                        ));
                     }
                     RStatement::InsertTable(RInsertTable {
                         table: table.clone(),

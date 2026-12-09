@@ -263,6 +263,7 @@ pub enum OnConflict {
     Skip,
     Reject,
     Update,
+    Merge,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

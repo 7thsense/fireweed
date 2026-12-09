@@ -518,6 +518,10 @@ fn inserts_are_checked() {
                 "on_conflict: update is for tables",
             ),
             (
+                "insert: {into: work, rows: [{}], on_conflict: merge}",
+                "on_conflict: merge is for tables",
+            ),
+            (
                 "insert: {into: work, rows: [{key: a}, {key: a}]}",
                 "a key appears twice in one insert",
             ),
@@ -573,6 +577,10 @@ fn inserts_are_checked() {
             (
                 "insert: {into: slots, on_conflict: update, rows: [{contact: a, hour: \"2030-01-01T00:00:00Z\"}, {contact: b, hour: \"2030-01-01T00:00:00Z\", count: 1}]}",
                 "with on_conflict: update, every row gives the same fields",
+            ),
+            (
+                "insert: {into: slots, on_conflict: merge, rows: [{contact: a, hour: \"2030-01-01T00:00:00Z\"}, {contact: b, hour: \"2030-01-01T00:00:00Z\", count: 1}]}",
+                "with on_conflict: merge, every row gives the same fields",
             ),
         ],
         resolve,

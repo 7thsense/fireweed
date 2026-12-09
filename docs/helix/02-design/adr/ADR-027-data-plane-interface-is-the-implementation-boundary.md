@@ -629,8 +629,9 @@ and D53 allows revisiting it if a guard needs more.
 **Host-supplied facts.** Facts the host owns, such as suppression entries
 (§13), reach a workflow space through ordinary DSL programs, which Cayce
 runs with the Fireweed executor:
-- `insert … on_conflict: update`, with reasons `add_only`, so copies
-  converge;
+- `insert … on_conflict: merge`, with `reasons` (`add_only`) and `seq`
+  (`non_decreasing`), so up to 1,000 out-of-order events converge in one
+  statement without `merge_violation`;
 - a `request_id` built from the event and the space, so a retry replays.
 
 Snorri's workflow schema declares the fact tables, and Snorri's guards read

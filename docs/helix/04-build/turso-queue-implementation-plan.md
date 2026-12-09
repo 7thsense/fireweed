@@ -520,6 +520,16 @@ plus one PUT, and the writer keeps committing transitions meanwhile, so throughp
 to `Tracked`. Claim latency rises by roughly the ship interval plus the PUT time. None of this is
 measured yet.
 
+**Harness commands (§3.8).** Build `fireweed-cli` in release mode (`cargo build --release -p fireweed-cli`), then run:
+
+- **B1/B2 (multi-space aggregate fill & pass, one space per core):**
+  `SPACES=auto ITEMS=100000 scripts/perf/run.sh turso "turso-ship SHIP_MS=10 PUT_DELAY_MS=0"`
+  (or directly `python3 scripts/perf/queue.py --fireweed target/release/fireweed --config scripts/perf/configs/turso.yaml --spaces auto --items 100000`).
+- **B5 (durable claims across ship intervals & PUT delays):**
+  `CLAIMS="tracked durable" SPACES=auto scripts/perf/run.sh "turso-ship SHIP_MS=10 PUT_DELAY_MS=0" "turso-ship SHIP_MS=10 PUT_DELAY_MS=40" "turso-ship SHIP_MS=100 PUT_DELAY_MS=0" "turso-ship SHIP_MS=100 PUT_DELAY_MS=40"`
+- **B3/B4 (indexed bulk change + concurrent claim p99), P3 (steady-state claim p99), and B6 (multi-space idle RSS & epoch takeover):**
+  `python3 scripts/perf/gates.py --header && python3 scripts/perf/gates.py --gate all --fireweed target/release/fireweed --config scripts/perf/configs/turso-ship.yaml --set SHIP_MS=10 --set PUT_DELAY_MS=0`
+
 **What is known or derivable about B6 now**
 - **Idle S3 requests are zero by design.** The engine ships only when it has frames, and ownership is
   the control plane's, so there is no heartbeat to S3. Opening a space costs one takeover-record PUT

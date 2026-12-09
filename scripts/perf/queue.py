@@ -46,7 +46,7 @@ HEADER = (
     "config,claims,items,batch,workers,fill_s,pass_s,items_per_s,"
     "claim_p50_ms,claim_p99_ms,settle_p50_ms,settle_p99_ms,"
     "claim_programs,durable_claims,downgraded_claims,claim_errors,"
-    "payload_bytes,audit_payload_bytes,status"
+    "payload_bytes,audit_payload_bytes,status,spaces,fill_items_per_s"
 )
 
 # Defaults for ${NAME}s that only some configs use, so the others needn't set them.
@@ -93,18 +93,19 @@ class Fireweed:
         for f in self.waiting.values():
             f.set_exception(RuntimeError("fireweed exited"))
 
-    async def call(self, op, **args):
+    async def call(self, op, space=None, **args):
         i = next(self.ids)
-        self.waiting[i] = asyncio.get_running_loop().create_future()
-        req = {"id": i, "op": op, "tenant": "perf", "space": self.space, **args}
+        fut = asyncio.get_running_loop().create_future()
+        self.waiting[i] = fut
+        req = {"id": i, "op": op, "tenant": "perf", "space": space or self.space, **args}
         self.proc.stdin.write(json.dumps(req).encode() + b"\n")
         await self.proc.stdin.drain()
-        r = await self.waiting[i]
+        r = await fut
         if "error" in r:
             raise ProgramError(f"{op}: {r['error']}")
         return r
 
-    async def execute(self, statements, durability="tracked"):
+    async def execute(self, statements, durability="tracked", space=None):
         """Runs a program; returns its results, the executor's time in µs and
         the durability it reached."""
         program = {
@@ -113,7 +114,7 @@ class Fireweed:
             "statements": statements,
             "durability": durability,
         }
-        r = await self.call("execute", program=program)
+        r = await self.call("execute", space=space, program=program)
         if r["ok"]["status"] != "committed":
             raise ProgramError(f"rejected: {r['ok'].get('rejected')}")
         return r["ok"]["results"], r["us"], r["ok"].get("durability")
@@ -130,7 +131,7 @@ class Claims:
         self.first_problem = self.first_problem or msg
 
 
-async def worker(fw, a, claims, settle_us):
+async def worker(fw, a, claims, settle_us, space):
     """Claims and settles until the queue is empty; returns items settled. A
     durable claim that errors or reaches less than `durable` ends the worker."""
     done = 0
@@ -139,7 +140,7 @@ async def worker(fw, a, claims, settle_us):
     while True:
         claims.programs += 1
         try:
-            results, us, reached = await fw.execute([claim], a.claims)
+            results, us, reached = await fw.execute([claim], a.claims, space=space)
         except ProgramError as e:
             claims.errors += 1
             claims.problem(f"claim failed: {e}")
@@ -164,7 +165,7 @@ async def worker(fw, a, claims, settle_us):
             _, us, _ = await fw.execute([
                 {"settle": {"queue": "work", "outcome": "complete", "items": refs, "require_all": True}},
                 {"insert": {"into": "audit", "rows": audit}},
-            ])
+            ], space=space)
         except ProgramError as e:
             sys.exit(f"queue.py: settle: {e}")
         settle_us.append(us)
@@ -178,35 +179,49 @@ def pct(v, p):
     return v[max(1, math.ceil(len(v) * p)) - 1] / 1000
 
 
+async def fill_space(fw, space, count, payload):
+    pad = "x" * payload
+    for start in range(0, count, 1000):
+        rows = [
+            {"key": f"k{i}", "priority": i % 10, "campaign": f"c{i % 50}", "body": {"pad": pad}}
+            for i in range(start, min(count, start + 1000))
+        ]
+        try:
+            await fw.execute([{"insert": {"into": "work", "rows": rows}}], space=space)
+        except ProgramError as e:
+            sys.exit(f"queue.py: fill ({space}): {e}")
+
+
 async def measure(a, config):
     """Returns the problems found and the CSV row (without its config label)."""
-    space = f"perf_{os.getpid()}_{int(time.time())}"
+    prefix = f"perf_{os.getpid()}_{int(time.time())}"
+    spaces = [f"{prefix}_{s}" for s in range(a.spaces)]
     proc = await asyncio.create_subprocess_exec(
         a.fireweed, "--config", config,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=1 << 26,
     )
-    fw = Fireweed(proc, space)
+    fw = Fireweed(proc, spaces[0])
     try:
-        await fw.call("apply_schema", schema=SCHEMA)
+        await asyncio.gather(*(fw.call("apply_schema", space=sp, schema=SCHEMA) for sp in spaces))
     except ProgramError as e:
         sys.exit(f"queue.py: {e}")
 
+    base, rem = divmod(a.items, a.spaces)
+    counts = [base + (1 if idx < rem else 0) for idx in range(a.spaces)]
+
     t0 = time.perf_counter()
-    pad = "x" * a.payload
-    for start in range(0, a.items, 1000):
-        rows = [
-            {"key": f"k{i}", "priority": i % 10, "campaign": f"c{i % 50}", "body": {"pad": pad}}
-            for i in range(start, min(a.items, start + 1000))
-        ]
-        try:
-            await fw.execute([{"insert": {"into": "work", "rows": rows}}])
-        except ProgramError as e:
-            sys.exit(f"queue.py: fill: {e}")
+    await asyncio.gather(*(fill_space(fw, sp, n, a.payload) for sp, n in zip(spaces, counts) if n > 0))
     fill = time.perf_counter() - t0
 
     t1 = time.perf_counter()
     claims, settle_us = Claims(), []
-    done = await asyncio.gather(*(worker(fw, a, claims, settle_us) for _ in range(a.workers)))
+    tasks = [
+        worker(fw, a, claims, settle_us, sp)
+        for sp, n in zip(spaces, counts)
+        if n > 0
+        for _ in range(a.workers)
+    ]
+    done = await asyncio.gather(*tasks)
     passed = time.perf_counter() - t1
 
     problems = []
@@ -229,8 +244,18 @@ async def measure(a, config):
         f"{a.items / passed:.0f},{pct(claims.us, 0.5):.2f},{pct(claims.us, 0.99):.2f},"
         f"{pct(settle_us, 0.5):.2f},{pct(settle_us, 0.99):.2f},"
         f"{claims.programs},{claims.durable},{claims.downgraded},{claims.errors},"
-        f"{a.payload},{a.audit_payload},{'failed' if problems else 'ok'}"
+        f"{a.payload},{a.audit_payload},{'failed' if problems else 'ok'},"
+        f"{a.spaces},{a.items / fill:.0f}"
     )
+
+
+def parse_spaces(raw):
+    if raw == "auto":
+        return max(1, os.cpu_count() or 1)
+    n = int(raw)
+    if n < 1:
+        raise argparse.ArgumentTypeError("--spaces must be >= 1 or 'auto'")
+    return n
 
 
 def main():
@@ -240,6 +265,8 @@ def main():
     p.add_argument("--config")
     p.add_argument("--set", action="append", default=[], metavar="NAME=VALUE")
     p.add_argument("--items", type=int, default=20_000)
+    p.add_argument("--spaces", type=parse_spaces, default=1,
+                   help="spread items across N spaces in parallel (or 'auto' for one per core)")
     p.add_argument("--batch", type=int, default=100)
     p.add_argument("--workers", type=int, default=None,
                    help="default 1 for tracked claims, 4 for durable")
