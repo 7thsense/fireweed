@@ -117,7 +117,23 @@ pub async fn apply_schema(
     tx.batch_execute("SELECT pg_advisory_xact_lock(7342651001)")
         .await
         .map_err(db)?;
-    tx.batch_execute(CATALOG).await.map_err(db)?;
+    // Skip re-executing catalog DDL once installed so apply_schema never queues
+    // ACCESS EXCLUSIVE locks on fireweed.spaces behind concurrent execute() calls.
+    let catalog_ready: bool = tx
+        .query_one(
+            "SELECT EXISTS (
+               SELECT 1 FROM information_schema.columns
+               WHERE table_schema = 'fireweed' AND table_name = 'spaces' AND column_name = 'horizon'
+             ) AND to_regproc('fireweed.open_space(text,text,text,text,timestamptz)') IS NOT NULL
+               AND to_regproc('fireweed.json_append(jsonb,text[],jsonb,integer)') IS NOT NULL",
+            &[],
+        )
+        .await
+        .map_err(db)?
+        .get(0);
+    if !catalog_ready {
+        tx.batch_execute(CATALOG).await.map_err(db)?;
+    }
     // ALTER TABLE waits for an exclusive lock, and claims would queue behind
     // that wait: bound both lock wait and statement duration (API-008 §Limits).
     tx.batch_execute("SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '5s';")

@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fireweed::{Config, open};
+use fireweed::{Config, PostgresTlsMode, open};
 use fireweed_dsl::{Durability, Program, Schema, Status};
 use serde_json::json;
 
@@ -84,7 +84,29 @@ fn reads_each_backend() {
     assert_eq!(t.ship.unwrap().epoch, None);
 
     let c = Config::from_yaml("backend: postgres\nurl: postgres://h/db\n").unwrap();
-    assert!(matches!(c, Config::Postgres(p) if p.url == "postgres://h/db"));
+    assert!(matches!(c, Config::Postgres(p) if p.url == "postgres://h/db" && p.tls.is_none()));
+
+    let c = Config::from_yaml(
+        "backend: postgres\nurl: postgres://h/db\ntls:\n  mode: verify\n  ca_cert: /etc/ssl/ca.pem\n",
+    )
+    .unwrap();
+    let Config::Postgres(p) = c else { panic!() };
+    let tls = p.tls.expect("tls config");
+    assert_eq!(tls.mode, PostgresTlsMode::Verify);
+    assert_eq!(
+        tls.ca_cert.as_deref(),
+        Some(std::path::Path::new("/etc/ssl/ca.pem"))
+    );
+
+    // Default mode inside a `tls` block is `verify`.
+    let c = Config::from_yaml("backend: postgres\nurl: postgres://h/db\ntls: {}\n").unwrap();
+    let Config::Postgres(p) = c else { panic!() };
+    assert_eq!(p.tls.unwrap().mode, PostgresTlsMode::Verify);
+
+    let c = Config::from_yaml("backend: postgres\nurl: postgres://h/db\ntls: {mode: require}\n")
+        .unwrap();
+    let Config::Postgres(p) = c else { panic!() };
+    assert_eq!(p.tls.unwrap().mode, PostgresTlsMode::Require);
 
     for bad in [
         "backend: sqlite\ndir: /d\n",
@@ -92,9 +114,59 @@ fn reads_each_backend() {
         "backend: turso\n",
         "backend: postgres\nurl: x\nship: {dir: /l}\n",
         "backend: turso\ndir: /d\nship: {dir: /l, every_ms: 1}\n",
+        "backend: postgres\nurl: postgres://h/db\ntls: {mode: bogus}\n",
+        "backend: postgres\nurl: postgres://h/db\ntls: {mode: verify, extra: 1}\n",
     ] {
         assert!(Config::from_yaml(bad).is_err(), "accepted: {bad}");
     }
+}
+
+#[test]
+fn postgres_tls_validation() {
+    let bad_ca = tmp("missing-ca.pem");
+    for (yaml, needle) in [
+        (
+            "backend: postgres\nurl: postgres://h/db\ntls: {mode: disable, ca_cert: /x.pem}\n",
+            "ca_cert requires mode: verify",
+        ),
+        (
+            "backend: postgres\nurl: postgres://h/db\ntls: {mode: require, ca_cert: /x.pem}\n",
+            "only used with mode: verify",
+        ),
+        (
+            "backend: postgres\nurl: postgres://h/db?sslmode=disable\ntls: {mode: require}\n",
+            "conflicts with tls",
+        ),
+        (
+            &format!(
+                "backend: postgres\nurl: postgres://h/db\ntls: {{mode: verify, ca_cert: {}}}\n",
+                bad_ca.display()
+            ),
+            "ca_cert",
+        ),
+    ] {
+        let c = Config::from_yaml(yaml).unwrap();
+        let e = open(&c).err().expect("expected open error");
+        assert!(e.to_string().contains(needle), "got: {e}");
+    }
+
+    // Empty PEM file is rejected at open().
+    let empty_pem = tmp("empty-ca.pem");
+    std::fs::write(&empty_pem, "").unwrap();
+    let c = Config::from_yaml(&format!(
+        "backend: postgres\nurl: postgres://h/db\ntls: {{mode: verify, ca_cert: {}}}\n",
+        empty_pem.display()
+    ))
+    .unwrap();
+    let e = open(&c).err().expect("empty PEM rejected");
+    assert!(e.to_string().contains("no certificates"), "got: {e}");
+    let _ = std::fs::remove_file(&empty_pem);
+
+    // Valid require mode opens cleanly (connects lazily on first call).
+    let c = Config::from_yaml("backend: postgres\nurl: postgres://h/db\ntls: {mode: require}\n")
+        .unwrap();
+    let b = open(&c).unwrap();
+    b.close().unwrap();
 }
 
 #[test]
@@ -175,6 +247,27 @@ async fn postgres() {
     };
     let c = Config::from_yaml(&format!("backend: postgres\nurl: {url}\nmax_idle: 2\n")).unwrap();
     assert_eq!(roundtrip(&c, &unique("t")).await, Durability::Durable);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn postgres_tls() {
+    let Ok(url) = std::env::var("FIREWEED_PG_TLS_TEST_URL") else {
+        eprintln!("FIREWEED_PG_TLS_TEST_URL is not set; skipping");
+        return;
+    };
+    let req = Config::from_yaml(&format!(
+        "backend: postgres\nurl: {url}\ntls: {{mode: require}}\n"
+    ))
+    .unwrap();
+    assert_eq!(roundtrip(&req, &unique("t")).await, Durability::Durable);
+
+    if let Ok(ca) = std::env::var("FIREWEED_PG_TLS_CA") {
+        let ver = Config::from_yaml(&format!(
+            "backend: postgres\nurl: {url}\ntls: {{mode: verify, ca_cert: '{ca}'}}\n"
+        ))
+        .unwrap();
+        assert_eq!(roundtrip(&ver, &unique("t")).await, Durability::Durable);
+    }
 }
 
 #[cfg(feature = "s3")]

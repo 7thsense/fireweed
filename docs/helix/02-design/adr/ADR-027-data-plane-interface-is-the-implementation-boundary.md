@@ -495,18 +495,54 @@ timer that charges nothing is a `release` settle with `after` (D39).
 | PostgreSQL 18 | First, and production-supported (D44). Snorri and Cayce build against it. | Many processes per space; row locks order writers. |
 | Turso on NVMe with an S3 log | The local engine. Gates B1 to B4 (D9) apply here, and need re-checking now that one writer serves a whole workflow (D50). One database per space. | One writer per space. |
 
-**Local-engine ownership.** The embedder's control plane decides which node
-writes a space and fences old writers (D15, D28). The engine opens a space
-at the epoch the control plane granted, and serves only the spaces it was
-granted: a request for any other space fails `not_owner` without touching
-the log, and releasing a grant ships the space's log and closes that space
-alone. It writes S3 log keys with
-`If-None-Match: *`, so a stale writer's next upload fails and no `durable`
-commit is lost or forked. A `durable` program waiting on a fenced space
-fails `not_owner` although it committed locally, so its outcome is unknown
-until the new owner answers a resend (API-008). Fencing is per space.
+**Local-engine ownership and log shipping.** The embedder's control plane
+decides which node writes a space and fences old writers (D15, D28):
+
+- **Grants (`Ownership::Granted` vs `Ownership::All`).** Under
+  `Ownership::Granted`, `TursoExecutor::acquire(space, epoch)` records the
+  control plane's grant, restores the space from object storage if needed,
+  and writes a `Takeover` object at the next log sequence before accepting
+  writes. Any request for an ungranted space fails immediately with
+  `not_owner` without touching the log, so a misrouted request can never
+  fence the live owner. `TursoExecutor::release(space)` ships all pending
+  commits and closes that space alone while other spaces keep serving.
+  `Ownership::All(epoch)` owns every space under the prefix for single-node
+  deployments without a control plane.
+- **Object-log layout and fencing.** Each space's log lives under
+  `<prefix>/<tenant hex>/<space hex>/log/<seq>` in strict sequence order,
+  written with put-if-absent (`If-None-Match: *` on S3). Objects are
+  `Takeover`, `Frames` (contiguous byte ranges streamed from Turso's
+  `space.db-log`), or `BaseRef`/`DeltaRef` referencing checkpoint images
+  stored out-of-band under `<prefix>/<tenant hex>/<space hex>/img/`. If a
+  put finds its sequence already occupied by a higher epoch, that space is
+  fenced permanently: every subsequent request and every waiting `durable`
+  program fails with `not_owner`. Because a `durable` commit may have
+  already committed locally before the fence was observed, its outcome is
+  unknown until the new owner answers a resend of the same `request_id` and
+  `issued_at` (API-008). Fencing is isolated per space.
+- **Checkpoints and restore.** Turso's automatic checkpoints are disabled so
+  log truncation never races shipping. Past `checkpoint_bytes` (default
+  4 MiB), the engine captures unshipped log bytes, runs a `TRUNCATE`
+  checkpoint, and uploads a page-delta (or full base once deltas outgrow the
+  database) under `img/` before publishing its `BaseRef`/`DeltaRef` log
+  object. Opening at a higher epoch replaces local files from the latest
+  base plus deltas and contiguous frames; reopening at the same epoch keeps
+  local files and ships a fresh base.
+- **Backpressure.** When unshipped bytes exceed `max_unshipped_bytes`, new
+  writes fail with `retry_later { after_ms }` until the uploader catches up.
+- **S3 verification.** CI runs `fireweed-turso --features s3` and
+  `fireweed --features s3` against MinIO (`If-None-Match: *`). Before
+  cutting a release that changes `s3.rs` or `ship.rs`, run the same
+  `--features s3` suite manually against a real AWS S3 bucket by setting
+  `FIREWEED_S3_TEST_ENDPOINT` (or AWS credentials + bucket) to verify
+  provider conditional-put semantics end to end.
+
 Clients recheck placement on an interval and after a refusal. A space stays
 on the backend it starts on (D26).
+
+**PostgreSQL TLS.** The `fireweed` facade configures PostgreSQL TLS through
+`PostgresConfig.tls` (`mode: disable | require | verify`, with an optional
+PEM `ca_cert` bundle defaulting to the operating system root store).
 
 ### 11. Conformance
 

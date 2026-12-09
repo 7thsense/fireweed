@@ -73,12 +73,14 @@ fn unavailable(e: impl std::fmt::Display) -> DataPlaneError {
     DataPlaneError::Unavailable(e.to_string())
 }
 
-/// Counts runs of statements whose plan scans a space object's table.
+/// Counts runs of statements whose plan scans a space object's table or walks
+/// a non-covering index whole, plus statement and index-entry read counts.
 #[cfg(feature = "probe")]
 #[derive(Debug, Default)]
 pub struct ScanProbe {
     scans: AtomicU64,
     statements: AtomicU64,
+    index_reads: AtomicU64,
 }
 
 #[cfg(feature = "probe")]
@@ -91,16 +93,24 @@ impl ScanProbe {
     pub fn statements(&self) -> u64 {
         self.statements.load(Ordering::SeqCst)
     }
+
+    /// Index entries / cursor steps read so far across all statements.
+    pub fn index_reads(&self) -> u64 {
+        self.index_reads.load(Ordering::SeqCst)
+    }
 }
 
 #[cfg(feature = "probe")]
 /// True if an `EXPLAIN QUERY PLAN` detail line reads a queue, table or set
-/// index table (aliased `o…`, or named `q_…`, `t_…`, `x_…`) without an index.
+/// index table (aliased `o…`, or named `q_…`, `t_…`, `x_…`) without a
+/// seekable index (a plain `SCAN` or a non-covering whole-index walk
+/// `SCAN ... USING INDEX`). Covering index scans (`USING COVERING INDEX`)
+/// are allowed for index-only counts (ADR-027 D63).
 pub fn is_table_scan(detail: &str) -> bool {
     let Some(rest) = detail.trim().strip_prefix("SCAN ") else {
         return false;
     };
-    if rest.contains(" USING ") {
+    if rest.contains(" USING COVERING INDEX ") {
         return false;
     }
     let target = rest.split_whitespace().next().unwrap_or("");
@@ -239,6 +249,7 @@ impl Db {
         conn: &Arc<turso_core::Connection>,
         sql: &str,
         p: &[Val],
+        #[cfg(feature = "probe")] probe: Option<&ScanProbe>,
     ) -> DpResult<Vec<Vec<V>>> {
         if !cache.contains_key(sql) {
             if cache.len() >= CACHE {
@@ -251,6 +262,10 @@ impl Db {
         }
         let st = cache.get_mut(sql).expect("cached");
         st.reset().map_err(unavailable)?;
+        #[cfg(feature = "probe")]
+        if probe.is_some() {
+            st.reset_metrics();
+        }
         for (i, v) in p.iter().enumerate() {
             let val = match v {
                 Val::Null => turso_core::Value::Null,
@@ -264,6 +279,15 @@ impl Db {
         let rows = st
             .run_collect_rows()
             .map_err(|e| unavailable(format!("{e}: {sql}")));
+        #[cfg(feature = "probe")]
+        if let Some(probe) = probe {
+            let m = st.metrics();
+            let steps = m
+                .index_steps
+                .saturating_add(m.btree_index_seeks)
+                .saturating_add(m.fullscan_steps);
+            probe.index_reads.fetch_add(steps, Ordering::SeqCst);
+        }
         // Leave the statement idle so it holds no read snapshot.
         let _ = st.reset();
         let rows = rows?;
@@ -306,7 +330,14 @@ impl Db {
                 plans.probe.statements.fetch_add(1, Ordering::SeqCst);
                 Self::note(plans, &db.conn, sql, p)?;
             }
-            Self::run(&mut db.cache, &db.conn, sql, p)
+            Self::run(
+                &mut db.cache,
+                &db.conn,
+                sql,
+                p,
+                #[cfg(feature = "probe")]
+                db.plans.as_ref().map(|pl| pl.probe.as_ref()),
+            )
         })
     }
 
@@ -464,5 +495,24 @@ mod tests {
         assert_eq!(rows[0][0].int().unwrap(), 42);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "probe")]
+    #[test]
+    fn is_table_scan_catches_table_and_non_covering_index_walks() {
+        assert!(is_table_scan("SCAN q_work"));
+        assert!(is_table_scan("SCAN q_work AS o"));
+        assert!(is_table_scan("SCAN t_slots AS o"));
+        assert!(is_table_scan("SCAN q_work AS o USING INDEX q_work_claim"));
+        assert!(!is_table_scan(
+            "SCAN q_work AS o USING COVERING INDEX q_work_state"
+        ));
+        assert!(!is_table_scan(
+            "SEARCH q_work AS o USING INDEX q_work_claim (due_at<?)"
+        ));
+        assert!(!is_table_scan(
+            "SEARCH q_work AS o USING INTEGER PRIMARY KEY (rowid=?)"
+        ));
+        assert!(!is_table_scan("SCAN fw_requests"));
     }
 }
