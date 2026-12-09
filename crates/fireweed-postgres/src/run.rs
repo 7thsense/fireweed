@@ -895,6 +895,61 @@ async fn insert_table(tx: &Transaction<'_>, sp: &Space, i: &RInsertTable) -> R {
             };
             format!("DO UPDATE SET {}{guard}", sets.join(", "))
         }
+        OnConflict::Merge => {
+            let given: Vec<&String> = rows[0].keys().filter(|k| !decl.key.contains(*k)).collect();
+            let nd: Vec<&String> = given
+                .iter()
+                .copied()
+                .filter(|g| decl.fields[*g].merge == Some(MergeRule::NonDecreasing))
+                .collect();
+            let advances = if nd.is_empty() {
+                "true".to_owned()
+            } else {
+                nd.iter()
+                    .map(|m| {
+                        format!(
+                            "(EXCLUDED.\"f_{m}\" IS NOT NULL AND (t.\"f_{m}\" IS NULL OR EXCLUDED.\"f_{m}\" >= t.\"f_{m}\"))"
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" AND ")
+            };
+            let mut sets: Vec<String> = given
+                .iter()
+                .map(|g| match decl.fields[*g].merge {
+                    Some(MergeRule::AddOnly) => format!(
+                        "\"f_{g}\" = CASE WHEN {expired} THEN EXCLUDED.\"f_{g}\" \
+                         WHEN t.\"f_{g}\" IS NULL THEN EXCLUDED.\"f_{g}\" \
+                         WHEN EXCLUDED.\"f_{g}\" IS NULL THEN t.\"f_{g}\" \
+                         ELSE (SELECT coalesce(array_agg(DISTINCT v COLLATE \"C\" ORDER BY v COLLATE \"C\"), '{{}}') \
+                               FROM unnest(t.\"f_{g}\" || EXCLUDED.\"f_{g}\") v) END"
+                    ),
+                    Some(MergeRule::NonDecreasing) => format!(
+                        "\"f_{g}\" = CASE WHEN {expired} THEN EXCLUDED.\"f_{g}\" \
+                         ELSE greatest(t.\"f_{g}\", EXCLUDED.\"f_{g}\") END"
+                    ),
+                    None => format!(
+                        "\"f_{g}\" = CASE WHEN {expired} OR ({advances}) THEN EXCLUDED.\"f_{g}\" \
+                         ELSE t.\"f_{g}\" END"
+                    ),
+                })
+                .collect();
+            if decl.expire_after_write.is_some() {
+                for f in decl
+                    .fields
+                    .keys()
+                    .filter(|f| !decl.key.contains(*f) && !given.contains(f))
+                {
+                    sets.push(format!(
+                        "\"f_{f}\" = CASE WHEN {expired} THEN NULL ELSE t.\"f_{f}\" END"
+                    ));
+                }
+            }
+            sets.push("version = EXCLUDED.version".into());
+            sets.push("updated_at = EXCLUDED.updated_at".into());
+            sets.push("expires_at = EXCLUDED.expires_at".into());
+            format!("DO UPDATE SET {}", sets.join(", "))
+        }
         _ if decl.expire_after_write.is_some() => {
             let take_over: Vec<String> =
                 ["id", "version", "created_at", "updated_at", "expires_at"]
@@ -938,11 +993,12 @@ async fn insert_table(tx: &Transaction<'_>, sp: &Space, i: &RInsertTable) -> R {
     for row in query(tx, &q).await? {
         let (id, returned, fresh): (Option<i64>, bool, bool) = (row.get(0), row.get(1), row.get(2));
         let status = match (returned, on_conflict) {
-            (true, OnConflict::Update) if !fresh => "updated",
+            (true, OnConflict::Update | OnConflict::Merge) if !fresh => "updated",
             (true, _) => "inserted",
             (false, OnConflict::Update) => {
                 return Ok(Outcome::Rejected(RejectReason::MergeViolation));
             }
+            (false, OnConflict::Merge) => "updated",
             (false, OnConflict::Reject) => return Ok(Outcome::Rejected(RejectReason::KeyConflict)),
             (false, OnConflict::Skip) => "exists",
         };

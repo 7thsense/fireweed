@@ -328,12 +328,22 @@ and reason (§Transactions).
 insert:
   into: <queue or table>
   rows: [ {…}, … ]
-  on_conflict: skip        # skip (default), reject, or update (tables only)
+  on_conflict: skip        # skip (default), reject, update, or merge (update/merge: tables only)
 ```
 
 - **Queue rows** may specify `key`, `priority` (default `0`), `due`
   (timestamp) or `after` (duration from now; default due now), `body`, and
   declared fields.
+- **`on_conflict: merge`** (keyed tables only) merges conflicting live rows
+  monotonically without raising `merge_violation`: `add_only` `text_set`
+  fields take the canonical set union (`existing ∪ incoming`),
+  `non_decreasing` fields take the greater value (`max(existing, incoming)`),
+  and plain fields update only when every given `non_decreasing` field
+  advances or stays equal (or unconditionally when none is given). Expired
+  rows start fresh from the incoming row. Every row in a `merge` insert
+  names the same fields, allowing up to 1,000 events (such as ADR-027 §14
+  suppression propagation) to converge in one statement regardless of arrival
+  order.
 - **Table rows** specify declared fields and must include all key fields.
 - **Keys.** A key may appear at most once within one `insert`.
 - **Conflicts.** Under `skip`, an existing live key is skipped and reported

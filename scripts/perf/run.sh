@@ -26,6 +26,7 @@ WORKERS="${WORKERS:-1 4}"
 # Durable claims need several workers: one measures latency, not throughput.
 DURABLE_WORKERS="${DURABLE_WORKERS:-4 8}"
 CLAIMS="${CLAIMS:-tracked}"
+SPACES="${SPACES:-1}"
 BATCH="${BATCH:-100}"
 PAYLOAD="${PAYLOAD:-400}"
 AUDIT_PAYLOAD="${AUDIT_PAYLOAD:-1024}"
@@ -52,7 +53,7 @@ for c in "${configs[@]}"; do
       for workers in $worker_set; do
         python3 "$here/queue.py" --fireweed "$bin" --config "$here/configs/$name.yaml" \
           "${sets[@]}" --payload "$PAYLOAD" --audit-payload "$AUDIT_PAYLOAD" \
-          --items "$items" --batch "$BATCH" --workers "$workers" \
+          --items "$items" --spaces "$SPACES" --batch "$BATCH" --workers "$workers" \
           --claims "$claims" | tee -a "$OUT" ||
           echo "FAILED: $c items=$items workers=$workers claims=$claims" >&2
       done

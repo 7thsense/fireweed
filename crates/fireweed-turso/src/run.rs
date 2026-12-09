@@ -19,10 +19,12 @@ use fireweed_dsl::check::{
 };
 use fireweed_dsl::exec::{StatementOutcome as Outcome, unmet, with_met};
 use fireweed_dsl::{
-    DeleteLeasedPolicy, Error, FieldType, LeasedPolicy, OnConflict, OnLimit, Outcome as Settle,
-    PriorityOrder, RejectReason, Response, Result, Schema, Swept,
+    DeleteLeasedPolicy, Error, FieldType, LeasedPolicy, MergeRule, OnConflict, OnLimit,
+    Outcome as Settle, PriorityOrder, RejectReason, Response, Result, Schema, Swept,
 };
 use serde_json::{Value, json};
+
+use crate::lower;
 
 use crate::ddl::claim_index;
 use crate::lower::{ACTIVE, Obj, Q, canon, decode, json_path, merge_ok, timestamp, to_val};
@@ -1357,6 +1359,156 @@ impl Run<'_> {
                             .filter(|f| !decl.key.contains(*f) && !given.contains(f))
                         {
                             sets.push(format!("\"f_{f}\" = NULL"));
+                        }
+                    }
+                    sets.push(format!("version = {}", q.int(version)));
+                    let now = q.now();
+                    sets.push(format!("updated_at = {now}"));
+                    sets.push(format!(
+                        "expires_at = {}",
+                        match expires {
+                            Some(e) => q.int(e),
+                            None => "NULL".into(),
+                        }
+                    ));
+                    let idp = q.int(id);
+                    q.sql = format!(
+                        "UPDATE \"{}\" SET {} WHERE id = {idp}",
+                        wob.table,
+                        sets.join(", ")
+                    );
+                    self.query(&q)?;
+                    touched.push(id);
+                    out.push(json!({"id": id, "status": "updated"}));
+                }
+                OnConflict::Merge => {
+                    self.flush_rows(&ob, &insert, &consts, &mut doomed, &mut pending)?;
+                    known.insert(kid, (id, expires));
+                    let given: Vec<&String> = r.keys().filter(|k| !decl.key.contains(*k)).collect();
+                    let mut q = Q::new(self.now);
+                    let mut sets = vec![];
+                    if expired {
+                        for g in &given {
+                            let v = q.literal(&r[*g], decl.fields[*g].ty)?;
+                            sets.push(format!("\"f_{g}\" = {v}"));
+                        }
+                        if decl.expire_after_write.is_some() {
+                            for f in decl
+                                .fields
+                                .keys()
+                                .filter(|f| !decl.key.contains(*f) && !given.contains(f))
+                            {
+                                sets.push(format!("\"f_{f}\" = NULL"));
+                            }
+                        }
+                    } else if !given.is_empty() {
+                        let sel_cols = given
+                            .iter()
+                            .map(|g| format!("\"f_{g}\""))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let mut rq = Q::new(self.now);
+                        let rid = rq.int(id);
+                        rq.sql =
+                            format!("SELECT {sel_cols} FROM \"{}\" WHERE id = {rid}", wob.table);
+                        let existing = self.query(&rq)?.into_iter().next().ok_or_else(|| {
+                            Error::Unavailable("conflicting row disappeared during merge".into())
+                        })?;
+                        // Plain fields update only when every given non_decreasing field advances (or stays equal).
+                        let mut advances = true;
+                        for (idx, g) in given.iter().enumerate() {
+                            if decl.fields[*g].merge == Some(MergeRule::NonDecreasing) {
+                                let inc = &r[*g];
+                                if inc.is_null() {
+                                    advances = false;
+                                } else {
+                                    let ge = match (decl.fields[*g].ty, &existing[idx]) {
+                                        (_, V::Null) => true,
+                                        (FieldType::Int, V::I(old)) => {
+                                            inc.as_i64().is_some_and(|n| n >= *old)
+                                        }
+                                        (FieldType::Float, V::F(old)) => {
+                                            inc.as_f64().is_some_and(|n| n >= *old)
+                                        }
+                                        (FieldType::Float, V::I(old)) => {
+                                            inc.as_f64().is_some_and(|n| n >= *old as f64)
+                                        }
+                                        (FieldType::Timestamp, V::I(old)) => inc
+                                            .as_str()
+                                            .and_then(|s| lower::timestamp(s).ok())
+                                            .is_some_and(|n| n >= *old),
+                                        _ => false,
+                                    };
+                                    if !ge {
+                                        advances = false;
+                                    }
+                                }
+                            }
+                        }
+                        for (idx, g) in given.iter().enumerate() {
+                            let ty = decl.fields[*g].ty;
+                            let inc = &r[*g];
+                            match decl.fields[*g].merge {
+                                Some(MergeRule::AddOnly) => {
+                                    let merged = match (&existing[idx], inc) {
+                                        (V::Null, Value::Null) => Value::Null,
+                                        (V::Null, v) => v.clone(),
+                                        (V::T(old), Value::Null) => {
+                                            serde_json::from_str::<Value>(old)
+                                                .unwrap_or(Value::Null)
+                                        }
+                                        (V::T(old), Value::Array(arr)) => {
+                                            let mut set: BTreeSet<String> =
+                                                serde_json::from_str::<Vec<String>>(old)
+                                                    .unwrap_or_default()
+                                                    .into_iter()
+                                                    .collect();
+                                            for item in arr {
+                                                if let Some(s) = item.as_str() {
+                                                    set.insert(s.to_owned());
+                                                }
+                                            }
+                                            Value::Array(
+                                                set.into_iter().map(Value::String).collect(),
+                                            )
+                                        }
+                                        _ => inc.clone(),
+                                    };
+                                    let v = q.literal(&merged, ty)?;
+                                    sets.push(format!("\"f_{g}\" = {v}"));
+                                }
+                                Some(MergeRule::NonDecreasing) => {
+                                    if !inc.is_null() {
+                                        let keep_new = match (ty, &existing[idx]) {
+                                            (_, V::Null) => true,
+                                            (FieldType::Int, V::I(old)) => {
+                                                inc.as_i64().is_some_and(|n| n > *old)
+                                            }
+                                            (FieldType::Float, V::F(old)) => {
+                                                inc.as_f64().is_some_and(|n| n > *old)
+                                            }
+                                            (FieldType::Float, V::I(old)) => {
+                                                inc.as_f64().is_some_and(|n| n > *old as f64)
+                                            }
+                                            (FieldType::Timestamp, V::I(old)) => inc
+                                                .as_str()
+                                                .and_then(|s| lower::timestamp(s).ok())
+                                                .is_some_and(|n| n > *old),
+                                            _ => false,
+                                        };
+                                        if keep_new {
+                                            let v = q.literal(inc, ty)?;
+                                            sets.push(format!("\"f_{g}\" = {v}"));
+                                        }
+                                    }
+                                }
+                                None => {
+                                    if advances {
+                                        let v = q.literal(inc, ty)?;
+                                        sets.push(format!("\"f_{g}\" = {v}"));
+                                    }
+                                }
+                            }
                         }
                     }
                     sets.push(format!("version = {}", q.int(version)));

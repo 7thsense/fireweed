@@ -3186,3 +3186,186 @@ queues:
         "expected multiple bounded sweep calls, got {calls}"
     );
 }
+
+/// ADR-027 §14 suppression propagation: `insert ... on_conflict: merge`
+/// propagates a batch of suppression events and a cursor update in one program
+/// within API-008 limits, unions `add_only` `text_set` fields, takes the max
+/// of `non_decreasing` fields, updates plain fields only when `non_decreasing`
+/// fields advance, and converges identically regardless of event arrival order.
+pub fn suppression_propagation_converges_out_of_order<E: Harness>(e: &E) {
+    let schema: Schema = from_yaml(
+        r#"
+version: 1
+queues:
+  sends:
+    fields:
+      email: {type: text, index: true}
+tables:
+  suppression:
+    key: [address]
+    fields:
+      address:   {type: text}
+      reasons:   {type: text_set, merge: add_only, index: true}
+      lifted_at: {type: timestamp}
+      seq:       {type: int, merge: non_decreasing}
+  host_cursors:
+    key: [source]
+    fields:
+      source: {type: text}
+      seq:    {type: int, merge: non_decreasing}
+"#,
+    )
+    .unwrap();
+
+    // Run two spaces receiving the same events in opposite order (in-order vs out-of-order).
+    let run_order = |tag: &str, forward: bool| -> (Value, Value, Vec<Value>) {
+        let mut c = e.connect();
+        let sp = space(tag);
+        c.apply_schema(TENANT, &sp, &schema, None).unwrap();
+        c.set_now(Some("2030-01-01T00:00:00Z"));
+
+        // Event A (seq 10): bounce, not lifted.
+        let batch_a = json!({
+            "request_id": "prop-a",
+            "issued_at": "2030-01-01T00:00:00Z",
+            "statements": [
+                {
+                    "insert": {
+                        "into": "suppression",
+                        "on_conflict": "merge",
+                        "rows": [
+                            {"address": "alice@x", "reasons": ["bounce"], "lifted_at": null, "seq": 10},
+                            {"address": "bob@x", "reasons": ["stop"], "lifted_at": null, "seq": 11}
+                        ]
+                    }
+                },
+                {
+                    "insert": {
+                        "into": "host_cursors",
+                        "on_conflict": "merge",
+                        "rows": [{"source": "suppression", "seq": 11}]
+                    }
+                }
+            ]
+        });
+        // Event B (seq 20): complaint + lifted_at set on alice, plus 150 more contacts in one batch.
+        let mut rows_b = vec![json!({
+            "address": "alice@x",
+            "reasons": ["complaint"],
+            "lifted_at": "2030-01-01T00:05:00+00:00",
+            "seq": 20
+        })];
+        for i in 0..150 {
+            rows_b.push(json!({
+                "address": format!("bulk-{i:03}@x"),
+                "reasons": ["bounce"],
+                "lifted_at": null,
+                "seq": 21 + i
+            }));
+        }
+        let batch_b = json!({
+            "request_id": "prop-b",
+            "issued_at": "2030-01-01T00:00:00Z",
+            "statements": [
+                {
+                    "insert": {
+                        "into": "suppression",
+                        "on_conflict": "merge",
+                        "rows": rows_b
+                    }
+                },
+                {
+                    "insert": {
+                        "into": "host_cursors",
+                        "on_conflict": "merge",
+                        "rows": [{"source": "suppression", "seq": 170}]
+                    }
+                }
+            ]
+        });
+
+        let order = if forward {
+            [batch_a, batch_b]
+        } else {
+            [batch_b, batch_a]
+        };
+        for p in order {
+            let prog: Program = serde_json::from_value(p).unwrap();
+            let r = c.execute(TENANT, &sp, &prog).unwrap();
+            assert_eq!(r.status, Status::Committed);
+        }
+
+        let alice = run(
+            &mut c,
+            &sp,
+            "statements:\n  - select: {from: suppression, where: {eq: [address, alice@x]}, fields: [address, reasons, lifted_at, seq], limit: 1}\n",
+        );
+        let cursor = run(
+            &mut c,
+            &sp,
+            "statements:\n  - select: {from: host_cursors, where: {eq: [source, suppression]}, fields: [source, seq], limit: 1}\n",
+        );
+        // Indexed `contains` on merged `reasons` sees both "bounce" and "complaint".
+        let by_bounce = run(
+            &mut c,
+            &sp,
+            "statements:\n  - select: {from: suppression, where: {and: [{eq: [address, alice@x]}, {contains: [reasons, bounce]}]}, fields: [address], limit: 1}\n",
+        );
+        assert_eq!(rows(&by_bounce, 0).len(), 1);
+        let by_complaint = run(
+            &mut c,
+            &sp,
+            "statements:\n  - select: {from: suppression, where: {and: [{eq: [address, alice@x]}, {contains: [reasons, complaint]}]}, fields: [address], limit: 1}\n",
+        );
+        assert_eq!(rows(&by_complaint, 0).len(), 1);
+
+        // Send guard excludes suppressed bob@x and allows unsuppressed carol@x.
+        run(
+            &mut c,
+            &sp,
+            "request_id: enq\nstatements:\n  - insert: {into: sends, rows: [{key: s-bob, email: bob@x}, {key: s-carol, email: carol@x}]}\n",
+        );
+        let cl = run(
+            &mut c,
+            &sp,
+            r#"
+request_id: cl
+statements:
+  - claim:
+      from: sends
+      limit: 10
+      lease: 30s
+      worker: w
+      where: {not: {exists: {in: suppression, match: {address: {field: email}}}}}
+"#,
+        );
+        (
+            rows(&alice, 0)[0].clone(),
+            rows(&cursor, 0)[0].clone(),
+            rows(&cl, 0),
+        )
+    };
+
+    let (alice_fwd, cur_fwd, cl_fwd) = run_order("supp-fwd", true);
+    let (alice_rev, cur_rev, cl_rev) = run_order("supp-rev", false);
+
+    assert_eq!(
+        alice_fwd, alice_rev,
+        "out-of-order suppression must converge"
+    );
+    assert_eq!(
+        alice_fwd,
+        json!({
+            "address": "alice@x",
+            "reasons": ["bounce", "complaint"],
+            "lifted_at": "2030-01-01T00:05:00+00:00",
+            "seq": 20
+        })
+    );
+    assert_eq!(cur_fwd, json!({"source": "suppression", "seq": 170}));
+    assert_eq!(cur_fwd, cur_rev);
+    assert_eq!(cl_fwd.len(), 1);
+    assert_eq!(cl_fwd[0]["key"], "s-carol");
+    assert_eq!(cl_rev.len(), 1);
+    assert_eq!(cl_rev[0]["key"], "s-carol");
+}

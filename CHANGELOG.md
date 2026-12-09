@@ -6,6 +6,21 @@ tests the crates against PostgreSQL 18, publishes `fireweed-dsl`, `fireweed-post
 creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-postgres` was
 `fireweed-dsl-postgres` and `fireweed-turso` was `fireweed-dsl-local`.
 
+## [Unreleased]
+
+- `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`, `fireweed-conformance`:
+  added `insert ... on_conflict: merge` for keyed tables (`add_only` set union,
+  `non_decreasing` greatest, and monotonic plain-field updates), making ADR-027
+  §14 out-of-order suppression propagation expressible in one batched statement
+  and verified across PostgreSQL, Turso, and Turso with shipping.
+- `fireweed-turso`: added real subprocess `SIGKILL` crash tests (after local
+  `Tracked` commit before ack, mid-upload, and mid-checkpoint image upload) plus
+  torn/corrupted log-object restore refusal tests (`crates/fireweed-turso/tests/crash.rs`).
+- Perf harness: added multi-space `--spaces N|auto` support to
+  `scripts/perf/queue.py` (`SPACES` in `scripts/perf/run.sh`) and added
+  `scripts/perf/gates.py` for §3.8 gates B3, B4, P3, and B6 (idle RSS and epoch
+  takeover).
+
 ## [0.41.0] - 2026-12-09
 
 - `fireweed-umf`: bumped `umf-core` and `umf-codegen` to `0.10.17`, added

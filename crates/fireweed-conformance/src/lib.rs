@@ -251,6 +251,7 @@ macro_rules! suite {
             contract_limits_and_schema_refusals,
             request_id_issued_at_conflict_future_and_concurrent_replay,
             leased_break_unlimited_attempts_and_multi_call_sweep,
+            suppression_propagation_converges_out_of_order,
             site_examples_run_as_their_pages_describe,
             site_create_queue,
             site_enqueue_once,
