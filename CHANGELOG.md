@@ -8,7 +8,7 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 ## [Unreleased]
 
-- `fireweed-umf`: bumped `umf-core` and `umf-codegen` to `0.10.16`, added
+- `fireweed-umf`: bumped `umf-core` and `umf-codegen` to `0.10.17`, added
   `fireweed_umf::actions` (`pg_capabilities`, `turso_capabilities`,
   `check_admission`, `validate_sets_where`, `validate_sets_effect`,
   `parse_issued_at_ms`, `indexed_fields_for_table`) for `umf.actions.tx/2`,
