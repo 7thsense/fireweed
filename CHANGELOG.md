@@ -8,6 +8,18 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 ## [Unreleased]
 
+- `fireweed-turso`: moved Turso MVCC checkpointing off the commit path by
+  disabling automatic in-commit checkpoints (`mvcc_checkpoint_threshold = -1`),
+  running concurrent background `Passive` checkpoints every 4 MiB on a shared
+  worker pool via a custom `DurableStorage` wrapper that keeps shipped logical
+  logs intact, deferring generation-cutting `Truncate` checkpoints until after
+  the committing caller receives its reply (`Lane::run_reply`), raising the
+  default shipped generation threshold (`checkpoint_bytes`) from 4 MiB to
+  16 MiB to reduce image write amplification, and scaling default
+  `upload_threads` to `max(8, CPU count)`.
+- Perf harness: appended `db_bytes_per_item`, `ship_bytes_per_item`, and
+  `bytes_per_item` (`/proc/<pid>/io` `wchar` on Linux) to
+  `scripts/perf/queue.py`.
 - `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`, `fireweed-conformance`:
   added `insert ... on_conflict: merge` for keyed tables (`add_only` set union,
   `non_decreasing` greatest, and monotonic plain-field updates), making ADR-027

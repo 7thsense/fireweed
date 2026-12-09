@@ -369,11 +369,11 @@ impl Shipping {
             interval: Duration::from_millis(10),
             durable_wait: Duration::from_secs(10),
             max_unshipped_bytes: 64 << 20,
-            // Turso's own default (about 4 MB). Larger thresholds grow the
-            // in-memory MVCC store, and every index operation slows with it:
-            // at 16 MB a B2 pass ran at a quarter of the speed.
-            checkpoint_bytes: 4 << 20,
-            upload_threads: 8,
+            // Background Passive checkpoints flush MVCC memory every 4 MiB,
+            // so `checkpoint_bytes` bounds shipped generation size and image
+            // write amplification without growing the in-memory MVCC store.
+            checkpoint_bytes: 16 << 20,
+            upload_threads: std::thread::available_parallelism().map_or(8, |n| n.get().max(8)),
         }
     }
 }
@@ -1142,6 +1142,12 @@ impl SpaceShipper {
         let start = st.read_off;
         st.read_off = len;
         Ok(self.enqueue(&mut st, Work::Frames(range), start))
+    }
+
+    /// Whether a checkpoint image is currently being hashed or uploaded from
+    /// the database file.
+    pub(crate) fn is_imaging(&self) -> bool {
+        self.lock().imaging
     }
 
     /// Whether the log has passed the checkpoint threshold and the last

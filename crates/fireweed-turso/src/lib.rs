@@ -53,12 +53,12 @@ mod sql;
 mod upgrade_test;
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use fireweed_dsl::{Applied, Durability, Error, Program, Response, Result, Schema, Swept};
 use fireweed_dsl::{check, time};
@@ -93,6 +93,93 @@ impl Config {
     }
 }
 
+/// Logical log growth that triggers a concurrent background `Passive`
+/// checkpoint to keep Turso's in-memory MVCC store small without blocking
+/// commits.
+const PASSIVE_CHECKPOINT_BYTES: u64 = 4 << 20;
+
+/// Logical log size on a non-shipping space that triggers a post-reply
+/// `Truncate` checkpoint if continuous writes kept `Passive` checkpoints from
+/// reclaiming the logical log and WAL.
+const LOCAL_TRUNCATE_BYTES: u64 = 32 << 20;
+
+/// Minimum unflushed log bytes before running a pre-flush `Passive`
+/// checkpoint ahead of a `Truncate` checkpoint.
+const PREFLUSH_MIN_BYTES: u64 = 512 << 10;
+
+struct CheckpointerQueue {
+    jobs: VecDeque<sql::PassiveCheckpoint>,
+    closed: bool,
+}
+
+/// Shared background pool running concurrent `Passive` MVCC checkpoints for
+/// all spaces (zero per-space threads).
+struct Checkpointer {
+    q: Arc<(Mutex<CheckpointerQueue>, Condvar)>,
+}
+
+impl Checkpointer {
+    fn start() -> Self {
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
+        let q = Arc::new((
+            Mutex::new(CheckpointerQueue {
+                jobs: VecDeque::new(),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        for i in 0..threads {
+            let q = q.clone();
+            std::thread::Builder::new()
+                .name(format!("fireweed-turso-ckpt-{i}"))
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let (m, cv) = &*q;
+                            let mut g = m.lock().unwrap_or_else(|p| p.into_inner());
+                            loop {
+                                if let Some(j) = g.jobs.pop_front() {
+                                    break Some(j);
+                                }
+                                if g.closed {
+                                    break None;
+                                }
+                                g = cv.wait(g).unwrap_or_else(|p| p.into_inner());
+                            }
+                        };
+                        match job {
+                            Some(j) => {
+                                let _ = catch_unwind(AssertUnwindSafe(|| j.run()));
+                            }
+                            None => return,
+                        }
+                    }
+                })
+                .expect("spawn a checkpointer");
+        }
+        Self { q }
+    }
+
+    fn submit(&self, job: sql::PassiveCheckpoint) {
+        let (m, cv) = &*self.q;
+        let mut g = m.lock().unwrap_or_else(|p| p.into_inner());
+        if !g.closed {
+            g.jobs.push_back(job);
+            cv.notify_one();
+        }
+    }
+}
+
+impl Drop for Checkpointer {
+    fn drop(&mut self) {
+        let (m, cv) = &*self.q;
+        let mut g = m.lock().unwrap_or_else(|p| p.into_inner());
+        g.closed = true;
+        g.jobs.clear();
+        cv.notify_all();
+    }
+}
+
 struct OpenSpace {
     /// `None` after a failure that left the database in an unknown state:
     /// the next request opens it again ([`Session::ready`]).
@@ -106,6 +193,12 @@ struct OpenSpace {
     /// `fw_space` still holds that version. Cleared whenever a schema is
     /// applied.
     schema: Option<(i64, Arc<Schema>)>,
+    /// Logical log offset when the last background `Passive` checkpoint
+    /// started in the current generation.
+    last_passive_off: u64,
+    /// Whether a pre-flush `Passive` checkpoint has already been triggered
+    /// ahead of the current generation's `Truncate` checkpoint.
+    passive_pre_flushed: bool,
     _lock: File,
 }
 
@@ -144,6 +237,7 @@ struct Shared {
     /// Each open space's thread (see [`lane`]).
     lanes: Mutex<HashMap<SpaceKey, Arc<lane::Lane>>>,
     uploader: OnceLock<ship::Uploader>,
+    checkpointer: OnceLock<Checkpointer>,
     abandoned: AtomicBool,
 }
 
@@ -179,6 +273,7 @@ impl TursoExecutor {
                 grants: Mutex::new(HashMap::new()),
                 lanes: Mutex::new(HashMap::new()),
                 uploader: OnceLock::new(),
+                checkpointer: OnceLock::new(),
                 abandoned: AtomicBool::new(false),
             }),
         })
@@ -379,6 +474,8 @@ impl Session {
             shipper,
             released: false,
             schema: None,
+            last_passive_off: 0,
+            passive_pre_flushed: false,
             _lock: lock_file,
         })
     }
@@ -402,6 +499,7 @@ impl Session {
         };
         let Some(ship_cfg) = &cfg.shipping else {
             let mut db = open_db()?;
+            db.set_allow_truncate(true);
             for s in ddl::CATALOG {
                 db.batch(&if_not_exists(s))?;
             }
@@ -415,7 +513,7 @@ impl Session {
         let epoch = epoch.expect("an epoch whenever the engine ships");
         let opened = ship::SpaceShipper::open(ship_cfg, epoch, key, db_path, uploader)?;
         let mut db = open_db()?;
-        db.batch("PRAGMA mvcc_checkpoint_threshold = -1")?;
+        db.set_allow_truncate(false);
         for s in ddl::CATALOG {
             db.batch(&if_not_exists(s))?;
         }
@@ -456,6 +554,8 @@ impl Session {
         let (db, shipper) = self.open_db(key, &self.path(key).join("space.db"), epoch)?;
         sp.db = Some(db);
         sp.shipper = shipper;
+        sp.last_passive_off = 0;
+        sp.passive_pre_flushed = false;
         Ok(())
     }
 
@@ -472,20 +572,94 @@ impl Session {
         }
     }
 
-    /// Ships what a commit wrote; returns what `durable` waits on. A replay
-    /// waits on the commits before it, which hold the effects it reports.
+    fn checkpointer(&self) -> &Checkpointer {
+        self.shared.checkpointer.get_or_init(Checkpointer::start)
+    }
+
+    /// Captures what a commit wrote to the local log and returns what
+    /// `durable` waits on. A replay waits on the commits before it, which
+    /// hold the effects it reports. Checkpointing runs afterwards, off the
+    /// committing caller's path (see [`Session::maybe_checkpoint`]).
     fn settle(sp: &mut OpenSpace, replay: bool) -> Result<Wait> {
         let Some(sh) = sp.shipper.clone() else {
             return Ok(None);
         };
         let earlier = sh.watermarks().0;
-        let mut n = sh.after_commit()?;
-        if sh.checkpoint_due() {
-            sh.before_checkpoint()?;
-            sp.db().checkpoint()?;
-            n = sh.after_checkpoint()?;
-        }
+        let n = sh.after_commit()?;
         Ok(Some((sh, if replay { earlier } else { n })))
+    }
+
+    /// Drives background `Passive` MVCC checkpoints and, when shipping,
+    /// generation-cutting `Truncate` checkpoints after the committing caller
+    /// has already received its reply.
+    fn maybe_checkpoint(&self, sp: &mut OpenSpace) {
+        if let Some(sh) = sp.shipper.clone() {
+            let off = sp.db().log_offset();
+            if sh.checkpoint_due() {
+                if sp.db().is_checkpoint_running() {
+                    return;
+                }
+                if !sp.passive_pre_flushed
+                    && off.saturating_sub(sp.last_passive_off) >= PREFLUSH_MIN_BYTES
+                    && let Some(job) = sp.db().try_start_passive_checkpoint()
+                {
+                    sp.passive_pre_flushed = true;
+                    sp.last_passive_off = off;
+                    self.checkpointer().submit(job);
+                    return;
+                }
+                let ok = sh
+                    .before_checkpoint()
+                    .and_then(|()| sp.db().checkpoint())
+                    .and_then(|()| sh.after_checkpoint().map(drop));
+                match ok {
+                    Ok(()) => {
+                        sp.last_passive_off = 0;
+                        sp.passive_pre_flushed = false;
+                    }
+                    Err(_) => sp.close_db(),
+                }
+            } else if !sh.is_imaging()
+                && off.saturating_sub(sp.last_passive_off) >= PASSIVE_CHECKPOINT_BYTES
+                && let Some(job) = sp.db().try_start_passive_checkpoint()
+            {
+                sp.last_passive_off = off;
+                self.checkpointer().submit(job);
+            }
+        } else {
+            let off = sp.db().log_offset();
+            if off < sp.last_passive_off {
+                // A background `Passive` checkpoint reclaimed the log while idle.
+                sp.last_passive_off = 0;
+                sp.passive_pre_flushed = false;
+            }
+            if off >= LOCAL_TRUNCATE_BYTES {
+                if sp.db().is_checkpoint_running() {
+                    return;
+                }
+                if !sp.passive_pre_flushed
+                    && off.saturating_sub(sp.last_passive_off) >= PREFLUSH_MIN_BYTES
+                    && let Some(job) = sp.db().try_start_passive_checkpoint()
+                {
+                    sp.passive_pre_flushed = true;
+                    sp.last_passive_off = off;
+                    self.checkpointer().submit(job);
+                    return;
+                }
+                match sp.db().checkpoint() {
+                    Ok(()) => {
+                        sp.last_passive_off = 0;
+                        sp.passive_pre_flushed = false;
+                    }
+                    Err(_) => sp.close_db(),
+                }
+            } else if off.saturating_sub(sp.last_passive_off) >= PASSIVE_CHECKPOINT_BYTES
+                && let Some(job) = sp.db().try_start_passive_checkpoint()
+            {
+                sp.last_passive_off = off;
+                self.checkpointer().submit(job);
+            }
+        }
     }
 
     /// Runs `f` in a transaction on the space, commits, and ships. If `f`
@@ -508,7 +682,7 @@ impl Session {
         // On the space's own thread; this caller waits for its result.
         let this = self.clone();
         let key = key.clone();
-        lane.run(move || {
+        lane.run_reply(move |reply| {
             let mut g = lock(&h);
             let sp = &mut *g;
             // Between `BEGIN` and `COMMIT`.
@@ -552,23 +726,30 @@ impl Session {
                 } else {
                     None
                 };
-                Ok((out, wait))
+                Ok((out, wait, replay))
             }));
-            let panic = match r {
-                Ok(r) => return r,
-                Err(p) => p,
-            };
-            // Our own code panicked between statements: roll back. From
-            // inside Turso, or from `COMMIT` on, the database's state is
-            // unknown: close it, and the local files decide what committed
-            // when the next request opens it.
-            if uncommitted.get() && !sp.db().interrupted() {
-                sp.roll_back();
-            } else {
-                sp.close_db();
+            match r {
+                Ok(Ok((out, wait, replay))) => {
+                    reply.send(Ok((out, wait)));
+                    if write && !replay {
+                        let _ = catch_unwind(AssertUnwindSafe(|| this.maybe_checkpoint(sp)));
+                    }
+                }
+                Ok(Err(e)) => reply.send(Err(e)),
+                Err(panic) => {
+                    // Our own code panicked between statements: roll back. From
+                    // inside Turso, or from `COMMIT` on, the database's state is
+                    // unknown: close it, and the local files decide what committed
+                    // when the next request opens it.
+                    if uncommitted.get() && !sp.db().interrupted() {
+                        sp.roll_back();
+                    } else {
+                        sp.close_db();
+                    }
+                    drop(g);
+                    resume_unwind(panic);
+                }
             }
-            drop(g);
-            resume_unwind(panic)
         })
     }
 

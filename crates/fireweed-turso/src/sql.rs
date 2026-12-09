@@ -10,9 +10,10 @@
 use std::collections::HashMap;
 use std::num::NonZero;
 use std::path::Path;
-use std::sync::Arc;
 #[cfg(feature = "probe")]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::err::{DataPlaneError, DpResult};
@@ -164,12 +165,225 @@ impl Plans {
     }
 }
 
+/// Wraps Turso's MVCC logical-log storage so Fireweed controls when a
+/// checkpoint may truncate `space.db-log`:
+/// - On non-shipping spaces, background `Passive` checkpoints may truncate.
+/// - On shipping spaces, background `Passive` checkpoints flush MVCC memory to
+///   the B-tree without truncating the logical log (preserving contiguous byte
+///   ranges for `ship.rs`); only explicit `Truncate` checkpoints on the space
+///   lane set `allow_truncate = true` while running.
+#[derive(Debug)]
+struct FireweedStorage {
+    inner: turso_core::mvcc::persistent_storage::Storage,
+    allow_truncate: AtomicBool,
+    did_truncate: AtomicBool,
+}
+
+impl FireweedStorage {
+    fn new(inner: turso_core::mvcc::persistent_storage::Storage) -> Self {
+        Self {
+            inner,
+            allow_truncate: AtomicBool::new(true),
+            did_truncate: AtomicBool::new(false),
+        }
+    }
+
+    fn set_allow_truncate(&self, allow: bool) {
+        self.allow_truncate.store(allow, Ordering::Release);
+    }
+}
+
+impl turso_core::mvcc::persistent_storage::DurableStorage for FireweedStorage {
+    fn serialize_row_version(
+        &self,
+        log_record: &mut turso_core::mvcc::database::LogRecord,
+        row_id: &turso_core::mvcc::database::RowID,
+        row_version: &turso_core::mvcc::database::RowVersion,
+        portable_extension: Option<&[u8]>,
+    ) -> turso_core::Result<()> {
+        self.inner
+            .serialize_row_version(log_record, row_id, row_version, portable_extension)
+    }
+
+    fn serialize_database_header(
+        &self,
+        log_record: &mut turso_core::mvcc::database::LogRecord,
+        header: &turso_core::storage::sqlite3_ondisk::DatabaseHeader,
+    ) -> turso_core::Result<()> {
+        self.inner.serialize_database_header(log_record, header)
+    }
+
+    fn log_tx(
+        &self,
+        m: turso_core::mvcc::database::LogRecord,
+        on_serialization_complete: turso_core::mvcc::persistent_storage::logical_log::OnSerializationComplete<'_>,
+    ) -> turso_core::Result<(turso_core::Completion, u64)> {
+        self.inner.log_tx(m, on_serialization_complete)
+    }
+
+    fn upgrade_header_for_log_tx(
+        &self,
+        m: &turso_core::mvcc::database::LogRecord,
+    ) -> turso_core::Result<Option<turso_core::Completion>> {
+        self.inner.upgrade_header_for_log_tx(m)
+    }
+
+    fn sync(
+        &self,
+        sync_type: turso_core::io::FileSyncType,
+    ) -> turso_core::Result<turso_core::Completion> {
+        self.inner.sync(sync_type)
+    }
+
+    fn on_log_write_complete(&self) -> turso_core::Result<turso_core::Completion> {
+        self.inner.on_log_write_complete()
+    }
+
+    fn update_header(&self) -> turso_core::Result<turso_core::Completion> {
+        self.inner.update_header()
+    }
+
+    fn truncate(
+        &self,
+        checkpointed_through_ts: u64,
+    ) -> turso_core::Result<(
+        turso_core::Completion,
+        turso_core::mvcc::persistent_storage::LogicalLogTruncateOutcome,
+    )> {
+        if !self.allow_truncate.load(Ordering::Acquire) {
+            self.did_truncate.store(false, Ordering::Release);
+            let c = turso_core::Completion::new_trunc(|_| {});
+            c.complete(0);
+            return Ok((
+                c,
+                turso_core::mvcc::persistent_storage::LogicalLogTruncateOutcome::Retained,
+            ));
+        }
+        self.did_truncate.store(true, Ordering::Release);
+        self.inner.truncate(checkpointed_through_ts)
+    }
+
+    fn finish_truncate(&self) {
+        if self.did_truncate.swap(false, Ordering::AcqRel) {
+            self.inner.finish_truncate();
+        }
+    }
+
+    fn reset_to_fresh_header(&self) -> turso_core::Result<turso_core::Completion> {
+        self.inner.reset_to_fresh_header()
+    }
+
+    fn get_logical_log_file(&self) -> Arc<dyn turso_core::File> {
+        self.inner.get_logical_log_file()
+    }
+
+    fn logical_log_offset(&self) -> u64 {
+        self.inner.logical_log_offset()
+    }
+
+    fn should_checkpoint(&self) -> bool {
+        self.inner.should_checkpoint()
+    }
+
+    fn set_checkpoint_threshold(&self, threshold: i64) {
+        self.inner.set_checkpoint_threshold(threshold)
+    }
+
+    fn checkpoint_threshold(&self) -> i64 {
+        self.inner.checkpoint_threshold()
+    }
+
+    fn advance_logical_log_offset_after_success(&self, bytes: u64) -> turso_core::Result<()> {
+        self.inner.advance_logical_log_offset_after_success(bytes)
+    }
+
+    fn discard_pending_log_write(&self) -> turso_core::Result<()> {
+        self.inner.discard_pending_log_write()
+    }
+
+    fn restore_logical_log_state_after_recovery(&self, offset: u64, running_crc: u32) {
+        self.inner
+            .restore_logical_log_state_after_recovery(offset, running_crc)
+    }
+
+    fn set_header(&self, header: turso_core::mvcc::persistent_storage::logical_log::LogHeader) {
+        self.inner.set_header(header)
+    }
+
+    fn on_checkpoint_start(&self) -> turso_core::Result<()> {
+        self.inner.on_checkpoint_start()
+    }
+
+    fn on_checkpoint_end(
+        &self,
+        result: turso_core::Result<&turso_core::CheckpointResult>,
+    ) -> turso_core::Result<()> {
+        self.inner.on_checkpoint_end(result)
+    }
+}
+
+struct CheckpointGate {
+    busy: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl CheckpointGate {
+    fn new() -> Self {
+        Self {
+            busy: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        *self.busy.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn wait_idle(&self) {
+        let mut g = self.busy.lock().unwrap_or_else(|p| p.into_inner());
+        while *g {
+            g = self.cv.wait(g).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    fn finish(&self) {
+        let mut g = self.busy.lock().unwrap_or_else(|p| p.into_inner());
+        *g = false;
+        self.cv.notify_all();
+    }
+}
+
+/// A concurrent `Passive` MVCC checkpoint running off the space lane on a
+/// dedicated connection to the same database.
+pub struct PassiveCheckpoint {
+    conn: Arc<turso_core::Connection>,
+    gate: Arc<CheckpointGate>,
+}
+
+impl PassiveCheckpoint {
+    pub fn run(self) {
+        let _ = self.conn.checkpoint(turso_core::CheckpointMode::Passive {
+            upper_bound_inclusive: None,
+        });
+        // `Drop` releases `gate` even if `checkpoint` returns an error or panics.
+    }
+}
+
+impl Drop for PassiveCheckpoint {
+    fn drop(&mut self) {
+        self.gate.finish();
+    }
+}
+
 /// A space's database connection.
 pub struct Db {
-    // Field order matters: statements drop before the connection, the
-    // connection before the database.
+    // Field order matters: statements drop before the connections, the
+    // connections before the database.
     cache: HashMap<String, turso_core::Statement>,
     conn: Arc<turso_core::Connection>,
+    ckpt_conn: Arc<turso_core::Connection>,
+    storage: Arc<FireweedStorage>,
+    ckpt_gate: Arc<CheckpointGate>,
     _db: Arc<turso_core::Database>,
     sync: Option<bool>,
     timeout: Duration,
@@ -179,6 +393,12 @@ pub struct Db {
     pub fault: Option<Fault>,
     #[cfg(feature = "probe")]
     plans: Option<Plans>,
+}
+
+impl Drop for Db {
+    fn drop(&mut self) {
+        self.ckpt_gate.wait_idle();
+    }
 }
 
 /// What the next matching statement does, in tests.
@@ -198,17 +418,20 @@ pub enum Fault {
 const CACHE: usize = 512;
 
 impl Db {
-    /// Opens (creating if needed) a Turso database in MVCC mode.
+    /// Opens (creating if needed) a Turso database in MVCC mode with
+    /// passive checkpointing enabled and automatic in-commit checkpoints off.
     pub fn open(
         path: &Path,
         #[cfg(feature = "probe")] probe: Option<Arc<ScanProbe>>,
     ) -> DpResult<Self> {
-        use turso_core::{ConnectOpts, Database, IO, OpenOptions, SessionRole};
+        use turso_core::{
+            ConnectOpts, Database, DatabaseOpts, IO, OpenFlags, OpenOptions, SessionRole,
+        };
         use turso_sqlite::SqliteDialect;
         let p = path.to_str().ok_or_else(|| unavailable("non-UTF-8 path"))?;
         let io: Arc<dyn IO> = Arc::new(turso_core::PlatformIO::new().map_err(unavailable)?);
         // The journal mode is a persistent database property: set it once on
-        // a plain open, then reopen with MVCC in effect.
+        // a plain open, then reopen with MVCC + custom DurableStorage in effect.
         {
             let db = Database::open(io.clone(), p, OpenOptions::new(Arc::new(SqliteDialect)))
                 .map_err(unavailable)?;
@@ -219,15 +442,40 @@ impl Db {
                 .map_err(unavailable)?;
             c.close().map_err(unavailable)?;
         }
-        let opts = OpenOptions::new(Arc::new(SqliteDialect));
+        let log_path = path.with_extension("db-log");
+        let log_str = log_path
+            .to_str()
+            .ok_or_else(|| unavailable("non-UTF-8 log path"))?;
+        let log_file = io
+            .open_file(log_str, OpenFlags::default(), false)
+            .map_err(unavailable)?;
+        let storage = Arc::new(FireweedStorage::new(
+            turso_core::mvcc::persistent_storage::Storage::new(log_file, io.clone(), None),
+        ));
+        let durable: Arc<dyn turso_core::mvcc::persistent_storage::DurableStorage> =
+            storage.clone();
+        let opts = OpenOptions::new(Arc::new(SqliteDialect))
+            .db_opts(
+                DatabaseOpts::new()
+                    .with_mvcc(true)
+                    .with_experimental_mvcc_passive_checkpoint(true),
+            )
+            .durable_storage(durable);
         let db = Database::open(io, p, opts).map_err(unavailable)?;
         let conn = db
             .connect(ConnectOpts::new(SessionRole::Superuser))
             .map_err(unavailable)?;
         conn.set_query_timeout(STATEMENT_TIMEOUT);
+        let ckpt_conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .map_err(unavailable)?;
+        ckpt_conn.set_query_timeout(Duration::ZERO);
         let mut s = Self {
             cache: HashMap::new(),
             conn,
+            ckpt_conn,
+            storage,
+            ckpt_gate: Arc::new(CheckpointGate::new()),
             _db: db,
             sync: None,
             timeout: STATEMENT_TIMEOUT,
@@ -240,6 +488,10 @@ impl Db {
                 scans: HashMap::new(),
             }),
         };
+        // Never run an automatic checkpoint inside COMMIT; Fireweed drives
+        // concurrent Passive checkpoints off the commit path and explicit
+        // Truncate checkpoints when cutting a new shipped generation.
+        s.batch("PRAGMA mvcc_checkpoint_threshold = -1")?;
         s.set_sync(true)?;
         Ok(s)
     }
@@ -412,8 +664,58 @@ impl Db {
         self.batch("ROLLBACK")
     }
 
-    /// Runs a `TRUNCATE` checkpoint, outside a transaction.
+    /// Lock-free logical log size in bytes.
+    pub fn log_offset(&self) -> u64 {
+        use turso_core::mvcc::persistent_storage::DurableStorage;
+        self.storage.logical_log_offset()
+    }
+
+    /// Controls whether passive checkpoints may truncate the logical log.
+    pub fn set_allow_truncate(&self, allow: bool) {
+        self.storage.set_allow_truncate(allow);
+    }
+
+    /// Whether a background `Passive` checkpoint is currently running.
+    pub fn is_checkpoint_running(&self) -> bool {
+        self.ckpt_gate.is_busy()
+    }
+
+    /// Waits for any in-flight background `Passive` checkpoint to finish.
+    pub fn wait_checkpoint_idle(&self) {
+        self.ckpt_gate.wait_idle();
+    }
+
+    /// Claims the background checkpoint slot and returns a runnable handle,
+    /// or `None` if a passive checkpoint is already in flight.
+    pub fn try_start_passive_checkpoint(&self) -> Option<PassiveCheckpoint> {
+        let mut g = self
+            .ckpt_gate
+            .busy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if *g {
+            return None;
+        }
+        *g = true;
+        Some(PassiveCheckpoint {
+            conn: self.ckpt_conn.clone(),
+            gate: self.ckpt_gate.clone(),
+        })
+    }
+
+    /// Runs a `TRUNCATE` checkpoint, outside a transaction. Waits for any
+    /// background passive checkpoint first and temporarily enables logical
+    /// log truncation so both WAL and logical log are cleared.
     pub fn checkpoint(&mut self) -> DpResult<()> {
+        struct Restore(Arc<FireweedStorage>, bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                self.0.set_allow_truncate(self.1);
+            }
+        }
+        self.wait_checkpoint_idle();
+        let prev = self.storage.allow_truncate.swap(true, Ordering::AcqRel);
+        let _restore = Restore(self.storage.clone(), prev);
         self.call(|db| {
             // Checkpoints are maintenance work, not a DSL statement.
             db.conn.set_query_timeout(Duration::ZERO);

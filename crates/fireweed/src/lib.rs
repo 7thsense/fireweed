@@ -22,9 +22,9 @@
 //!                           #   each space the control plane grants
 //!   interval_ms: 10         # the default: how long commits gather per put
 //!   durable_wait_ms: 10000  # the default: how long `durable` waits
-//!   checkpoint_bytes: 4194304  # the default: log size that starts a checkpoint;
-//!                           #   smaller means shorter, more frequent stalls
-//!   upload_threads: 8       # the default: threads storing the spaces' logs
+//!   checkpoint_bytes: 16777216  # the default (16 MiB): log size that starts a
+//!                           #   shipped checkpoint generation
+//!   upload_threads: 8       # default: max(8, CPU count); threads storing logs
 //!   put_delay_ms: 0         # the default: added before each put, to model
 //!                           #   object-storage latency in tests
 //! ```
@@ -105,12 +105,12 @@ pub struct ShipConfig {
     pub interval_ms: Option<u64>,
     #[serde(default)]
     pub durable_wait_ms: Option<u64>,
-    /// The local log size that starts an engine checkpoint (default 4 MiB).
-    /// A checkpoint stops the space's writes while Turso runs it, for a time
-    /// that grows with the log it clears.
+    /// The local log size that starts a shipped checkpoint generation
+    /// (default 16 MiB). Background passive checkpoints keep MVCC memory
+    /// flushed every 4 MiB without blocking commits.
     #[serde(default)]
     pub checkpoint_bytes: Option<u64>,
-    /// Threads storing the spaces' logs (default 8).
+    /// Threads storing the spaces' logs (default: max(8, CPU count)).
     #[serde(default)]
     pub upload_threads: Option<usize>,
     /// Added before each put, to model object-storage latency in tests.
