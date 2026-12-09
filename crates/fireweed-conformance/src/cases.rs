@@ -3369,3 +3369,186 @@ statements:
     assert_eq!(cl_rev.len(), 1);
     assert_eq!(cl_rev[0]["key"], "s-carol");
 }
+
+/// Keyed tables may declare a user field named `id`, and stepped `update` /
+/// `delete` with `step_by: key` pages strictly in declared key order even when
+/// rows were inserted out of key order (API-008 §Tables, §update, §delete).
+pub fn keyed_table_user_id_and_key_ordered_stepping<E: Harness>(e: &E) {
+    let mut c = e.connect();
+    let sp = space("key-step");
+    let schema: Schema = from_yaml(
+        r#"
+version: 1
+tables:
+  entries:
+    key: [id]
+    fields:
+      id:     {type: text}
+      week:   {type: text, index: true}
+      locked: {type: bool}
+  pairs:
+    key: [grp, seq]
+    fields:
+      grp:  {type: text}
+      seq:  {type: int}
+      done: {type: bool}
+"#,
+    )
+    .unwrap();
+    c.apply_schema(TENANT, &sp, &schema, None).unwrap();
+
+    // Insert intentionally out of key order so row id order != key order.
+    run(
+        &mut c,
+        &sp,
+        r#"
+request_id: seed
+statements:
+  - insert:
+      into: entries
+      rows:
+        - {id: e-3, week: w1, locked: false}
+        - {id: e-1, week: w1, locked: false}
+        - {id: e-4, week: w1, locked: false}
+        - {id: e-2, week: w1, locked: false}
+  - insert:
+      into: pairs
+      rows:
+        - {grp: g1, seq: 30, done: false}
+        - {grp: g1, seq: 10, done: false}
+        - {grp: g1, seq: 20, done: false}
+"#,
+    );
+
+    // Step 1: lock first 2 entries in key order -> must lock e-1, e-2 (not e-3, e-1!).
+    let p1 = program(
+        &mut c,
+        &sp,
+        r#"
+request_id: step1
+statements:
+  - update:
+      target: entries
+      where: {and: [{eq: [week, w1]}, {eq: [locked, false]}]}
+      set: {locked: true}
+      limit: 2
+      on_limit: step
+      step_by: key
+"#,
+    );
+    let r1 = c.execute(TENANT, &sp, &p1).unwrap();
+    let StatementResult::Affected(a1) = r1.statement_result(&p1, 0).unwrap() else {
+        panic!("expected Affected");
+    };
+    assert_eq!(a1.matched, 2);
+    assert_eq!(a1.more, Some(true));
+    assert_eq!(a1.last_key, Some(json!("e-2")));
+
+    let locked_after_1 = run(
+        &mut c,
+        &sp,
+        r#"
+statements:
+  - select:
+      from: entries
+      where: {and: [{eq: [week, w1]}, {eq: [locked, true]}]}
+      fields: [id]
+      order_by: [{field: id}]
+      limit: 10
+"#,
+    );
+    let locked_rows = rows(&locked_after_1, 0);
+    let ids1: Vec<&str> = locked_rows
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids1, vec!["e-1", "e-2"]);
+
+    // Step 2: resume with {gt: [id, "e-2"]} -> locks e-3, e-4 with more: None, last_key: "e-4".
+    let p2 = program(
+        &mut c,
+        &sp,
+        r#"
+request_id: step2
+statements:
+  - update:
+      target: entries
+      where: {and: [{eq: [week, w1]}, {eq: [locked, false]}, {gt: [id, e-2]}]}
+      set: {locked: true}
+      limit: 2
+      on_limit: step
+      step_by: key
+"#,
+    );
+    let r2 = c.execute(TENANT, &sp, &p2).unwrap();
+    let StatementResult::Affected(a2) = r2.statement_result(&p2, 0).unwrap() else {
+        panic!("expected Affected");
+    };
+    assert_eq!(a2.matched, 2);
+    assert_eq!(a2.more, None);
+    assert_eq!(a2.last_key, Some(json!("e-4")));
+
+    // Stepped delete in key order on entries: first page deletes e-1, e-2.
+    let d1 = program(
+        &mut c,
+        &sp,
+        r#"
+request_id: del1
+statements:
+  - delete:
+      target: entries
+      where: {eq: [week, w1]}
+      limit: 2
+      on_limit: step
+      step_by: key
+"#,
+    );
+    let rd1 = c.execute(TENANT, &sp, &d1).unwrap();
+    let StatementResult::Affected(ad1) = rd1.statement_result(&d1, 0).unwrap() else {
+        panic!("expected Affected");
+    };
+    assert_eq!(ad1.matched, 2);
+    assert_eq!(ad1.more, Some(true));
+    assert_eq!(ad1.last_key, Some(json!("e-2")));
+
+    let rem = run(
+        &mut c,
+        &sp,
+        r#"
+statements:
+  - select:
+      from: entries
+      where: {eq: [week, w1]}
+      fields: [id]
+      order_by: [{field: id}]
+      limit: 10
+"#,
+    );
+    let rem_rows = rows(&rem, 0);
+    let rem_ids: Vec<&str> = rem_rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(rem_ids, vec!["e-3", "e-4"]);
+
+    // Composite key step_by: key returns last_key as an object in declared key order.
+    let cp1 = program(
+        &mut c,
+        &sp,
+        r#"
+request_id: comp1
+statements:
+  - update:
+      target: pairs
+      where: {eq: [grp, g1]}
+      set: {done: true}
+      limit: 2
+      on_limit: step
+      step_by: key
+"#,
+    );
+    let rcp1 = c.execute(TENANT, &sp, &cp1).unwrap();
+    let StatementResult::Affected(acp1) = rcp1.statement_result(&cp1, 0).unwrap() else {
+        panic!("expected Affected");
+    };
+    assert_eq!(acp1.matched, 2);
+    assert_eq!(acp1.more, Some(true));
+    assert_eq!(acp1.last_key, Some(json!({"grp": "g1", "seq": 20})));
+}

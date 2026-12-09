@@ -609,15 +609,16 @@ impl Session {
         Ok(Some((sh, if replay { earlier } else { n })))
     }
 
-    /// Drives background `Passive` MVCC checkpoints and, when shipping,
-    /// generation-cutting `Truncate` checkpoints after the committing caller
-    /// has already received its reply.
-    fn maybe_checkpoint(&self, sp: &mut OpenSpace) {
+    /// Handles fast checkpoint bookkeeping (resetting counters and submitting
+    /// non-blocking background `Passive` MVCC checkpoints) before replying to
+    /// the caller, and returns `true` only when a synchronous `Truncate`
+    /// checkpoint must run after `reply.send`.
+    fn prepare_checkpoint(&self, sp: &mut OpenSpace) -> bool {
         if let Some(sh) = sp.shipper.clone() {
             let off = sp.db().log_offset();
             if sh.checkpoint_due() {
                 if sp.db().is_checkpoint_running() {
-                    return;
+                    return false;
                 }
                 if !sp.passive_pre_flushed
                     && off.saturating_sub(sp.last_passive_off) >= PREFLUSH_MIN_BYTES
@@ -626,25 +627,18 @@ impl Session {
                     sp.passive_pre_flushed = true;
                     sp.last_passive_off = off;
                     self.checkpointer().submit(job);
-                    return;
+                    return false;
                 }
-                let ok = sh
-                    .before_checkpoint()
-                    .and_then(|()| sp.db().checkpoint())
-                    .and_then(|()| sh.after_checkpoint().map(drop));
-                match ok {
-                    Ok(()) => {
-                        sp.last_passive_off = 0;
-                        sp.passive_pre_flushed = false;
-                    }
-                    Err(_) => sp.close_db(),
+                true
+            } else {
+                if !sh.is_imaging()
+                    && off.saturating_sub(sp.last_passive_off) >= PASSIVE_CHECKPOINT_BYTES
+                    && let Some(job) = sp.db().try_start_passive_checkpoint()
+                {
+                    sp.last_passive_off = off;
+                    self.checkpointer().submit(job);
                 }
-            } else if !sh.is_imaging()
-                && off.saturating_sub(sp.last_passive_off) >= PASSIVE_CHECKPOINT_BYTES
-                && let Some(job) = sp.db().try_start_passive_checkpoint()
-            {
-                sp.last_passive_off = off;
-                self.checkpointer().submit(job);
+                false
             }
         } else {
             let off = sp.db().log_offset();
@@ -655,7 +649,7 @@ impl Session {
             }
             if off >= LOCAL_TRUNCATE_BYTES {
                 if sp.db().is_checkpoint_running() {
-                    return;
+                    return false;
                 }
                 if !sp.passive_pre_flushed
                     && off.saturating_sub(sp.last_passive_off) >= PREFLUSH_MIN_BYTES
@@ -664,20 +658,43 @@ impl Session {
                     sp.passive_pre_flushed = true;
                     sp.last_passive_off = off;
                     self.checkpointer().submit(job);
-                    return;
+                    return false;
                 }
-                match sp.db().checkpoint() {
-                    Ok(()) => {
-                        sp.last_passive_off = 0;
-                        sp.passive_pre_flushed = false;
-                    }
-                    Err(_) => sp.close_db(),
+                true
+            } else {
+                if off.saturating_sub(sp.last_passive_off) >= PASSIVE_CHECKPOINT_BYTES
+                    && let Some(job) = sp.db().try_start_passive_checkpoint()
+                {
+                    sp.last_passive_off = off;
+                    self.checkpointer().submit(job);
                 }
-            } else if off.saturating_sub(sp.last_passive_off) >= PASSIVE_CHECKPOINT_BYTES
-                && let Some(job) = sp.db().try_start_passive_checkpoint()
-            {
-                sp.last_passive_off = off;
-                self.checkpointer().submit(job);
+                false
+            }
+        }
+    }
+
+    /// Runs the synchronous generation-cutting `Truncate` checkpoint after the
+    /// committing caller has already received its reply.
+    fn run_truncate_checkpoint(sp: &mut OpenSpace) {
+        if let Some(sh) = sp.shipper.clone() {
+            let ok = sh
+                .before_checkpoint()
+                .and_then(|()| sp.db().checkpoint())
+                .and_then(|()| sh.after_checkpoint().map(drop));
+            match ok {
+                Ok(()) => {
+                    sp.last_passive_off = 0;
+                    sp.passive_pre_flushed = false;
+                }
+                Err(_) => sp.close_db(),
+            }
+        } else {
+            match sp.db().checkpoint() {
+                Ok(()) => {
+                    sp.last_passive_off = 0;
+                    sp.passive_pre_flushed = false;
+                }
+                Err(_) => sp.close_db(),
             }
         }
     }
@@ -750,18 +767,21 @@ impl Session {
             }));
             match r {
                 Ok(Ok((out, wait, replay))) => {
-                    if write && !replay {
+                    if write && !replay && this.prepare_checkpoint(sp) {
                         reply.send(Ok((out, wait)));
-                        let _ = catch_unwind(AssertUnwindSafe(|| this.maybe_checkpoint(sp)));
+                        let _ =
+                            catch_unwind(AssertUnwindSafe(|| Self::run_truncate_checkpoint(sp)));
                     } else {
                         drop(g);
                         drop(h);
+                        drop(this);
                         reply.send(Ok((out, wait)));
                     }
                 }
                 Ok(Err(e)) => {
                     drop(g);
                     drop(h);
+                    drop(this);
                     reply.send(Err(e));
                 }
                 Err(panic) => {
@@ -775,6 +795,8 @@ impl Session {
                         sp.close_db();
                     }
                     drop(g);
+                    drop(h);
+                    drop(this);
                     resume_unwind(panic);
                 }
             }

@@ -151,10 +151,13 @@ A table holds keyed or sequenced rows. Every row has system columns `id`,
 `updated_at` and, when `expire_after_write` is set, `expires_at`.
 
 - **Keyed tables** declare `key: [field, …]`. Key fields are non-null and
-  uniquely identify a live row.
+  uniquely identify a live row. Because declared columns are stored separately
+  (`f_<name>`), a keyed table may declare a user field named `id` (for example
+  as its business key); in DSL predicates, `set`, `fields`, and `insert` rows
+  that declared field shadows the internal integer row `id`.
 - **Sequenced tables** declare `sequenced: true` and no `key`. Ids are
-  assigned gaplessly in commit order (ADR-027 D16). Rows of a sequenced
-  table are immutable (no `update`).
+  assigned gaplessly in commit order (ADR-027 D16), so `id` remains a reserved
+  system column. Rows of a sequenced table are immutable (no `update`).
 
 Field `merge` rules (tables only, ADR-027 D20):
 - `add_only` (`text_set`): updates may add elements, never remove them;
@@ -487,28 +490,35 @@ update:
   leased: skip                  # queues: skip (default), preserve, or break
   limit: 1000                   # default 1000, max 10000
   on_limit: reject              # reject (default) or step
+  step_by: id                   # id (default) or key (keyed tables with on_limit: step)
   expect: {min: 1, max: 1}      # optional; on_unmet: reject (default) or report
   override_merge: false
 ```
 
-Locks up to `limit + 1` matching rows in `id` order, checks `limit` and
-`expect`, and applies `set` and `body`. For lease-fenced updates (checking
-`token` and optionally extending the lease), use [`renew`](#renew).
+Locks up to `limit + 1` matching rows in `id` order (or declared `key` order
+when `step_by: key`), checks `limit` and `expect`, and applies `set` and `body`.
+For lease-fenced updates (checking `token` and optionally extending the lease),
+use [`renew`](#renew).
 
 - **Queue `leased` policy** (for unexpired leased items): `skip` excludes
   them; `preserve` mutates fields/body while keeping the lease; `break`
   clears the lease and returns items to `pending` (operator repair).
 - **Limits:** if more than `limit` rows match, `reject` rejects with
-  `limit_exceeded`; `step` updates the first `limit` rows in `id` order and
-  returns `more: true` and `last` (the caller resumes with `{gt: [id, last]}`
-  in a new program).
+  `limit_exceeded`; `step` updates the first `limit` rows in `step_by` order
+  and returns `more: true`, `last` (row id), and — when `step_by: key` on a
+  keyed table — `last_key` (scalar key value for a single-column key or key
+  object for a composite key). The caller resumes with `{gt: [id, last]}` (for
+  `step_by: id`) or the key-order predicate past `last_key` (for `step_by: key`)
+  in a new program. `step_by: key` requires `on_limit: step` and a keyed table;
+  text key columns compare in canonical UTF-8 byte order (`COLLATE "C"` /
+  `BINARY`).
 - **`expect`:** bounds the matched count (`min` and/or `max`). If unmet,
   `on_unmet: reject` (default) rejects with `expect_unmet`;
   `on_unmet: report` changes nothing for this statement, reports
   `met: false`, and lets the rest of the program commit. When `expect` is
   present, results carry `met: true | false`.
 
-Result: `{matched, met?, more?, last?}`.
+Result: `{matched, met?, more?, last?, last_key?}`.
 
 ### `delete`
 
@@ -519,17 +529,19 @@ delete:
   leased: any                   # queues: any (default), or skip
   limit: 1000                   # default 1000, max 10000
   on_limit: reject              # reject (default) or step
+  step_by: id                   # id (default) or key (keyed tables with on_limit: step)
   expect: {min: 1, max: 1}      # optional; on_unmet: reject (default) or report
 ```
 
-Symmetric with `update`: locks up to `limit + 1` matching rows in `id`
-order, checks `limit` and `expect`, and deletes them. On queues,
-`leased: any` (default) deletes items in any state; `leased: skip` leaves
-items with unexpired leases alone. `on_limit: step` deletes the first
-`limit` rows in `id` order and returns `more: true` and `last`, so bulk
-deletes and run retirement never stall claims behind one large write.
+Symmetric with `update`: locks up to `limit + 1` matching rows in `step_by`
+order (`id` by default, or declared `key` order when `step_by: key`), checks
+`limit` and `expect`, and deletes them. On queues, `leased: any` (default)
+deletes items in any state; `leased: skip` leaves items with unexpired leases
+alone. `on_limit: step` deletes the first `limit` rows and returns `more: true`,
+`last` (and `last_key` when `step_by: key`), so bulk deletes and run retirement
+never stall claims behind one large write.
 
-Result: `{matched, met?, more?, last?}`.
+Result: `{matched, met?, more?, last?, last_key?}`.
 
 ### `assert`
 
@@ -827,7 +839,7 @@ durability remain on `Response`.
 | `insert` | `Insert(Vec<InsertItem>)` — `id`, optional `key`, `InsertStatus` (`Inserted`, `Exists`, `Updated`) |
 | `claim` | `Claim(Vec<ClaimItem>)` — `id`, `token` and `Option<ClaimSnapshot>` (the item's other fields); the snapshot is `None` only when a replayed claim's item no longer exists. `Response::replayed` tells a replay from a fresh grant |
 | `settle`, `renew` | `LeaseItems(Vec<LeaseItemResult>)` — `id`, `LeaseStatus` (`Applied` — wire `ok` — or `Stale`), and the new `version` of an item `renew` applied to |
-| `update`, `delete`, `assert` | `Affected { matched, met, more, last }` |
+| `update`, `delete`, `assert` | `Affected { matched, met, more, last, last_key }` |
 | `select`, `read` | `Rows(Vec<BTreeMap<String, Value>>)` |
 | `pause`, `resume` | `Empty` (wire `{}`) |
 

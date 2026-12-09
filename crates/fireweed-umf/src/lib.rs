@@ -215,18 +215,28 @@ fn queue_columns() -> Vec<Column> {
     ]
 }
 
-/// Table system columns (API-008 §Tables).
-fn table_columns() -> Vec<Column> {
+/// Table system columns (API-008 §Tables). When a keyed table declares a user
+/// field named `id` (stored in `f_id`), the internal identity column keeps SQL
+/// name `id` while its UMF field element is named `fw_id` to avoid colliding
+/// with `<table_name>.id`.
+fn table_columns(has_user_id: bool) -> Vec<Column> {
     TABLE_COLUMNS
         .iter()
-        .map(|(name, ty)| Column {
-            name: (*name).into(),
-            column: (*name).into(),
-            ty: *ty,
-            required: *name != "expires_at",
-            identity: *name == "id",
-            merge: None,
-            allowed: None,
+        .map(|(name, ty)| {
+            let elem_name = if has_user_id && *name == "id" {
+                "fw_id"
+            } else {
+                *name
+            };
+            Column {
+                name: elem_name.into(),
+                column: (*name).into(),
+                ty: *ty,
+                required: *name != "expires_at",
+                identity: *name == "id",
+                merge: None,
+                allowed: None,
+            }
         })
         .collect()
 }
@@ -340,11 +350,16 @@ fn elements_of(module: &str, o: &Object<'_>, elements: &mut Vec<Json>) {
             }));
         }
     }
+    let sys_id = o
+        .columns
+        .iter()
+        .find(|c| c.identity)
+        .map_or("id", |c| c.name.as_str());
     let mut keys = vec![json!({
         "id": "id",
         "name": "id",
         "primary": true,
-        "fields": [reference(module, &element_id(o.name, "id"))]
+        "fields": [reference(module, &element_id(o.name, sys_id))]
     })];
     if !o.key.is_empty() {
         keys.push(json!({
@@ -429,6 +444,11 @@ fn table_of(module: &str, o: &Object<'_>) -> Json {
         expires["where"] = not_null("expires_at");
         indexes.push(expires);
     }
+    let sys_id = o
+        .columns
+        .iter()
+        .find(|c| c.identity)
+        .map_or("id", |c| c.name.as_str());
     for (n, ty) in &o.indexed {
         let suffix = format!("f_{n}");
         if *ty == FieldType::TextSet {
@@ -436,7 +456,7 @@ fn table_of(module: &str, o: &Object<'_>) -> Json {
             gin["method"] = json!("gin");
             indexes.push(gin);
         } else {
-            indexes.push(index(&suffix, vec![field(n), field("id")]));
+            indexes.push(index(&suffix, vec![field(n), field(sys_id)]));
         }
     }
     let rules = |kind: &str| {
@@ -489,7 +509,7 @@ pub fn export(s: &Schema, names: &Names) -> Json {
         });
     }
     for (n, t) in &s.tables {
-        let mut columns = table_columns();
+        let mut columns = table_columns(t.fields.contains_key("id"));
         columns.extend(declared(&t.fields, &t.key));
         objects.push(Object {
             name: n,
@@ -816,7 +836,7 @@ pub fn derive(doc: &Json) -> Result<(Schema, Names)> {
                     .collect()
             })
             .unwrap_or_default();
-        let mut fields = declared_fields(module, n, table_columns().len(), &p)?;
+        let mut fields = declared_fields(module, n, TABLE_COLUMNS.len(), &p)?;
         // The key's unique index leads with its first field, so that field is
         // indexed even though it has no index of its own.
         if let Some(first) = key.first().and_then(|k| fields.get_mut(k)) {

@@ -69,7 +69,10 @@ jobs:
           grep -q "^## \[$version\]" CHANGELOG.md || { echo "CHANGELOG.md has no [$version] section" >&2; exit 1; }
 
       - name: Test against PostgreSQL 18
-        run: cargo test --workspace --locked
+        run: |
+          cargo test --workspace --locked
+          cargo test --locked -p fireweed-postgres -p fireweed-umf -- --ignored
+          cargo test --locked -p fireweed --test open postgres -- --exact --ignored
 
       # Only the published crates; fireweed-conformance and fireweed-cli are `publish = false`.
       - name: Package the published crates

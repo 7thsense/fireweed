@@ -50,9 +50,19 @@ pub const QUEUE_COLUMNS: &[(&str, FieldType)] = &[
     ("body", FieldType::Json),
 ];
 
-/// A table's system columns.
+/// A table's system columns (all reserved on sequenced tables; keyed tables may
+/// declare a user field named `id`, which is stored in `f_id` and shadows the
+/// internal row id in DSL expressions).
 pub const TABLE_COLUMNS: &[(&str, FieldType)] = &[
     ("id", FieldType::Int),
+    ("version", FieldType::Int),
+    ("created_at", FieldType::Timestamp),
+    ("updated_at", FieldType::Timestamp),
+    ("expires_at", FieldType::Timestamp),
+];
+
+/// System columns always reserved on keyed tables.
+pub const KEYED_TABLE_SYSTEM_COLUMNS: &[(&str, FieldType)] = &[
     ("version", FieldType::Int),
     ("created_at", FieldType::Timestamp),
     ("updated_at", FieldType::Timestamp),
@@ -81,7 +91,12 @@ pub fn schema(s: &Schema) -> Result<()> {
         }
     }
     for (tn, t) in &s.tables {
-        fields(tn, &t.fields, TABLE_COLUMNS)?;
+        let reserved = if t.sequenced {
+            TABLE_COLUMNS
+        } else {
+            KEYED_TABLE_SYSTEM_COLUMNS
+        };
+        fields(tn, &t.fields, reserved)?;
         if t.sequenced && !t.key.is_empty() {
             return invalid(format!("table {tn}: a sequenced table has no key"));
         }
@@ -487,6 +502,7 @@ pub struct RUpdate {
     pub leased: LeasedPolicy,
     pub limit: u32,
     pub on_limit: OnLimit,
+    pub step_by: StepOrder,
     pub expect: Option<Expect>,
     pub override_merge: bool,
 }
@@ -498,6 +514,7 @@ pub struct RDelete {
     pub leased: DeleteLeasedPolicy,
     pub limit: u32,
     pub on_limit: OnLimit,
+    pub step_by: StepOrder,
     pub expect: Option<Expect>,
 }
 
@@ -668,6 +685,13 @@ impl Ctx<'_> {
     }
 
     fn column(&self, name: &str) -> Result<Column> {
+        if let Some(f) = self.declared().get(name) {
+            return Ok(Column {
+                name: name.into(),
+                system: false,
+                ty: f.ty,
+            });
+        }
         let system = match self.obj.kind() {
             Kind::Queue => QUEUE_COLUMNS,
             Kind::Table => TABLE_COLUMNS,
@@ -679,14 +703,7 @@ impl Ctx<'_> {
                 ty: *t,
             });
         }
-        match self.declared().get(name) {
-            Some(f) => Ok(Column {
-                name: name.into(),
-                system: false,
-                ty: f.ty,
-            }),
-            None => invalid(format!("{} has no field {name:?}", self.obj.name())),
-        }
+        invalid(format!("{} has no field {name:?}", self.obj.name()))
     }
 
     /// The statement's queue, or an error if it addresses a table.
@@ -1489,6 +1506,14 @@ fn statement(s: &Schema, st: &Statement, params: &Params) -> Result<RStatement> 
             if u.on_limit == OnLimit::Step && u.expect.is_some() {
                 return invalid("a stepped update has no expect");
             }
+            if u.step_by == StepOrder::Key {
+                if u.on_limit != OnLimit::Step {
+                    return invalid("step_by: key requires on_limit: step");
+                }
+                if !c.obj.table().is_some_and(|t| !t.decl.sequenced) {
+                    return invalid("step_by: key is for keyed tables");
+                }
+            }
             let schedule = c.obj.kind() == Kind::Queue && u.leased != LeasedPolicy::Preserve;
             RStatement::Update(RUpdate {
                 sel: c.selection(&u.filter, &u.ids, &u.keys)?,
@@ -1497,6 +1522,7 @@ fn statement(s: &Schema, st: &Statement, params: &Params) -> Result<RStatement> 
                 leased: u.leased,
                 limit: limit(u.limit, DEFAULT_UPDATE_LIMIT, MAX_UPDATE)?,
                 on_limit: u.on_limit,
+                step_by: u.step_by,
                 expect: u.expect,
                 override_merge: u.override_merge,
                 obj: c.obj,
@@ -1510,11 +1536,20 @@ fn statement(s: &Schema, st: &Statement, params: &Params) -> Result<RStatement> 
             if d.on_limit == OnLimit::Step && d.expect.is_some() {
                 return invalid("a stepped delete has no expect");
             }
+            if d.step_by == StepOrder::Key {
+                if d.on_limit != OnLimit::Step {
+                    return invalid("step_by: key requires on_limit: step");
+                }
+                if !c.obj.table().is_some_and(|t| !t.decl.sequenced) {
+                    return invalid("step_by: key is for keyed tables");
+                }
+            }
             RStatement::Delete(RDelete {
                 sel: c.selection(&d.filter, &d.ids, &d.keys)?,
                 leased: d.leased,
                 limit: limit(d.limit, DEFAULT_UPDATE_LIMIT, MAX_UPDATE)?,
                 on_limit: d.on_limit,
+                step_by: d.step_by,
                 expect: d.expect,
                 obj: c.obj,
             })

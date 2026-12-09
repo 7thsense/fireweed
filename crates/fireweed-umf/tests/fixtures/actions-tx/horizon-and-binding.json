@@ -4,6 +4,12 @@
   "clock": "2026-01-15T12:00:00Z",
   "retention_ms": 86400000,
   "future_skew_ms": 300000,
+  "records": {
+    "weeks": {
+      "key": ["id"],
+      "fields": {"id": "text", "status": "text"}
+    }
+  },
   "initial_state": {
     "weeks": [
       {"id": "week-1", "status": "open"},

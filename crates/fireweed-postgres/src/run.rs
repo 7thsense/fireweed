@@ -9,7 +9,7 @@ use fireweed_dsl::check::{
 use fireweed_dsl::exec::{StatementOutcome as Outcome, unmet, with_met};
 use fireweed_dsl::{
     DeleteLeasedPolicy, Expect, FieldType, LeasedPolicy, MergeRule, OnConflict, OnLimit,
-    Outcome as Settle, RejectReason, Swept,
+    Outcome as Settle, RejectReason, StepOrder, Swept,
 };
 use serde_json::{Value, json};
 use tokio_postgres::types::Type;
@@ -119,7 +119,8 @@ pub async fn statement(tx: &Transaction<'_>, sp: &Space, st: &RStatement) -> R {
         }
         RStatement::Update(u) => update(tx, sp, u).await,
         RStatement::Delete(d) => {
-            let (leased, limit, on_limit, expect) = (d.leased, d.limit, d.on_limit, &d.expect);
+            let (leased, limit, on_limit, step_by, expect) =
+                (d.leased, d.limit, d.on_limit, d.step_by, &d.expect);
             let ob = obj(sp, &d.obj);
             let mut q = Q::default();
             let mut cond = selection(&ob, &mut q, &d.sel);
@@ -134,17 +135,20 @@ pub async fn statement(tx: &Transaction<'_>, sp: &Space, st: &RStatement) -> R {
             if on_limit == OnLimit::Reject {
                 ok = format!("(SELECT c FROM total) <= {lim} AND {ok}");
             }
+            let (key_cols, order_m, order_take, last_id_sql, last_key_sql) =
+                step_order_sql(&ob, step_by);
             q.sql = format!(
-                "WITH m AS (SELECT o.id FROM {t} o WHERE {cond} ORDER BY o.id LIMIT {lim1} FOR UPDATE),
+                "WITH m AS (SELECT o.id{key_cols} FROM {t} o WHERE {cond} ORDER BY {order_m} LIMIT {lim1} FOR UPDATE),
                  total AS (SELECT count(*) AS c FROM m),
-                 take AS (SELECT id FROM m ORDER BY id LIMIT {lim}),
+                 take AS (SELECT * FROM m ORDER BY {order_take} LIMIT {lim}),
                  d AS (DELETE FROM {t} o USING take WHERE o.id = take.id AND {ok} RETURNING o.id)
-                 SELECT (SELECT c FROM total), (SELECT max(id) FROM d)",
+                 SELECT (SELECT c FROM total), {last_id_sql}, {last_key_sql}",
                 t = ob.table
             );
             let row = &query(tx, &q).await?[0];
             let total: i64 = row.get(0);
             let last: Option<i64> = row.get(1);
+            let last_key: Option<String> = row.get(2);
             let over = total > limit as i64;
             if over && on_limit == OnLimit::Reject {
                 return Ok(Outcome::Rejected(RejectReason::LimitExceeded));
@@ -152,13 +156,18 @@ pub async fn statement(tx: &Transaction<'_>, sp: &Space, st: &RStatement) -> R {
             if let Some(unmet) = unmet(expect, total) {
                 return Ok(unmet);
             }
-            let mut out = if over {
-                json!({"matched": limit, "more": true, "last": last})
-            } else {
-                json!({"matched": total})
-            };
-            if expect.is_some() {
-                out["met"] = json!(true);
+            let mut out = with_met(json!({"matched": total.min(limit as i64)}), expect);
+            if on_limit == OnLimit::Step {
+                out["last"] = json!(last);
+                if step_by == StepOrder::Key {
+                    out["last_key"] = match last_key {
+                        Some(raw) => parse(&raw)?,
+                        None => Value::Null,
+                    };
+                }
+                if over {
+                    out["more"] = json!(true);
+                }
             }
             Ok(Outcome::Done(out))
         }
@@ -403,8 +412,56 @@ fn selection(ob: &Obj, q: &mut Q, sel: &Selection) -> String {
     conds.join(" AND ")
 }
 
-/// One statement: lock up to `limit + 1` matching rows in id order, count
-/// them, and update the first `limit` if the count allows it.
+/// SQL fragments for ordering `m` and `take` and projecting the final row's
+/// `id` and optional `last_key` in `update` and `delete`.
+fn step_order_sql(ob: &Obj, step_by: StepOrder) -> (String, String, String, String, String) {
+    if step_by != StepOrder::Key {
+        return (
+            String::new(),
+            "o.id".into(),
+            "id".into(),
+            "(SELECT max(id) FROM take)".into(),
+            "NULL::text".into(),
+        );
+    }
+    let key_cols: String = ob
+        .key
+        .iter()
+        .enumerate()
+        .map(|(i, k)| format!(", o.\"f_{k}\" AS __fw_k_{i}"))
+        .collect();
+    let order_m = ob
+        .key
+        .iter()
+        .map(|k| format!("o.\"f_{k}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let order_take = (0..ob.key.len())
+        .map(|i| format!("__fw_k_{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let order_desc = (0..ob.key.len())
+        .map(|i| format!("__fw_k_{i} DESC"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let last_id_sql = format!("(SELECT id FROM take ORDER BY {order_desc} LIMIT 1)");
+    let key_json = if ob.key.len() == 1 {
+        "to_jsonb(__fw_k_0)::text".to_string()
+    } else {
+        let pairs: Vec<(String, String)> = ob
+            .key
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.clone(), format!("__fw_k_{i}")))
+            .collect();
+        format!("{}::text", ob.json_of(&pairs))
+    };
+    let last_key_sql = format!("(SELECT {key_json} FROM take ORDER BY {order_desc} LIMIT 1)");
+    (key_cols, order_m, order_take, last_id_sql, last_key_sql)
+}
+
+/// One statement: lock up to `limit + 1` matching rows in `id` or `key` order,
+/// count them, and update the first `limit` if the count allows it.
 async fn update(tx: &Transaction<'_>, sp: &Space, u: &RUpdate) -> R {
     let RUpdate {
         obj: o,
@@ -414,10 +471,12 @@ async fn update(tx: &Transaction<'_>, sp: &Space, u: &RUpdate) -> R {
         leased,
         limit,
         on_limit,
+        step_by,
         expect,
         override_merge,
     } = u;
-    let (leased, limit, on_limit, override_merge) = (*leased, *limit, *on_limit, *override_merge);
+    let (leased, limit, on_limit, step_by, override_merge) =
+        (*leased, *limit, *on_limit, *step_by, *override_merge);
     let ob = obj(sp, o);
     let mut q = Q::default();
     let mut cond = selection(&ob, &mut q, sel);
@@ -506,18 +565,20 @@ async fn update(tx: &Transaction<'_>, sp: &Space, u: &RUpdate) -> R {
     if on_limit == OnLimit::Reject {
         go = format!("{go} AND (SELECT c FROM total) <= {lim}");
     }
+    let (key_cols, order_m, order_take, last_id_sql, last_key_sql) = step_order_sql(&ob, step_by);
     q.sql = format!(
-        "WITH m AS (SELECT o.id{olds} FROM {t} o WHERE {cond} ORDER BY o.id LIMIT {lim1} FOR UPDATE),
+        "WITH m AS (SELECT o.id{key_cols}{olds} FROM {t} o WHERE {cond} ORDER BY {order_m} LIMIT {lim1} FOR UPDATE),
          total AS (SELECT count(*) AS c FROM m),
-         take AS (SELECT * FROM m ORDER BY id LIMIT {lim}),
+         take AS (SELECT * FROM m ORDER BY {order_take} LIMIT {lim}),
          u AS (UPDATE {t} o SET {sets} FROM take old WHERE o.id = old.id AND {go} RETURNING {checks} AS ok)
-         SELECT (SELECT c FROM total), (SELECT max(id) FROM take), coalesce((SELECT bool_and(ok) FROM u), true)",
+         SELECT (SELECT c FROM total), {last_id_sql}, coalesce((SELECT bool_and(ok) FROM u), true), {last_key_sql}",
         t = ob.table,
         sets = sets.join(", "),
         checks = checks.join(" AND "),
     );
     let r = &query(tx, &q).await?[0];
-    let (total, last, ok): (i64, Option<i64>, bool) = (r.get(0), r.get(1), r.get(2));
+    let (total, last, ok, last_key): (i64, Option<i64>, bool, Option<String>) =
+        (r.get(0), r.get(1), r.get(2), r.get(3));
     let over = total > limit as i64;
     if over && on_limit == OnLimit::Reject {
         return Ok(Outcome::Rejected(RejectReason::LimitExceeded));
@@ -531,6 +592,12 @@ async fn update(tx: &Transaction<'_>, sp: &Space, u: &RUpdate) -> R {
     let mut out = with_met(json!({"matched": total.min(limit as i64)}), expect);
     if on_limit == OnLimit::Step {
         out["last"] = json!(last);
+        if step_by == StepOrder::Key {
+            out["last_key"] = match last_key {
+                Some(raw) => parse(&raw)?,
+                None => Value::Null,
+            };
+        }
         if over {
             out["more"] = json!(true);
         }

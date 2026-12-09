@@ -211,8 +211,14 @@ pub fn rows(r: &Response, i: usize) -> Vec<Value> {
 /// of type `Option<E>` for a [`Harness`] `E`; `None` skips every case.
 #[macro_export]
 macro_rules! suite {
+    ($(#[$meta:meta])+ $make:expr) => {
+        $crate::suite!(@list [$(#[$meta])+] $make);
+    };
     ($make:expr) => {
-        $crate::suite!(@cases $make;
+        $crate::suite!(@list [] $make);
+    };
+    (@list [$($meta:tt)*] $make:expr) => {
+        $crate::suite!(@cases [$($meta)*] $make;
             schema_changes_only_add,
             enqueue_claim_settle,
             concurrent_claims_never_lease_an_item_twice,
@@ -252,6 +258,7 @@ macro_rules! suite {
             request_id_issued_at_conflict_future_and_concurrent_replay,
             leased_break_unlimited_attempts_and_multi_call_sweep,
             suppression_propagation_converges_out_of_order,
+            keyed_table_user_id_and_key_ordered_stepping,
             site_examples_run_as_their_pages_describe,
             site_create_queue,
             site_enqueue_once,
@@ -264,13 +271,17 @@ macro_rules! suite {
             site_batch_dispatch
         );
     };
-    (@cases $make:expr; $($name:ident),* $(,)?) => {
+    (@cases $meta:tt $make:expr; $($name:ident),* $(,)?) => {
         $(
-            #[test]
-            fn $name() {
-                let Some(e) = $make else { return };
-                $crate::cases::$name(&e);
-            }
+            $crate::suite!(@one $meta $make; $name);
         )*
+    };
+    (@one [$($meta:tt)*] $make:expr; $name:ident) => {
+        #[test]
+        $($meta)*
+        fn $name() {
+            let Some(e) = $make else { return };
+            $crate::cases::$name(&e);
+        }
     };
 }

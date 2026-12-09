@@ -3,11 +3,17 @@
   "profiles": ["umf.actions.tx/2", "umf.actions.sets/1"],
   "required_capabilities": ["on_limit_step"],
   "clock": "2026-01-15T12:00:00Z",
+  "records": {
+    "entries": {
+      "key": ["id"],
+      "fields": {"id": "text", "week": "text", "locked": "bool"}
+    }
+  },
   "initial_state": {
     "entries": [
+      {"id": "e-3", "week": "week-1", "locked": false},
       {"id": "e-1", "week": "week-1", "locked": false},
-      {"id": "e-2", "week": "week-1", "locked": false},
-      {"id": "e-3", "week": "week-1", "locked": false}
+      {"id": "e-2", "week": "week-1", "locked": false}
     ],
     "outbox": []
   },

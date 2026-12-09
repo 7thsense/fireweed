@@ -1,8 +1,10 @@
 //! Runs the shared DSL conformance suite (API-008 §Conformance) against
 //! PostgreSQL, and the checks only PostgreSQL has: the indexes a schema
 //! creates, and an insert that waits on a concurrent insert of the same key.
-//! Needs `FIREWEED_PG_TEST_URL`; without it every test skips. Each test uses
-//! its own space.
+//! Marked `#[ignore]` so `cargo test` without `FIREWEED_PG_TEST_URL` reports
+//! these tests as ignored rather than falsely passing; run them with
+//! `FIREWEED_PG_TEST_URL=... cargo test -p fireweed-postgres -- --ignored`.
+//! Each test uses its own space.
 
 use fireweed_conformance::{Conn, Harness, SCHEMA, runtime, space, suite};
 use fireweed_dsl::{Applied, BoxFuture, Program, Response, Result, Schema, Status, from_yaml};
@@ -14,17 +16,10 @@ struct Pg {
 }
 
 impl Pg {
-    fn from_env() -> Option<Pg> {
-        static NOTICED: std::sync::Once = std::sync::Once::new();
-        match std::env::var("FIREWEED_PG_TEST_URL") {
-            Ok(url) => Some(Pg { url }),
-            Err(_) => {
-                NOTICED.call_once(|| {
-                    eprintln!("FIREWEED_PG_TEST_URL is not set; skipping fireweed-postgres tests");
-                });
-                None
-            }
-        }
+    fn require() -> Pg {
+        let url = std::env::var("FIREWEED_PG_TEST_URL")
+            .expect("FIREWEED_PG_TEST_URL must be set to run ignored PostgreSQL tests");
+        Pg { url }
     }
 }
 
@@ -215,11 +210,15 @@ impl Conn for PgConn {
     }
 }
 
-suite!(Pg::from_env());
+suite!(
+    #[ignore = "requires FIREWEED_PG_TEST_URL"]
+    Some(Pg::require())
+);
 
 #[test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
 fn schema_creates_tables_and_indexes() {
-    let Some(pg) = Pg::from_env() else { return };
+    let pg = Pg::require();
     let mut c = pg.connect();
     let sp = space("ddl-pg");
     let s: Schema = from_yaml(SCHEMA).unwrap();
@@ -252,8 +251,9 @@ fn schema_creates_tables_and_indexes() {
 /// An insert that waits on a concurrent insert of the same key reports the
 /// winner's id, not null.
 #[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn insert_racing_the_same_key_reports_its_id() {
-    let Some(pg) = Pg::from_env() else { return };
+    let pg = Pg::require();
     let url = pg.url;
     let connect = || async {
         let (c, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
@@ -314,8 +314,9 @@ async fn insert_racing_the_same_key_reports_its_id() {
 
 /// A consumer's view: the shared programs through `Arc<dyn Executor>`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn through_the_executor_trait() {
-    let Some(pg) = Pg::from_env() else { return };
+    let pg = Pg::require();
     let e = fireweed_postgres::PgExecutor::new(pg.url.parse().unwrap());
     fireweed_conformance::interface::through_executor(std::sync::Arc::new(e)).await;
 }
@@ -323,8 +324,9 @@ async fn through_the_executor_trait() {
 /// On PostgreSQL, a read-only program asking for `durable` commits synchronously
 /// after an earlier `fire_and_forget` write and reports `Durable` (API-008 §Durability).
 #[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn durable_read_flushes_fire_and_forget_write() {
-    let Some(pg) = Pg::from_env() else { return };
+    let pg = Pg::require();
     let url = pg.url;
     let (mut c, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
     tokio::spawn(conn);
@@ -360,8 +362,9 @@ async fn durable_read_flushes_fire_and_forget_write() {
 /// PostgreSQL retries deadlock (`40P01`) up to 5 times, committing if a retry
 /// succeeds and returning `Error::Contention` when all retries fail (API-008 §Transactions).
 #[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn deadlock_retry_then_contention() {
-    let Some(pg) = Pg::from_env() else { return };
+    let pg = Pg::require();
     let (mut c, conn) = tokio_postgres::connect(&pg.url, NoTls).await.unwrap();
     tokio::spawn(conn);
     let sp = space("deadlock-retry");
@@ -433,10 +436,11 @@ async fn deadlock_retry_then_contention() {
 /// past `max` serializes cleanly, and a dropped `PgExecutor` future never
 /// returns a mid-transaction connection to the pool (API-008 §Transactions).
 #[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn dropped_call_never_returns_mid_transaction_connection() {
     use fireweed_dsl::Executor;
 
-    let Some(pg) = Pg::from_env() else { return };
+    let pg = Pg::require();
     let exec = fireweed_postgres::PgExecutor::new(pg.url.parse().unwrap()).max_idle(1);
     let sp = space("drop-mid-tx");
     let s: Schema = from_yaml(SCHEMA).unwrap();
@@ -500,8 +504,9 @@ async fn dropped_call_never_returns_mid_transaction_connection() {
 /// `update` waiting on the same rows serializes cleanly and a later guard
 /// past `max` rejects with `expect_unmet` (API-008 §Transactions).
 #[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn guard_race_past_max_rejects() {
-    let Some(pg) = Pg::from_env() else { return };
+    let pg = Pg::require();
     let connect = || async {
         let (c, conn) = tokio_postgres::connect(&pg.url, NoTls).await.unwrap();
         tokio::spawn(conn);

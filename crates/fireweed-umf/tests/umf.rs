@@ -73,6 +73,19 @@ reads:
       limit: 100
 "#;
 
+/// A keyed table declaring a user field named `id`, which maps to `f_id` while
+/// the internal row identity column uses UMF element `fw_id` -> SQL `id`.
+const KEYED_USER_ID: &str = r#"
+version: 1
+tables:
+  entries:
+    key: [id]
+    fields:
+      id:    {type: text}
+      state: {type: text, index: true}
+      note:  {type: text}
+"#;
+
 fn schemas() -> Vec<(&'static str, Schema)> {
     vec![
         ("api-008", api_example()),
@@ -81,6 +94,7 @@ fn schemas() -> Vec<(&'static str, Schema)> {
             from_yaml(include_str!("../../../docs/site/examples/src/schema.yaml")).unwrap(),
         ),
         ("everything", from_yaml(EVERYTHING).unwrap()),
+        ("keyed-user-id", from_yaml(KEYED_USER_ID).unwrap()),
     ]
 }
 
@@ -321,17 +335,12 @@ mod pg {
     use super::*;
     use tokio_postgres::{Client, NoTls};
 
-    async fn connect() -> Option<Client> {
-        static NOTICED: std::sync::Once = std::sync::Once::new();
-        let Ok(url) = std::env::var("FIREWEED_PG_TEST_URL") else {
-            NOTICED.call_once(|| {
-                eprintln!("FIREWEED_PG_TEST_URL is not set; skipping fireweed-umf postgres tests");
-            });
-            return None;
-        };
+    async fn connect() -> Client {
+        let url = std::env::var("FIREWEED_PG_TEST_URL")
+            .expect("FIREWEED_PG_TEST_URL must be set to run ignored PostgreSQL tests");
         let (c, conn) = tokio_postgres::connect(&url, NoTls).await.expect("connect");
         tokio::spawn(conn);
-        Some(c)
+        c
     }
 
     /// Columns, indexes and storage of a schema's `q_`/`t_` tables, without
@@ -441,10 +450,9 @@ mod pg {
     }
 
     #[tokio::test]
+    #[ignore = "requires FIREWEED_PG_TEST_URL"]
     async fn umf_ddl_creates_the_executor_catalog() {
-        let (Some(mut c), Some(mut pg)) = (connect().await, connect().await) else {
-            return;
-        };
+        let (mut c, mut pg) = (connect().await, connect().await);
         // The executor on its own connection; `c` reads the catalogs.
         for (i, (name, s)) in schemas().into_iter().enumerate() {
             let space = format!("umf-conformance-{name}-{}", std::process::id());

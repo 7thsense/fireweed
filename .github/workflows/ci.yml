@@ -65,7 +65,10 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Test against PostgreSQL 18
-        run: cargo test --workspace
+        run: |
+          cargo test --workspace
+          cargo test -p fireweed-postgres -p fireweed-umf -- --ignored
+          cargo test -p fireweed --test open postgres -- --exact --ignored
 
       - name: Dependency policy
         uses: EmbarkStudios/cargo-deny-action@v2
