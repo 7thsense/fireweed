@@ -77,8 +77,11 @@ The other members of each Field:
   `allowedValues`.
 - **Merge rules.** A merge rule is a Field's `fireweed.space` payload:
   `{kind: field, merge: add_only | non_decreasing}`.
-- **Keys.** A Record's primary Key is `id`. A table's key is its alternate
-  Key `key`.
+- **Keys.** A Record's primary Key is `id` (mapping to the SQL identity column
+  `id`). When a keyed table declares a user field named `id`, the internal
+  identity Field element is named `<object>.fw_id` (still mapping to SQL column
+  `id` and primary Key `id`) so `<object>.id` represents the declared field
+  (SQL column `f_id`). A table's key is its alternate Key `key`.
 
 The `umf.tables` declaration is the PostgreSQL executor's layout
 ([postgres-executor.md](../postgres-executor.md)):
@@ -150,9 +153,10 @@ The executor's own DDL is written to match UMF's rendering:
 - partial predicates are `state IN ('pending'::text COLLATE "C", …)` and
   `NOT (finished_at IS NULL)`.
 
-So both produce the same catalog. A PostgreSQL 18 test
-(`crates/fireweed-umf/tests/umf.rs`) applies both to the API-008 example,
-the microsite example and a schema with every field type. It compares the
+So both produce the same catalog. A PostgreSQL 18 test (`crates/fireweed-umf/tests/umf.rs`, run with
+`FIREWEED_PG_TEST_URL=... cargo test -p fireweed-umf -- --ignored`) applies both
+to the API-008 example, the microsite example, a schema with every field type,
+and a keyed table with a user field named `id`. It compares the
 `q_`/`t_` tables' columns (type, nullability, collation, identity), index
 definitions and uniqueness, and storage parameters. They must be equal. The
 test also checks three things:

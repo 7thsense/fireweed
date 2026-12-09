@@ -373,6 +373,25 @@ pub enum OnLimit {
     Step,
 }
 
+/// How `on_limit: step` orders matched rows when paging through an `update` or
+/// `delete` (API-008 §update, §delete).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepOrder {
+    /// Order by internal row `id` ascending (default); returns `last: <i64>`.
+    #[default]
+    Id,
+    /// Order by a keyed table's declared `key` columns ascending (canonical
+    /// UTF-8 byte / `COLLATE "C"` order for text); returns `last_key` (scalar
+    /// for a single-column key, JSON object for a composite key) alongside
+    /// `last`.
+    Key,
+}
+
+fn is_default_step_order(o: &StepOrder) -> bool {
+    *o == StepOrder::Id
+}
+
 /// What an unmet `expect` does (API-008 §update).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -421,6 +440,8 @@ pub struct Update {
     pub limit: Option<u32>,
     #[serde(default)]
     pub on_limit: OnLimit,
+    #[serde(default, skip_serializing_if = "is_default_step_order")]
+    pub step_by: StepOrder,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect: Option<Expect>,
     #[serde(default)]
@@ -443,6 +464,8 @@ pub struct Delete {
     pub limit: Option<u32>,
     #[serde(default)]
     pub on_limit: OnLimit,
+    #[serde(default, skip_serializing_if = "is_default_step_order")]
+    pub step_by: StepOrder,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect: Option<Expect>,
 }
@@ -678,6 +701,8 @@ pub struct AffectedResult {
     pub more: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_key: Option<Value>,
 }
 
 /// Typed decoding of one statement's JSON result (API-008 §Typed results).

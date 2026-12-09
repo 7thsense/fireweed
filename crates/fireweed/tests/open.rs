@@ -1,7 +1,8 @@
 //! Opening each backend from a config and running a program through the
-//! `Executor` it returns. PostgreSQL needs `FIREWEED_PG_TEST_URL`; S3 needs
-//! `--features s3` and `FIREWEED_S3_TEST_ENDPOINT` (a MinIO with user
-//! `spike` / password `spikespike`). Without them those tests skip.
+//! `Executor` it returns. PostgreSQL tests are `#[ignore]` and require
+//! `FIREWEED_PG_TEST_URL` (or `FIREWEED_PG_TLS_TEST_URL`); S3 needs
+//! `--features s3` and `FIREWEED_S3_TEST_ENDPOINT` (a MinIO/RustFS with user
+//! `spike` / password `spikespike`).
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -240,21 +241,19 @@ async fn turso_serves_only_granted_spaces() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn postgres() {
-    let Ok(url) = std::env::var("FIREWEED_PG_TEST_URL") else {
-        eprintln!("FIREWEED_PG_TEST_URL is not set; skipping");
-        return;
-    };
+    let url = std::env::var("FIREWEED_PG_TEST_URL")
+        .expect("FIREWEED_PG_TEST_URL must be set to run ignored PostgreSQL tests");
     let c = Config::from_yaml(&format!("backend: postgres\nurl: {url}\nmax_idle: 2\n")).unwrap();
     assert_eq!(roundtrip(&c, &unique("t")).await, Durability::Durable);
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires FIREWEED_PG_TLS_TEST_URL"]
 async fn postgres_tls() {
-    let Ok(url) = std::env::var("FIREWEED_PG_TLS_TEST_URL") else {
-        eprintln!("FIREWEED_PG_TLS_TEST_URL is not set; skipping");
-        return;
-    };
+    let url = std::env::var("FIREWEED_PG_TLS_TEST_URL")
+        .expect("FIREWEED_PG_TLS_TEST_URL must be set to run ignored PostgreSQL TLS tests");
     let req = Config::from_yaml(&format!(
         "backend: postgres\nurl: {url}\ntls: {{mode: require}}\n"
     ))

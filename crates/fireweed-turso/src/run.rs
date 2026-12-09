@@ -20,7 +20,7 @@ use fireweed_dsl::check::{
 use fireweed_dsl::exec::{StatementOutcome as Outcome, unmet, with_met};
 use fireweed_dsl::{
     DeleteLeasedPolicy, Error, FieldType, LeasedPolicy, MergeRule, OnConflict, OnLimit,
-    Outcome as Settle, PriorityOrder, RejectReason, Response, Result, Schema, Swept,
+    Outcome as Settle, PriorityOrder, RejectReason, Response, Result, Schema, StepOrder, Swept,
 };
 use serde_json::{Value, json};
 
@@ -270,8 +270,9 @@ impl Run<'_> {
                     } else {
                         None
                     };
-                let ids = self.matching(&d.obj, &d.sel, extra, d.limit as i64 + 1)?;
-                let total = ids.len() as i64;
+                let matched =
+                    self.matching(&d.obj, &d.sel, extra, d.step_by, d.limit as i64 + 1)?;
+                let total = matched.len() as i64;
                 let over = total > d.limit as i64;
                 if over && d.on_limit == OnLimit::Reject {
                     return Ok(Outcome::Rejected(RejectReason::LimitExceeded));
@@ -279,11 +280,18 @@ impl Run<'_> {
                 if let Some(u) = unmet(&d.expect, total) {
                     return Ok(u);
                 }
-                let take: Vec<i64> = ids.iter().copied().take(d.limit as usize).collect();
+                let take_rows = &matched[..matched.len().min(d.limit as usize)];
+                let take: Vec<i64> = take_rows.iter().map(|(id, _)| *id).collect();
                 self.delete_rows(&Obj::new(&d.obj, "o"), &take)?;
                 let mut out = with_met(json!({"matched": total.min(d.limit as i64)}), &d.expect);
                 if d.on_limit == OnLimit::Step {
                     out["last"] = json!(take.last());
+                    if d.step_by == StepOrder::Key {
+                        out["last_key"] = take_rows
+                            .last()
+                            .and_then(|(_, k)| k.clone())
+                            .unwrap_or(Value::Null);
+                    }
                     if over {
                         out["more"] = json!(true);
                     }
@@ -359,8 +367,9 @@ impl Run<'_> {
         o: &DslObj,
         sel: &Selection,
         extra: Option<&dyn Fn(&mut Q) -> String>,
+        step_by: StepOrder,
         cap: i64,
-    ) -> Result<Vec<i64>> {
+    ) -> Result<Vec<(i64, Option<Value>)>> {
         let ob = Obj::new(o, "o");
         let mut q = Q::new(self.now);
         let mut cond = self.selection(&ob, &mut q, sel)?;
@@ -368,8 +377,8 @@ impl Run<'_> {
             cond.push_str(&f(&mut q));
         }
         let n = q.int(cap);
-        // Ordered by id, Turso may read the table in id order instead of
-        // through the access term's index: name the index.
+        // Ordered by id or key, Turso may read the table in primary order
+        // instead of through the access term's index: name the index.
         let hint = if sel.ids.is_some() || matches!(sel.keys, Some(Keys::Table(_))) {
             None
         } else if sel.keys.is_some() {
@@ -380,11 +389,53 @@ impl Run<'_> {
         let hint = hint
             .map(|h| format!(" INDEXED BY \"{h}\""))
             .unwrap_or_default();
-        q.sql = format!(
-            "SELECT o.id FROM \"{}\" AS o{hint} WHERE {cond} ORDER BY o.id LIMIT {n}",
-            ob.table
-        );
-        self.query(&q)?.iter().map(|r| Ok(r[0].int()?)).collect()
+        if step_by == StepOrder::Key {
+            let table = o.table().expect("step_by: key checked for keyed tables");
+            let key_cols: Vec<(String, String, FieldType)> = table
+                .decl
+                .key
+                .iter()
+                .map(|k| {
+                    let ty = table.decl.fields[k].ty;
+                    (k.clone(), format!("o.\"f_{k}\""), ty)
+                })
+                .collect();
+            let select_exprs: Vec<&str> = std::iter::once("o.id")
+                .chain(key_cols.iter().map(|(_, e, _)| e.as_str()))
+                .collect();
+            let order_exprs: Vec<&str> = key_cols.iter().map(|(_, e, _)| e.as_str()).collect();
+            q.sql = format!(
+                "SELECT {} FROM \"{}\" AS o{hint} WHERE {cond} ORDER BY {} LIMIT {n}",
+                select_exprs.join(", "),
+                ob.table,
+                order_exprs.join(", ")
+            );
+            let rows = self.query(&q)?;
+            rows.iter()
+                .map(|r| {
+                    let id = r[0].int()?;
+                    let key_val = if key_cols.len() == 1 {
+                        let obj = row_json(&key_cols, &r[1..])?;
+                        obj.as_object()
+                            .and_then(|m| m.get(&key_cols[0].0))
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                    } else {
+                        row_json(&key_cols, &r[1..])?
+                    };
+                    Ok((id, Some(key_val)))
+                })
+                .collect()
+        } else {
+            q.sql = format!(
+                "SELECT o.id FROM \"{}\" AS o{hint} WHERE {cond} ORDER BY o.id LIMIT {n}",
+                ob.table
+            );
+            self.query(&q)?
+                .iter()
+                .map(|r| Ok((r[0].int()?, None)))
+                .collect()
+        }
     }
 
     /// Deletes rows by id, with their set-index entries.
@@ -780,11 +831,12 @@ impl Run<'_> {
             leased,
             limit,
             on_limit,
+            step_by,
             expect,
             override_merge,
         } = u;
-        let (leased, limit, on_limit, override_merge) =
-            (*leased, *limit, *on_limit, *override_merge);
+        let (leased, limit, on_limit, step_by, override_merge) =
+            (*leased, *limit, *on_limit, *step_by, *override_merge);
         let skip_leased = |q: &mut Q| {
             let now = q.now();
             format!(" AND NOT (o.state = 'leased' AND o.due_at > {now})")
@@ -795,8 +847,8 @@ impl Run<'_> {
             } else {
                 None
             };
-        let ids = self.matching(o, sel, extra, limit as i64 + 1)?;
-        let total = ids.len() as i64;
+        let matched = self.matching(o, sel, extra, step_by, limit as i64 + 1)?;
+        let total = matched.len() as i64;
         let over = total > limit as i64;
         if over && on_limit == OnLimit::Reject {
             return Ok(Outcome::Rejected(RejectReason::LimitExceeded));
@@ -804,7 +856,8 @@ impl Run<'_> {
         if let Some(u) = unmet(expect, total) {
             return Ok(u);
         }
-        let take: Vec<i64> = ids.iter().copied().take(limit as usize).collect();
+        let take_rows = &matched[..matched.len().min(limit as usize)];
+        let take: Vec<i64> = take_rows.iter().map(|(id, _)| *id).collect();
         let ob = Obj::new(o, "").for_write();
         let a = ob.alias.clone();
         let mut q = Q::new(self.now);
@@ -923,6 +976,12 @@ impl Run<'_> {
         let mut out = with_met(json!({"matched": total.min(limit as i64)}), expect);
         if on_limit == OnLimit::Step {
             out["last"] = json!(take.last());
+            if step_by == StepOrder::Key {
+                out["last_key"] = take_rows
+                    .last()
+                    .and_then(|(_, k)| k.clone())
+                    .unwrap_or(Value::Null);
+            }
             if over {
                 out["more"] = json!(true);
             }

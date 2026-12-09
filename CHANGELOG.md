@@ -8,6 +8,39 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 ## [Unreleased]
 
+- `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`, `fireweed-conformance`:
+  - Allowed keyed tables to declare a user field named `id` (stored in `f_id`,
+    shadowing internal row `id` in DSL expressions; sequenced tables continue
+    to reserve `id`).
+  - Added `step_by: id | key` and `AffectedResult.last_key` on `update` and
+    `delete` statements with `on_limit: step`, enabling single-transaction
+    key-ordered cursor pagination on keyed tables across both PostgreSQL and
+    Turso.
+- `fireweed-umf`:
+  - Promoted full UMF `actions.tx/2` + `sets/1` + `emit/1` translation into the
+    public `fireweed_umf::actions` API (`schema_from_records`,
+    `action_requirements`, `lower_predicate`, `lower_expect`, `lower_action`,
+    `decode_action_response`, `OUTBOX_TABLE`).
+  - Removed test-only field renaming (`ext_id`), out-of-transaction row-id
+    cursor queries, pre-sorted initial rows, and hand-coded fixture schemas
+    from `crates/fireweed-umf/tests/actions_tx.rs`; fixtures now declare their
+    own UMF `records` and step over out-of-order rows in canonical key order.
+  - Updated `fireweed-umf` `export` / `load` / `deployment` to map internal row
+    identity to `<object>.fw_id` -> SQL `id` whenever a keyed table declares
+    user field `id` -> SQL `f_id`.
+- `fireweed-postgres`, `fireweed-umf`, `fireweed`, CI/release workflows:
+  - Marked all PostgreSQL-dependent integration tests `#[ignore = "requires FIREWEED_PG_TEST_URL"]`
+    (and `postgres_tls` `#[ignore = "requires FIREWEED_PG_TLS_TEST_URL"]`) and
+    made them panic if invoked without the required URL, eliminating silent
+    false `ok` results when running `cargo test` without Postgres. Updated
+    `ci.yml` and `release.yml` to run the ignored PostgreSQL suites explicitly.
+- `fireweed-turso`:
+  - Fixed a drop/reopen lock-release race in `Session::transaction` where a
+    non-checkpointing write could wake the caller before the space lane thread
+    dropped its `Arc<Shared>` / `Arc<Mutex<OpenSpace>>` handles, causing an
+    immediate reopen of the same directory (`tracked_survives_reopen`) to see
+    `Error::NotOwner`.
+
 ## [0.42.0] - 2026-12-09
 
 - `fireweed-turso`: moved Turso MVCC checkpointing off the commit path by

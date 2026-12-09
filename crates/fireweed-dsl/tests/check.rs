@@ -769,6 +769,53 @@ fn d72_optional_request_id_and_symmetric_delete_are_checked() {
     accept(
         "delete: {target: work, where: {eq: [campaign, a]}, leased: skip, limit: 10, on_limit: step}",
     );
+
+    // step_by: key requires on_limit: step and a keyed table.
+    refused(
+        &[
+            (
+                "update: {target: slots, where: {eq: [contact, a]}, set: {count: 1}, step_by: key}",
+                "step_by: key requires on_limit: step",
+            ),
+            (
+                "update: {target: work, where: {eq: [campaign, a]}, set: {step: 1}, on_limit: step, step_by: key}",
+                "step_by: key is for keyed tables",
+            ),
+            (
+                "delete: {target: log, where: {eq: [n, 1]}, on_limit: step, step_by: key}",
+                "step_by: key is for keyed tables",
+            ),
+            (
+                "delete: {target: slots, where: {eq: [contact, a]}, step_by: key}",
+                "step_by: key requires on_limit: step",
+            ),
+        ],
+        resolve,
+    );
+    accept(
+        "update: {target: slots, where: {eq: [contact, a]}, set: {count: 1}, limit: 10, on_limit: step, step_by: key}",
+    );
+    accept(
+        "delete: {target: slots, where: {eq: [contact, a]}, limit: 10, on_limit: step, step_by: key}",
+    );
+
+    // Keyed tables may declare a user field named `id`, while sequenced tables still reserve it.
+    let keyed_id: Schema = from_yaml(
+        "version: 1\ntables:\n  entries:\n    key: [id]\n    fields:\n      id: {type: text}\n      week: {type: text, index: true}\n      locked: {type: bool}\n",
+    )
+    .unwrap();
+    check::schema(&keyed_id).unwrap();
+    let prog = from_yaml(
+        "request_id: r1\nissued_at: 2030-01-01T00:00:00Z\nstatements:\n  - insert: {into: entries, rows: [{id: e1, week: w1, locked: false}]}\n  - update: {target: entries, where: {and: [{eq: [week, w1]}, {gt: [id, e0]}]}, set: {locked: true}, limit: 2, on_limit: step, step_by: key}\n  - select: {from: entries, where: {eq: [id, e1]}, fields: [id, locked], limit: 1}\n",
+    )
+    .unwrap();
+    check::resolve(&keyed_id, &prog).unwrap();
+
+    let seq_id: Schema = from_yaml(
+        "version: 1\ntables:\n  seq_bad:\n    sequenced: true\n    fields:\n      id: {type: text}\n",
+    )
+    .unwrap();
+    assert!(matches!(check::schema(&seq_id), Err(Error::Invalid(_))));
 }
 
 #[test]
@@ -870,6 +917,7 @@ statements:
             met: None,
             more: None,
             last: None,
+            last_key: None,
         })
     );
     assert_eq!(
