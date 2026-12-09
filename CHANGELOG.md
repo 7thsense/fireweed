@@ -6,7 +6,7 @@ tests the crates against PostgreSQL 18, publishes `fireweed-dsl`, `fireweed-post
 creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-postgres` was
 `fireweed-dsl-postgres` and `fireweed-turso` was `fireweed-dsl-local`.
 
-## [Unreleased]
+## [0.41.0] - 2026-12-09
 
 - `fireweed-umf`: bumped `umf-core` and `umf-codegen` to `0.10.17`, added
   `fireweed_umf::actions` (`pg_capabilities`, `turso_capabilities`,
