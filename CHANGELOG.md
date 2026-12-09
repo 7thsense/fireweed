@@ -8,6 +8,8 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 ## [Unreleased]
 
+## [0.42.0] - 2026-12-09
+
 - `fireweed-turso`: moved Turso MVCC checkpointing off the commit path by
   disabling automatic in-commit checkpoints (`mvcc_checkpoint_threshold = -1`),
   running concurrent background `Passive` checkpoints every 4 MiB on a shared
