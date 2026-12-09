@@ -63,11 +63,12 @@ class Fireweed:
 
     async def call(self, op, space, **args):
         i = next(self.ids)
-        self.waiting[i] = asyncio.get_running_loop().create_future()
+        fut = asyncio.get_running_loop().create_future()
+        self.waiting[i] = fut
         req = {"id": i, "op": op, "tenant": "perf", "space": space, **args}
         self.proc.stdin.write(json.dumps(req).encode() + b"\n")
         await self.proc.stdin.drain()
-        r = await self.waiting[i]
+        r = await fut
         if "error" in r:
             raise RuntimeError(f"{op}: {r['error']}")
         return r
