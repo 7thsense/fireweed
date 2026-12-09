@@ -10,13 +10,27 @@
 
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const IDLE: Duration = Duration::from_secs(30);
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
+
+/// Sends the result back to the waiting caller of [`Lane::run_reply`] before
+/// optional post-reply maintenance runs on the lane thread.
+pub(crate) struct Reply<T> {
+    tx: Option<SyncSender<Result<T, Box<dyn Any + Send>>>>,
+}
+
+impl<T> Reply<T> {
+    pub(crate) fn send(&mut self, value: T) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Ok(value));
+        }
+    }
+}
 
 /// The running thread's queue. Sending, and the thread's decision to exit
 /// when idle, both happen under this lock, so a job is never sent to a
@@ -31,11 +45,32 @@ pub(crate) struct Lane {
 impl Lane {
     /// Runs `f` on the lane's thread and returns its result. A panic in `f`
     /// is raised again in the caller.
+    #[cfg(test)]
     pub(crate) fn run<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> T {
+        self.run_reply(move |reply| {
+            let v = f();
+            reply.send(v);
+        })
+    }
+
+    /// Runs `f` on the lane's thread. `f` calls [`Reply::send`] once its
+    /// caller-visible result is ready, allowing follow-up maintenance (such
+    /// as a checkpoint) to run after the caller wakes up. A panic before
+    /// `send` is raised in the caller.
+    pub(crate) fn run_reply<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Reply<T>) + Send + 'static,
+    ) -> T {
         let (done_tx, done_rx) = sync_channel::<Result<T, Box<dyn Any + Send>>>(1);
+        let fallback_tx = done_tx.clone();
         let job: Job = Box::new(move || {
-            let r = catch_unwind(AssertUnwindSafe(f));
-            let _ = done_tx.send(r);
+            let mut reply = Reply { tx: Some(done_tx) };
+            let r = catch_unwind(AssertUnwindSafe(|| f(&mut reply)));
+            if let Err(p) = r
+                && reply.tx.is_some()
+            {
+                let _ = fallback_tx.send(Err(p));
+            }
         });
         self.send(job);
         match done_rx.recv() {

@@ -941,3 +941,65 @@ fn replay_recheck_and_fenced_after_commit() {
     assert!(!b_e3.replayed);
     assert!(b_e3.committed_at_least(Durability::Durable));
 }
+
+/// A `durable` request wakes the uploader immediately rather than waiting out
+/// a long `interval` (B5).
+#[test]
+fn durable_request_wakes_uploader_before_ship_interval() {
+    let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(scratch("store")));
+    let mut s = shipping(&store, 1);
+    s.interval = Duration::from_secs(5);
+    s.durable_wait = Duration::from_secs(2);
+    let (_a, sa) = local(&scratch("a"), Some(s));
+    create(&sa);
+    // Warm up with a tracked write so `last_put` is populated.
+    enqueue(&sa, "t0", keys("w", 1), Some(Durability::Tracked)).unwrap();
+    let t0 = std::time::Instant::now();
+    let r = enqueue(&sa, "d1", keys("d", 1), Some(Durability::Durable)).unwrap();
+    let elapsed = t0.elapsed();
+    assert_eq!(r.durability, Some(Durability::Durable));
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "durable commit waited {elapsed:?} instead of waking uploader early"
+    );
+}
+
+/// Background `Passive` checkpoints (at 4 MiB) followed by a generation-cutting
+/// `Truncate` checkpoint keep the local log intact for shipping and restore
+/// every committed row at epoch 2.
+#[test]
+fn passive_and_truncate_checkpoints_restore_cleanly() {
+    let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(scratch("store")));
+    let mut s = shipping(&store, 1);
+    // Larger than PASSIVE_CHECKPOINT_BYTES (4 MiB) so background Passive
+    // checkpoints run before the Truncate generation cut.
+    s.checkpoint_bytes = 5 << 20;
+    let (a, sa) = local(&scratch("a"), Some(s));
+    create(&sa);
+    let mut expected = BTreeSet::new();
+    // Each batch of 500 items with 1 KiB bodies writes ~600 KiB to the log;
+    // 10 batches (~6 MiB) crosses both the 4 MiB Passive and 5 MiB Truncate
+    // thresholds.
+    let pad = "p".repeat(1024);
+    for b in 0..10 {
+        let rows: Vec<_> = (0..500)
+            .map(|i| {
+                let k = format!("b{b:02}-{i:04}");
+                expected.insert(k.clone());
+                json!({"key": k, "priority": i, "body": {"pad": pad}})
+            })
+            .collect();
+        let p: Program = serde_json::from_value(json!({
+            "request_id": format!("batch-{b}"),
+            "issued_at": T0,
+            "durability": "tracked",
+            "statements": [{"insert": {"into": "work", "rows": rows}}],
+        }))
+        .unwrap();
+        sa.blocking_execute("t", "s", &p).unwrap();
+    }
+    a.close().unwrap();
+
+    let (_b, sb) = local(&scratch("b"), Some(shipping(&store, 2)));
+    assert_eq!(drain_keys(&sb, "after-passive-truncate"), expected);
+}

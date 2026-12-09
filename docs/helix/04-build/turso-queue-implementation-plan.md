@@ -530,6 +530,19 @@ measured yet.
 - **B3/B4 (indexed bulk change + concurrent claim p99), P3 (steady-state claim p99), and B6 (multi-space idle RSS & epoch takeover):**
   `python3 scripts/perf/gates.py --header && python3 scripts/perf/gates.py --gate all --fireweed target/release/fireweed --config scripts/perf/configs/turso-ship.yaml --set SHIP_MS=10 --set PUT_DELAY_MS=0`
 
+**Measurements (2026-12-09, macOS Apple Silicon 24-thread NVMe, release build, §3.8 400 B body + 1 KB audit, off-commit `Passive` checkpointing):**
+
+| Gate / run | Config | Fill (items/s) | Pass (items/s) | Claim p50 / p99 | Settle p50 / p99 | DB / Ship B/item |
+|---|---|---|---|---|---|---|
+| B1/B2 (500k, 24 spaces) | `turso` (`tracked`) | 148,429 (5M ≈ 34 s) | 53,459 (5M ≈ 94 s) | 5.54 / 14.79 ms | 5.45 / 14.71 ms | 2,358 / 0 |
+| B1/B2 (500k, 24 spaces) | `turso-ship` (`SHIP_MS=10`, `+0 ms`) | 134,854 (5M ≈ 37 s) | 34,086 (5M ≈ 147 s) | 22.42 / 154.43 ms | 23.16 / 158.76 ms | 2,674 / 5,738 |
+| B5 (100k, 8 spaces) | `turso-ship` (`SHIP_MS=10`, `+0 ms`) `tracked` / `durable` (8w) | 154,021 / 146,805 | 28,175 / 27,206 (96.6%) | 141.6 / 386.0 ms (`durable`) | 55.6 / 243.8 ms | 2,056 / 6,037 |
+| B5 (100k, 8 spaces) | `turso-ship` (`SHIP_MS=10`, `+40 ms`) `tracked` / `durable` (8w) | 154,084 / 160,681 | 42,546 / 31,499 (74.0%) | 132.2 / 337.9 ms (`durable`) | 19.6 / 148.1 ms | 2,063 / 5,997 |
+| B5 (100k, 8 spaces) | `turso-ship` (`SHIP_MS=100`, `+40 ms`) `tracked` / `durable` (8w) | 152,323 / 150,648 | 50,276 / 31,836 (63.3%) | 133.6 / 340.9 ms (`durable`) | 20.4 / 131.0 ms | 2,064 / 6,003 |
+| B3 / B4 / P3 / B6 (20k / 16 spaces) | `turso-ship` (`SHIP_MS=10`, `+0 ms`) | B3: 36,105/s | B4 p99: 28.9 ms | P3 p50/p99: 4.87 / 10.02 ms | B6 takeover: 23.6 ms | B6 idle: 7.75 MB/sp |
+
+All B1, B2, B3, B4, and P3 figures exceed the §3.8 targets on this NVMe host (formal Linux NVMe + real S3 sign-off for B5's ≥ 80% tracked ratio across all four arms remains tracked in `fireweed-3f67a845`, as local APFS `DirLogStore` `fsync`s contend with local DB `fsync`s at high durable PUT rates).
+
 **What is known or derivable about B6 now**
 - **Idle S3 requests are zero by design.** The engine ships only when it has frames, and ownership is
   the control plane's, so there is no heartbeat to S3. Opening a space costs one takeover-record PUT

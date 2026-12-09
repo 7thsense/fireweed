@@ -46,7 +46,8 @@ HEADER = (
     "config,claims,items,batch,workers,fill_s,pass_s,items_per_s,"
     "claim_p50_ms,claim_p99_ms,settle_p50_ms,settle_p99_ms,"
     "claim_programs,durable_claims,downgraded_claims,claim_errors,"
-    "payload_bytes,audit_payload_bytes,status,spaces,fill_items_per_s"
+    "payload_bytes,audit_payload_bytes,status,spaces,fill_items_per_s,"
+    "db_bytes_per_item,ship_bytes_per_item,bytes_per_item"
 )
 
 # Defaults for ${NAME}s that only some configs use, so the others needn't set them.
@@ -192,7 +193,28 @@ async def fill_space(fw, space, count, payload):
             sys.exit(f"queue.py: fill ({space}): {e}")
 
 
-async def measure(a, config):
+def proc_write_bytes(pid):
+    """Total bytes written by `pid` from Linux /proc/<pid>/io (`wchar`), or None."""
+    p = pathlib.Path(f"/proc/{pid}/io")
+    if not p.exists():
+        return None
+    try:
+        for line in p.read_text().splitlines():
+            if line.startswith("wchar:"):
+                return int(line.split()[1])
+    except OSError:
+        return None
+    return None
+
+
+def dir_bytes(path):
+    p = pathlib.Path(path)
+    if not p.exists():
+        return 0
+    return sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
+
+
+async def measure(a, config, run_dir):
     """Returns the problems found and the CSV row (without its config label)."""
     prefix = f"perf_{os.getpid()}_{int(time.time())}"
     spaces = [f"{prefix}_{s}" for s in range(a.spaces)]
@@ -235,17 +257,23 @@ async def measure(a, config):
     if sum(done) != a.items:
         problems.append(f"settled {sum(done)} of {a.items} items")
 
+    wchar = proc_write_bytes(proc.pid)
     proc.stdin.close()
     code = await proc.wait()
     if code != 0:
         problems.append(f"fireweed exited with status {code}")
+    db_b = dir_bytes(pathlib.Path(run_dir, "db"))
+    ship_b = dir_bytes(pathlib.Path(run_dir, "log"))
+    total_b = wchar if wchar is not None else (db_b + ship_b)
+    n = max(1, a.items)
     return problems, (
         f"{a.claims},{a.items},{a.batch},{a.workers},{fill:.2f},{passed:.2f},"
         f"{a.items / passed:.0f},{pct(claims.us, 0.5):.2f},{pct(claims.us, 0.99):.2f},"
         f"{pct(settle_us, 0.5):.2f},{pct(settle_us, 0.99):.2f},"
         f"{claims.programs},{claims.durable},{claims.downgraded},{claims.errors},"
         f"{a.payload},{a.audit_payload},{'failed' if problems else 'ok'},"
-        f"{a.spaces},{a.items / fill:.0f}"
+        f"{a.spaces},{a.items / fill:.0f},"
+        f"{db_b / n:.0f},{ship_b / n:.0f},{total_b / n:.0f}"
     )
 
 
@@ -297,7 +325,7 @@ def main():
         )
         config = pathlib.Path(run_dir, "config.yaml")
         config.write_text(text)
-        problems, row = asyncio.run(measure(a, str(config)))
+        problems, row = asyncio.run(measure(a, str(config), run_dir))
         print(f"{label},{row}", flush=True)
         if problems:
             sys.exit("queue.py: FAILED: " + "; ".join(problems))
