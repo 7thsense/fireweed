@@ -2613,8 +2613,8 @@ pub fn read_only_durability_and_statement_result<E: Harness>(e: &E) {
     }))
     .unwrap();
     let r_dur = c.execute(TENANT, &sp, &p_dur).unwrap();
-    assert!(r_dur.durability.is_some());
-    assert!(r_dur.committed_at_least(Durability::Tracked));
+    assert_eq!(r_dur.durability, Some(e.expected_durable()));
+    assert!(r_dur.committed_at_least(e.expected_durable()));
 
     // Typed `statement_result` across insert, claim, assert, select, pause, resume, delete.
     let setup_prog = program(
@@ -2774,4 +2774,415 @@ statements:
         "statements:\n  - select: {from: work, where: {eq: [campaign, c1]}, fields: [key, state], limit: 10}\n",
     );
     assert_eq!(rows(&rem, 0), vec![json!({"key": "d2", "state": "leased"})]);
+}
+
+/// Every arm reports the durability it reached for omitted/`durable`,
+/// `tracked`, and `fire_and_forget` writes, and `fire_and_forget` commits
+/// and replays cleanly (API-008 §Durability).
+pub fn durability_levels_and_fire_and_forget<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "durability");
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+    let expected = e.expected_durable();
+
+    // Omitted durability defaults to `durable` and reaches the arm's top level.
+    let r_default = run(
+        &mut c,
+        &sp,
+        "request_id: d-default\nstatements:\n  - insert: {into: work, rows: [{key: k-default}]}\n",
+    );
+    assert_eq!(r_default.status, Status::Committed);
+    assert_eq!(r_default.durability, Some(expected));
+    assert!(r_default.committed_at_least(expected));
+
+    // Explicit `durable` reaches the same level.
+    let r_durable = run(
+        &mut c,
+        &sp,
+        "request_id: d-durable\ndurability: durable\nstatements:\n  - insert: {into: work, rows: [{key: k-durable}]}\n",
+    );
+    assert_eq!(r_durable.durability, Some(expected));
+
+    // `tracked` reaches at least `tracked`.
+    let r_tracked = run(
+        &mut c,
+        &sp,
+        "request_id: d-tracked\ndurability: tracked\nstatements:\n  - insert: {into: work, rows: [{key: k-tracked}]}\n",
+    );
+    assert!(r_tracked.committed_at_least(Durability::Tracked));
+
+    // `fire_and_forget` commits, persists, reports `fire_and_forget`, and replays.
+    let faf = "request_id: d-faf\ndurability: fire_and_forget\nstatements:\n  - insert: {into: work, rows: [{key: k-faf}]}\n";
+    let r_faf = run(&mut c, &sp, faf);
+    assert_eq!(r_faf.status, Status::Committed);
+    assert_eq!(r_faf.durability, Some(Durability::FireAndForget));
+    assert!(r_faf.committed_at_least(Durability::FireAndForget));
+    assert!(!r_faf.committed_at_least(Durability::Tracked));
+
+    let r_faf_replay = run(&mut c, &sp, faf);
+    assert!(r_faf_replay.replayed);
+    assert_eq!(r_faf_replay.status, Status::Committed);
+
+    // Every inserted key is readable.
+    let seen = run(
+        &mut c,
+        &sp,
+        "statements:\n  - select: {from: work, where: {in: [key, [k-default, k-durable, k-tracked, k-faf]]}, fields: [key], order_by: [{field: key}], limit: 10}\n",
+    );
+    assert_eq!(
+        rows(&seen, 0),
+        vec![
+            json!({"key": "k-default"}),
+            json!({"key": "k-durable"}),
+            json!({"key": "k-faf"}),
+            json!({"key": "k-tracked"}),
+        ]
+    );
+}
+
+/// Every API-008 limit (`MAX_STATEMENTS`, `MAX_ROWS`, `MAX_CLAIM`,
+/// `MAX_UPDATE`, `MAX_SELECT`, `MAX_BATCH`) and schema-change refusal (field
+/// type change, `request_retention` decrease, queue `retention` decrease) is
+/// enforced on every executor (API-008 §Limits, §Changing a schema).
+pub fn contract_limits_and_schema_refusals<E: Harness>(e: &E) {
+    use fireweed_dsl::check::{
+        MAX_BATCH, MAX_CLAIM, MAX_ROWS, MAX_SELECT, MAX_STATEMENTS, MAX_UPDATE,
+    };
+
+    let (mut c, sp) = setup(e, "limits");
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+
+    // > MAX_STATEMENTS statements.
+    let too_many_stmts = Program {
+        request_id: Some("lim-stmts".into()),
+        issued_at: Some("2030-01-01T00:00:00Z".into()),
+        durability: None,
+        params: BTreeMap::new(),
+        statements: (0..=MAX_STATEMENTS)
+            .map(|_| {
+                from_yaml("select: {from: work, where: {eq: [key, x]}, fields: [id], limit: 1}")
+                    .unwrap()
+            })
+            .collect(),
+    };
+    assert!(matches!(
+        c.execute(TENANT, &sp, &too_many_stmts),
+        Err(Error::Invalid(_))
+    ));
+
+    // > MAX_ROWS rows in one insert.
+    let too_many_rows = Program {
+        request_id: Some("lim-rows".into()),
+        issued_at: Some("2030-01-01T00:00:00Z".into()),
+        durability: None,
+        params: BTreeMap::new(),
+        statements: vec![
+            serde_json::from_value(json!({
+                "insert": {
+                    "into": "work",
+                    "rows": (0..=MAX_ROWS).map(|i| json!({"key": format!("r{i}")})).collect::<Vec<_>>()
+                }
+            }))
+            .unwrap(),
+        ],
+    };
+    assert!(matches!(
+        c.execute(TENANT, &sp, &too_many_rows),
+        Err(Error::Invalid(_))
+    ));
+
+    // > MAX_CLAIM, > MAX_UPDATE, > MAX_SELECT.
+    for (name, doc) in [
+        (
+            "claim",
+            format!(
+                "statements:\n  - claim: {{from: work, limit: {}, lease: 30s, worker: w}}\n",
+                MAX_CLAIM + 1
+            ),
+        ),
+        (
+            "update",
+            format!(
+                "request_id: lu\nstatements:\n  - update: {{target: work, where: {{eq: [campaign, c]}}, set: {{step: 1}}, limit: {}}}\n",
+                MAX_UPDATE + 1
+            ),
+        ),
+        (
+            "select",
+            format!(
+                "statements:\n  - select: {{from: work, where: {{eq: [campaign, c]}}, fields: [id], limit: {}}}\n",
+                MAX_SELECT + 1
+            ),
+        ),
+    ] {
+        let err = try_run(&mut c, &sp, &doc).unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "{name}: {err}");
+    }
+
+    // > MAX_BATCH programs in execute_batch.
+    let batch: Vec<Program> = (0..=MAX_BATCH)
+        .map(|_| {
+            from_yaml(
+                "statements:\n  - select: {from: work, where: {eq: [key, x]}, fields: [id], limit: 1}\n",
+            )
+            .unwrap()
+        })
+        .collect();
+    assert!(matches!(
+        c.execute_batch(TENANT, &sp, &batch),
+        Err(Error::Invalid(_))
+    ));
+
+    // Schema refusals: field type change, request_retention decrease, queue retention decrease.
+    let base = c.get_schema(TENANT, &sp).unwrap().unwrap();
+    let mut bad_type = base.clone();
+    bad_type.version += 1;
+    bad_type
+        .queues
+        .get_mut("work")
+        .unwrap()
+        .fields
+        .get_mut("step")
+        .unwrap()
+        .ty = fireweed_dsl::FieldType::Text;
+    assert!(matches!(
+        c.apply_schema(TENANT, &sp, &bad_type, Some(base.version)),
+        Err(Error::Invalid(_))
+    ));
+
+    let mut bad_req_ret = base.clone();
+    bad_req_ret.version += 1;
+    bad_req_ret.request_retention = fireweed_dsl::Duration(base.request_retention.0 - 1);
+    assert!(matches!(
+        c.apply_schema(TENANT, &sp, &bad_req_ret, Some(base.version)),
+        Err(Error::Invalid(_))
+    ));
+
+    let mut bad_q_ret = base.clone();
+    bad_q_ret.version += 1;
+    bad_q_ret.queues.get_mut("work").unwrap().retention =
+        fireweed_dsl::Duration(base.queues["work"].retention.0 - 1);
+    assert!(matches!(
+        c.apply_schema(TENANT, &sp, &bad_q_ret, Some(base.version)),
+        Err(Error::Invalid(_))
+    ));
+}
+
+/// Same `request_id` with a different `issued_at` fails with
+/// `RequestIdConflict`; a far-ahead `issued_at` is rejected as `Invalid`
+/// without recording so the same id is accepted once the clock catches up;
+/// concurrent calls with the same `request_id` converge on one commit; and
+/// batch members report `RequestExpired` / `RequestIdConflict` independently.
+pub fn request_id_issued_at_conflict_future_and_concurrent_replay<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "reqid-rules");
+    c.set_now(Some("2030-01-01T12:00:00Z"));
+
+    // 1. Far-ahead issued_at (> 5 minutes) fails as Invalid and is NOT recorded.
+    let future_prog: Program = from_yaml(
+        r#"
+request_id: future-id
+issued_at: "2030-01-01T12:10:00Z"
+statements:
+  - insert: {into: work, rows: [{key: kf}]}
+"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        c.execute(TENANT, &sp, &future_prog),
+        Err(Error::Invalid(_))
+    ));
+    // Once the clock catches up, the same request_id is accepted cleanly.
+    c.set_now(Some("2030-01-01T12:08:00Z"));
+    let r_ok = c.execute(TENANT, &sp, &future_prog).unwrap();
+    assert_eq!(r_ok.status, Status::Committed);
+    assert!(!r_ok.replayed);
+
+    // 2. Reusing the same request_id with a different issued_at returns RequestIdConflict.
+    let shifted_prog: Program = from_yaml(
+        r#"
+request_id: future-id
+issued_at: "2030-01-01T12:09:00Z"
+statements:
+  - insert: {into: work, rows: [{key: kf}]}
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        c.execute(TENANT, &sp, &shifted_prog),
+        Err(Error::RequestIdConflict)
+    );
+
+    // 3. Concurrent calls with the same request_id execute once and both see Committed.
+    let same_prog: Program = from_yaml(
+        r#"
+request_id: conc-id
+issued_at: "2030-01-01T12:08:00Z"
+statements:
+  - insert: {into: timeline, rows: [{instance: 7, event: once}]}
+"#,
+    )
+    .unwrap();
+    let mut c1 = e.connect();
+    let mut c2 = e.connect();
+    c1.set_now(Some("2030-01-01T12:08:00Z"));
+    c2.set_now(Some("2030-01-01T12:08:00Z"));
+    let (sp1, sp2) = (sp.clone(), sp.clone());
+    let (p1, p2) = (same_prog.clone(), same_prog.clone());
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let (b1, b2) = (barrier.clone(), barrier.clone());
+    let t1 = std::thread::spawn(move || {
+        b1.wait();
+        c1.execute(TENANT, &sp1, &p1).unwrap()
+    });
+    let t2 = std::thread::spawn(move || {
+        b2.wait();
+        c2.execute(TENANT, &sp2, &p2).unwrap()
+    });
+    let (r1, r2) = (t1.join().unwrap(), t2.join().unwrap());
+    assert_eq!(r1.status, Status::Committed);
+    assert_eq!(r2.status, Status::Committed);
+    assert_eq!(r1.results, r2.results);
+    assert_ne!(r1.replayed, r2.replayed, "one fresh, one replayed");
+    let tl = run(
+        &mut c,
+        &sp,
+        "statements:\n  - select: {from: timeline, where: {eq: [instance, 7]}, fields: [id], limit: 10}\n",
+    );
+    assert_eq!(rows(&tl, 0).len(), 1, "concurrent duplicate inserted once");
+
+    // 4. execute_batch reports RequestExpired and RequestIdConflict per member without aborting siblings.
+    let expired: Program = from_yaml(
+        r#"
+request_id: batch-old
+issued_at: "2020-01-01T00:00:00Z"
+statements:
+  - insert: {into: work, rows: [{key: k-old}]}
+"#,
+    )
+    .unwrap();
+    let good: Program = from_yaml(
+        r#"
+request_id: batch-good
+issued_at: "2030-01-01T12:08:00Z"
+statements:
+  - insert: {into: work, rows: [{key: k-good}]}
+"#,
+    )
+    .unwrap();
+    let out = c
+        .execute_batch(TENANT, &sp, &[expired, shifted_prog, good])
+        .unwrap();
+    assert_eq!(out.len(), 3);
+    assert_eq!(out[0], Err(Error::RequestExpired));
+    assert_eq!(out[1], Err(Error::RequestIdConflict));
+    assert_eq!(out[2].as_ref().unwrap().status, Status::Committed);
+}
+
+/// `update` with `leased: break` breaks active leases, `max_attempts: unlimited`
+/// never fails items across repeated expiries, and `sweep` drains large backlogs
+/// across multiple bounded calls.
+pub fn leased_break_unlimited_attempts_and_multi_call_sweep<E: Harness>(e: &E) {
+    let mut c = e.connect();
+    let sp = space("break-unlim");
+    let schema: Schema = from_yaml(
+        r#"
+version: 1
+queues:
+  unlim:
+    max_attempts: unlimited
+    fields:
+      tag: {type: text, index: true}
+"#,
+    )
+    .unwrap();
+    c.apply_schema(TENANT, &sp, &schema, None).unwrap();
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+
+    // 1. `leased: break` breaks an active lease; old token becomes stale and item can be reclaimed.
+    run(
+        &mut c,
+        &sp,
+        "request_id: i1\nstatements:\n  - insert: {into: unlim, rows: [{key: k1, tag: a}]}\n",
+    );
+    let cl = run(
+        &mut c,
+        &sp,
+        "request_id: c1\nstatements:\n  - claim: {from: unlim, limit: 1, lease: 1h, worker: w1}\n",
+    );
+    let id = rows(&cl, 0)[0]["id"].as_i64().unwrap();
+    let tok = rows(&cl, 0)[0]["token"].as_str().unwrap().to_owned();
+    let brk = run(
+        &mut c,
+        &sp,
+        "request_id: b1\nstatements:\n  - update: {target: unlim, where: {eq: [tag, a]}, set: {tag: b}, leased: break}\n",
+    );
+    assert_eq!(brk.results[0]["matched"], 1);
+    let st = run(
+        &mut c,
+        &sp,
+        &format!(
+            "request_id: s1\nstatements:\n  - settle: {{queue: unlim, outcome: complete, items: [{{id: {id}, token: \"{tok}\"}}]}}\n"
+        ),
+    );
+    assert_eq!(st.results[0][0]["status"], "stale");
+    let cl2 = run(
+        &mut c,
+        &sp,
+        "request_id: c2\nstatements:\n  - claim: {from: unlim, limit: 1, lease: 1m, worker: w2}\n",
+    );
+    assert_eq!(rows(&cl2, 0).len(), 1);
+    assert_eq!(rows(&cl2, 0)[0]["tag"], "b");
+
+    // 2. `max_attempts: unlimited` never transitions to `failed` across 5 lease expiries.
+    for round in 1..=5 {
+        c.set_now(Some(&format!("2030-01-01T00:{:02}:00Z", round * 5)));
+        let r = run(
+            &mut c,
+            &sp,
+            &format!(
+                "request_id: r{round}\nstatements:\n  - claim: {{from: unlim, limit: 1, lease: 1m, worker: w}}\n"
+            ),
+        );
+        assert_eq!(rows(&r, 0).len(), 1, "round {round} still claimable");
+        assert!(rows(&r, 0)[0]["attempts"].as_i64().unwrap() >= round + 2);
+    }
+
+    // 3. `sweep` with batch=3 drains 10 expired leases across 4 calls (3+3+3+1, then 0).
+    c.set_now(Some("2030-01-02T00:00:00Z"));
+    let batch_rows: Vec<Value> = (0..10)
+        .map(|i| json!({"key": format!("sw-{i}"), "tag": "sw"}))
+        .collect();
+    let ins: Program = serde_json::from_value(json!({
+        "request_id": "sw-ins",
+        "issued_at": "2030-01-02T00:00:00Z",
+        "statements": [{"insert": {"into": "unlim", "rows": batch_rows}}]
+    }))
+    .unwrap();
+    c.execute(TENANT, &sp, &ins).unwrap();
+    // Claim all 10 (plus k1 which expired) -> 11 leased items, then let them expire.
+    let cl_all = run(
+        &mut c,
+        &sp,
+        "request_id: sw-cl\nstatements:\n  - claim: {from: unlim, limit: 20, lease: 1m, worker: w}\n",
+    );
+    let leased_total = rows(&cl_all, 0).len() as u64;
+    assert_eq!(leased_total, 11);
+    c.set_now(Some("2030-01-02T01:00:00Z"));
+
+    let mut swept_total = 0u64;
+    let mut calls = 0u32;
+    loop {
+        let s = c.sweep(TENANT, &sp, 3).unwrap();
+        if s.expired_leases == 0 {
+            break;
+        }
+        assert!(s.expired_leases <= 3, "bounded by batch=3: {s:?}");
+        swept_total += s.expired_leases;
+        calls += 1;
+        assert!(calls <= 10, "sweep did not converge");
+    }
+    assert_eq!(swept_total, leased_total);
+    assert!(
+        calls >= 4,
+        "expected multiple bounded sweep calls, got {calls}"
+    );
 }

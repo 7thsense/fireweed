@@ -852,6 +852,38 @@ effects; Snorri's effect dispatch illustrates how they fit together:
    `settle` in a program with other writes, such as a workflow transition,
    carries one.
 
+## Turso executor specifics
+
+`fireweed-turso` runs the same API-008 programs and passes the shared
+conformance suite (`crates/fireweed-conformance`) alongside
+`fireweed-postgres`. Its internal storage layout and runtime differ in six
+observable ways (ADR-027 §4, §10):
+
+1. **Single writer per space.** Programs on one space serialize behind a
+   per-space file lock and mutex (`BEGIN CONCURRENT` on Turso MVCC), so
+   deadlocks do not occur and guards cannot observe concurrent writes within
+   the same space. Different spaces run in parallel.
+2. **Integer-microsecond timestamps.** Timestamps are stored internally as
+   signed 64-bit Unix microseconds (`INTEGER`) and formatted back to UTC
+   RFC 3339 on read, matching PostgreSQL `timestamptz` microsecond precision.
+3. **Materialized `claim_at` column.** Queue tables carry an internal
+   `claim_at` column (`due_at` for pending/leased rows, `NULL` once finished)
+   backing the partial claim index because Turso's planner indexes a plain
+   column predicate rather than PostgreSQL's `WHERE state IN (...)` expression.
+4. **Indexed `text_set` side tables.** Each indexed `text_set` field stores
+   its normalized elements in a companion `(row_id, val)` table
+   (`x_<object>_<field>`) instead of a PostgreSQL GIN array index; `contains`
+   predicates join through that side table.
+5. **Monotonic version bump per statement.** Version counters live in
+   `fw_versions` and advance monotonically across updates, settlements,
+   renewals, and reinserts; a statement touching multiple items allocates a
+   fresh higher version for each modified row.
+6. **Durability ceiling without shipping.** Without an object-storage log
+   configured (`Config::shipping == None`), commits reach `tracked` (local
+   fsync) even when a program asks for `durable`; `Response.durability`
+   reports `tracked`. With shipping enabled, `durable` waits until the
+   commit's log frames are uploaded with `If-None-Match: *` (ADR-027 §10).
+
 ## Not in v1
 
 Deferred out of v1:

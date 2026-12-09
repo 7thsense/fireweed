@@ -15,14 +15,28 @@ description = "Opens a Fireweed executor (PostgreSQL or Turso, with its log in S
 fireweed-dsl.workspace = true
 fireweed-postgres = { workspace = true, optional = true }
 fireweed-turso = { workspace = true, optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls-native-certs = { version = "0.8", optional = true }
+rustls-pki-types = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["rt"], optional = true }
+tokio-postgres = { version = "0.7", optional = true }
+tokio-postgres-rustls = { version = "0.13", optional = true }
 
 [features]
 default = ["turso", "postgres"]
 # `backend: turso`.
 turso = ["dep:fireweed-turso"]
 # `backend: postgres`.
-postgres = ["dep:fireweed-postgres"]
+postgres = [
+    "dep:fireweed-postgres",
+    "dep:rustls",
+    "dep:rustls-native-certs",
+    "dep:rustls-pki-types",
+    "dep:tokio",
+    "dep:tokio-postgres",
+    "dep:tokio-postgres-rustls",
+]
 # `ship.s3`: the Turso executor's log in S3.
 s3 = ["turso", "fireweed-turso/s3"]
 

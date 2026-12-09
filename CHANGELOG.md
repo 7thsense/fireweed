@@ -6,6 +6,27 @@ tests the crates against PostgreSQL 18, publishes `fireweed-dsl`, `fireweed-post
 creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-postgres` was
 `fireweed-dsl-postgres` and `fireweed-turso` was `fireweed-dsl-local`.
 
+## [Unreleased]
+
+- `fireweed-postgres`:
+  - Materialized the `sweep` selection CTE (`WITH s AS MATERIALIZED (...)`) so PostgreSQL respects `batch` when expiring leases and deleting expired rows instead of re-evaluating the subquery per outer row.
+  - Skipped re-running `CATALOG` DDL in `apply_schema` once the catalog is already installed so creating/migrating one space never queues `ACCESS EXCLUSIVE` locks on `fireweed.spaces` behind concurrent `execute` calls on other spaces.
+- `fireweed`: added PostgreSQL TLS support (`PostgresConfig.tls` with
+  `mode: disable | require | verify` and optional PEM `ca_cert`, using `rustls`
+  and `tokio-postgres-rustls`).
+- `fireweed-turso`, `fireweed-conformance`: tightened `ScanProbe` to catch
+  non-covering whole-index walks (`SCAN ... USING INDEX`), wired `StatementMetrics`
+  into `Conn::index_reads` on Turso, asserted per-arm `Response.durability` and
+  `fire_and_forget` across all conformance arms, and added contract-rule coverage
+  for API-008 limits, schema refusals, `issued_at` conflicts/future-skew recovery,
+  concurrent same-`request_id` replay, `leased: break`, `max_attempts: unlimited`,
+  multi-call bounded sweeps, PostgreSQL deadlock retries → `Contention`, guard
+  races, and mid-transaction call cancellation.
+- CI & docs: added an S3 MinIO job in `.github/workflows/ci.yml` executing
+  `fireweed-turso --features s3` and `fireweed --features s3`, and documented
+  Turso executor differences and ownership/shipping rules directly in `API-008`
+  and `ADR-027 §10`.
+
 ## [0.40.0] - 2026-12-08
 
 Breaking for `fireweed-dsl` (`Response.durability` is now `Option<Durability>` and

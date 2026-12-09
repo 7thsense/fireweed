@@ -18,7 +18,9 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fireweed_dsl::{Applied, Error, Executor, Program, Response, Result, Schema, from_yaml};
+use fireweed_dsl::{
+    Applied, Durability, Error, Executor, Program, Response, Result, Schema, from_yaml,
+};
 use serde_json::Value;
 
 pub use fireweed_dsl::Swept;
@@ -31,6 +33,11 @@ pub mod site;
 pub trait Harness: Send + Sync + 'static {
     type Conn: Conn;
     fn connect(&self) -> Self::Conn;
+    /// The durability level a writing program with `durability: durable` (or
+    /// omitted) reaches on this arm.
+    fn expected_durable(&self) -> Durability {
+        Durability::Durable
+    }
 }
 
 /// A connection to an executor, with its own clock setting and its own
@@ -239,7 +246,11 @@ macro_rules! suite {
             per_item_params_for_settle_and_renew,
             optional_request_id_and_lost_response_replay,
             read_only_durability_and_statement_result,
+            durability_levels_and_fire_and_forget,
             delete_stepped_and_skip_leased,
+            contract_limits_and_schema_refusals,
+            request_id_issued_at_conflict_future_and_concurrent_replay,
+            leased_break_unlimited_attempts_and_multi_call_sweep,
             site_examples_run_as_their_pages_describe,
             site_create_queue,
             site_enqueue_once,
