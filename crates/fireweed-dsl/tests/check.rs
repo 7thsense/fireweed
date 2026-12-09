@@ -997,7 +997,7 @@ fn updates_deletes_and_asserts_are_checked() {
             ),
             (
                 "update: {target: work, ids: [1]}",
-                "an update sets fields or patches the body",
+                "an update sets or patches at least one field",
             ),
             (
                 "update: {target: work, ids: [1], set: {step: 1}, on_limit: step, expect: {min: 1}}",
@@ -1101,6 +1101,98 @@ fn updates_deletes_and_asserts_are_checked() {
     ] {
         accept(st);
     }
+}
+
+#[test]
+fn update_column_patches_are_checked() {
+    let s: Schema = from_yaml(
+        r#"
+version: 1
+queues:
+  work:
+    fields:
+      step: {type: int}
+      meta: {type: json}
+tables:
+  profiles:
+    key: [user_id]
+    fields:
+      user_id: {type: text}
+      label:   {type: text}
+      prefs:   {type: json}
+      extra:   {type: json}
+  log:
+    sequenced: true
+    fields:
+      payload: {type: json}
+"#,
+    )
+    .unwrap();
+    check::schema(&s).unwrap();
+    let check_stmt = |stmt: &str| {
+        let p: Program = from_yaml(&format!(
+            "request_id: r\nissued_at: 2030-01-01T00:00:00Z\nstatements:\n  - {stmt}\n"
+        ))?;
+        check::resolve(&s, &p)
+    };
+
+    // Valid table and queue column patches.
+    for st in [
+        "update: {target: profiles, keys: [{user_id: u1}], patches: {prefs: [{set: /theme, value: dark}, {set: /notify/email, value: false}, {append: /tags, value: v2, keep_last: 2}, {remove: /legacy}, {replace: {value: {theme: light}}}]}}",
+        "update: {target: profiles, keys: [{user_id: u1}], set: {label: hi}, patches: {prefs: [{set: /a, value: 1}], extra: [{set: /b, value: 2}]}}",
+        "update: {target: work, ids: [1], patches: {meta: [{set: /k, value: 1}]}}",
+        "update: {target: work, ids: [1], patches: {body: [{set: /k, value: 1}]}}",
+        "update: {target: work, ids: [1], body: [{set: /a, value: 1}], patches: {meta: [{set: /k, value: 2}]}}",
+    ] {
+        check_stmt(st).unwrap_or_else(|e| panic!("{e}\n{st}"));
+    }
+
+    // Invalid column patches.
+    refused(
+        &[
+            (
+                "update: {target: profiles, keys: [{user_id: u1}], patches: {label: [{set: /a, value: 1}]}}",
+                "label is not a json field",
+            ),
+            (
+                "update: {target: profiles, keys: [{user_id: u1}], patches: {user_id: [{set: /a, value: 1}]}}",
+                "user_id is not a json field",
+            ),
+            (
+                "update: {target: profiles, keys: [{user_id: u1}], patches: {version: [{set: /a, value: 1}]}}",
+                "version is a system column",
+            ),
+            (
+                "update: {target: profiles, keys: [{user_id: u1}], patches: {nope: [{set: /a, value: 1}]}}",
+                "profiles has no field \"nope\"",
+            ),
+            (
+                "update: {target: profiles, keys: [{user_id: u1}], set: {prefs: {value: {}}}, patches: {prefs: [{set: /a, value: 1}]}}",
+                "prefs cannot be both set and patched",
+            ),
+            (
+                "update: {target: work, ids: [1], body: [{set: /a, value: 1}], patches: {body: [{set: /b, value: 2}]}}",
+                "body cannot be patched in both body and patches",
+            ),
+            (
+                "update: {target: profiles, keys: [{user_id: u1}], patches: {prefs: []}}",
+                "patch list cannot be empty",
+            ),
+            (
+                "update: {target: log, ids: [1], patches: {payload: [{set: /a, value: 1}]}}",
+                "rows of a sequenced table are never updated",
+            ),
+            (
+                "update: {target: profiles, keys: [{user_id: u1}], patches: {prefs: [{remove: a}]}}",
+                "path \"a\" starts with /",
+            ),
+            (
+                "update: {target: profiles, keys: [{user_id: u1}], patches: {prefs: [{set: /a, value: {path: /x, type: json}}]}}",
+                "paths read a queue item's body",
+            ),
+        ],
+        check_stmt,
+    );
 }
 
 #[test]

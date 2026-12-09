@@ -316,12 +316,19 @@ impl Obj {
         }
     }
 
-    /// A patch's value. It reads fields as `set` leaves them and the body
-    /// from `body`, which holds the patches before it.
-    fn patch_value(&self, q: &mut Q, v: &Operand, body: &str, set: &[(Column, Expr)]) -> String {
+    /// A patch's value. It reads fields as `set` leaves them and the patched
+    /// column from `cur`, which holds the patches before it.
+    fn patch_value(
+        &self,
+        q: &mut Q,
+        col: &Column,
+        v: &Operand,
+        cur: &str,
+        set: &[(Column, Expr)],
+    ) -> String {
         match v {
-            Operand::Path(p, _) => format!("({body} #> {})", q.path(p)),
-            Operand::Column(c) if is_body(c) => body.to_string(),
+            Operand::Path(p, _) if is_body(col) => format!("({cur} #> {})", q.path(p)),
+            Operand::Column(c) if c == col => cur.to_string(),
             Operand::Column(c) => match set.iter().find(|(s, _)| s == c) {
                 Some((_, e)) => self.assigned(q, c, e),
                 None => self.col(c),
@@ -330,34 +337,51 @@ impl Obj {
         }
     }
 
-    /// `body = <patched>` for a list of patches, applied in order after
+    /// `body = <patched>` for a list of body patches, applied in order after
     /// `set` (API-008 §Body patches).
     pub fn patches(&self, q: &mut Q, ps: &[RPatch], set: &[(Column, Expr)]) -> Option<String> {
+        let body = Column {
+            name: "body".into(),
+            system: true,
+            ty: FieldType::Json,
+        };
+        self.column_patches(q, &body, ps, set)
+    }
+
+    /// `<col> = <patched>` for a list of JSON patches on any `jsonb` column,
+    /// applied in order after `set`.
+    pub fn column_patches(
+        &self,
+        q: &mut Q,
+        col: &Column,
+        ps: &[RPatch],
+        set: &[(Column, Expr)],
+    ) -> Option<String> {
         if ps.is_empty() {
             return None;
         }
-        let old = "o.body";
-        let mut e = old.to_string();
+        let old = self.col(col);
+        let mut e = old.clone();
         for p in ps {
-            let reads_body = match p {
+            let reads_self = match p {
                 RPatch::Set(_, v) | RPatch::Append(_, v, _) | RPatch::Replace(v) => match v {
-                    Operand::Path(..) => true,
-                    Operand::Column(c) => is_body(c),
+                    Operand::Path(..) => is_body(col),
+                    Operand::Column(c) => c == col,
                     _ => false,
                 },
                 RPatch::Remove(_) => false,
             };
-            // A patch that reads the body uses it twice, so the patches
-            // before it become a subquery; `OFFSET 0` keeps the planner from
-            // copying their expression into both places.
-            let from = (reads_body && e != old).then(|| std::mem::replace(&mut e, "b.j".into()));
+            // A patch that reads the patched column uses it twice, so the
+            // patches before it become a subquery; `OFFSET 0` keeps the
+            // planner from copying their expression into both places.
+            let from = (reads_self && e != old).then(|| std::mem::replace(&mut e, "b.j".into()));
             e = match p {
                 // A SQL null would make `jsonb_set` return null and empty the
-                // body; the patch writes a JSON null.
+                // column; the patch writes a JSON null.
                 RPatch::Set(path, v) => format!(
                     "fireweed.json_set({e}, {}, coalesce({}, 'null'::jsonb))",
                     q.path(path),
-                    self.patch_value(q, v, &e, set)
+                    self.patch_value(q, col, v, &e, set)
                 ),
                 RPatch::Remove(path) => {
                     format!("(coalesce({e}, '{{}}'::jsonb) #- {})", q.path(path))
@@ -369,16 +393,16 @@ impl Obj {
                     format!(
                         "fireweed.json_append({e}, {}, {}, {keep})",
                         q.path(path),
-                        self.patch_value(q, v, &e, set)
+                        self.patch_value(q, col, v, &e, set)
                     )
                 }
-                RPatch::Replace(v) => self.patch_value(q, v, &e, set),
+                RPatch::Replace(v) => self.patch_value(q, col, v, &e, set),
             };
             if let Some(before) = from {
                 e = format!("(SELECT {e} FROM (SELECT {before} AS j OFFSET 0) b)");
             }
         }
-        Some(format!("body = {e}"))
+        Some(format!("{} = {e}", Self::col_name(col)))
     }
 
     /// A JSON object of the given columns, as `jsonb`.

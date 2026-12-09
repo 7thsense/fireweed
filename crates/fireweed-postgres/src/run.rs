@@ -468,6 +468,7 @@ async fn update(tx: &Transaction<'_>, sp: &Space, u: &RUpdate) -> R {
         sel,
         set,
         body,
+        patches,
         leased,
         limit,
         on_limit,
@@ -511,6 +512,9 @@ async fn update(tx: &Transaction<'_>, sp: &Space, u: &RUpdate) -> R {
     checks.push("true".into());
 
     let mut sets = common_sets(&ob, &mut q, set, body);
+    for (col, ps) in patches {
+        sets.extend(ob.column_patches(&mut q, col, ps, set));
+    }
     let sets_state = set.iter().any(|(c, _)| c.system && c.name == "state");
     let sets_due = set.iter().any(|(c, _)| c.system && c.name == "due_at");
     if sets_state {

@@ -1,0 +1,203 @@
+{
+  "id": "insert-and-merge",
+  "profiles": ["umf.actions.tx/2", "umf.actions.insert/1", "umf.actions.merge/1"],
+  "clock": "2026-01-15T12:00:00Z",
+  "records": {
+    "suppressions": {
+      "key": ["id"],
+      "fields": {
+        "id": {"type": "text"},
+        "reasons": {"type": "text_set", "merge": "add_only"},
+        "updated_seq": {"type": "int", "merge": "non_decreasing"},
+        "note": {"type": "text"}
+      }
+    }
+  },
+  "initial_state": {
+    "suppressions": []
+  },
+  "actions": {
+    "mergeSuppression": {
+      "id": "mergeSuppression",
+      "inputs": {
+        "id": "text",
+        "reasons": "text_set",
+        "updated_seq": "int",
+        "note": "text"
+      },
+      "indexed_fields": {"suppressions": ["id"]},
+      "effects": [
+        {
+          "id": "merge-row",
+          "kind": "insert",
+          "record": "suppressions",
+          "on_conflict": "merge",
+          "rows": [
+            {
+              "id": {"input": "id"},
+              "reasons": {"input": "reasons"},
+              "updated_seq": {"input": "updated_seq"},
+              "note": {"input": "note"}
+            }
+          ]
+        }
+      ]
+    },
+    "setSeq": {
+      "id": "setSeq",
+      "inputs": {
+        "id": "text",
+        "updated_seq": "int"
+      },
+      "indexed_fields": {"suppressions": ["id"]},
+      "effects": [
+        {
+          "id": "update-seq",
+          "kind": "set",
+          "record": "suppressions",
+          "key": {"input": "id"},
+          "values": {"updated_seq": {"input": "updated_seq"}},
+          "expect": {"min": 1, "max": 1}
+        }
+      ]
+    },
+    "overrideSeq": {
+      "id": "overrideSeq",
+      "inputs": {
+        "id": "text",
+        "updated_seq": "int"
+      },
+      "indexed_fields": {"suppressions": ["id"]},
+      "effects": [
+        {
+          "id": "reset-seq",
+          "kind": "set",
+          "record": "suppressions",
+          "key": {"input": "id"},
+          "override_merge": true,
+          "values": {"updated_seq": {"input": "updated_seq"}},
+          "expect": {"min": 1, "max": 1}
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "action": "mergeSuppression",
+      "invoke": {
+        "key": "M1",
+        "issued_at": "2026-01-15T12:00:00Z",
+        "inputs": {"id": "sup-1", "reasons": ["bounce"], "updated_seq": 10, "note": "seq-10"}
+      },
+      "expect_response": {
+        "status": "committed",
+        "replayed": false,
+        "results": [
+          {"effect": "merge-row", "statuses": [{"key": "sup-1", "status": "inserted"}]}
+        ]
+      },
+      "expect_state": {
+        "suppressions": [
+          {"id": "sup-1", "reasons": ["bounce"], "updated_seq": 10, "note": "seq-10"}
+        ]
+      }
+    },
+    {
+      "action": "mergeSuppression",
+      "invoke": {
+        "key": "M2",
+        "issued_at": "2026-01-15T12:00:01Z",
+        "inputs": {"id": "sup-1", "reasons": ["complaint"], "updated_seq": 5, "note": "stale-seq-5"}
+      },
+      "expect_response": {
+        "status": "committed",
+        "replayed": false,
+        "results": [
+          {"effect": "merge-row", "statuses": [{"key": "sup-1", "status": "updated"}]}
+        ]
+      },
+      "expect_state": {
+        "suppressions": [
+          {"id": "sup-1", "reasons": ["bounce", "complaint"], "updated_seq": 10, "note": "seq-10"}
+        ]
+      }
+    },
+    {
+      "action": "mergeSuppression",
+      "invoke": {
+        "key": "M3",
+        "issued_at": "2026-01-15T12:00:02Z",
+        "inputs": {"id": "sup-1", "reasons": ["bounce", "opt_out"], "updated_seq": 12, "note": "seq-12"}
+      },
+      "expect_response": {
+        "status": "committed",
+        "replayed": false,
+        "results": [
+          {"effect": "merge-row", "statuses": [{"key": "sup-1", "status": "updated"}]}
+        ]
+      },
+      "expect_state": {
+        "suppressions": [
+          {"id": "sup-1", "reasons": ["bounce", "complaint", "opt_out"], "updated_seq": 12, "note": "seq-12"}
+        ]
+      }
+    },
+    {
+      "action": "setSeq",
+      "invoke": {
+        "key": "S1",
+        "issued_at": "2026-01-15T12:00:03Z",
+        "inputs": {"id": "sup-1", "updated_seq": 8}
+      },
+      "expect_response": {
+        "status": "rejected",
+        "code": "merge_violation",
+        "effect": "update-seq",
+        "index": 0,
+        "replayed": false
+      },
+      "expect_state": {
+        "suppressions": [
+          {"id": "sup-1", "reasons": ["bounce", "complaint", "opt_out"], "updated_seq": 12, "note": "seq-12"}
+        ]
+      }
+    },
+    {
+      "action": "setSeq",
+      "invoke": {
+        "key": "S1",
+        "issued_at": "2026-01-15T12:00:03Z",
+        "inputs": {"id": "sup-1", "updated_seq": 8}
+      },
+      "expect_response": {
+        "status": "rejected",
+        "code": "merge_violation",
+        "effect": "update-seq",
+        "index": 0,
+        "replayed": true
+      },
+      "expect_state": {
+        "suppressions": [
+          {"id": "sup-1", "reasons": ["bounce", "complaint", "opt_out"], "updated_seq": 12, "note": "seq-12"}
+        ]
+      }
+    },
+    {
+      "action": "overrideSeq",
+      "invoke": {
+        "key": "O1",
+        "issued_at": "2026-01-15T12:00:04Z",
+        "inputs": {"id": "sup-1", "updated_seq": 1}
+      },
+      "expect_response": {
+        "status": "committed",
+        "replayed": false
+      },
+      "expect_state": {
+        "suppressions": [
+          {"id": "sup-1", "reasons": ["bounce", "complaint", "opt_out"], "updated_seq": 1, "note": "seq-12"}
+        ]
+      }
+    }
+  ]
+}

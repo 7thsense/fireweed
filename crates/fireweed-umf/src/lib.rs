@@ -37,6 +37,15 @@ pub const PACKAGE: &str = include_str!("../schemas/fireweed-space-0.1.0.package.
 /// The registry token Fireweed's host capabilities answer for.
 pub const TOKEN: u64 = 0x0f17_ee0d;
 
+/// The `fireweed.actions` extension's identity and version (ADR-028).
+pub const ACTIONS_EXTENSION_ID: &str = "fireweed.actions";
+pub const ACTIONS_EXTENSION_VERSION: &str = "0.1.0";
+/// The `fireweed.actions` extension package registered with UMF.
+pub const ACTIONS_EXTENSION_PACKAGE: &str =
+    include_str!("../schemas/fireweed-actions-0.1.0.package.json");
+/// The registry token Fireweed's host capabilities answer for `fireweed.actions`.
+pub const ACTIONS_TOKEN: u64 = 0x0f17_ee0e;
+
 /// A queue table's fill factor (API-008 §Queues).
 pub const QUEUE_FILLFACTOR: u32 = 80;
 
@@ -981,12 +990,17 @@ impl Capabilities for Semantics {
     }
 }
 
-/// UMF's release resources with the `fireweed.space` extension registered.
+/// UMF's release resources with the `fireweed.space` and `fireweed.actions`
+/// extensions registered.
 pub fn resources() -> Result<CodegenResources> {
     let mut ctx = Context::catalog();
     let mut r = CodegenResources::release(&mut ctx).map_err(umf_error)?;
     let package: Json = serde_json::from_str(PACKAGE).expect("the package is JSON");
     r.register_host_extension(&to_umf(&package)?, TOKEN, &mut ctx)
+        .map_err(umf_error)?;
+    let actions_package: Json =
+        serde_json::from_str(ACTIONS_EXTENSION_PACKAGE).expect("the actions package is JSON");
+    r.register_host_extension(&to_umf(&actions_package)?, ACTIONS_TOKEN, &mut ctx)
         .map_err(umf_error)?;
     Ok(r)
 }

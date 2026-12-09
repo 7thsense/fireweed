@@ -1,0 +1,164 @@
+{
+  "id": "read-and-exists",
+  "profiles": ["umf.actions.tx/2", "umf.actions.sets/1", "umf.actions.read/1"],
+  "clock": "2026-01-15T12:00:00Z",
+  "records": {
+    "suppressions": {
+      "key": ["id"],
+      "fields": {
+        "id": {"type": "text"},
+        "address": {"type": "text", "index": true},
+        "lifted_at": {"type": "timestamp"}
+      }
+    },
+    "deliveries": {
+      "key": ["id"],
+      "fields": {
+        "id": {"type": "text"},
+        "campaign": {"type": "text", "index": true},
+        "address": {"type": "text"},
+        "status": {"type": "text"}
+      }
+    }
+  },
+  "reads": [
+    {
+      "name": "deliveriesByCampaign",
+      "version": 1,
+      "params": {"campaign": "text"},
+      "select": {
+        "record": "deliveries",
+        "where": {"eq": ["campaign", {"param": "campaign"}]},
+        "fields": ["id", "address", "status"],
+        "order_by": [{"field": "id", "desc": false}],
+        "limit": 10
+      }
+    }
+  ],
+  "initial_state": {
+    "suppressions": [
+      {"id": "s-1", "address": "blocked@example.com", "lifted_at": null}
+    ],
+    "deliveries": [
+      {"id": "d-1", "campaign": "c-1", "address": "blocked@example.com", "status": "pending"},
+      {"id": "d-2", "campaign": "c-1", "address": "ok@example.com", "status": "pending"}
+    ]
+  },
+  "action": {
+    "id": "dispatchIfAllowed",
+    "inputs": {"delivery": "text", "campaign": "text"},
+    "indexed_fields": {
+      "suppressions": ["id", "address"],
+      "deliveries": ["id", "campaign"]
+    },
+    "effects": [
+      {
+        "id": "mark-sent",
+        "kind": "set",
+        "record": "deliveries",
+        "where": {
+          "and": [
+            {"eq": ["id", {"input": "delivery"}]},
+            {"eq": ["status", "pending"]},
+            {
+              "not": {
+                "exists": {
+                  "in": "suppressions",
+                  "match": {"address": {"field": "address"}},
+                  "where": {"is_null": "lifted_at"}
+                }
+              }
+            }
+          ]
+        },
+        "limit": 1,
+        "values": {"status": "sent"},
+        "expect": {"min": 1, "max": 1, "on_unmet": "report"}
+      },
+      {
+        "id": "select-sent",
+        "kind": "select",
+        "record": "deliveries",
+        "where": {
+          "and": [
+            {"eq": ["campaign", {"input": "campaign"}]},
+            {"eq": ["status", "sent"]}
+          ]
+        },
+        "fields": ["id", "status"],
+        "order_by": [{"field": "id", "desc": false}],
+        "limit": 10
+      },
+      {
+        "id": "read-campaign",
+        "kind": "read",
+        "name": "deliveriesByCampaign",
+        "version": 1,
+        "params": {"campaign": {"input": "campaign"}}
+      }
+    ]
+  },
+  "steps": [
+    {
+      "invoke": {
+        "key": "R1",
+        "issued_at": "2026-01-15T12:00:00Z",
+        "inputs": {"delivery": "d-1", "campaign": "c-1"}
+      },
+      "expect_response": {
+        "status": "committed",
+        "replayed": false,
+        "results": [
+          {"effect": "mark-sent", "matched": 0, "met": false},
+          {"effect": "select-sent", "rows": []},
+          {
+            "effect": "read-campaign",
+            "rows": [
+              {"id": "d-1", "address": "blocked@example.com", "status": "pending"},
+              {"id": "d-2", "address": "ok@example.com", "status": "pending"}
+            ]
+          }
+        ]
+      },
+      "expect_state": {
+        "deliveries": [
+          {"id": "d-1", "campaign": "c-1", "address": "blocked@example.com", "status": "pending"},
+          {"id": "d-2", "campaign": "c-1", "address": "ok@example.com", "status": "pending"}
+        ]
+      }
+    },
+    {
+      "invoke": {
+        "key": "R2",
+        "issued_at": "2026-01-15T12:00:01Z",
+        "inputs": {"delivery": "d-2", "campaign": "c-1"}
+      },
+      "expect_response": {
+        "status": "committed",
+        "replayed": false,
+        "results": [
+          {"effect": "mark-sent", "matched": 1, "met": true},
+          {
+            "effect": "select-sent",
+            "rows": [
+              {"id": "d-2", "status": "sent"}
+            ]
+          },
+          {
+            "effect": "read-campaign",
+            "rows": [
+              {"id": "d-1", "address": "blocked@example.com", "status": "pending"},
+              {"id": "d-2", "address": "ok@example.com", "status": "sent"}
+            ]
+          }
+        ]
+      },
+      "expect_state": {
+        "deliveries": [
+          {"id": "d-1", "campaign": "c-1", "address": "blocked@example.com", "status": "pending"},
+          {"id": "d-2", "campaign": "c-1", "address": "ok@example.com", "status": "sent"}
+        ]
+      }
+    }
+  ]
+}

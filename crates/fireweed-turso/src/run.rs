@@ -496,11 +496,12 @@ impl Run<'_> {
             .collect()
     }
 
-    /// Applies body patches to rows `ids`, in order: one statement per patch,
-    /// so each reads what `set` and the patches before it left.
-    fn patch_bodies(
+    /// Applies JSON patches to `col_sql` on rows `ids`, in order: one statement
+    /// per patch, so each reads what `set` and the patches before it left.
+    fn patch_column(
         &mut self,
         ob: &Obj<'_>,
+        col_sql: &str,
         patches: &[RPatch],
         ids: &[i64],
         item_rows: Option<(&[(String, FieldType)], &Val)>,
@@ -508,11 +509,11 @@ impl Run<'_> {
         if ids.is_empty() || patches.is_empty() {
             return Ok(());
         }
-        let b = format!("coalesce({}.body, '{{}}')", ob.alias);
-        // The body with the first parent of `path` that isn't an object, if
+        let b = format!("coalesce({}.{col_sql}, '{{}}')", ob.alias);
+        // The column with the first parent of `path` that isn't an object, if
         // any, made one, as PostgreSQL's fireweed.json_set does. `json_set`
         // creates the parents below it. In the patch's own statement, so the
-        // patch's value still reads the body from before it.
+        // patch's value still reads the column from before it.
         let with_parents = |q: &mut Q, path: &[String]| {
             let whens: String = (1..path.len())
                 .map(|i| {
@@ -533,11 +534,11 @@ impl Run<'_> {
                     let base = with_parents(&mut q, path);
                     let pp = q.text(json_path(path));
                     let v = ob.json_operand(&mut q, v)?;
-                    q.sql = format!("body = json_set({base}, {pp}, {v})");
+                    q.sql = format!("{col_sql} = json_set({base}, {pp}, {v})");
                 }
                 RPatch::Remove(path) => {
                     let pp = q.text(json_path(path));
-                    q.sql = format!("body = json_remove({b}, {pp})");
+                    q.sql = format!("{col_sql} = json_remove({b}, {pp})");
                 }
                 RPatch::Append(path, v, keep) => {
                     let base = with_parents(&mut q, path);
@@ -559,14 +560,14 @@ impl Run<'_> {
                             )
                         }
                     };
-                    q.sql = format!("body = json_set({base}, {pp}, json({new}))");
+                    q.sql = format!("{col_sql} = json_set({base}, {pp}, json({new}))");
                 }
                 RPatch::Replace(v) => {
                     let v = match v {
                         Operand::Literal(Value::Null, _) => "NULL".to_string(),
                         other => ob.operand(&mut q, other)?,
                     };
-                    q.sql = format!("body = {v}");
+                    q.sql = format!("{col_sql} = {v}");
                 }
             }
             if let Some((slots, rows_val)) = item_rows {
@@ -787,7 +788,7 @@ impl Run<'_> {
         if !body.is_empty() && !ids.is_empty() {
             let (slots, slot_map) = item_param_slots(&[], body);
             if slots.is_empty() {
-                self.patch_bodies(ob, body, &ids, None)?;
+                self.patch_column(ob, "body", body, &ids, None)?;
             } else {
                 let mut rows: Vec<Vec<Val>> = Vec::with_capacity(ids.len());
                 for it in items {
@@ -803,7 +804,7 @@ impl Run<'_> {
                 }
                 let rows_val = rows_json(&rows)?;
                 let ob_with = ob.clone().with_item_params(&slot_map);
-                self.patch_bodies(&ob_with, body, &ids, Some((&slots, &rows_val)))?;
+                self.patch_column(&ob_with, "body", body, &ids, Some((&slots, &rows_val)))?;
             }
         }
         let fields = Self::set_fields(ob, set);
@@ -828,6 +829,7 @@ impl Run<'_> {
             sel,
             set,
             body,
+            patches,
             leased,
             limit,
             on_limit,
@@ -969,7 +971,10 @@ impl Run<'_> {
                 sets = sets.join(", ")
             );
             self.query(&q)?;
-            self.patch_bodies(&ob, body, &take, None)?;
+            self.patch_column(&ob, "body", body, &take, None)?;
+            for (col, ps) in patches {
+                self.patch_column(&ob, &Obj::col_name(col), ps, &take, None)?;
+            }
             let fields = Self::set_fields(&ob, set);
             self.reindex_sets(&ob, &fields, &take)?;
         }

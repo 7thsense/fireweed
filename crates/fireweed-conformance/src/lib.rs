@@ -259,6 +259,7 @@ macro_rules! suite {
             leased_break_unlimited_attempts_and_multi_call_sweep,
             suppression_propagation_converges_out_of_order,
             keyed_table_user_id_and_key_ordered_stepping,
+            table_json_column_patches,
             site_examples_run_as_their_pages_describe,
             site_create_queue,
             site_enqueue_once,

@@ -1,0 +1,131 @@
+{
+  "id": "json-patch",
+  "profiles": ["umf.actions.tx/2", "umf.actions.patch/1"],
+  "clock": "2026-01-15T12:00:00Z",
+  "records": {
+    "jobs": {
+      "key": ["id"],
+      "fields": {
+        "id": {"type": "text"},
+        "body": {"type": "json"}
+      }
+    }
+  },
+  "initial_state": {
+    "jobs": [
+      {
+        "id": "job-1",
+        "body": {
+          "step": "init",
+          "temp": "drop-me",
+          "audit": ["e0", "e1"]
+        }
+      }
+    ]
+  },
+  "actions": {
+    "patchJob": {
+      "id": "patchJob",
+      "inputs": {"job": "text", "owner": "text", "event": "text"},
+      "indexed_fields": {"jobs": ["id"]},
+      "effects": [
+        {
+          "id": "patch-body",
+          "kind": "patch",
+          "record": "jobs",
+          "key": {"input": "job"},
+          "field": "body",
+          "ops": [
+            {"set": "/step", "value": "running"},
+            {"set": "/meta/owner", "value": {"input": "owner"}},
+            {"remove": "/temp"},
+            {"append": "/audit", "value": {"input": "event"}, "keep_last": 2}
+          ],
+          "expect": {"min": 1, "max": 1}
+        }
+      ]
+    },
+    "replaceBody": {
+      "id": "replaceBody",
+      "inputs": {"job": "text"},
+      "indexed_fields": {"jobs": ["id"]},
+      "effects": [
+        {
+          "id": "replace-body",
+          "kind": "patch",
+          "record": "jobs",
+          "key": {"input": "job"},
+          "field": "body",
+          "ops": [
+            {"replace": {"step": "archived", "audit": []}}
+          ],
+          "expect": {"min": 1, "max": 1}
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "action": "patchJob",
+      "invoke": {
+        "key": "P1",
+        "issued_at": "2026-01-15T12:00:00Z",
+        "inputs": {"job": "job-1", "owner": "w1", "event": "e2"}
+      },
+      "expect_response": {"status": "committed", "replayed": false},
+      "expect_state": {
+        "jobs": [
+          {
+            "id": "job-1",
+            "body": {
+              "step": "running",
+              "meta": {"owner": "w1"},
+              "audit": ["e1", "e2"]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "action": "patchJob",
+      "invoke": {
+        "key": "P1",
+        "issued_at": "2026-01-15T12:00:00Z",
+        "inputs": {"job": "job-1", "owner": "w1", "event": "e2"}
+      },
+      "expect_response": {"status": "committed", "replayed": true},
+      "expect_state": {
+        "jobs": [
+          {
+            "id": "job-1",
+            "body": {
+              "step": "running",
+              "meta": {"owner": "w1"},
+              "audit": ["e1", "e2"]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "action": "replaceBody",
+      "invoke": {
+        "key": "P2",
+        "issued_at": "2026-01-15T12:00:01Z",
+        "inputs": {"job": "job-1"}
+      },
+      "expect_response": {"status": "committed", "replayed": false},
+      "expect_state": {
+        "jobs": [
+          {
+            "id": "job-1",
+            "body": {
+              "step": "archived",
+              "audit": []
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

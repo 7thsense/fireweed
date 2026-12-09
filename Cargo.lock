@@ -3232,20 +3232,22 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "umf-codegen"
-version = "0.10.17"
+version = "0.10.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64cde942c9f841f9a235cb966e4e435f5e066523953058a1d5a565ec9737bf89"
+checksum = "a9766ebdc67198cba87e8943ca640f5d02475b78dcb4184e5b4abaf96c8802c3"
 dependencies = [
  "num-bigint",
+ "serde",
+ "serde_json",
  "sha2 0.10.9",
  "umf-core",
 ]
 
 [[package]]
 name = "umf-core"
-version = "0.10.17"
+version = "0.10.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c83d6d801237cb9cad1ec399237baca9203537e0af334436fddbb9d322b5409"
+checksum = "0400df1ba0d48208a47e9731de39520bcde0beb44109e153cea0159b27155e6c"
 dependencies = [
  "base64 0.22.1",
  "num-bigint",
