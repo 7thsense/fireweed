@@ -73,7 +73,7 @@ jobs:
 
       # Only the published crates; fireweed-conformance and fireweed-cli are `publish = false`.
       - name: Package the published crates
-        run: cargo package --locked -p fireweed-dsl -p fireweed-postgres -p fireweed-umf -p fireweed-turso -p fireweed
+        run: cargo package --locked -p fireweed-dsl -p fireweed-postgres -p fireweed-turso -p fireweed-umf -p fireweed
 
   publish:
     needs: verify
@@ -100,7 +100,7 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
-          for crate in fireweed-dsl fireweed-postgres fireweed-umf fireweed-turso fireweed; do
+          for crate in fireweed-dsl fireweed-postgres fireweed-turso fireweed-umf fireweed; do
             prefix="$(printf '%s' "$crate" | cut -c1-2)/$(printf '%s' "$crate" | cut -c3-4)"
             if ! index="$(curl -fsS "https://index.crates.io/$prefix/$crate" 2>/dev/null)"; then
               # Trusted Publishing can't publish a crate's first version (D66).

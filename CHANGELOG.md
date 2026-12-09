@@ -8,6 +8,15 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 ## [Unreleased]
 
+- `fireweed-umf`: bumped `umf-core` and `umf-codegen` to `0.10.17`, added
+  `fireweed_umf::actions` (`pg_capabilities`, `turso_capabilities`,
+  `check_admission`, `validate_sets_where`, `validate_sets_effect`,
+  `parse_issued_at_ms`, `indexed_fields_for_table`) for `umf.actions.tx/2`,
+  `umf.actions.sets/1`, and `umf.actions.emit/1` (`CONTRACT-911`–`913`, API-010),
+  and qualified `fireweed-turso`, `fireweed-turso` with shipping, and
+  `fireweed-postgres` against all four canonical UMF `actions-tx` fixtures.
+- Accepted API-009 (`docs/helix/02-design/contracts/API-009-umf-space-documents.md`,
+  ADR-027 Q39) and added API-010 (`docs/helix/02-design/contracts/API-010-umf-actions-qualification.md`).
 - `fireweed-postgres`:
   - Materialized the `sweep` selection CTE (`WITH s AS MATERIALIZED (...)`) so PostgreSQL respects `batch` when expiring leases and deleting expired rows instead of re-evaluating the subquery per outer row.
   - Skipped re-running `CATALOG` DDL in `apply_schema` once the catalog is already installed so creating/migrating one space never queues `ACCESS EXCLUSIVE` locks on `fireweed.spaces` behind concurrent `execute` calls on other spaces.
@@ -22,11 +31,10 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
   concurrent same-`request_id` replay, `leased: break`, `max_attempts: unlimited`,
   multi-call bounded sweeps, PostgreSQL deadlock retries → `Contention`, guard
   races, and mid-transaction call cancellation.
-- CI & docs: added an S3 MinIO job in `.github/workflows/ci.yml` executing
+- CI & docs: added an S3 RustFS job in `.github/workflows/ci.yml` executing
   `fireweed-turso --features s3` and `fireweed --features s3`, and documented
   Turso executor differences and ownership/shipping rules directly in `API-008`
   and `ADR-027 §10`.
-
 ## [0.40.0] - 2026-12-08
 
 Breaking for `fireweed-dsl` (`Response.durability` is now `Option<Durability>` and

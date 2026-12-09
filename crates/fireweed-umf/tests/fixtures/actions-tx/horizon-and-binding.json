@@ -1,0 +1,66 @@
+{
+  "id": "horizon-and-binding",
+  "profiles": ["umf.actions.tx/2"],
+  "clock": "2026-01-15T12:00:00Z",
+  "retention_ms": 86400000,
+  "future_skew_ms": 300000,
+  "initial_state": {
+    "weeks": [
+      {"id": "week-1", "status": "open"},
+      {"id": "week-2", "status": "open"}
+    ],
+    "outbox": []
+  },
+  "action": {
+    "id": "closeWeek",
+    "inputs": {"week": "text"},
+    "indexed_fields": {"weeks": ["id"]},
+    "effects": [
+      {
+        "id": "close",
+        "kind": "set",
+        "record": "weeks",
+        "key": {"input": "week"},
+        "values": {"status": "closed"},
+        "expect": {"min": 1, "max": 1}
+      }
+    ]
+  },
+  "steps": [
+    {
+      "invoke": {"key": "K-future", "issued_at": "2026-01-15T12:10:00Z", "inputs": {"week": "week-1"}},
+      "expect_response": {"status": "error", "code": "invalid"},
+      "expect_state": {"week_status": "open"}
+    },
+    {
+      "invoke": {"key": "K1", "issued_at": "2026-01-15T12:00:00Z", "inputs": {"week": "week-1"}},
+      "expect_response": {"status": "committed", "replayed": false},
+      "expect_state": {"week_status": "closed"}
+    },
+    {
+      "invoke": {"key": "K1", "issued_at": "2026-01-15T12:00:00Z", "inputs": {"week": "week-2"}},
+      "expect_response": {"status": "error", "code": "invocation_conflict"},
+      "expect_state": {"week_status": "closed"}
+    },
+    {
+      "invoke": {"key": "K1", "issued_at": "2026-01-15T12:00:01Z", "inputs": {"week": "week-1"}},
+      "expect_response": {"status": "error", "code": "invocation_conflict"},
+      "expect_state": {"week_status": "closed"}
+    },
+    {
+      "set_now": "2026-01-17T12:00:00Z",
+      "prune": true
+    },
+    {
+      "invoke": {"key": "K1", "issued_at": "2026-01-15T12:00:00Z", "inputs": {"week": "week-1"}},
+      "expect_response": {"status": "error", "code": "receipt_expired"},
+      "expect_state": {"week_status": "closed"}
+    },
+    {
+      "set_now": "2026-01-15T12:05:00Z",
+      "invoke": {"key": "K1", "issued_at": "2026-01-15T12:00:00Z", "inputs": {"week": "week-1"}},
+      "expect_response": {"status": "error", "code": "receipt_expired"},
+      "expect_state": {"week_status": "closed"}
+    }
+  ]
+}

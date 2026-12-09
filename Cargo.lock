@@ -1104,6 +1104,7 @@ version = "0.40.0"
 dependencies = [
  "fireweed-dsl",
  "fireweed-postgres",
+ "fireweed-turso",
  "serde_json",
  "sha2 0.11.1",
  "tokio",
@@ -3231,9 +3232,9 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "umf-codegen"
-version = "0.10.15"
+version = "0.10.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09d989ce17560e5bc796a4000688649282d939f1f7f41364e69ee759abf02f24"
+checksum = "64cde942c9f841f9a235cb966e4e435f5e066523953058a1d5a565ec9737bf89"
 dependencies = [
  "num-bigint",
  "sha2 0.10.9",
@@ -3242,9 +3243,9 @@ dependencies = [
 
 [[package]]
 name = "umf-core"
-version = "0.10.15"
+version = "0.10.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "604cdc8d118d8aa3025616667f3eba10682aadd4eb291de377d5acbe07b97b54"
+checksum = "4c83d6d801237cb9cad1ec399237baca9203537e0af334436fddbb9d322b5409"
 dependencies = [
  "base64 0.22.1",
  "num-bigint",

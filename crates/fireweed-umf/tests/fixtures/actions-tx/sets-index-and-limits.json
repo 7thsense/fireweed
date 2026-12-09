@@ -1,0 +1,47 @@
+{
+  "id": "sets-index-and-limits",
+  "profiles": ["umf.actions.tx/2", "umf.actions.sets/1"],
+  "required_capabilities": ["on_limit_step"],
+  "clock": "2026-01-15T12:00:00Z",
+  "initial_state": {
+    "entries": [
+      {"id": "e-1", "week": "week-1", "locked": false},
+      {"id": "e-2", "week": "week-1", "locked": false},
+      {"id": "e-3", "week": "week-1", "locked": false}
+    ],
+    "outbox": []
+  },
+  "action": {
+    "id": "lockBatch",
+    "inputs": {"week": "text"},
+    "indexed_fields": {"entries": ["id", "week"]},
+    "effects": [
+      {
+        "id": "lock-step",
+        "kind": "set",
+        "record": "entries",
+        "where": {"and": [{"eq": ["week", {"input": "week"}]}, {"eq": ["locked", false]}]},
+        "limit": 2,
+        "on_limit": "step",
+        "values": {"locked": true}
+      }
+    ]
+  },
+  "steps": [
+    {
+      "invoke": {"key": "S1", "issued_at": "2026-01-15T12:00:00Z", "inputs": {"week": "week-1"}},
+      "expect_response": {"status": "committed", "replayed": false, "step": {"matched": 2, "more": true, "last": "e-2"}},
+      "expect_state": {"locked_entries": ["e-1", "e-2"]}
+    },
+    {
+      "invoke": {"key": "S1", "issued_at": "2026-01-15T12:00:00Z", "inputs": {"week": "week-1"}},
+      "expect_response": {"status": "committed", "replayed": true, "step": {"matched": 2, "more": true, "last": "e-2"}},
+      "expect_state": {"locked_entries": ["e-1", "e-2"]}
+    },
+    {
+      "invoke": {"key": "S2", "issued_at": "2026-01-15T12:00:01Z", "inputs": {"week": "week-1"}, "cursor": "e-2"},
+      "expect_response": {"status": "committed", "replayed": false, "step": {"matched": 1, "more": false, "last": "e-3"}},
+      "expect_state": {"locked_entries": ["e-1", "e-2", "e-3"]}
+    }
+  ]
+}
