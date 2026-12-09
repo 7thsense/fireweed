@@ -89,24 +89,24 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
-      - name: Start MinIO
+      - name: Start RustFS (S3-compatible endpoint)
         run: |
-          docker run -d --name minio -p 9000:9000 \
-            -e MINIO_ROOT_USER=spike \
-            -e MINIO_ROOT_PASSWORD=spikespike \
-            minio/minio:RELEASE.2025-04-22T22-12-26Z \
-            server /data --address :9000
+          docker run -d --name rustfs -p 9000:9000 \
+            -e RUSTFS_ACCESS_KEY=spike \
+            -e RUSTFS_SECRET_KEY=spikespike \
+            -e RUSTFS_CONSOLE_ENABLE=false \
+            rustfs/rustfs:1.0.7 /data
           for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:9000/minio/health/live; then
+            if curl -fsS http://127.0.0.1:9000/health/ready >/dev/null 2>&1 || curl -fsS http://127.0.0.1:9000/health >/dev/null 2>&1; then
               exit 0
             fi
             sleep 1
           done
-          docker logs minio
+          docker logs rustfs
           exit 1
 
-      - name: Test fireweed-turso S3 log shipping against MinIO
+      - name: Test fireweed-turso S3 log shipping against RustFS
         run: cargo test -p fireweed-turso --features s3 --test s3 -- --nocapture
 
-      - name: Test fireweed facade S3 shipping against MinIO
+      - name: Test fireweed facade S3 shipping against RustFS
         run: cargo test -p fireweed --features s3 --test open turso_ships_to_s3 -- --nocapture
