@@ -199,7 +199,7 @@ struct OpenSpace {
     /// Whether a pre-flush `Passive` checkpoint has already been triggered
     /// ahead of the current generation's `Truncate` checkpoint.
     passive_pre_flushed: bool,
-    _lock: File,
+    lock: Option<File>,
 }
 
 impl OpenSpace {
@@ -293,9 +293,12 @@ impl TursoExecutor {
         self.shared.abandoned.store(true, Ordering::Release);
         let spaces: Vec<_> = lock(&self.shared.spaces).drain().map(|(_, v)| v).collect();
         for s in &spaces {
-            if let Some(sh) = &lock(s).shipper {
+            let mut sp = lock(s);
+            if let Some(sh) = &sp.shipper {
                 sh.abandon();
             }
+            sp.close_db();
+            sp.lock = None;
         }
     }
 
@@ -349,11 +352,15 @@ impl TursoExecutor {
         // Waits for the request running on the space, if any.
         let mut sp = lock(&h);
         sp.released = true;
-        let Some(sh) = sp.shipper.clone() else {
-            return Ok(());
+        let shipped = if let Some(sh) = sp.shipper.clone() {
+            let shipped = sh.flush();
+            sh.release();
+            shipped
+        } else {
+            Ok(())
         };
-        let shipped = sh.flush();
-        sh.release();
+        sp.close_db();
+        sp.lock = None;
         Ok(shipped?)
     }
 
@@ -366,12 +373,25 @@ impl TursoExecutor {
     /// Waits until everything committed has shipped, and closes the spaces.
     pub fn close(&self) -> Result<()> {
         let spaces: Vec<_> = lock(&self.shared.spaces).drain().map(|(_, v)| v).collect();
+        let mut first_err = None;
         for s in spaces {
-            if let Some(sh) = &lock(&s).shipper {
-                sh.flush()?;
+            let mut sp = lock(&s);
+            sp.released = true;
+            if let Some(sh) = sp.shipper.clone() {
+                if let Err(e) = sh.flush()
+                    && first_err.is_none()
+                {
+                    first_err = Some(e);
+                }
+                sh.release();
             }
+            sp.close_db();
+            sp.lock = None;
         }
-        Ok(())
+        match first_err {
+            Some(e) => Err(e.into()),
+            None => Ok(()),
+        }
     }
 }
 
@@ -476,7 +496,7 @@ impl Session {
             schema: None,
             last_passive_off: 0,
             passive_pre_flushed: false,
-            _lock: lock_file,
+            lock: Some(lock_file),
         })
     }
 
@@ -730,12 +750,20 @@ impl Session {
             }));
             match r {
                 Ok(Ok((out, wait, replay))) => {
-                    reply.send(Ok((out, wait)));
                     if write && !replay {
+                        reply.send(Ok((out, wait)));
                         let _ = catch_unwind(AssertUnwindSafe(|| this.maybe_checkpoint(sp)));
+                    } else {
+                        drop(g);
+                        drop(h);
+                        reply.send(Ok((out, wait)));
                     }
                 }
-                Ok(Err(e)) => reply.send(Err(e)),
+                Ok(Err(e)) => {
+                    drop(g);
+                    drop(h);
+                    reply.send(Err(e));
+                }
                 Err(panic) => {
                     // Our own code panicked between statements: roll back. From
                     // inside Turso, or from `COMMIT` on, the database's state is
