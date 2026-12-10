@@ -7,7 +7,10 @@
   "records": {
     "weeks": {
       "key": ["id"],
-      "fields": {"id": "text", "status": "text"}
+      "fields": {
+        "id": {"type": "text"},
+        "status": {"type": "text"}
+      }
     }
   },
   "initial_state": {

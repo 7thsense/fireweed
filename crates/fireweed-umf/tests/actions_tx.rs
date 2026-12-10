@@ -1,8 +1,8 @@
 //! Qualifies Fireweed's executors (`fireweed-turso`, `fireweed-turso` with
-//! log shipping, and `fireweed-postgres`) against the canonical UMF
-//! `umf.actions.tx/2` + `umf.actions.sets/1` + `umf.actions.emit/1` fixtures
-//! (`CONTRACT-911`, `CONTRACT-912`, `CONTRACT-913`, API-010), using the public
-//! schema-compilation and action-lowering APIs in [`fireweed_umf::actions`].
+//! log shipping, and `fireweed-postgres`) against all seven canonical UMF
+//! portable action fixtures (`umf.actions.tx/2`, `sets/1`, `emit/1`,
+//! `insert/1`, `read/1`, `patch/1`, `merge/1`) and Fireweed's
+//! `fireweed.actions` (`0.1.0`) extension (ADR-028, API-010).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -11,18 +11,22 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration as StdDuration;
 
 use fireweed_dsl::{
-    Error, Insert, OnConflict, OrderBy, Pred, Program, Response, Schema, Select, Statement,
-    StatementResult, Status,
+    Claim, Durability, Duration, Error, FieldDecl, FieldType, Insert, ItemRef, OnConflict, OrderBy,
+    Outcome, Pred, Program, QueueDecl, QueueRef, Response, Schema, Select, Settle, Statement,
+    StatementResult, Status, TableDecl,
 };
 use fireweed_turso::ship::{DirLogStore, Ownership, Shipping};
 use fireweed_turso::{Config, Session, TursoExecutor};
 use fireweed_umf::actions::{
-    ActionOutcome, ActionRequirements, CAP_ON_LIMIT_STEP, CAP_TRANSACTIONAL_EMIT, CallerKeyPolicy,
-    EvaluationMode, ExecutorCapabilities, Invocation, IsolationLevel, OUTBOX_TABLE,
-    PROFILE_EMIT_V1, PROFILE_SETS_V1, PROFILE_TX_V2, PredicateProtection, StepOutcome,
-    action_requirements, check_admission, decode_action_response, indexed_fields_for_table,
-    lower_action, parse_issued_at_ms, pg_capabilities, schema_from_records, turso_capabilities,
-    validate_sets_effect, validate_sets_where,
+    ActionOutcome, ActionRequirements, CAP_MERGE_RULES, CAP_ON_LIMIT_STEP, CAP_TRANSACTIONAL_EMIT,
+    CallerKeyPolicy, EvaluationMode, ExecutorCapabilities, FireweedActionProgram, FireweedEffect,
+    IsolationLevel, OUTBOX_TABLE, PROFILE_EMIT_V1, PROFILE_INSERT_V1, PROFILE_MERGE_V1,
+    PROFILE_PATCH_V1, PROFILE_READ_V1, PROFILE_SETS_V1, PROFILE_TX_V2, PredicateProtection,
+    StepOutcome, action_requirements, action_requirements_for_docs, check_admission,
+    decode_action_response, indexed_fields_for_table, ir, lower_action_doc, lower_fireweed_action,
+    parse_issued_at_ms, pg_capabilities, schema_from_record_decls, schema_from_records,
+    turso_capabilities, validate_insert_effect, validate_merge_rule, validate_patch_effect,
+    validate_read_effect, validate_select_effect, validate_sets_effect, validate_sets_where,
 };
 use fireweed_umf::{Names, export, load_value, resources};
 use serde_json::{Value as Json, json};
@@ -49,7 +53,11 @@ fn fixture_files() -> Vec<PathBuf> {
         })
         .collect();
     files.sort();
-    assert!(files.len() >= 4, "expected at least 4 actions-tx fixtures");
+    assert_eq!(
+        files.len(),
+        7,
+        "expected all 7 canonical actions-tx fixtures"
+    );
     files
 }
 
@@ -264,6 +272,57 @@ fn select_where(
     }
 }
 
+fn count_table(backend: &mut dyn TxBackend, space: &str, table: &str) -> i64 {
+    let prog = Program {
+        request_id: None,
+        issued_at: None,
+        durability: None,
+        params: BTreeMap::new(),
+        statements: vec![Statement::Select(Select {
+            from: table.to_owned(),
+            filter: None,
+            fields: Vec::new(),
+            aggregate: BTreeMap::from([("n".to_owned(), json!("count"))]),
+            group_by: Vec::new(),
+            order_by: Vec::new(),
+            limit: 1,
+        })],
+    };
+    let resp = backend.execute(space, &prog).expect("count state");
+    assert_eq!(resp.status, Status::Committed);
+    match resp.statement_result(&prog, 0).expect("decode count") {
+        StatementResult::Rows(rows) => rows
+            .first()
+            .and_then(|r| r.get("n"))
+            .and_then(Json::as_i64)
+            .unwrap_or(0),
+        other => panic!("expected count row, got {other:?}"),
+    }
+}
+
+fn normalize_row_for_table(table: &TableDecl, row: &BTreeMap<String, Json>) -> Json {
+    let mut out = serde_json::Map::new();
+    for (k, v) in row {
+        let val = if table
+            .fields
+            .get(k)
+            .is_some_and(|f| f.ty == FieldType::TextSet)
+            && let Some(arr) = v.as_array()
+        {
+            let mut sorted: Vec<String> = arr
+                .iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect();
+            sorted.sort();
+            json!(sorted)
+        } else {
+            v.clone()
+        };
+        out.insert(k.clone(), val);
+    }
+    Json::Object(out)
+}
+
 #[derive(Debug)]
 struct NormalizedResponse {
     status: &'static str,
@@ -274,6 +333,7 @@ struct NormalizedResponse {
     replayed: Option<bool>,
     message_id: Option<String>,
     step: Option<StepOutcome>,
+    results: Vec<Json>,
 }
 
 fn run_fixture(backend: &mut dyn TxBackend, fixture_path: &Path) {
@@ -293,23 +353,87 @@ fn run_fixture(backend: &mut dyn TxBackend, fixture_path: &Path) {
         );
     }
 
-    // 1. Validate executor capability admission via fireweed_umf::actions.
+    // Parse typed UMF IR directly from the fixture JSON (zero UTF-16 Value walking).
+    let records: BTreeMap<String, ir::RecordDecl> = serde_json::from_value(doc["records"].clone())
+        .unwrap_or_else(|e| panic!("{fixture_id}: parse ir::RecordDecl: {e}"));
+    let reads: Vec<ir::ReadDecl> = match doc.get("reads") {
+        Some(v) => serde_json::from_value(v.clone())
+            .unwrap_or_else(|e| panic!("{fixture_id}: parse ir::ReadDecl: {e}")),
+        None => Vec::new(),
+    };
+
+    let mut actions: BTreeMap<String, ir::ActionDoc> = BTreeMap::new();
+    let default_action: Option<String>;
+    if let Some(action_val) = doc.get("action") {
+        let action: ir::ActionDoc = serde_json::from_value(action_val.clone())
+            .unwrap_or_else(|e| panic!("{fixture_id}: parse ir::ActionDoc: {e}"));
+        let name = action.id.clone();
+        actions.insert(name.clone(), action);
+        default_action = Some(name);
+    } else if let Some(actions_obj) = doc.get("actions").and_then(Json::as_object) {
+        for (name, action_val) in actions_obj {
+            let action: ir::ActionDoc = serde_json::from_value(action_val.clone())
+                .unwrap_or_else(|e| panic!("{fixture_id}: parse ir::ActionDoc {name}: {e}"));
+            actions.insert(name.clone(), action);
+        }
+        default_action = None;
+    } else {
+        panic!("{fixture_id}: fixture missing action or actions");
+    }
+
+    let profiles: Vec<String> = doc
+        .get("profiles")
+        .and_then(Json::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let required_capabilities: Vec<String> = doc
+        .get("required_capabilities")
+        .and_then(Json::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // 1. Validate executor capability admission via typed IR and JSON wrapper.
     let caps = backend.capabilities(retention_ms);
-    let reqs = action_requirements(&doc).expect("extract action requirements");
+    let action_refs: Vec<&ir::ActionDoc> = actions.values().collect();
+    let reqs = action_requirements_for_docs(&profiles, &required_capabilities, &action_refs);
+    assert_eq!(
+        reqs,
+        action_requirements(&doc).expect("extract action requirements from JSON"),
+        "{fixture_id}: typed and JSON action_requirements diverged"
+    );
     check_admission(&caps, &reqs)
         .unwrap_or_else(|e| panic!("{fixture_id}: admission refused: {e}"));
 
-    // 2. Compile the Fireweed Schema directly from the fixture's `records`
-    //    declarations (no hand-written schema, no `ext_id` field renaming)
+    // 2. Compile the Fireweed Schema directly from typed ir::RecordDecl + ir::ReadDecl
     //    and confirm full UMF space-document round-trip.
+    let mut merged_indexed: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for action in actions.values() {
+        for (rec, fields) in &action.indexed_fields {
+            let entry = merged_indexed.entry(rec.clone()).or_default();
+            for f in fields {
+                if !entry.contains(f) {
+                    entry.push(f.clone());
+                }
+            }
+        }
+    }
     let include_outbox = reqs.uses_emit || doc["initial_state"].get(OUTBOX_TABLE).is_some();
-    let schema = schema_from_records(
-        &doc["records"],
-        doc["action"].get("indexed_fields"),
+    let schema = schema_from_record_decls(
+        &records,
+        &reads,
+        &merged_indexed,
         retention_ms,
         include_outbox,
     )
-    .unwrap_or_else(|e| panic!("{fixture_id}: schema_from_records failed: {e}"));
+    .unwrap_or_else(|e| panic!("{fixture_id}: schema_from_record_decls failed: {e}"));
     let space_doc = export(&schema, &Names::default());
     load_value(umf(), space_doc).expect("fixture schema round-trips through fireweed-umf");
 
@@ -358,7 +482,7 @@ fn run_fixture(backend: &mut dyn TxBackend, fixture_path: &Path) {
         assert_eq!(resp.status, Status::Committed, "{fixture_id}: seed {table}");
     }
 
-    // 4. Execute each fixture step using `lower_action` and `decode_action_response`.
+    // 4. Execute each fixture step using typed `lower_action_doc` and `decode_action_response`.
     let mut captured_ids: BTreeMap<String, String> = BTreeMap::new();
     for (step_idx, step) in doc["steps"].as_array().expect("steps").iter().enumerate() {
         if let Some(new_now) = step.get("set_now").and_then(Json::as_str) {
@@ -386,22 +510,46 @@ fn run_fixture(backend: &mut dyn TxBackend, fixture_path: &Path) {
             let resp = backend.execute(&space, &prog).expect("insert_entry");
             assert_eq!(resp.status, Status::Committed);
         }
-
-        if let Some(invoke) = step.get("invoke").and_then(Json::as_object) {
-            let key = invoke["key"].as_str().expect("invoke.key");
-            let issued_at = invoke["issued_at"].as_str().expect("invoke.issued_at");
-            let inputs = invoke["inputs"].as_object().expect("invoke.inputs");
-            let cursor = invoke.get("cursor");
-
-            let inv = Invocation {
-                caller_key: key,
-                issued_at,
-                inputs,
-                cursor,
+        if let Some(insert_row) = step.get("insert_row").and_then(Json::as_object) {
+            let record = insert_row["record"].as_str().expect("insert_row.record");
+            let row: BTreeMap<String, Json> = insert_row["row"]
+                .as_object()
+                .expect("insert_row.row")
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            admin_seq += 1;
+            let prog = Program {
+                request_id: Some(format!("__admin-row-{admin_seq}")),
+                issued_at: Some(current_now.clone()),
                 durability: None,
+                params: BTreeMap::new(),
+                statements: vec![Statement::Insert(Insert {
+                    into: record.to_owned(),
+                    rows: vec![row],
+                    on_conflict: OnConflict::Reject,
+                })],
             };
-            let lowering = lower_action(&schema, &doc["action"], &inv)
-                .unwrap_or_else(|e| panic!("{fixture_id} step {step_idx}: lower_action: {e}"));
+            let resp = backend.execute(&space, &prog).expect("insert_row");
+            assert_eq!(resp.status, Status::Committed);
+        }
+
+        if let Some(invoke_val) = step.get("invoke") {
+            let action_name = step
+                .get("action")
+                .and_then(Json::as_str)
+                .or(default_action.as_deref())
+                .unwrap_or_else(|| panic!("{fixture_id} step {step_idx}: missing action name"));
+            let action_doc = actions.get(action_name).unwrap_or_else(|| {
+                panic!("{fixture_id} step {step_idx}: unknown action {action_name}")
+            });
+            let invoke_req: ir::InvokeRequest = serde_json::from_value(invoke_val.clone())
+                .unwrap_or_else(|e| {
+                    panic!("{fixture_id} step {step_idx}: parse ir::InvokeRequest: {e}")
+                });
+
+            let lowering = lower_action_doc(&schema, action_doc, &invoke_req)
+                .unwrap_or_else(|e| panic!("{fixture_id} step {step_idx}: lower_action_doc: {e}"));
 
             let normalized = match backend.execute(&space, &lowering.program) {
                 Err(Error::Invalid(detail)) => NormalizedResponse {
@@ -413,6 +561,7 @@ fn run_fixture(backend: &mut dyn TxBackend, fixture_path: &Path) {
                     replayed: None,
                     message_id: None,
                     step: None,
+                    results: Vec::new(),
                 },
                 Err(Error::RequestIdConflict) => NormalizedResponse {
                     status: "error",
@@ -423,6 +572,7 @@ fn run_fixture(backend: &mut dyn TxBackend, fixture_path: &Path) {
                     replayed: None,
                     message_id: None,
                     step: None,
+                    results: Vec::new(),
                 },
                 Err(Error::RequestExpired) => NormalizedResponse {
                     status: "error",
@@ -433,6 +583,7 @@ fn run_fixture(backend: &mut dyn TxBackend, fixture_path: &Path) {
                     replayed: None,
                     message_id: None,
                     step: None,
+                    results: Vec::new(),
                 },
                 Err(other) => panic!("{fixture_id} step {step_idx}: unexpected error: {other}"),
                 Ok(resp) => match decode_action_response(&lowering, &resp)
@@ -452,11 +603,13 @@ fn run_fixture(backend: &mut dyn TxBackend, fixture_path: &Path) {
                         replayed: Some(replayed),
                         message_id: None,
                         step: None,
+                        results: Vec::new(),
                     },
                     ActionOutcome::Committed {
                         replayed,
                         emitted_message_ids,
                         steps,
+                        results,
                     } => NormalizedResponse {
                         status: "committed",
                         code: None,
@@ -466,6 +619,7 @@ fn run_fixture(backend: &mut dyn TxBackend, fixture_path: &Path) {
                         replayed: Some(replayed),
                         message_id: emitted_message_ids.into_iter().next(),
                         step: steps.into_iter().next(),
+                        results,
                     },
                 },
             };
@@ -530,6 +684,12 @@ fn run_fixture(backend: &mut dyn TxBackend, fixture_path: &Path) {
                     assert_eq!(actual.more, exp_step["more"].as_bool().unwrap());
                     assert_eq!(actual.last.as_ref(), exp_step.get("last"));
                 }
+                if let Some(exp_results) = exp.get("results").and_then(Json::as_array) {
+                    assert_eq!(
+                        &normalized.results, exp_results,
+                        "{fixture_id} step {step_idx}: results mismatch"
+                    );
+                }
             }
 
             if let Some(exp_state) = step.get("expect_state").and_then(Json::as_object) {
@@ -570,11 +730,13 @@ fn run_fixture(backend: &mut dyn TxBackend, fixture_path: &Path) {
                     );
                 }
                 let outbox_filter = || {
-                    let mut channels: Vec<Json> = doc["action"]
-                        .get("channels")
-                        .and_then(Json::as_object)
-                        .map(|m| m.keys().map(|k| Json::String(k.clone())).collect())
-                        .unwrap_or_default();
+                    let mut channels: Vec<Json> = actions
+                        .values()
+                        .flat_map(|a| a.channels.keys())
+                        .map(|k| Json::String(k.clone()))
+                        .collect();
+                    channels.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+                    channels.dedup();
                     if channels.is_empty() {
                         channels.push(json!("timesheet-events"));
                     }
@@ -615,6 +777,68 @@ fn run_fixture(backend: &mut dyn TxBackend, fixture_path: &Path) {
                         "{fixture_id} step {step_idx}: outbox missing message_id {expected:?}"
                     );
                 }
+
+                // Generic table-state verification (for insert-and-merge, read-and-exists,
+                // json-patch, and future fixtures).
+                for (state_key, state_val) in exp_state {
+                    let Some(table_decl) = schema.tables.get(state_key) else {
+                        continue;
+                    };
+                    let Some(exp_rows) = state_val.as_array() else {
+                        continue;
+                    };
+                    let total = count_table(backend, &space, state_key);
+                    assert_eq!(
+                        total as usize,
+                        exp_rows.len(),
+                        "{fixture_id} step {step_idx}: table {state_key} row count mismatch"
+                    );
+                    if exp_rows.is_empty() {
+                        continue;
+                    }
+                    let key_col = table_decl
+                        .key
+                        .first()
+                        .expect("keyed table for state verification");
+                    let key_vals: Vec<Json> = exp_rows
+                        .iter()
+                        .map(|r| {
+                            r.get(key_col)
+                                .cloned()
+                                .unwrap_or_else(|| panic!("expected row missing key {key_col}"))
+                        })
+                        .collect();
+                    let field_names: Vec<&str> =
+                        table_decl.fields.keys().map(String::as_str).collect();
+                    let actual_rows = select_where(
+                        backend,
+                        &space,
+                        state_key,
+                        Pred::In(vec![Json::String(key_col.clone()), Json::Array(key_vals)]),
+                        &field_names,
+                        key_col,
+                    );
+                    let actual_norm: Vec<Json> = actual_rows
+                        .iter()
+                        .map(|r| normalize_row_for_table(table_decl, r))
+                        .collect();
+                    let expected_norm: Vec<Json> = exp_rows
+                        .iter()
+                        .map(|r| {
+                            let map: BTreeMap<String, Json> = r
+                                .as_object()
+                                .expect("expected row object")
+                                .iter()
+                                .map(|(k, v)| (k.clone(), v.clone()))
+                                .collect();
+                            normalize_row_for_table(table_decl, &map)
+                        })
+                        .collect();
+                    assert_eq!(
+                        actual_norm, expected_norm,
+                        "{fixture_id} step {step_idx}: table {state_key} state mismatch"
+                    );
+                }
             }
         }
     }
@@ -627,16 +851,26 @@ fn executor_capability_admission_reflects_backend_guarantees() {
     let pg = pg_capabilities(86_400_000);
     let turso = turso_capabilities(86_400_000);
 
+    let all_portable_profiles: BTreeSet<String> = [
+        PROFILE_TX_V2,
+        PROFILE_SETS_V1,
+        PROFILE_EMIT_V1,
+        PROFILE_INSERT_V1,
+        PROFILE_READ_V1,
+        PROFILE_PATCH_V1,
+        PROFILE_MERGE_V1,
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
     let full_tx_action = ActionRequirements {
-        profiles: [PROFILE_TX_V2, PROFILE_SETS_V1, PROFILE_EMIT_V1]
-            .into_iter()
-            .map(String::from)
-            .collect(),
+        profiles: all_portable_profiles,
         min_isolation: Some(IsolationLevel::ReadCommitted),
         required_evaluation: Some(EvaluationMode::InDatabase),
         min_predicate_protection: Some(PredicateProtection::MatchedRows),
         caller_key: CallerKeyPolicy::Required,
-        required_capabilities: [CAP_TRANSACTIONAL_EMIT, CAP_ON_LIMIT_STEP]
+        required_capabilities: [CAP_TRANSACTIONAL_EMIT, CAP_ON_LIMIT_STEP, CAP_MERGE_RULES]
             .into_iter()
             .map(String::from)
             .collect(),
@@ -644,8 +878,10 @@ fn executor_capability_admission_reflects_backend_guarantees() {
         uses_emit: true,
         uses_late_sets: true,
     };
-    check_admission(&pg, &full_tx_action).expect("PostgreSQL admits matched-rows tx/2+sets/1+emit");
-    check_admission(&turso, &full_tx_action).expect("Turso admits matched-rows tx/2+sets/1+emit");
+    check_admission(&pg, &full_tx_action)
+        .expect("PostgreSQL admits matched-rows across all 7 portable profiles");
+    check_admission(&turso, &full_tx_action)
+        .expect("Turso admits matched-rows across all 7 portable profiles");
 
     // Serializable + Predicate phantom protection is admitted on Turso (single writer
     // per space) and refused on PostgreSQL (READ COMMITTED).
@@ -731,6 +967,89 @@ fn sets_v1_validation_matches_fireweed_schema_indexes() {
     .unwrap_err();
     assert_eq!(missing_limit.codes(), vec!["SETS_EFFECT_INVALID"]);
 
+    // Extended profile validators (`insert/1`, `read/1`, `patch/1`, `merge/1`).
+    validate_insert_effect(
+        &json!({
+            "id": "ins",
+            "kind": "insert",
+            "record": "entries",
+            "on_conflict": "merge",
+            "rows": [{"id": "e1", "week": "w1", "locked": false}]
+        }),
+        true,
+        "/insert",
+    )
+    .expect("valid merge insert");
+    assert_eq!(
+        validate_insert_effect(
+            &json!({
+                "id": "ins",
+                "kind": "insert",
+                "record": "entries",
+                "on_conflict": "merge",
+                "rows": [{"id": "e1"}]
+            }),
+            false,
+            "/insert",
+        )
+        .unwrap_err()
+        .codes(),
+        vec!["INSERT_MERGE_NOT_ALLOWED"]
+    );
+
+    validate_select_effect(
+        &json!({
+            "id": "sel",
+            "kind": "select",
+            "record": "entries",
+            "where": {"eq": ["week", "w1"]},
+            "fields": ["id", "locked"],
+            "limit": 10
+        }),
+        &indexed,
+        "/select",
+    )
+    .expect("valid indexed select");
+
+    validate_read_effect(
+        &json!({
+            "id": "r1",
+            "kind": "read",
+            "name": "openEntries",
+            "version": 1,
+            "params": {"week": "w1"}
+        }),
+        "/read",
+    )
+    .expect("valid read effect");
+
+    validate_patch_effect(
+        &json!({
+            "id": "p1",
+            "kind": "patch",
+            "record": "entries",
+            "key": "e1",
+            "field": "body",
+            "ops": [
+                {"set": "/status", "value": "done"},
+                {"remove": "/tmp"},
+                {"append": "/log", "value": "ok", "keep_last": 4}
+            ]
+        }),
+        &indexed,
+        "/patch",
+    )
+    .expect("valid patch effect");
+
+    validate_merge_rule("text_set", "add_only", "/merge").expect("add_only on text_set");
+    validate_merge_rule("int", "non_decreasing", "/merge").expect("non_decreasing on int");
+    assert_eq!(
+        validate_merge_rule("text", "non_decreasing", "/merge")
+            .unwrap_err()
+            .codes(),
+        vec!["MERGE_RULE_INCOMPATIBLE"]
+    );
+
     assert!(parse_issued_at_ms("2026-01-15T12:00:00Z", "/issued_at").is_ok());
     assert_eq!(
         parse_issued_at_ms("2026-01-15T12:00:00+02:00", "/issued_at")
@@ -738,6 +1057,283 @@ fn sets_v1_validation_matches_fireweed_schema_indexes() {
             .codes(),
         vec!["TX2_TIMESTAMP_INVALID"]
     );
+}
+
+#[test]
+fn fireweed_actions_extension_composes_with_portable_umf() {
+    let mut backend = TursoBackend::open(false);
+    let space = fresh_space("fireweed-actions-ext");
+
+    let field = |ty, index| FieldDecl {
+        ty,
+        index,
+        merge: None,
+    };
+    let schema = Schema {
+        version: 1,
+        request_retention: Duration(86_400_000),
+        queues: BTreeMap::from([(
+            "jobs".to_owned(),
+            QueueDecl {
+                max_attempts: fireweed_dsl::MaxAttempts::Count(5),
+                retention: Duration(86_400_000),
+                priority: fireweed_dsl::PriorityOrder::Asc,
+                fields: BTreeMap::from([("kind".to_owned(), field(FieldType::Text, true))]),
+            },
+        )]),
+        tables: BTreeMap::from([
+            (
+                "orders".to_owned(),
+                TableDecl {
+                    key: vec!["id".to_owned()],
+                    sequenced: false,
+                    expire_after_write: None,
+                    fields: BTreeMap::from([
+                        ("id".to_owned(), field(FieldType::Text, true)),
+                        ("status".to_owned(), field(FieldType::Text, false)),
+                    ]),
+                },
+            ),
+            (
+                OUTBOX_TABLE.to_owned(),
+                TableDecl {
+                    key: vec!["message_id".to_owned()],
+                    sequenced: false,
+                    expire_after_write: None,
+                    fields: BTreeMap::from([
+                        ("message_id".to_owned(), field(FieldType::Text, true)),
+                        ("causation_id".to_owned(), field(FieldType::Text, false)),
+                        ("channel".to_owned(), field(FieldType::Text, true)),
+                        ("payload".to_owned(), field(FieldType::Json, false)),
+                    ]),
+                },
+            ),
+        ]),
+        reads: Vec::new(),
+    };
+    fireweed_dsl::check::schema(&schema).expect("valid extension test schema");
+    backend.apply_schema(&space, &schema);
+    backend.set_now("2026-01-15T12:00:00Z");
+
+    // Step 1: Compose portable UMF Insert (queue + table) with Fireweed Claim
+    // under Durability::Tracked in one unified FireweedActionProgram.
+    let enqueue_and_claim = FireweedActionProgram {
+        id: "enqueueAndClaim".to_owned(),
+        profiles: vec![
+            PROFILE_TX_V2.to_owned(),
+            PROFILE_INSERT_V1.to_owned(),
+            fireweed_umf::ACTIONS_EXTENSION_ID.to_owned(),
+        ],
+        durability: Some(Durability::Tracked),
+        effects: vec![
+            FireweedEffect::Portable(ir::ActionEffect::Insert(ir::InsertEffect {
+                id: "insert-order".to_owned(),
+                record: "orders".to_owned(),
+                rows: vec![BTreeMap::from([
+                    ("id".to_owned(), json!({"input": "order_id"})),
+                    ("status".to_owned(), json!("queued")),
+                ])],
+                on_conflict: ir::OnConflict::Reject,
+            })),
+            FireweedEffect::Portable(ir::ActionEffect::Insert(ir::InsertEffect {
+                id: "enqueue-job".to_owned(),
+                record: "jobs".to_owned(),
+                rows: vec![BTreeMap::from([
+                    ("key".to_owned(), json!({"input": "order_id"})),
+                    ("kind".to_owned(), json!("fulfill")),
+                ])],
+                on_conflict: ir::OnConflict::Reject,
+            })),
+            FireweedEffect::Claim(Claim {
+                from: "jobs".to_owned(),
+                limit: 1,
+                lease: Duration(30_000),
+                worker: "worker-1".to_owned(),
+                filter: Some(Pred::Eq(vec![json!("kind"), json!("fulfill")])),
+                eligible_at: None,
+            }),
+        ],
+    };
+    // Verify JSON round-trip of FireweedActionProgram.
+    let rt_prog = FireweedActionProgram::from_json(&enqueue_and_claim.to_json())
+        .expect("FireweedActionProgram JSON round-trip");
+    assert_eq!(rt_prog, enqueue_and_claim);
+
+    let invoke_1 = ir::InvokeRequest {
+        key: Some("FW-1".to_owned()),
+        issued_at: Some("2026-01-15T12:00:00Z".to_owned()),
+        inputs: BTreeMap::from([("order_id".to_owned(), json!("ord-1"))]),
+        cursor: None,
+    };
+    let lowered_1 = lower_fireweed_action(&schema, &enqueue_and_claim, &invoke_1)
+        .expect("lower enqueueAndClaim");
+    assert_eq!(lowered_1.program.durability, Some(Durability::Tracked));
+
+    let resp_1 = backend
+        .execute(&space, &lowered_1.program)
+        .expect("execute enqueueAndClaim");
+    assert!(resp_1.committed_at_least(Durability::Tracked));
+    let outcome_1 =
+        decode_action_response(&lowered_1, &resp_1).expect("decode enqueueAndClaim response");
+    let (job_id, job_token) = match outcome_1 {
+        ActionOutcome::Committed {
+            replayed, results, ..
+        } => {
+            assert!(!replayed);
+            let claimed = results[2]["items"].as_array().expect("claimed items array");
+            assert_eq!(claimed.len(), 1);
+            (
+                claimed[0]["id"].as_i64().expect("claimed id"),
+                claimed[0]["token"]
+                    .as_str()
+                    .expect("claimed token")
+                    .to_owned(),
+            )
+        }
+        other => panic!("expected committed, got {other:?}"),
+    };
+
+    // Step 2: Compose portable UMF Set + Fireweed Settle + portable UMF Emit
+    // (plus Pause/Resume check) atomically under Durability::Tracked.
+    let fulfill_and_emit = FireweedActionProgram {
+        id: "fulfillAndEmit".to_owned(),
+        profiles: vec![
+            PROFILE_TX_V2.to_owned(),
+            PROFILE_SETS_V1.to_owned(),
+            PROFILE_EMIT_V1.to_owned(),
+            fireweed_umf::ACTIONS_EXTENSION_ID.to_owned(),
+        ],
+        durability: Some(Durability::Tracked),
+        effects: vec![
+            FireweedEffect::Portable(ir::ActionEffect::Set(ir::SetEffect {
+                id: "mark-fulfilled".to_owned(),
+                record: "orders".to_owned(),
+                key: Some(json!({"input": "order_id"})),
+                filter: None,
+                limit: None,
+                on_limit: ir::OnLimit::Reject,
+                expect: Some(ir::ActionExpect {
+                    on_unmet: ir::OnUnmet::Reject,
+                    min: Some(1),
+                    max: Some(1),
+                }),
+                values: BTreeMap::from([("status".to_owned(), json!("fulfilled"))]),
+                override_merge: false,
+            })),
+            FireweedEffect::Settle(Settle {
+                queue: "jobs".to_owned(),
+                outcome: Outcome::Complete,
+                items: vec![ItemRef {
+                    id: json!({"input": "job_id"}),
+                    token: json!({"input": "job_token"}),
+                    version: None,
+                    params: BTreeMap::new(),
+                }],
+                after: None,
+                set: BTreeMap::new(),
+                body: Vec::new(),
+                require_all: true,
+            }),
+            FireweedEffect::Portable(ir::ActionEffect::Emit(ir::EmitEffect {
+                id: "publish-fulfilled".to_owned(),
+                channel: "order-events".to_owned(),
+                payload: BTreeMap::from([
+                    ("type".to_owned(), json!("order.fulfilled")),
+                    ("order_id".to_owned(), json!({"input": "order_id"})),
+                ]),
+                headers: BTreeMap::new(),
+                correlation_id: None,
+            })),
+            FireweedEffect::Pause(QueueRef {
+                queue: "jobs".to_owned(),
+            }),
+            FireweedEffect::Resume(QueueRef {
+                queue: "jobs".to_owned(),
+            }),
+        ],
+    };
+
+    let invoke_2 = ir::InvokeRequest {
+        key: Some("FW-2".to_owned()),
+        issued_at: Some("2026-01-15T12:00:01Z".to_owned()),
+        inputs: BTreeMap::from([
+            ("order_id".to_owned(), json!("ord-1")),
+            ("job_id".to_owned(), json!(job_id)),
+            ("job_token".to_owned(), json!(job_token)),
+        ]),
+        cursor: None,
+    };
+    let lowered_2 =
+        lower_fireweed_action(&schema, &fulfill_and_emit, &invoke_2).expect("lower fulfillAndEmit");
+    let resp_2 = backend
+        .execute(&space, &lowered_2.program)
+        .expect("execute fulfillAndEmit");
+    assert!(resp_2.committed_at_least(Durability::Tracked));
+
+    let msg_id = match decode_action_response(&lowered_2, &resp_2).expect("decode fulfillAndEmit") {
+        ActionOutcome::Committed {
+            replayed,
+            emitted_message_ids,
+            results,
+            ..
+        } => {
+            assert!(!replayed);
+            assert_eq!(results[0]["matched"], json!(1));
+            assert_eq!(results[1]["items"][0]["status"], json!("ok"));
+            assert_eq!(emitted_message_ids.len(), 1);
+            emitted_message_ids[0].clone()
+        }
+        other => panic!("expected committed, got {other:?}"),
+    };
+
+    // Idempotent replay returns identical message_id and replayed == true.
+    let resp_2_replay = backend
+        .execute(&space, &lowered_2.program)
+        .expect("replay fulfillAndEmit");
+    match decode_action_response(&lowered_2, &resp_2_replay).expect("decode replay") {
+        ActionOutcome::Committed {
+            replayed,
+            emitted_message_ids,
+            ..
+        } => {
+            assert!(replayed);
+            assert_eq!(emitted_message_ids, vec![msg_id.clone()]);
+        }
+        other => panic!("expected committed replay, got {other:?}"),
+    }
+
+    // Confirm atomic state across table, queue, and outbox.
+    let orders = select_where(
+        &mut backend,
+        &space,
+        "orders",
+        Pred::Eq(vec![json!("id"), json!("ord-1")]),
+        &["id", "status"],
+        "id",
+    );
+    assert_eq!(orders[0]["status"], json!("fulfilled"));
+
+    let jobs = select_where(
+        &mut backend,
+        &space,
+        "jobs",
+        Pred::Eq(vec![json!("key"), json!("ord-1")]),
+        &["id", "state"],
+        "id",
+    );
+    assert_eq!(jobs[0]["state"], json!("complete"));
+
+    let outbox = select_where(
+        &mut backend,
+        &space,
+        OUTBOX_TABLE,
+        Pred::Eq(vec![json!("message_id"), json!(msg_id)]),
+        &["message_id", "channel", "payload"],
+        "message_id",
+    );
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox[0]["channel"], json!("order-events"));
+    assert_eq!(outbox[0]["payload"]["order_id"], json!("ord-1"));
 }
 
 #[test]

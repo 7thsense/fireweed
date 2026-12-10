@@ -3552,3 +3552,213 @@ statements:
     assert_eq!(acp1.more, Some(true));
     assert_eq!(acp1.last_key, Some(json!({"grp": "g1", "seq": 20})));
 }
+
+/// `update.patches` atomically patches any declared `json` column on a keyed
+/// table (or queue), including `set` (top-level and nested), `append` with
+/// `keep_last`, `remove`, and `replace`, starting from `NULL` or existing JSON.
+pub fn table_json_column_patches<E: Harness>(e: &E) {
+    let mut c = e.connect();
+    let sp = space("json-patches");
+    let schema: Schema = from_yaml(
+        r#"
+version: 1
+queues:
+  work:
+    fields:
+      meta: {type: json}
+tables:
+  profiles:
+    key: [user_id]
+    fields:
+      user_id: {type: text}
+      label:   {type: text}
+      prefs:   {type: json}
+      meta:    {type: json}
+"#,
+    )
+    .unwrap();
+    c.apply_schema(TENANT, &sp, &schema, None).unwrap();
+
+    run(
+        &mut c,
+        &sp,
+        r#"
+request_id: seed
+statements:
+  - insert:
+      into: profiles
+      rows:
+        - {user_id: u1, label: init}
+        - {user_id: u2, label: init, prefs: {theme: auto, legacy: true, tags: [v0, v1], notify: {sms: true}}}
+  - insert:
+      into: work
+      rows:
+        - {key: w1}
+"#,
+    );
+
+    // 1. Patch initially-NULL `prefs` on u1 (top-level set, nested set, deep nested set,
+    //    append with keep_last, JSON null) alongside `set` on `label` and `meta`.
+    let r1 = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: p1
+statements:
+  - update:
+      target: profiles
+      keys: [{user_id: u1}]
+      set:
+        label: updated
+        meta: {value: {src: api}}
+      patches:
+        prefs:
+          - {set: /theme, value: dark}
+          - {set: /notify/email, value: false}
+          - {set: /deep/nested/flag, value: true}
+          - {append: /tags, value: v1, keep_last: 2}
+          - {append: /tags, value: v2, keep_last: 2}
+          - {append: /tags, value: v3, keep_last: 2}
+          - {set: /nullable, value: null}
+          - {set: /from_meta, value: {field: meta}}
+  - select:
+      from: profiles
+      where: {eq: [user_id, u1]}
+      fields: [label, meta, prefs]
+      limit: 1
+"#,
+    );
+    assert_eq!(
+        rows(&r1, 1),
+        vec![json!({
+            "label": "updated",
+            "meta": {"src": "api"},
+            "prefs": {
+                "theme": "dark",
+                "notify": {"email": false},
+                "deep": {"nested": {"flag": true}},
+                "tags": ["v2", "v3"],
+                "nullable": null,
+                "from_meta": {"src": "api"}
+            }
+        })]
+    );
+
+    // 2. Patch existing `prefs` on u2 (overwrite, nested merge, append with keep_last,
+    //    remove, and self-read in order).
+    let r2 = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: p2
+statements:
+  - update:
+      target: profiles
+      keys: [{user_id: u2}]
+      patches:
+        prefs:
+          - {set: /theme, value: dark}
+          - {set: /notify/email, value: false}
+          - {append: /tags, value: v2, keep_last: 2}
+          - {remove: /legacy}
+          - {set: /snap, value: {field: prefs}}
+  - select:
+      from: profiles
+      where: {eq: [user_id, u2]}
+      fields: [prefs]
+      limit: 1
+"#,
+    );
+    assert_eq!(
+        rows(&r2, 1),
+        vec![json!({
+            "prefs": {
+                "theme": "dark",
+                "notify": {"sms": true, "email": false},
+                "tags": ["v1", "v2"],
+                "snap": {
+                    "theme": "dark",
+                    "notify": {"sms": true, "email": false},
+                    "tags": ["v1", "v2"]
+                }
+            }
+        })]
+    );
+
+    // 3. Replace with an object, then replace with null, then remove on NULL.
+    let r3 = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: p3
+statements:
+  - update:
+      target: profiles
+      keys: [{user_id: u2}]
+      patches:
+        prefs:
+          - {replace: {value: {theme: light}}}
+  - select:
+      from: profiles
+      where: {eq: [user_id, u2]}
+      fields: [prefs]
+      limit: 1
+  - update:
+      target: profiles
+      keys: [{user_id: u2}]
+      patches:
+        prefs:
+          - {replace: null}
+  - select:
+      from: profiles
+      where: {eq: [user_id, u2]}
+      fields: [prefs]
+      limit: 1
+  - update:
+      target: profiles
+      keys: [{user_id: u2}]
+      patches:
+        prefs:
+          - {remove: /missing}
+  - select:
+      from: profiles
+      where: {eq: [user_id, u2]}
+      fields: [prefs]
+      limit: 1
+"#,
+    );
+    assert_eq!(rows(&r3, 1), vec![json!({"prefs": {"theme": "light"}})]);
+    assert_eq!(rows(&r3, 3), vec![json!({"prefs": null})]);
+    assert_eq!(rows(&r3, 5), vec![json!({"prefs": {}})]);
+
+    // 4. Patch a declared `json` field on a queue alongside `body`.
+    let r4 = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: p4
+statements:
+  - update:
+      target: work
+      keys: [w1]
+      body:
+        - {set: /step, value: 1}
+      patches:
+        meta:
+          - {set: /owner/team, value: core}
+          - {append: /events, value: started, keep_last: 2}
+  - select:
+      from: work
+      where: {eq: [key, w1]}
+      fields: [body, meta]
+      limit: 1
+"#,
+    );
+    assert_eq!(
+        rows(&r4, 1),
+        vec![json!({
+            "body": {"step": 1},
+            "meta": {"owner": {"team": "core"}, "events": ["started"]}
+        })]
+    );
+}

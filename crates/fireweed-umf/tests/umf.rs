@@ -292,6 +292,191 @@ fn without_fireweed_semantics_umf_reports_the_space_unchecked() {
     assert_eq!(complete, Some(&umf_core::Value::Bool(false)));
 }
 
+fn validate_actions_doc(
+    module_ext: Value,
+    element_ext: Option<Value>,
+) -> (bool, bool, Vec<String>) {
+    let mut doc = export(&api_example(), &Names::default());
+    doc["vocabularies"]["fireweed.actions"] = json!({"version": "0.1.0"});
+    doc["modules"][0]["extensions"]["fireweed.actions"] = module_ext;
+    if let Some(ext) = element_ext {
+        doc["modules"][0]["elements"][0]["extensions"]["fireweed.actions"] = ext;
+    }
+    let text = serde_json::to_string(&doc).unwrap();
+    let value = umf_core::serialization::read_json_value(
+        &text.encode_utf16().collect::<Vec<_>>(),
+        umf_core::serialization::Format::Json,
+        &mut umf_core::Context::catalog(),
+    )
+    .unwrap();
+    let inspection = umf_codegen::CodegenEngine::new(umf())
+        .inspect_table_lifecycle_with_host(
+            &value,
+            &mut fireweed_umf::Semantics,
+            &mut umf_core::Context::ordinary(),
+        )
+        .unwrap();
+    let out_text = umf_core::serialization::stringify_compact_metered(
+        &inspection,
+        &mut umf_core::Context::catalog(),
+    )
+    .unwrap()
+    .to_utf8()
+    .unwrap();
+    let out: Value = serde_json::from_str(&out_text).unwrap();
+    let valid = out["valid"].as_bool().unwrap_or(false);
+    let complete = out["complete"].as_bool().unwrap_or(false);
+    let codes = out["diagnostics"]
+        .as_array()
+        .map(|ds| {
+            ds.iter()
+                .filter_map(|d| d["code"].as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    (valid, complete, codes)
+}
+
+#[test]
+fn fireweed_actions_extension_registers_and_validates_payloads() {
+    let pkg: Value = serde_json::from_str(fireweed_umf::ACTIONS_EXTENSION_PACKAGE).unwrap();
+    assert_eq!(pkg["id"], "fireweed.actions");
+    assert_eq!(pkg["version"], "0.1.0");
+    assert_eq!(pkg["coreVersion"], "0.10.0");
+
+    // Valid payloads for every fireweed.actions kind across module and element scopes.
+    let valid_cases = [
+        (
+            "program_options",
+            json!({"kind": "program_options", "durability": "durable"}),
+            Some(json!({"kind": "queue_policy", "leased": "skip", "step_by": "id"})),
+        ),
+        (
+            "program_options_empty",
+            json!({"kind": "program_options"}),
+            Some(json!({"kind": "queue_policy", "leased": "preserve", "step_by": "key"})),
+        ),
+        (
+            "claim",
+            json!({
+                "kind": "claim",
+                "queue": "instances",
+                "limit": 10,
+                "lease": "30s",
+                "worker": "w1",
+                "where": {"eq": ["campaign", "c1"]},
+                "eligible_at": "2026-12-09T00:00:00Z"
+            }),
+            None,
+        ),
+        (
+            "settle",
+            json!({
+                "kind": "settle",
+                "queue": "instances",
+                "outcome": "retry",
+                "items": [{"id": 41, "token": "tok-1", "version": 2, "params": {"reason": "timeout"}}],
+                "after": 60000,
+                "set": {"step": 3},
+                "body": [{"set": "/node", "value": "retry_send"}],
+                "require_all": true
+            }),
+            None,
+        ),
+        (
+            "renew",
+            json!({
+                "kind": "renew",
+                "queue": "instances",
+                "items": [{"id": {"param": "inst"}, "token": {"param": "tok"}}],
+                "lease": "30s",
+                "set": {"step": 4},
+                "require_all": false
+            }),
+            None,
+        ),
+        (
+            "pause",
+            json!({"kind": "pause", "queue": "instances"}),
+            None,
+        ),
+        (
+            "resume",
+            json!({"kind": "resume", "queue": "instances"}),
+            None,
+        ),
+    ];
+
+    for (name, module_ext, element_ext) in valid_cases {
+        let (valid, complete, codes) = validate_actions_doc(module_ext, element_ext);
+        assert!(
+            valid && complete && codes.is_empty(),
+            "{name}: expected valid & complete, got valid={valid} complete={complete} codes={codes:?}"
+        );
+    }
+
+    // Invalid payloads must be refused with EXTENSION_STRUCTURE.
+    let invalid_cases = [
+        (
+            "unknown_kind",
+            json!({"kind": "purge", "queue": "instances"}),
+            None,
+        ),
+        (
+            "bad_durability",
+            json!({"kind": "program_options", "durability": "eventually"}),
+            None,
+        ),
+        (
+            "claim_missing_worker",
+            json!({"kind": "claim", "queue": "instances", "limit": 5, "lease": "30s"}),
+            None,
+        ),
+        (
+            "claim_zero_limit",
+            json!({"kind": "claim", "queue": "instances", "limit": 0, "lease": "30s", "worker": "w1"}),
+            None,
+        ),
+        (
+            "settle_bad_outcome",
+            json!({
+                "kind": "settle",
+                "queue": "instances",
+                "outcome": "drop",
+                "items": [{"id": 1, "token": "t"}]
+            }),
+            None,
+        ),
+        (
+            "renew_without_mutation_or_lease",
+            json!({
+                "kind": "renew",
+                "queue": "instances",
+                "items": [{"id": 1, "token": "t"}]
+            }),
+            None,
+        ),
+        (
+            "pause_extra_field",
+            json!({"kind": "pause", "queue": "instances", "force": true}),
+            None,
+        ),
+        (
+            "bad_queue_policy_on_element",
+            json!({"kind": "program_options", "durability": "tracked"}),
+            Some(json!({"kind": "queue_policy", "step_by": "timestamp"})),
+        ),
+    ];
+
+    for (name, module_ext, element_ext) in invalid_cases {
+        let (valid, _complete, codes) = validate_actions_doc(module_ext, element_ext);
+        assert!(
+            !valid && codes.contains(&"EXTENSION_STRUCTURE".to_string()),
+            "{name}: expected EXTENSION_STRUCTURE, got valid={valid} codes={codes:?}"
+        );
+    }
+}
+
 fn config(schema: &str) -> Deployment {
     Deployment {
         schema: schema.into(),

@@ -499,6 +499,7 @@ pub struct RUpdate {
     pub sel: Selection,
     pub set: Vec<(Column, Expr)>,
     pub body: Vec<RPatch>,
+    pub patches: Vec<(Column, Vec<RPatch>)>,
     pub leased: LeasedPolicy,
     pub limit: u32,
     pub on_limit: OnLimit,
@@ -1012,10 +1013,14 @@ impl Ctx<'_> {
         Ok(out)
     }
 
-    fn patches(&self, ps: &[Patch]) -> Result<Vec<RPatch>> {
+    fn body_patches(&self, ps: &[Patch]) -> Result<Vec<RPatch>> {
         if !ps.is_empty() {
             self.queue()?;
         }
+        self.json_patches(ps)
+    }
+
+    fn json_patches(&self, ps: &[Patch]) -> Result<Vec<RPatch>> {
         ps.iter()
             .map(|p| {
                 Ok(match p {
@@ -1457,7 +1462,7 @@ fn statement(s: &Schema, st: &Statement, params: &Params) -> Result<RStatement> 
             let items = c.items(&x.items)?;
             c.item_params = Some(&items);
             let set = c.assignments(&x.set, false)?;
-            let body = c.patches(&x.body)?;
+            let body = c.body_patches(&x.body)?;
             RStatement::Settle(RSettle {
                 items,
                 after_ms: x.after.map_or(0, |d| d.0),
@@ -1482,7 +1487,7 @@ fn statement(s: &Schema, st: &Statement, params: &Params) -> Result<RStatement> 
             let items = c.items(&r.items)?;
             c.item_params = Some(&items);
             let set = c.assignments(&r.set, false)?;
-            let body = c.patches(&r.body)?;
+            let body = c.body_patches(&r.body)?;
             RStatement::Renew(RRenew {
                 items,
                 lease_ms: r.lease.map(|d| d.0),
@@ -1500,8 +1505,8 @@ fn statement(s: &Schema, st: &Statement, params: &Params) -> Result<RStatement> 
             if c.obj.kind() == Kind::Table && u.leased != LeasedPolicy::Skip {
                 return invalid("leased is for queues");
             }
-            if u.set.is_empty() && u.body.is_empty() {
-                return invalid("an update sets fields or patches the body");
+            if u.set.is_empty() && u.body.is_empty() && u.patches.is_empty() {
+                return invalid("an update sets or patches at least one field");
             }
             if u.on_limit == OnLimit::Step && u.expect.is_some() {
                 return invalid("a stepped update has no expect");
@@ -1515,10 +1520,38 @@ fn statement(s: &Schema, st: &Statement, params: &Params) -> Result<RStatement> 
                 }
             }
             let schedule = c.obj.kind() == Kind::Queue && u.leased != LeasedPolicy::Preserve;
+            let body = c.body_patches(&u.body)?;
+            let mut patches = Vec::with_capacity(u.patches.len());
+            for (field_name, ops) in &u.patches {
+                let col = c.column(field_name)?;
+                if col.system && col.name != "body" {
+                    return invalid(format!("{field_name} is a system column"));
+                }
+                if col.ty != FieldType::Json {
+                    return invalid(format!("{field_name} is not a json field"));
+                }
+                if c.obj
+                    .table()
+                    .is_some_and(|t| t.decl.key.contains(field_name))
+                {
+                    return invalid(format!("{field_name} is a key field"));
+                }
+                if u.set.contains_key(field_name) {
+                    return invalid(format!("{field_name} cannot be both set and patched"));
+                }
+                if col.system && col.name == "body" && !u.body.is_empty() {
+                    return invalid("body cannot be patched in both body and patches");
+                }
+                if ops.is_empty() {
+                    return invalid("patch list cannot be empty");
+                }
+                patches.push((col, c.json_patches(ops)?));
+            }
             RStatement::Update(RUpdate {
                 sel: c.selection(&u.filter, &u.ids, &u.keys)?,
                 set: c.assignments(&u.set, schedule)?,
-                body: c.patches(&u.body)?,
+                body,
+                patches,
                 leased: u.leased,
                 limit: limit(u.limit, DEFAULT_UPDATE_LIMIT, MAX_UPDATE)?,
                 on_limit: u.on_limit,

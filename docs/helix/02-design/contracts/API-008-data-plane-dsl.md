@@ -12,7 +12,9 @@ ddx:
 **Version**: v1
 **Status**: accepted (ADR-027 D64).
 **Related**: [ADR-027](../adr/ADR-027-data-plane-interface-is-the-implementation-boundary.md),
-[API-009](API-009-umf-space-documents.md)
+[ADR-028](../adr/ADR-028-umf-native-actions-dsl.md),
+[API-009](API-009-umf-space-documents.md),
+[API-010](API-010-umf-actions-qualification.md)
 
 This document is the backend-agnostic contract for Fireweed's data-plane
 DSL and `Executor` trait. Every executor (`fireweed-postgres`,
@@ -299,7 +301,14 @@ System columns cannot be assigned, except that `update` may set a queue
 item's `priority`, `due_at` and `state` (`pending`, `complete` or `failed`)
 when `leased` is not `preserve`.
 
-### Body patches (`body`, queues only)
+### JSON patches (`body` on queues; `patches` on `update`)
+
+Queue statements (`settle`, `renew`, `update`) accept `body: [Patch, …]` to
+patch the queue item's `body` column. `update` also accepts
+`patches: {<json_field>: [Patch, …]}` to patch any declared `json` field on a
+keyed table or queue (or a queue's `body` column) using the exact same patch
+operations. A field cannot appear in both `set` and `patches`, `body` cannot be
+patched in both `body` and `patches`, and each patch list must be non-empty.
 
 Applied in list order:
 
@@ -308,16 +317,16 @@ Applied in list order:
 | `{set: /a/b, value: v}` | Sets the value at the JSON pointer path, creating object parents as needed. |
 | `{remove: /a/b}` | Removes the key at the path. |
 | `{append: /a, value: v, keep_last: n}` | Appends to the array at the path (creating one if absent), optionally retaining only the last `n` elements. |
-| `{replace: v}` | Replaces the entire body. |
+| `{replace: v}` | Replaces the entire JSON document. |
 
 **Order.** A statement's `set` applies first, with every value read from the
-item as it was. Then each patch applies in turn. Its value reads the fields
-as `set` left them and the body as the patches before it left it: after
-`{set: /a, value: 2}`, the value `{path: /a, type: json}` is 2.
+row or item as it was. Then each patch applies in turn. For `body`, its value
+reads the fields as `set` left them and the body as the patches before it left
+it: after `{set: /a, value: 2}`, the value `{path: /a, type: json}` is 2.
 
 **Nulls.** A null value in `set` or `append`, including a `{path}` that isn't there, is
-written as a JSON null and leaves the rest of the body alone. `{replace: null}`
-clears the body.
+written as a JSON null and leaves the rest of the document alone. `{replace: null}`
+clears the field.
 
 ## Statements
 
@@ -487,6 +496,7 @@ update:
   keys: [{k1: v, k2: v}]        #   table keys, or queue client keys as strings
   set: {…}
   body: […]                     # queues only
+  patches: {<json_field>: […]}  # declared json fields on keyed tables or queues (and queue body)
   leased: skip                  # queues: skip (default), preserve, or break
   limit: 1000                   # default 1000, max 10000
   on_limit: reject              # reject (default) or step
@@ -496,7 +506,8 @@ update:
 ```
 
 Locks up to `limit + 1` matching rows in `id` order (or declared `key` order
-when `step_by: key`), checks `limit` and `expect`, and applies `set` and `body`.
+when `step_by: key`), checks `limit` and `expect`, and applies `set`, `body`,
+and `patches`.
 For lease-fenced updates (checking `token` and optionally extending the lease),
 use [`renew`](#renew).
 
@@ -922,8 +933,12 @@ Deferred out of v1:
 
 - [ADR-027](../adr/ADR-027-data-plane-interface-is-the-implementation-boundary.md):
   architectural decision and owner rulings (D1–D74).
+- [ADR-028](../adr/ADR-028-umf-native-actions-dsl.md): UMF-native actions DSL
+  and `fireweed.actions` host extension (`adr-umf-native-actions-dsl`).
 - [API-009](API-009-umf-space-documents.md): UMF representation of space
   schemas (`fireweed-umf`).
+- [API-010](API-010-umf-actions-qualification.md): UMF transactional actions
+  qualification across Fireweed executors.
 - [PostgreSQL 18 executor](../postgres-executor.md): PostgreSQL catalog,
   DDL, round-trip profile, and SQL lowering (`fireweed-postgres`).
 - [Turso local executor plan](../../04-build/turso-queue-implementation-plan.md):

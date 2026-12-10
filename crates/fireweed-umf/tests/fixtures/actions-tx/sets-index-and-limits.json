@@ -6,7 +6,11 @@
   "records": {
     "entries": {
       "key": ["id"],
-      "fields": {"id": "text", "week": "text", "locked": "bool"}
+      "fields": {
+        "id": {"type": "text"},
+        "week": {"type": "text", "index": true},
+        "locked": {"type": "bool"}
+      }
     }
   },
   "initial_state": {

@@ -2,7 +2,7 @@
 # The data-plane DSL (API-008), its PostgreSQL and Turso
 # executors, space schemas as UMF documents (API-009), and the `fireweed`
 # command that runs DSL requests from stdin. The PostgreSQL tests need FIREWEED_PG_TEST_URL
-# pointing at PostgreSQL 18; without it they skip.
+# pointing at PostgreSQL 18; without it they are ignored.
 members = [
     "crates/fireweed-dsl",
     "crates/fireweed-postgres",

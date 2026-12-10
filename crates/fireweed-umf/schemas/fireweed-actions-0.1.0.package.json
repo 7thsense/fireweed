@@ -1,0 +1,368 @@
+{
+  "id": "fireweed.actions",
+  "version": "0.1.0",
+  "coreVersion": "0.10.0",
+  "description": "Fireweed-specific action declarations and options extending portable umf.actions.* profiles: queue lifecycle, leasing, durability tiers, and row-id stepping",
+  "schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$id": "urn:fireweed:actions:0.1.0",
+    "title": "Fireweed action extension payloads for a UMF core 0.10 document",
+    "oneOf": [
+      {
+        "$ref": "#/$defs/program_options"
+      },
+      {
+        "$ref": "#/$defs/claim"
+      },
+      {
+        "$ref": "#/$defs/settle"
+      },
+      {
+        "$ref": "#/$defs/renew"
+      },
+      {
+        "$ref": "#/$defs/pause"
+      },
+      {
+        "$ref": "#/$defs/resume"
+      },
+      {
+        "$ref": "#/$defs/queue_policy"
+      }
+    ],
+    "$defs": {
+      "identifier": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_]{0,47}$"
+      },
+      "duration": {
+        "oneOf": [
+          {
+            "type": "integer",
+            "minimum": 0
+          },
+          {
+            "type": "string",
+            "pattern": "^[0-9]+(ms|s|m|h|d)$"
+          }
+        ]
+      },
+      "paramRef": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "param"
+        ],
+        "properties": {
+          "param": {
+            "$ref": "#/$defs/identifier"
+          }
+        }
+      },
+      "leaseItem": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "token"
+        ],
+        "properties": {
+          "id": {
+            "oneOf": [
+              {
+                "type": "integer",
+                "minimum": 1
+              },
+              {
+                "$ref": "#/$defs/paramRef"
+              }
+            ]
+          },
+          "token": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "$ref": "#/$defs/paramRef"
+              }
+            ]
+          },
+          "version": {
+            "oneOf": [
+              {
+                "type": "integer",
+                "minimum": 1
+              },
+              {
+                "$ref": "#/$defs/paramRef"
+              }
+            ]
+          },
+          "params": {
+            "type": "object",
+            "propertyNames": {
+              "$ref": "#/$defs/identifier"
+            }
+          }
+        }
+      },
+      "setMap": {
+        "type": "object",
+        "propertyNames": {
+          "$ref": "#/$defs/identifier"
+        }
+      },
+      "bodyPatches": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "description": "A JSON body patch operation (umf.actions.patch/1); validated against the queue by the host"
+        }
+      },
+      "program_options": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "const": "program_options"
+          },
+          "durability": {
+            "enum": [
+              "fire_and_forget",
+              "tracked",
+              "durable"
+            ]
+          }
+        }
+      },
+      "claim": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "queue",
+          "limit",
+          "lease",
+          "worker"
+        ],
+        "properties": {
+          "kind": {
+            "const": "claim"
+          },
+          "queue": {
+            "$ref": "#/$defs/identifier"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10000
+          },
+          "lease": {
+            "$ref": "#/$defs/duration"
+          },
+          "worker": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "$ref": "#/$defs/paramRef"
+              }
+            ]
+          },
+          "where": {
+            "type": "object",
+            "description": "An indexed predicate (umf.actions.sets/1) or pure not-exists exclusion; validated against the queue by the host"
+          },
+          "eligible_at": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "$ref": "#/$defs/paramRef"
+              }
+            ]
+          }
+        }
+      },
+      "settle": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "queue",
+          "outcome",
+          "items"
+        ],
+        "properties": {
+          "kind": {
+            "const": "settle"
+          },
+          "queue": {
+            "$ref": "#/$defs/identifier"
+          },
+          "outcome": {
+            "enum": [
+              "complete",
+              "fail",
+              "retry",
+              "release"
+            ]
+          },
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 1000,
+            "items": {
+              "$ref": "#/$defs/leaseItem"
+            }
+          },
+          "after": {
+            "$ref": "#/$defs/duration"
+          },
+          "set": {
+            "$ref": "#/$defs/setMap"
+          },
+          "body": {
+            "$ref": "#/$defs/bodyPatches"
+          },
+          "require_all": {
+            "type": "boolean"
+          }
+        }
+      },
+      "renew": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "queue",
+          "items"
+        ],
+        "anyOf": [
+          {
+            "required": [
+              "lease"
+            ]
+          },
+          {
+            "required": [
+              "set"
+            ]
+          },
+          {
+            "required": [
+              "body"
+            ]
+          }
+        ],
+        "properties": {
+          "kind": {
+            "const": "renew"
+          },
+          "queue": {
+            "$ref": "#/$defs/identifier"
+          },
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 1000,
+            "items": {
+              "$ref": "#/$defs/leaseItem"
+            }
+          },
+          "lease": {
+            "$ref": "#/$defs/duration"
+          },
+          "set": {
+            "$ref": "#/$defs/setMap"
+          },
+          "body": {
+            "$ref": "#/$defs/bodyPatches"
+          },
+          "require_all": {
+            "type": "boolean"
+          }
+        }
+      },
+      "pause": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "queue"
+        ],
+        "properties": {
+          "kind": {
+            "const": "pause"
+          },
+          "queue": {
+            "$ref": "#/$defs/identifier"
+          }
+        }
+      },
+      "resume": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "queue"
+        ],
+        "properties": {
+          "kind": {
+            "const": "resume"
+          },
+          "queue": {
+            "$ref": "#/$defs/identifier"
+          }
+        }
+      },
+      "queue_policy": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "const": "queue_policy"
+          },
+          "leased": {
+            "enum": [
+              "skip",
+              "preserve",
+              "break",
+              "any"
+            ]
+          },
+          "step_by": {
+            "enum": [
+              "id",
+              "key"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "semantics": "Fireweed ADR-028. Validated by fireweed-umf's host capabilities and typed IR checker against the target space schema.",
+  "scopes": [
+    "module",
+    "element"
+  ],
+  "capabilities": {
+    "validation": "semantic",
+    "directions": [],
+    "evidence": [
+      "crates/fireweed-umf/tests/umf.rs"
+    ]
+  }
+}

@@ -16,7 +16,17 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
     `delete` statements with `on_limit: step`, enabling single-transaction
     key-ordered cursor pagination on keyed tables across both PostgreSQL and
     Turso.
+  - Generalized JSON patching (`Update.patches`) to any declared `json` column
+    on keyed tables and queues (using the same `set`, `remove`, `append` +
+    `keep_last`, and `replace` operations as queue `body`).
 - `fireweed-umf`:
+  - Bumped `umf-core` and `umf-codegen` to `0.10.18`, added the
+    `fireweed.actions` (`0.1.0`) host extension (`ADR-028`), switched
+    `fireweed_umf::actions` to decode UMF actions natively through
+    `umf_codegen::actions::ir` supporting all seven portable profiles (`tx/2`,
+    `sets/1`, `emit/1`, `insert/1`, `read/1`, `patch/1`, `merge/1`), and
+    qualified all seven canonical UMF `actions-tx` fixtures on PostgreSQL 18
+    and Turso.
   - Promoted full UMF `actions.tx/2` + `sets/1` + `emit/1` translation into the
     public `fireweed_umf::actions` API (`schema_from_records`,
     `action_requirements`, `lower_predicate`, `lower_expect`, `lower_action`,

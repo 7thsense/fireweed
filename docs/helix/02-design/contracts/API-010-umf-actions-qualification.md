@@ -8,16 +8,31 @@ ddx:
   status: accepted
 ---
 
-# API-010: UMF transactional actions qualification (`umf.actions.tx/2`)
+# API-010: UMF transactional actions qualification (`umf.actions.*`)
 
 **Type**: Executor qualification and projection boundary
-**Version**: v1
+**Version**: v2 (UMF 0.10.18 / ADR-028)
 **Status**: accepted
-**Related**: ADR-027, API-008, API-009, UMF CONTRACT-911 (`umf.actions.tx/2`), UMF CONTRACT-912 (`umf.actions.sets/1`), UMF CONTRACT-913 (`umf.actions.emit/1`)
+**Related**: [ADR-027](../adr/ADR-027-data-plane-interface-is-the-implementation-boundary.md), [ADR-028](../adr/ADR-028-umf-native-actions-dsl.md), [API-008](API-008-data-plane-dsl.md), [API-009](API-009-umf-space-documents.md), UMF CONTRACT-911 (`umf.actions.tx/2`), CONTRACT-912 (`umf.actions.sets/1`), CONTRACT-913 (`umf.actions.emit/1`), CONTRACT-914 (`umf.actions.insert/1`), CONTRACT-915 (`umf.actions.read/1`), CONTRACT-916 (`umf.actions.patch/1`), CONTRACT-917 (`umf.actions.merge/1`)
 
-Fireweed's executors (`fireweed-postgres` and `fireweed-turso`) qualify against
-UMF's portable transactional-action profiles (`umf.actions.tx/2`,
-`umf.actions.sets/1`, and `umf.actions.emit/1`) through `fireweed-umf::actions`.
+Fireweed's executors (`fireweed-postgres` targeting PostgreSQL 18 and
+`fireweed-turso`) qualify against all seven portable UMF transactional-action
+profiles (`umf.actions.tx/2`, `umf.actions.sets/1`, `umf.actions.emit/1`,
+`umf.actions.insert/1`, `umf.actions.read/1`, `umf.actions.patch/1`, and
+`umf.actions.merge/1`) through `fireweed_umf::actions` (UMF `0.10.18`,
+ADR-028).
+
+## Typed IR hot path and host extension
+
+Per [ADR-028](../adr/ADR-028-umf-native-actions-dsl.md), `fireweed_umf::actions`
+deserializes UMF action, record, read, and invocation payloads directly into
+the typed Rust IR exposed by `umf_codegen::actions::ir` (`ActionDoc`,
+`ActionEffect`, `ActionPred`, `RecordDecl`, `ReadDecl`, `InvokeRequest`) before
+lowering into API-008 `Schema` / `Program` values. There is zero UTF-16
+`umf_core::Value` tree walking on the data-plane hot path; UMF document
+validation runs at registration and deployment time with both
+`fireweed.space` (`0.1.0`) and `fireweed.actions` (`0.1.0`) registered via
+`fireweed_umf::resources()`.
 
 ## Executor capability profiles
 
@@ -30,7 +45,7 @@ with the space's configured `request_retention` and Fireweed's 5-minute
 | `isolation` | `ReadCommitted` | `Serializable` (single local writer per space) |
 | `evaluation` | `InDatabase` | `InDatabase` |
 | `predicate_protection` | `MatchedRows` | `Predicate` |
-| `profiles` | `umf.actions.tx/2`, `umf.actions.sets/1`, `umf.actions.emit/1` | `umf.actions.tx/2`, `umf.actions.sets/1`, `umf.actions.emit/1` |
+| `profiles` | `umf.actions.tx/2`, `umf.actions.sets/1`, `umf.actions.emit/1`, `umf.actions.insert/1`, `umf.actions.read/1`, `umf.actions.patch/1`, `umf.actions.merge/1` | `umf.actions.tx/2`, `umf.actions.sets/1`, `umf.actions.emit/1`, `umf.actions.insert/1`, `umf.actions.read/1`, `umf.actions.patch/1`, `umf.actions.merge/1` |
 | `capabilities` | `transactional_emit`, `on_limit_step` | `transactional_emit`, `on_limit_step` |
 | `future_skew_ms` | `300_000` (5 minutes) | `300_000` (5 minutes) |
 | `supports_step` | `true` | `true` |
@@ -43,66 +58,70 @@ Actions requiring `ExternalSnapshot` evaluation are refused on both backends.
 
 ## Public lowering and schema compilation (`fireweed_umf::actions`)
 
-`fireweed_umf::actions` provides the full production bridge from UMF action and
-record documents to API-008 `Schema` and `Program` values:
+`fireweed_umf::actions` provides the full production bridge from typed
+`umf_codegen::actions::ir` documents (`RecordDecl`, `ReadDecl`, `ActionDoc`,
+`ActionEffect`, `ActionPred`, `InvokeRequest`) to API-008 `Schema` and
+`Program` values:
 
 | Function | Does |
 |----------|------|
-| `schema_from_records(records, indexed_fields, retention_ms, include_outbox)` | Compiles UMF record declarations into an API-008 `Schema` (preserving declared field names including `id`, key columns, secondary indexes, and optional `fw_umf_outbox` table) |
-| `action_requirements(action)` | Parses `umf.actions.tx/2` `ActionRequirements` from an action document |
+| `schema_from_records(records, reads, indexed_fields, retention_ms, include_outbox)` | Compiles typed `RecordDecl` (including `merge` rules and user `id` fields) and versioned `ReadDecl` declarations into an API-008 `Schema` with secondary indexes and optional `fw_umf_outbox` table |
+| `action_requirements(action)` | Parses `umf.actions.tx/2` `ActionRequirements` from an `ActionDoc` |
 | `check_admission(requirements, capabilities)` | Delegates to `umf_codegen::actions::tx_v2::check_executor_admission` |
-| `lower_predicate(pred, input)` / `lower_expect(expect)` | Translates UMF `tx/2` predicates and expectations to API-008 `Pred` / `Expect` |
-| `lower_action(schema, action, invocation)` | Validates `sets/1` / `emit/1` rules and lowers a UMF action invocation (including `cursor`) into an `ActionLowering` containing one API-008 `Program` |
-| `decode_action_response(lowering, response)` | Decodes the executor `Response` into `ActionOutcome` (committed/rejected, replay flag, and per-effect `StepOutcome { matched, more, last }` directly from `last_key`) |
+| `lower_predicate(pred, input)` / `lower_expect(expect)` | Translates typed `ActionPred` (including `exists` semi-join lookups and `contains`) and expectations (`on_unmet: reject \| report`) to API-008 `Pred` / `Expect` |
+| `lower_action(schema, action, invocation)` | Validates `sets/1` / `emit/1` / `insert/1` / `read/1` / `patch/1` / `merge/1` rules and lowers a typed `InvokeRequest` (including `cursor`) into an `ActionLowering` containing one API-008 `Program` |
+| `decode_action_response(lowering, response)` | Decodes the executor `Response` into `ActionOutcome` (committed/rejected, replay flag, per-effect `StepOutcome { matched, more, last }` from `last_key`, `met` reports, and returned `select`/`read` rows) |
 
 ## Mapping to API-008 programs
 
-Each `umf.actions.tx/2` invocation lowers via `lower_action` to one API-008
+Each `umf.actions.*` invocation lowers via `lower_action` to one API-008
 `Program` running in one database transaction (with no external cursor-translation
-queries or field renaming):
+queries, no field renaming, and no UTF-16 `Value` traversal):
 
-| UMF `tx/2` / `sets/1` / `emit/1` construct | API-008 `Program` / executor mechanism |
-|--------------------------------------------|----------------------------------------|
-| Record with field `id` | Keyed API-008 table declaring user field `id` (stored in `f_id`, shadowing internal row `id`) |
-| `invoke.key` + `invoke.issued_at` | `Program.request_id` + `Program.issued_at` (SHA-256 fingerprint covers `issued_at` and all resolved statements) |
-| Future-skew check (`> now + future_skew_ms`) | `Error::Invalid` (`invalid`) in `fireweed.open_space` and `TursoExecutor` |
-| Binding conflict on inputs or `issued_at` | `Error::RequestIdConflict` (`invocation_conflict`) |
-| Receipt pruning + monotonic persisted horizon | `sweep` advances `horizon = max(horizon, now - request_retention)` and deletes old `fw_requests`; requests before `horizon` return `Error::RequestExpired` (`receipt_expired`), even if the clock is rewound |
-| `set` (`key` or bounded `where` + `limit` + `on_limit`) | `Statement::Update` (`keys` or `where` + `limit` + `on_limit: reject \| step` + `step_by: key` when stepping + `expect`) |
-| `delete` (`key` or bounded `where` + `limit` + `on_limit`) | `Statement::Delete` (`step_by: key` when stepping) |
-| `cursor` on `on_limit: step` | Key-order predicate (`{gt: [key_field, cursor]}` or lexicographic composite predicate) combined with `step_by: key`; next cursor comes straight from `AffectedResult.last_key` inside the same transaction |
-| `assert` (`key` or `where` + `expect`) | `Statement::Assert` (`on_unmet: reject`) |
-| `emit` (`channel`, `payload`) | `Statement::Insert` into `fw_umf_outbox` keyed by `derive_emit_message_id(caller_key, ordinal)` (`on_conflict: reject`), rolling back atomically with all earlier writes on any later rejection |
-| Rejection with receipt replay | `Status::Rejected { statement, reason }` rolled back to savepoint, recorded in `fw_requests`, and replayed with `replayed: true` |
-| `sets/1` index rule | `fireweed_umf::actions::validate_sets_where` / `validate_sets_effect` paired with `indexed_fields_for_table` (leading `key` field, `index: true` fields, plus system `id` when not shadowed) |
+| Portable UMF profile & construct | API-008 `Program` / executor mechanism |
+|----------------------------------|----------------------------------------|
+| **Record with field `id`** | Keyed API-008 table declaring user field `id` (stored in `f_id`, shadowing internal row `id`) |
+| **`tx/2`** (`CONTRACT-911`): `invoke.key` + `invoke.issued_at`, future-skew check, binding conflict, monotonic persisted horizon, rejection replay, `on_unmet: report` | `Program.request_id` + `Program.issued_at` (SHA-256 fingerprint), `Error::Invalid` (`> now + future_skew_ms`), `Error::RequestIdConflict` (`invocation_conflict`), `sweep`-advanced `horizon` + `Error::RequestExpired` (`receipt_expired`), recorded `Status::Rejected` replay, and `Expect.on_unmet: Report` |
+| **`sets/1`** (`CONTRACT-912`): indexed `where`, `set` / `delete` with `limit` + `on_limit: reject \| step`, key-order `cursor` / `last` | `Statement::Update` / `Statement::Delete` with `step_by: key`, key-order predicate past `cursor`, `AffectedResult.last_key`, and `validate_sets_where` / `validate_sets_effect` paired with `indexed_fields_for_table` |
+| **`emit/1`** (`CONTRACT-913`): transactional `emit` (`channel`, `payload`) | `Statement::Insert` into `fw_umf_outbox` keyed by `derive_emit_message_id(caller_key, ordinal)` (`on_conflict: reject`), rolling back atomically with earlier writes on any later rejection |
+| **`insert/1`** (`CONTRACT-914`): batch `insert` with `on_conflict: reject \| skip \| update \| merge` | `Statement::Insert` with matching `OnConflict` mode |
+| **`read/1`** (`CONTRACT-915`): bounded `select`, named versioned `reads`, and indexed `exists` lookups | `Statement::Select`, schema-declared `Statement::Read`, and `Pred::Exists` |
+| **`patch/1`** (`CONTRACT-916`): ordered JSON-pointer `patch` (`set`, `remove`, `append` with `keep_last`, `replace`) on declared `json` fields | `Statement::Update` with `Update.patches` targeting the declared `json` column |
+| **`merge/1`** (`CONTRACT-917`): field `merge` rules (`add_only`, `non_decreasing`), `on_conflict: merge`, `override_merge`, `merge_violation` | Table field `MergeRule` (`AddOnly`, `NonDecreasing`), `OnConflict::Merge`, `Update.override_merge`, and `RejectionReason::MergeViolation` |
 
 ## Conformance fixtures
 
 The canonical UMF fixture set (`crates/fireweed-umf/tests/fixtures/actions-tx/`,
 vendored from `DocumentDrivenDX/umf` `fixtures/actions-tx/`) declares its own
-UMF `records` schemas and is executed through `fireweed_umf::actions` by
-`crates/fireweed-umf/tests/actions_tx.rs` across:
+UMF `records` (and optional `reads`) schemas and is executed through
+`fireweed_umf::actions` by `crates/fireweed-umf/tests/actions_tx.rs` across:
 
 - `fireweed-turso` (local MVCC);
 - `fireweed-turso` with log shipping (`DirLogStore`);
 - `fireweed-postgres` (PostgreSQL 18, marked `#[ignore = "requires FIREWEED_PG_TEST_URL"]`, run with `FIREWEED_PG_TEST_URL=... cargo test -p fireweed-umf -- --ignored`).
 
-The four scenarios verify effect-time visibility and rejection replay
-(`submit-week.json`), future skew, binding conflicts, and clock-rewind-proof
-horizon expiry (`horizon-and-binding.json`), bounded `on_limit: step` key-order
-cursor pagination over out-of-order initial rows and replay
-(`sets-index-and-limits.json`), and rollback of an `emit` staged before a
-failing `assert` (`emit-rollback.json`).
+All seven canonical fixtures are qualified on every backend:
+
+| Fixture | Profiles verified |
+|---------|-------------------|
+| `submit-week.json` | `tx/2`, `emit/1` — effect-time visibility, rollback on `expect_unmet`, rejection replay after data changes, and single-publication `emit` commit/replay |
+| `horizon-and-binding.json` | `tx/2` — future-skew rejection, binding conflicts on inputs and `issued_at`, receipt pruning advancing the monotonic horizon, and `receipt_expired` surviving clock rewind |
+| `sets-index-and-limits.json` | `tx/2`, `sets/1` — bounded `where` selection with `on_limit: step` over out-of-order seeded keys, key-order `cursor`/`last` pagination, and step replay |
+| `emit-rollback.json` | `tx/2`, `emit/1` — staging an `emit` before a failing `assert` rolls back both business writes and the staged outbox entry while recording the rejection receipt |
+| `insert-and-merge.json` | `tx/2`, `insert/1`, `merge/1` — `insert` with `on_conflict: merge` on `add_only` and `non_decreasing` fields, out-of-order convergence, `merge_violation` rejection/replay on `set`, and `override_merge: true` |
+| `read-and-exists.json` | `tx/2`, `sets/1`, `read/1` — cross-record `exists` semi-join guard (`not` + `is_null`), `expect.on_unmet: report`, bounded `select` observing prior writes, and named versioned `read` execution |
+| `json-patch.json` | `tx/2`, `patch/1` — `patch` on a `json` field with `set` (overwrite and nested object creation), `remove`, `append` with `keep_last`, idempotent replay, and whole-document `replace` |
 
 ## Projection boundary
 
-UMF `umf.actions.tx/2`, `umf.actions.sets/1`, and `umf.actions.emit/1` cover
-the shared transactional action core. Fireweed-specific operational semantics
-stay in API-008 / `fireweed.space` (and future Fireweed extension profiles)
-rather than widening core UMF:
+The seven portable profiles (`umf.actions.tx/2`, `sets/1`, `emit/1`, `insert/1`,
+`read/1`, `patch/1`, `merge/1`) cover the shared transactional action core.
+Fireweed-specific operational semantics stay outside UMF core in
+`fireweed.space` (`0.1.0`) and the `fireweed.actions` (`0.1.0`) host extension
+package (`crates/fireweed-umf/schemas/fireweed-actions-0.1.0.package.json`,
+ADR-028):
 
-- queue lifecycle (`claim`, `settle`, `renew`, `pause`, `resume`, `leased` policies, lease tokens, and `attempts`);
-- durability tiers (`fire_and_forget`, `tracked`, `durable`, `committed_at_least`);
-- merge rules (`add_only`, `non_decreasing`, `override_merge`);
-- JSON body patches (`set`, `remove`, `append` with `keep_last`, `replace`);
-- sequenced append-only tables (`sequenced: true`) and table row TTLs (`expire_after_write`).
+- queue lifecycle and leasing (`claim`, `settle`, `renew`, `pause`, `resume`, `leased` policies, lease tokens, and `attempts`);
+- engine durability tiers (`fire_and_forget`, `tracked`, `durable`, `committed_at_least`);
+- sequenced append-only tables (`sequenced: true`), row-id stepping (`step_by: id`), and table row TTLs (`expire_after_write`);
+- exact discrete `percentiles` aggregates on `select`.

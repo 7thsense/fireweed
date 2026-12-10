@@ -12,7 +12,7 @@ ddx:
 **Type**: Document mapping and UMF extension (`fireweed.space` 0.1.0)
 **Version**: v1
 **Status**: accepted. Resolves ADR-027 question 39 (D34, D43, D44).
-**Related**: ADR-027, API-008, API-010, UMF CONTRACT-081 (`umf.tables`), UMF CONTRACT-084 (JSON values and sets)
+**Related**: ADR-027, ADR-028, API-008, API-010, UMF CONTRACT-081 (`umf.tables`), UMF CONTRACT-084 (JSON values and sets), UMF CONTRACT-917 (`umf.actions.merge/1`)
 
 A space schema (API-008 §Schema documents) can be written as a UMF core
 0.10.0 document. Fireweed has no separate schema language for it:
@@ -27,14 +27,16 @@ The crate `fireweed-umf` implements this contract:
 
 | Function | Does |
 |----------|------|
-| `resources()` | UMF's release resources with `fireweed.space` registered (`CodegenResources::register_host_extension`) |
+| `resources()` | UMF's release resources with both `fireweed.space` (`0.1.0`) and `fireweed.actions` (`0.1.0`) registered (`CodegenResources::register_host_extension`) |
 | `export(schema, names)` | The canonical UMF document for an API-008 `Schema` |
 | `load(resources, text)` | Reads a UMF document (YAML or JSON) and returns the `Schema` it declares |
 | `derive(document)` | The `Schema` a document declares, without the checks `load` makes |
 | `deployment(resources, loaded, config)` | UMF's PostgreSQL 18 deployment bundle for the document's tables |
 | `Semantics` | The `fireweed.space` semantics as UMF host capabilities |
 
-The extension package is `crates/fireweed-umf/schemas/fireweed-space-0.1.0.package.json`.
+The extension packages are `crates/fireweed-umf/schemas/fireweed-space-0.1.0.package.json`
+(`fireweed.space` `0.1.0`) and `crates/fireweed-umf/schemas/fireweed-actions-0.1.0.package.json`
+(`fireweed.actions` `0.1.0`, ADR-028).
 
 ## The document
 
@@ -76,7 +78,10 @@ The other members of each Field:
 - **States.** A queue's `state` Field lists its four states as
   `allowedValues`.
 - **Merge rules.** A merge rule is a Field's `fireweed.space` payload:
-  `{kind: field, merge: add_only | non_decreasing}`.
+  `{kind: field, merge: add_only | non_decreasing}`. Portable monotonic merge
+  semantics (`add_only`, `non_decreasing`, `on_conflict: merge`,
+  `override_merge`, `merge_violation`) are also standardized in UMF's
+  `umf.actions.merge/1` profile (`CONTRACT-917`, API-010, ADR-028).
 - **Keys.** A Record's primary Key is `id` (mapping to the SQL identity column
   `id`). When a keyed table declares a user field named `id`, the internal
   identity Field element is named `<object>.fw_id` (still mapping to SQL column
@@ -191,15 +196,21 @@ code point: `fireweed.text_set` sorts with `COLLATE "C"`.
 
 ## Dependencies
 
-`fireweed-umf` depends on `umf-core` and `umf-codegen` 0.10.17 from
-crates.io, which adds `umf_codegen::actions::tx_v2` (API-010) on top of
-the 0.10.15 baseline:
+`fireweed-umf` depends on `umf-core` and `umf-codegen` 0.10.18 from
+crates.io and registers both `fireweed.space` (`0.1.0`) and `fireweed.actions`
+(`0.1.0`) through `CodegenResources::register_host_extension`. On top of the
+0.10.15 schema baseline, 0.10.18 provides:
 - core `json` and `set`;
 - `jsonb`, arrays, GIN and partial indexes;
 - `float8`, `fillfactor` and identity columns on insert-allowed tables;
 - building without `umf-core`'s embedded adapters;
-- `umf.actions.tx/2`, `umf.actions.sets/1`, and `umf.actions.emit/1`
-  admission and validation (`CONTRACT-911`, `CONTRACT-912`, `CONTRACT-913`).
+- typed hot-path action IR (`umf_codegen::actions::ir`, ADR-028) and
+  admission/validation for all seven portable action profiles:
+  `umf.actions.tx/2` (`CONTRACT-911`), `umf.actions.sets/1` (`CONTRACT-912`),
+  `umf.actions.emit/1` (`CONTRACT-913`), `umf.actions.insert/1`
+  (`CONTRACT-914`), `umf.actions.read/1` (`CONTRACT-915`),
+  `umf.actions.patch/1` (`CONTRACT-916`), and `umf.actions.merge/1`
+  (`CONTRACT-917`, API-010).
 
 Both are built with default features off. Fireweed needs none of the
 JSON-LD and RDF adapters, and `deny.toml` rejects their dependencies.
