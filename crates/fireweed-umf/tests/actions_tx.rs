@@ -1360,3 +1360,58 @@ fn postgres_qualifies_all_umf_actions_tx_v2_fixtures() {
         run_fixture(&mut backend, &file);
     }
 }
+
+#[test]
+fn lower_action_refuses_limits_that_do_not_fit_u32() {
+    let records = json!({
+        "entries": {"key": ["id"], "fields": {"id": "text", "week": "text", "locked": "bool"}}
+    });
+    let schema = schema_from_records(
+        &records,
+        Some(&json!({"entries": ["week"]})),
+        86_400_000,
+        false,
+    )
+    .expect("schema from records");
+    let inputs = serde_json::Map::new();
+    let inv = fireweed_umf::actions::Invocation {
+        caller_key: "k-1",
+        issued_at: "2026-01-15T12:00:00Z",
+        inputs: &inputs,
+        cursor: None,
+        durability: None,
+    };
+    let lower = |effect: Json| {
+        fireweed_umf::actions::lower_action(&schema, &json!({"effects": [effect]}), &inv)
+    };
+
+    let bounded_delete = |limit: Json| {
+        json!({"id": "e", "kind": "delete", "record": "entries",
+               "where": {"eq": ["week", "w-1"]}, "limit": limit})
+    };
+    let bounded_set = |limit: Json| {
+        json!({"id": "e", "kind": "set", "record": "entries",
+               "where": {"eq": ["week", "w-1"]}, "values": {"locked": true}, "limit": limit})
+    };
+
+    // `limit` is a u32 bound. An `as u32` cast once ran 2^32 + 100 as a limit
+    // of 100; a negative, fractional or string limit must not be dropped
+    // either, or the statement runs with the default bound instead.
+    for bad in [json!(4_294_967_396_u64), json!(-1), json!(2.5), json!("5")] {
+        for effect in [bounded_delete(bad.clone()), bounded_set(bad.clone())] {
+            let err = lower(effect).expect_err("out-of-range limit is refused");
+            assert_eq!(err.codes(), vec!["UMF_ACTION"], "limit {bad}");
+        }
+    }
+
+    let ok = lower(bounded_delete(json!(7))).expect("in-range delete limit lowers");
+    match &ok.program.statements[0] {
+        Statement::Delete(d) => assert_eq!(d.limit, Some(7)),
+        other => panic!("expected delete, got {other:?}"),
+    }
+    let ok = lower(bounded_set(json!(9))).expect("in-range set limit lowers");
+    match &ok.program.statements[0] {
+        Statement::Update(u) => assert_eq!(u.limit, Some(9)),
+        other => panic!("expected update, got {other:?}"),
+    }
+}
