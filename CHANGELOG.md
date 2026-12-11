@@ -8,6 +8,8 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 ## [Unreleased]
 
+## [0.43.0] - 2026-12-11
+
 - `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`, `fireweed-conformance`:
   - Allowed keyed tables to declare a user field named `id` (stored in `f_id`,
     shadowing internal row `id` in DSL expressions; sequenced tables continue
