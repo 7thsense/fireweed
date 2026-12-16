@@ -899,10 +899,13 @@ observable ways (ADR-027 §4, §10):
 2. **Integer-microsecond timestamps.** Timestamps are stored internally as
    signed 64-bit Unix microseconds (`INTEGER`) and formatted back to UTC
    RFC 3339 on read, matching PostgreSQL `timestamptz` microsecond precision.
-3. **Materialized `claim_at` column.** Queue tables carry an internal
-   `claim_at` column (`due_at` for pending/leased rows, `NULL` once finished)
-   backing the partial claim index because Turso's planner indexes a plain
-   column predicate rather than PostgreSQL's `WHERE state IN (...)` expression.
+3. **Partial claim index, no `claim_at` column.** Queue tables carry a
+   partial claim index `q_<name>_due` on `(due_at, priority [DESC], id)
+   WHERE state IN ('pending', 'leased')`, mirroring PostgreSQL's claim
+   index; a claim repeats that predicate and names the index, so Turso's
+   planner uses it. Earlier layouts materialized a `claim_at` column under a
+   full index; `layout_upgrade` moves an existing space off them
+   (`crates/fireweed-turso/src/ddl.rs`).
 4. **Indexed `text_set` side tables.** Each indexed `text_set` field stores
    its normalized elements in a companion `(row_id, val)` table
    (`x_<object>_<field>`) instead of a PostgreSQL GIN array index; `contains`

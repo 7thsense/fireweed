@@ -46,7 +46,7 @@ with the space's configured `request_retention` and Fireweed's 5-minute
 | `evaluation` | `InDatabase` | `InDatabase` |
 | `predicate_protection` | `MatchedRows` | `Predicate` |
 | `profiles` | `umf.actions.tx/2`, `umf.actions.sets/1`, `umf.actions.emit/1`, `umf.actions.insert/1`, `umf.actions.read/1`, `umf.actions.patch/1`, `umf.actions.merge/1` | `umf.actions.tx/2`, `umf.actions.sets/1`, `umf.actions.emit/1`, `umf.actions.insert/1`, `umf.actions.read/1`, `umf.actions.patch/1`, `umf.actions.merge/1` |
-| `capabilities` | `transactional_emit`, `on_limit_step` | `transactional_emit`, `on_limit_step` |
+| `capabilities` | `transactional_emit`, `on_limit_step`, `merge_rules` | `transactional_emit`, `on_limit_step`, `merge_rules` |
 | `future_skew_ms` | `300_000` (5 minutes) | `300_000` (5 minutes) |
 | `supports_step` | `true` | `true` |
 
@@ -55,6 +55,10 @@ with the space's configured `request_retention` and Fireweed's 5-minute
 `Serializable` isolation or `Predicate`-level phantom protection are admitted
 on `TursoExecutor` and refused on `PgExecutor` with `TX2_ADMISSION_REFUSED`.
 Actions requiring `ExternalSnapshot` evaluation are refused on both backends.
+The third capability, `CAP_MERGE_RULES` (`"merge_rules"`,
+`crates/fireweed-umf/src/actions.rs`), declares monotonic field merge-rule
+support (`add_only`, `non_decreasing`) for `umf.actions.merge/1` and is
+registered by both backends' capability profiles.
 
 ## Public lowering and schema compilation (`fireweed_umf::actions`)
 
@@ -70,6 +74,7 @@ Actions requiring `ExternalSnapshot` evaluation are refused on both backends.
 | `check_admission(capabilities, requirements)` | Delegates to `umf_codegen::actions::tx_v2::check_executor_admission` |
 | `lower_action_pred(pred, inputs, path)` / `lower_action_expect(expect)` | Translates typed `ActionPred` (including `exists` semi-join lookups and `contains`) and `ActionExpect` (`on_unmet: reject \| report`) to API-008 `Pred` / `Expect`; `lower_predicate(pred, inputs, path)` and `lower_expect(expect, path)` take the same as JSON |
 | `lower_action_doc(schema, action, invoke)` | Validates `sets/1` / `emit/1` / `insert/1` / `read/1` / `patch/1` / `merge/1` rules and lowers a typed `ActionDoc` and `InvokeRequest` (including `cursor`) into an `ActionLowering` containing one API-008 `Program`. `lower_action(schema, action, invocation)` does the same for a JSON action and an `Invocation`, and refuses a `limit` that is not an integer from 0 to `u32::MAX` |
+| `lower_fireweed_action(schema, program, invoke)` | Lowers a `FireweedActionProgram` (`id`, `profiles`, optional `Durability`, effects) that mixes the portable `umf.actions.*` effects (`FireweedEffect::Portable`) with Fireweed's queue effects (`claim`, `settle`, `renew`, `pause`, `resume`; `FireweedEffect`) into one `ActionLowering` / API-008 `Program` (`crates/fireweed-umf/src/actions.rs`) |
 | `decode_action_response(lowering, response)` | Decodes the executor `Response` into `ActionOutcome` (committed/rejected, replay flag, per-effect `StepOutcome { matched, more, last }` from `last_key`, `met` reports, and returned `select`/`read` rows) |
 
 ## Mapping to API-008 programs
@@ -88,6 +93,13 @@ queries, no field renaming, and no UTF-16 `Value` traversal):
 | **`read/1`** (`CONTRACT-915`): bounded `select`, named versioned `reads`, and indexed `exists` lookups | `Statement::Select`, schema-declared `Statement::Read`, and `Pred::Exists` |
 | **`patch/1`** (`CONTRACT-916`): ordered JSON-pointer `patch` (`set`, `remove`, `append` with `keep_last`, `replace`) on declared `json` fields | `Statement::Update` with `Update.patches` targeting the declared `json` column |
 | **`merge/1`** (`CONTRACT-917`): field `merge` rules (`add_only`, `non_decreasing`), `on_conflict: merge`, `override_merge`, `merge_violation` | Table field `MergeRule` (`AddOnly`, `NonDecreasing`), `OnConflict::Merge`, `Update.override_merge`, and `RejectionReason::MergeViolation` |
+
+Where-addressed `sets/1` `set` / `delete` effects refuse a `limit` outside
+`1..=1000` (`validate_sets_effect`, `crates/fireweed-umf/src/actions.rs`),
+stricter than API-008's checker bound for direct statements (`MAX_UPDATE =
+10_000` for `update` / `delete`, `MAX_CLAIM = 1_000` for `claim`,
+`crates/fireweed-dsl/src/check.rs`). Lowered programs remain subject to those
+API-008 bounds when the executor checks them.
 
 ## Conformance fixtures
 
@@ -121,7 +133,16 @@ Fireweed-specific operational semantics stay outside UMF core in
 package (`crates/fireweed-umf/schemas/fireweed-actions-0.1.0.package.json`,
 ADR-028):
 
-- queue lifecycle and leasing (`claim`, `settle`, `renew`, `pause`, `resume`, `leased` policies, lease tokens, and `attempts`);
+- queue lifecycle and leasing (`claim`, `settle`, `renew`, `pause`, `resume`,
+  `leased` policies, lease tokens, and `attempts`);
 - engine durability tiers (`fire_and_forget`, `tracked`, `durable`, `committed_at_least`);
 - sequenced append-only tables (`sequenced: true`), row-id stepping (`step_by: id`), and table row TTLs (`expire_after_write`);
 - exact discrete `percentiles` aggregates on `select`.
+
+The `queue_policy` constructs ADR-028 §3 declares in this package — leased-item
+mutation policies (`leased: skip | preserve | break | any`) and `step_by: id | key`
+stepping — plus the `select` `percentiles` aggregate extension are declared in
+`fireweed-actions-0.1.0.package.json` but are not yet lowered by
+`FireweedEffect` / `lower_fireweed_action`; they remain expressible as direct
+API-008 statements (`update` / `delete` `leased` and `step_by`, `select`
+aggregates with `{percentile: [field, p]}`).

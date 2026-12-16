@@ -520,16 +520,22 @@ decides which node writes a space and fences old writers (D15, D28):
   already committed locally before the fence was observed, its outcome is
   unknown until the new owner answers a resend of the same `request_id` and
   `issued_at` (API-008). Fencing is isolated per space.
-- **Checkpoints and restore.** Turso's automatic checkpoints are disabled so
-  log truncation never races shipping. Past `checkpoint_bytes` (default
-  4 MiB), the engine captures unshipped log bytes, runs a `TRUNCATE`
-  checkpoint, and uploads a page-delta (or full base once deltas outgrow the
-  database) under `img/` before publishing its `BaseRef`/`DeltaRef` log
-  object. Opening at a higher epoch replaces local files from the latest
-  base plus deltas and contiguous frames; reopening at the same epoch keeps
-  local files and ships a fresh base.
-- **Backpressure.** When unshipped bytes exceed `max_unshipped_bytes`, new
-  writes fail with `retry_later { after_ms }` until the uploader catches up.
+- **Checkpoints and restore.** Turso's automatic in-commit checkpoints are
+  disabled so log truncation never races shipping. Background `Passive`
+  checkpoints run every 4 MiB of log (`PASSIVE_CHECKPOINT_BYTES`) off the
+  commit path; a generation-cutting `TRUNCATE` checkpoint fires at 32 MiB of
+  local log (`LOCAL_TRUNCATE_BYTES`), deferred until after the committing
+  caller receives its reply. Past the shipped generation threshold
+  `checkpoint_bytes` (default 16 MiB since v0.42.0, raised from 4 MiB to
+  reduce image write amplification; `crates/fireweed-turso/src/ship.rs`), the
+  engine captures unshipped log bytes and uploads a page-delta (or full base
+  once deltas outgrow the database) under `img/` before publishing its
+  `BaseRef`/`DeltaRef` log object. Opening at a higher epoch replaces local
+  files from the latest base plus deltas and contiguous frames; reopening at
+  the same epoch keeps local files and ships a fresh base.
+- **Backpressure.** When unshipped bytes exceed `max_unshipped_bytes`
+  (default 64 MiB, `crates/fireweed-turso/src/ship.rs`), new writes fail with
+  `retry_later { after_ms }` until the uploader catches up.
 - **S3 verification.** CI runs `fireweed-turso --features s3` and
   `fireweed --features s3` against MinIO (`If-None-Match: *`). Before
   cutting a release that changes `s3.rs` or `ship.rs`, run the same
