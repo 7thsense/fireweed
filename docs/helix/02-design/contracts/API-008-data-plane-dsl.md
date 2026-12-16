@@ -915,14 +915,17 @@ observable ways (ADR-027 §4, §10):
    rows (`crates/fireweed-turso/src/ddl.rs`).
 4. **Indexed `text_set` side tables.** Each indexed `text_set` field stores
    its normalized elements in a companion `(value, id)` table, keyed
-   `PRIMARY KEY (value, id)` with an index on `id` (`x_<object>_<field>`),
+   `PRIMARY KEY (value, id)` with an index on `id` (`x_q_<name>_<field>` for
+   queues and `x_t_<name>_<field>` for tables),
    instead of a PostgreSQL GIN array index; `contains` predicates join
    through that side table.
 5. **Monotonic version bump per statement.** Version counters live in the
    `fw_counters` table (one row per counter, including the row named
    `version`) and advance monotonically across updates, settlements,
-   renewals, and reinserts; a statement touching multiple items allocates a
-   fresh higher version for each modified row.
+   renewals, and reinserts; each statement takes a single fresh version from
+   the counter and writes that one statement version on every row it
+   modifies, so a multi-item statement stamps all of its rows with the same
+   value rather than allocating a version per row.
 6. **Durability ceiling without shipping.** Without an object-storage log
    configured (`Config::shipping == None`), commits reach `tracked` (local
    fsync) even when a program asks for `durable`; `Response.durability`

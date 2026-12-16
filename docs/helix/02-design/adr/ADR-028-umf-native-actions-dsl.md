@@ -51,7 +51,7 @@ Operational semantics specific to Fireweed's queue and storage engine remain out
 - **Queue lifecycle & leasing (`claim`, `settle`, `renew`, `pause`, `resume`, `queue_policy`):** token-fenced claiming (`claim` with `limit`, `lease`, `worker`, optional `where` and `eligible_at`), batched settlement (`settle` with `outcome: complete | fail | retry | release`, optional `after`, `set`, `body`, `require_all`), batched lease renewal/mutation (`renew` with optional `lease`, `set`, `body`, `require_all`), queue control (`pause`, `resume`), and leased-item mutation policies (`leased: skip | preserve | break | any`).
 - **Engine durability tiers (`program_options`):** per-program durability requests (`durability: fire_and_forget | tracked | durable`) matching ADR-027 D14/D68.
 - **Sequenced gapless tables & row-id stepping (`queue_policy`):** `step_by: id` (alongside portable `step_by: key`) for sequenced append-only tables and row-id cursor stepping.
-- **`select` `percentiles` aggregate extension:** exact discrete percentile aggregates over live queue/table data (ADR-027 D23).
+- **`select` `percentiles` aggregates (API-008 surface, not this package):** exact discrete percentile aggregates over live queue/table data (ADR-027 D23) remain an API-008 `select` feature; `fireweed-actions-0.1.0.package.json` declares no `select` or percentile schema, so they stay expressible only as direct API-008 statements.
 
 ### 4. PostgreSQL 18 standardization
 
@@ -60,6 +60,6 @@ PostgreSQL 18 is the sole supported PostgreSQL target across Fireweed's DDL gene
 ## Consequences
 
 - **One canonical model across schemas and actions.** Consumers author both space schemas (`umf.tables` + `fireweed.space`) and transactional operations (`umf.actions.*` + `fireweed.actions`) in UMF, validated by a single extension registry (`fireweed_umf::resources()`).
-- **Clear core vs. host boundary.** Portable transactional primitives (`tx/2`, `sets/1`, `emit/1`, `insert/1`, `read/1`, `patch/1`, `merge/1`) stay reusable across non-Fireweed UMF executors, while Fireweed's queue leasing, durability tiers, sequenced row-id stepping, and percentile aggregates evolve independently under `fireweed.actions`.
+- **Clear core vs. host boundary.** Portable transactional primitives (`tx/2`, `sets/1`, `emit/1`, `insert/1`, `read/1`, `patch/1`, `merge/1`) stay reusable across non-Fireweed UMF executors, while Fireweed's queue leasing, durability tiers, and sequenced row-id stepping evolve independently under `fireweed.actions`; exact discrete percentile aggregates stay an API-008 `select` feature rather than a declaration in the actions package.
 - **Zero hot-path UTF-16 overhead.** Deserializing directly into typed Rust IR (`umf_codegen::actions::ir`) preserves Fireweed's direct statement-to-SQL execution latency (ADR-027 D33, D41).
 - **Phased consumer migration.** Retaining API-008 YAML/JSON compatibility lets Snorri and Cayce adopt UMF-native action documents incrementally without a flag-day cutover.
