@@ -160,7 +160,7 @@
           "limit": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 10000
+            "maximum": 1000
           },
           "lease": {
             "$ref": "#/$defs/duration"

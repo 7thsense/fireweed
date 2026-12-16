@@ -38,7 +38,8 @@
           <p>
             Fireweed is five published crates in one repository (plus the
             <code>fireweed-cli</code> binary): the config facade, the DSL, two
-            executors and the UMF schema mapping. All share one version.
+            executors, the UMF schema mapping, and qualified UMF transactional
+            actions. All share one version.
           </p>
         </div>
         <div class="table-wrap"><table class="data">
@@ -48,7 +49,7 @@
             <tr><td><code>fireweed-dsl</code></td><td><span class="badge ok">on crates.io</span></td><td>The language: schema and program types, YAML and JSON reading, the checker, typed results (<code>StatementResult</code>), and the <code>Executor</code> trait. No I/O.</td></tr>
             <tr><td><code>fireweed-postgres</code></td><td><span class="badge ok">on crates.io</span></td><td>The executor for PostgreSQL 18: DDL from a schema, one SQL statement per DSL statement, amortized batch execution. <code>PgExecutor</code> runs over a pool of connections.</td></tr>
             <tr><td><code>fireweed-turso</code></td><td><span class="badge ok">on crates.io</span></td><td>The executor for Turso MVCC: one database per space on local NVMe, one writer per space, 5 s statement timeout, and log shipping to S3 with feature <code>s3</code>. <code>TursoExecutor</code>.</td></tr>
-            <tr><td><code>fireweed-umf</code></td><td><span class="badge ok">on crates.io</span></td><td>Space schemas as UMF core 0.10 documents with the <code>fireweed.space</code> extension (API-009).</td></tr>
+            <tr><td><code>fireweed-umf</code></td><td><span class="badge ok">on crates.io</span></td><td>Space schemas as UMF core 0.10 documents with the <code>fireweed.space</code> extension (API-009), plus qualified UMF transactional actions lowered to API-008 programs (<code>fireweed_umf::actions</code>, ADR-028, API-010).</td></tr>
           </tbody>
         </table></div>
         <div class="prose">

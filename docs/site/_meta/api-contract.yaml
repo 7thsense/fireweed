@@ -3,14 +3,16 @@
 # Normative specification: docs/helix/02-design/contracts/API-008-data-plane-dsl.md.
 
 version: v1
-revision_date: "v0.40.0"
+revision_date: "v0.43.0"
 pending_note: >
-  Implemented across fireweed-dsl, fireweed-postgres, and fireweed-turso in
-  v0.40.0 (ADR-027 D71–D74): unified renew with optional lease, set and body;
-  version checks and per-item params in settle and renew; optional request_id
-  for claims, settles and lease-only renews; zero-wait unrecorded reads unless
-  durable is requested; stepped delete with leased: skip; and
-  Response::committed_at_least and Response::statement_result.
+  Implemented across fireweed-dsl, fireweed-postgres, fireweed-turso, and
+  fireweed-umf through v0.43.0 (see CHANGELOG.md): keyed tables may declare a
+  user field named id (stored as f_id, shadowing the internal row id in DSL
+  expressions); stepped update/delete supports step_by: id | key and returns
+  last_key; Update.patches generalizes JSON patching to any declared json
+  column on keyed tables and queues; and fireweed-umf qualifies the seven
+  portable umf.actions.* profiles, lowering them to API-008 programs through
+  fireweed_umf::actions (ADR-028, API-010).
 
 types:
   - name: text
@@ -58,7 +60,7 @@ schema_keys:
   - key: tables.<name>
     required: false
     default: "{}"
-    meaning: "Keyed (key: [field, ...]) or sequenced (sequenced: true) table with optional expire_after_write and fields."
+    meaning: "Keyed (key: [field, ...]) or sequenced (sequenced: true) table with optional expire_after_write and fields. A keyed table may declare a user field named id (stored as f_id, shadowing the internal row id in DSL expressions); sequenced tables reserve id."
   - key: fields.<name>
     required: false
     default: "{}"
@@ -180,11 +182,11 @@ statements:
           rows:
             - {key: c1-ana, priority: 1, after: 5m, campaign: c1, body: {template: welcome}}
             - {key: c1-bo,  priority: 5, due: "2026-12-07T15:00:00Z", campaign: c1}
-          on_conflict: skip   # skip (default) | reject | update (tables only)
+          on_conflict: skip   # skip (default) | reject | update | merge (tables only)
     fields:
       - {name: into, type: name, req: required, desc: Target queue or table name.}
       - {name: rows, type: "list<object>", req: "1..1000", desc: "Queue rows take key?, priority? (0), due? or after? (now), body?, declared fields. Table rows require all key fields."}
-      - {name: on_conflict, type: enum, req: "skip", desc: "skip (report exists), reject (key_conflict), or update (tables only; obeys merge rules)."}
+      - {name: on_conflict, type: enum, req: "skip", desc: "skip (report exists), reject (key_conflict), update (tables only; obeys merge rules), or merge (keyed tables only; merges conflicting live rows monotonically without raising merge_violation)."}
     rules:
       - A client key may appear at most once within a single insert statement.
       - Finished queue items past retention and expired table rows yield their keys even before sweep runs.
@@ -295,7 +297,7 @@ statements:
   - name: update
     categories: [queue, table, guard]
     writes: true
-    signature: "update: {target, where|ids|keys, set?, body?, leased?, limit?, on_limit?, expect?, override_merge?}"
+    signature: "update: {target, where|ids|keys, set?, body?, patches?, leased?, limit?, step_by?, on_limit?, expect?, override_merge?}"
     summary: Set-based, guarded, or stepped mutation over matched queue items or table rows.
     example_slug: guarded-update
     example_title: Guarded update
@@ -312,23 +314,25 @@ statements:
       - {name: "where / ids / keys", type: selector, req: "at least one", desc: where must satisfy the index rule.}
       - {name: set, type: map, req: optional, desc: "Declared fields (plus priority, due_at, state on queues when leased != preserve)."}
       - {name: body, type: "list<patch>", req: optional, desc: Body patches (queues only).}
+      - {name: patches, type: "map<field,list<patch>>", req: optional, desc: "JSON patches for any declared json column on keyed tables or queues (and queue body), using set/remove/append+keep_last/replace. A field cannot appear in both set and patches."}
       - {name: leased, type: enum, req: "skip", desc: "Queues only: skip (default), preserve (keep lease), or break (clear lease to pending)."}
       - {name: limit, type: int, req: "1000 (max 10000)", desc: Maximum rows updated in one statement.}
-      - {name: on_limit, type: enum, req: "reject", desc: "reject (limit_exceeded) or step (update first limit in id order; return more, last)."}
+      - {name: step_by, type: enum, req: "id", desc: "id (default, returns last) or key (requires on_limit: step and a keyed table; returns last_key — scalar for a single-column key, object for composite). Text keys compare in canonical UTF-8 byte order."}
+      - {name: on_limit, type: enum, req: "reject", desc: "reject (limit_exceeded) or step (update first limit rows in step_by order; return more, last, and last_key with step_by: key)."}
       - {name: expect, type: object, req: optional, desc: "{min?, max?, on_unmet: reject | report}. Enables CAS and batched guards."}
       - {name: override_merge, type: bool, req: "false", desc: "Explicitly bypass field merge rules (e.g., lifting a suppression)."}
     rules:
-      - Locks up to limit + 1 matched rows in id order before mutating.
+      - Locks up to limit + 1 matched rows in step_by order before mutating.
       - For lease-fenced updates (validating token and optionally extending lease), use renew instead.
-      - "Resume stepped updates with {gt: [id, last]} in a new program."
-    result_wire: "{matched, met?, more?, last?}"
-    result_rust: "StatementResult::Affected { matched, met, more, last }"
+      - "Resume stepped updates with {gt: [id, last]} (step_by: id) or the key-order predicate past last_key (step_by: key) in a new program."
+    result_wire: "{matched, met?, more?, last?, last_key?}"
+    result_rust: "StatementResult::Affected { matched, met, more, last, last_key }"
     rejections: [limit_exceeded, expect_unmet, merge_violation]
 
   - name: delete
     categories: [queue, table, guard]
     writes: true
-    signature: "delete: {target, where|ids|keys, leased?, limit?, on_limit?, expect?}"
+    signature: "delete: {target, where|ids|keys, leased?, limit?, step_by?, on_limit?, expect?}"
     summary: Bounded, guarded, or stepped deletion over matched queue items or table rows.
     example_slug: operate
     example_title: Pause, reschedule and cancel
@@ -345,13 +349,14 @@ statements:
       - {name: "where / ids / keys", type: selector, req: "at least one", desc: where must satisfy the index rule.}
       - {name: leased, type: enum, req: "any", desc: "Queues only: any (default, delete in any state) or skip (leave unexpired leased items alone)."}
       - {name: limit, type: int, req: "1000 (max 10000)", desc: Maximum rows deleted in one statement.}
-      - {name: on_limit, type: enum, req: "reject", desc: "reject (limit_exceeded) or step (delete first limit in id order; return more, last)."}
+      - {name: step_by, type: enum, req: "id", desc: "id (default, returns last) or key (requires on_limit: step and a keyed table; returns last_key — scalar for a single-column key, object for composite)."}
+      - {name: on_limit, type: enum, req: "reject", desc: "reject (limit_exceeded) or step (delete first limit rows in step_by order; return more, last, and last_key with step_by: key)."}
       - {name: expect, type: object, req: optional, desc: "{min?, max?, on_unmet: reject | report}."}
     rules:
-      - "Symmetric with update: locks up to limit + 1 rows in id order before deleting."
+      - "Symmetric with update: locks up to limit + 1 rows in step_by order before deleting."
       - "Use on_limit: step for run retirement so bulk deletes never stall single-writer NVMe claims."
-    result_wire: "{matched, met?, more?, last?}"
-    result_rust: "StatementResult::Affected { matched, met, more, last }"
+    result_wire: "{matched, met?, more?, last?, last_key?}"
+    result_rust: "StatementResult::Affected { matched, met, more, last, last_key }"
     rejections: [limit_exceeded, expect_unmet]
 
   - name: assert

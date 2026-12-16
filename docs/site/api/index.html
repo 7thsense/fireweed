@@ -45,7 +45,7 @@
         </div>
 
         <div class="callout">
-          <p><strong>Contract revision (v0.40.0):</strong> Implemented across fireweed-dsl, fireweed-postgres, and fireweed-turso in v0.40.0 (ADR-027 D71–D74): unified renew with optional lease, set and body; version checks and per-item params in settle and renew; optional request_id for claims, settles and lease-only renews; zero-wait unrecorded reads unless durable is requested; stepped delete with leased: skip; and Response::committed_at_least and Response::statement_result.</p>
+          <p><strong>Contract revision (v0.43.0):</strong> Implemented across fireweed-dsl, fireweed-postgres, fireweed-turso, and fireweed-umf through v0.43.0 (see CHANGELOG.md): keyed tables may declare a user field named id (stored as f_id, shadowing the internal row id in DSL expressions); stepped update/delete supports step_by: id | key and returns last_key; Update.patches generalizes JSON patching to any declared json column on keyed tables and queues; and fireweed-umf qualifies the seven portable umf.actions.* profiles, lowering them to API-008 programs through fireweed_umf::actions (ADR-028, API-010).</p>
         </div>
 
         <nav class="api-jump" aria-label="Contract sections">
@@ -161,7 +161,7 @@
             <span class="api-count" data-stmt-count>11 of 11 statements</span>
           </div>
           <div class="stmt-list">
-          <article class="stmt-card" id="stmt-insert" data-cats="queue,table" data-search="insert Adds up to 1,000 queue items or table rows in one batched write. insert: {into, rows, on_conflict?} queue table enqueue dedupe key conflict sequenced batch into Target queue or table name. rows Queue rows take key?, priority? (0), due? or after? (now), body?, declared fields. Table rows require all key fields. on_conflict skip (report exists), reject (key_conflict), or update (tables only; obeys merge rules). key_conflict merge_violation [{id, key?, status: inserted | exists | updated}] StatementResult::Insert(Vec&lt;InsertItem&gt;)" data-tabgroup>
+          <article class="stmt-card" id="stmt-insert" data-cats="queue,table" data-search="insert Adds up to 1,000 queue items or table rows in one batched write. insert: {into, rows, on_conflict?} queue table enqueue dedupe key conflict sequenced batch into Target queue or table name. rows Queue rows take key?, priority? (0), due? or after? (now), body?, declared fields. Table rows require all key fields. on_conflict skip (report exists), reject (key_conflict), update (tables only; obeys merge rules), or merge (keyed tables only; merges conflicting live rows monotonically without raising merge_violation). key_conflict merge_violation [{id, key?, status: inserted | exists | updated}] StatementResult::Insert(Vec&lt;InsertItem&gt;)" data-tabgroup>
             <div class="stmt-head">
               <div class="stmt-title">
                 <h3>insert</h3>
@@ -186,7 +186,7 @@
     rows:
       - {key: c1-ana, priority: 1, after: 5m, campaign: c1, body: {template: welcome}}
       - {key: c1-bo,  priority: 5, due: &quot;2026-12-07T15:00:00Z&quot;, campaign: c1}
-    on_conflict: skip   # skip (default) | reject | update (tables only)</pre>
+    on_conflict: skip   # skip (default) | reject | update | merge (tables only)</pre>
               </div>
               <div class="stmt-result-grid">
                 <div class="stmt-meta-box">
@@ -202,7 +202,7 @@
             <div class="api-panel" id="panel-insert-fields" role="tabpanel">
               <div class="table-wrap"><table class="data">
                 <thead><tr><th>Field</th><th>Type</th><th>Required / default</th><th>Meaning</th></tr></thead>
-                <tbody><tr><td><code>into</code></td><td><code>name</code></td><td><code>required</code></td><td>Target queue or table name.</td></tr><tr><td><code>rows</code></td><td><code>list&lt;object&gt;</code></td><td><code>1..1000</code></td><td>Queue rows take key?, priority? (0), due? or after? (now), body?, declared fields. Table rows require all key fields.</td></tr><tr><td><code>on_conflict</code></td><td><code>enum</code></td><td><code>skip</code></td><td>skip (report exists), reject (key_conflict), or update (tables only; obeys merge rules).</td></tr></tbody>
+                <tbody><tr><td><code>into</code></td><td><code>name</code></td><td><code>required</code></td><td>Target queue or table name.</td></tr><tr><td><code>rows</code></td><td><code>list&lt;object&gt;</code></td><td><code>1..1000</code></td><td>Queue rows take key?, priority? (0), due? or after? (now), body?, declared fields. Table rows require all key fields.</td></tr><tr><td><code>on_conflict</code></td><td><code>enum</code></td><td><code>skip</code></td><td>skip (report exists), reject (key_conflict), update (tables only; obeys merge rules), or merge (keyed tables only; merges conflicting live rows monotonically without raising merge_violation).</td></tr></tbody>
               </table></div>
             </div>
             <div class="api-panel" id="panel-insert-rules" role="tabpanel">
@@ -418,11 +418,11 @@
             </div>
           </article>
 
-          <article class="stmt-card" id="stmt-update" data-cats="queue,table,guard" data-search="update Set-based, guarded, or stepped mutation over matched queue items or table rows. update: {target, where|ids|keys, set?, body?, leased?, limit?, on_limit?, expect?, override_merge?} queue table guard cas version expect step bulk merge reschedule reprioritise cancel target Target queue or keyed table (sequenced tables are immutable). where / ids / keys where must satisfy the index rule. set Declared fields (plus priority, due_at, state on queues when leased != preserve). body Body patches (queues only). leased Queues only: skip (default), preserve (keep lease), or break (clear lease to pending). limit Maximum rows updated in one statement. on_limit reject (limit_exceeded) or step (update first limit in id order; return more, last). expect {min?, max?, on_unmet: reject | report}. Enables CAS and batched guards. override_merge Explicitly bypass field merge rules (e.g., lifting a suppression). limit_exceeded expect_unmet merge_violation {matched, met?, more?, last?} StatementResult::Affected { matched, met, more, last }" data-tabgroup>
+          <article class="stmt-card" id="stmt-update" data-cats="queue,table,guard" data-search="update Set-based, guarded, or stepped mutation over matched queue items or table rows. update: {target, where|ids|keys, set?, body?, patches?, leased?, limit?, step_by?, on_limit?, expect?, override_merge?} queue table guard cas version expect step bulk merge reschedule reprioritise cancel target Target queue or keyed table (sequenced tables are immutable). where / ids / keys where must satisfy the index rule. set Declared fields (plus priority, due_at, state on queues when leased != preserve). body Body patches (queues only). patches JSON patches for any declared json column on keyed tables or queues (and queue body), using set/remove/append+keep_last/replace. A field cannot appear in both set and patches. leased Queues only: skip (default), preserve (keep lease), or break (clear lease to pending). limit Maximum rows updated in one statement. step_by id (default, returns last) or key (requires on_limit: step and a keyed table; returns last_key — scalar for a single-column key, object for composite). Text keys compare in canonical UTF-8 byte order. on_limit reject (limit_exceeded) or step (update first limit rows in step_by order; return more, last, and last_key with step_by: key). expect {min?, max?, on_unmet: reject | report}. Enables CAS and batched guards. override_merge Explicitly bypass field merge rules (e.g., lifting a suppression). limit_exceeded expect_unmet merge_violation {matched, met?, more?, last?, last_key?} StatementResult::Affected { matched, met, more, last, last_key }" data-tabgroup>
             <div class="stmt-head">
               <div class="stmt-title">
                 <h3>update</h3>
-                <span class="stmt-sig">update: {target, where|ids|keys, set?, body?, leased?, limit?, on_limit?, expect?, override_merge?}</span>
+                <span class="stmt-sig">update: {target, where|ids|keys, set?, body?, patches?, leased?, limit?, step_by?, on_limit?, expect?, override_merge?}</span>
               </div>
               <div class="stmt-badges">
                 <span class="badge warn">write</span>
@@ -432,7 +432,7 @@
             <p class="stmt-summary">Set-based, guarded, or stepped mutation over matched queue items or table rows.</p>
             <div class="api-tabs" role="tablist" aria-label="update details">
               <button class="api-tab" type="button" role="tab" aria-selected="true" aria-controls="panel-update-yaml">Syntax (YAML)</button>
-              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-update-fields">Fields (9)</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-update-fields">Fields (11)</button>
               <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-update-rules">Result &amp; rules</button>
             </div>
             <div class="api-panel" id="panel-update-yaml" role="tabpanel">
@@ -448,26 +448,26 @@
               <div class="stmt-result-grid">
                 <div class="stmt-meta-box">
                   <strong>Wire result</strong>
-                  <code>{matched, met?, more?, last?}</code>
+                  <code>{matched, met?, more?, last?, last_key?}</code>
                 </div>
                 <div class="stmt-meta-box">
                   <strong>Rust <code>StatementResult</code></strong>
-                  <code>StatementResult::Affected { matched, met, more, last }</code>
+                  <code>StatementResult::Affected { matched, met, more, last, last_key }</code>
                 </div>
               </div>
             </div>
             <div class="api-panel" id="panel-update-fields" role="tabpanel">
               <div class="table-wrap"><table class="data">
                 <thead><tr><th>Field</th><th>Type</th><th>Required / default</th><th>Meaning</th></tr></thead>
-                <tbody><tr><td><code>target</code></td><td><code>name</code></td><td><code>required</code></td><td>Target queue or keyed table (sequenced tables are immutable).</td></tr><tr><td><code>where / ids / keys</code></td><td><code>selector</code></td><td><code>at least one</code></td><td>where must satisfy the index rule.</td></tr><tr><td><code>set</code></td><td><code>map</code></td><td><code>optional</code></td><td>Declared fields (plus priority, due_at, state on queues when leased != preserve).</td></tr><tr><td><code>body</code></td><td><code>list&lt;patch&gt;</code></td><td><code>optional</code></td><td>Body patches (queues only).</td></tr><tr><td><code>leased</code></td><td><code>enum</code></td><td><code>skip</code></td><td>Queues only: skip (default), preserve (keep lease), or break (clear lease to pending).</td></tr><tr><td><code>limit</code></td><td><code>int</code></td><td><code>1000 (max 10000)</code></td><td>Maximum rows updated in one statement.</td></tr><tr><td><code>on_limit</code></td><td><code>enum</code></td><td><code>reject</code></td><td>reject (limit_exceeded) or step (update first limit in id order; return more, last).</td></tr><tr><td><code>expect</code></td><td><code>object</code></td><td><code>optional</code></td><td>{min?, max?, on_unmet: reject | report}. Enables CAS and batched guards.</td></tr><tr><td><code>override_merge</code></td><td><code>bool</code></td><td><code>false</code></td><td>Explicitly bypass field merge rules (e.g., lifting a suppression).</td></tr></tbody>
+                <tbody><tr><td><code>target</code></td><td><code>name</code></td><td><code>required</code></td><td>Target queue or keyed table (sequenced tables are immutable).</td></tr><tr><td><code>where / ids / keys</code></td><td><code>selector</code></td><td><code>at least one</code></td><td>where must satisfy the index rule.</td></tr><tr><td><code>set</code></td><td><code>map</code></td><td><code>optional</code></td><td>Declared fields (plus priority, due_at, state on queues when leased != preserve).</td></tr><tr><td><code>body</code></td><td><code>list&lt;patch&gt;</code></td><td><code>optional</code></td><td>Body patches (queues only).</td></tr><tr><td><code>patches</code></td><td><code>map&lt;field,list&lt;patch&gt;&gt;</code></td><td><code>optional</code></td><td>JSON patches for any declared json column on keyed tables or queues (and queue body), using set/remove/append+keep_last/replace. A field cannot appear in both set and patches.</td></tr><tr><td><code>leased</code></td><td><code>enum</code></td><td><code>skip</code></td><td>Queues only: skip (default), preserve (keep lease), or break (clear lease to pending).</td></tr><tr><td><code>limit</code></td><td><code>int</code></td><td><code>1000 (max 10000)</code></td><td>Maximum rows updated in one statement.</td></tr><tr><td><code>step_by</code></td><td><code>enum</code></td><td><code>id</code></td><td>id (default, returns last) or key (requires on_limit: step and a keyed table; returns last_key — scalar for a single-column key, object for composite). Text keys compare in canonical UTF-8 byte order.</td></tr><tr><td><code>on_limit</code></td><td><code>enum</code></td><td><code>reject</code></td><td>reject (limit_exceeded) or step (update first limit rows in step_by order; return more, last, and last_key with step_by: key).</td></tr><tr><td><code>expect</code></td><td><code>object</code></td><td><code>optional</code></td><td>{min?, max?, on_unmet: reject | report}. Enables CAS and batched guards.</td></tr><tr><td><code>override_merge</code></td><td><code>bool</code></td><td><code>false</code></td><td>Explicitly bypass field merge rules (e.g., lifting a suppression).</td></tr></tbody>
               </table></div>
             </div>
             <div class="api-panel" id="panel-update-rules" role="tabpanel">
-              <ul class="stmt-rules"><li>Locks up to limit + 1 matched rows in id order before mutating.</li><li>For lease-fenced updates (validating token and optionally extending lease), use renew instead.</li><li>Resume stepped updates with {gt: [id, last]} in a new program.</li></ul>
+              <ul class="stmt-rules"><li>Locks up to limit + 1 matched rows in step_by order before mutating.</li><li>For lease-fenced updates (validating token and optionally extending lease), use renew instead.</li><li>Resume stepped updates with {gt: [id, last]} (step_by: id) or the key-order predicate past last_key (step_by: key) in a new program.</li></ul>
               <div class="stmt-result-grid">
                 <div class="stmt-meta-box">
                   <strong>Result shape</strong>
-                  <code>{matched, met?, more?, last?}</code>
+                  <code>{matched, met?, more?, last?, last_key?}</code>
                 </div>
                 <div class="stmt-meta-box">
                   <strong>Possible rejections</strong>
@@ -481,11 +481,11 @@
             </div>
           </article>
 
-          <article class="stmt-card" id="stmt-delete" data-cats="queue,table,guard" data-search="delete Bounded, guarded, or stepped deletion over matched queue items or table rows. delete: {target, where|ids|keys, leased?, limit?, on_limit?, expect?} queue table guard remove retire step cleanup leased expect target Target queue or table name. where / ids / keys where must satisfy the index rule. leased Queues only: any (default, delete in any state) or skip (leave unexpired leased items alone). limit Maximum rows deleted in one statement. on_limit reject (limit_exceeded) or step (delete first limit in id order; return more, last). expect {min?, max?, on_unmet: reject | report}. limit_exceeded expect_unmet {matched, met?, more?, last?} StatementResult::Affected { matched, met, more, last }" data-tabgroup>
+          <article class="stmt-card" id="stmt-delete" data-cats="queue,table,guard" data-search="delete Bounded, guarded, or stepped deletion over matched queue items or table rows. delete: {target, where|ids|keys, leased?, limit?, step_by?, on_limit?, expect?} queue table guard remove retire step cleanup leased expect target Target queue or table name. where / ids / keys where must satisfy the index rule. leased Queues only: any (default, delete in any state) or skip (leave unexpired leased items alone). limit Maximum rows deleted in one statement. step_by id (default, returns last) or key (requires on_limit: step and a keyed table; returns last_key — scalar for a single-column key, object for composite). on_limit reject (limit_exceeded) or step (delete first limit rows in step_by order; return more, last, and last_key with step_by: key). expect {min?, max?, on_unmet: reject | report}. limit_exceeded expect_unmet {matched, met?, more?, last?, last_key?} StatementResult::Affected { matched, met, more, last, last_key }" data-tabgroup>
             <div class="stmt-head">
               <div class="stmt-title">
                 <h3>delete</h3>
-                <span class="stmt-sig">delete: {target, where|ids|keys, leased?, limit?, on_limit?, expect?}</span>
+                <span class="stmt-sig">delete: {target, where|ids|keys, leased?, limit?, step_by?, on_limit?, expect?}</span>
               </div>
               <div class="stmt-badges">
                 <span class="badge warn">write</span>
@@ -495,7 +495,7 @@
             <p class="stmt-summary">Bounded, guarded, or stepped deletion over matched queue items or table rows.</p>
             <div class="api-tabs" role="tablist" aria-label="delete details">
               <button class="api-tab" type="button" role="tab" aria-selected="true" aria-controls="panel-delete-yaml">Syntax (YAML)</button>
-              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-delete-fields">Fields (6)</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-delete-fields">Fields (7)</button>
               <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="panel-delete-rules">Result &amp; rules</button>
             </div>
             <div class="api-panel" id="panel-delete-yaml" role="tabpanel">
@@ -511,26 +511,26 @@
               <div class="stmt-result-grid">
                 <div class="stmt-meta-box">
                   <strong>Wire result</strong>
-                  <code>{matched, met?, more?, last?}</code>
+                  <code>{matched, met?, more?, last?, last_key?}</code>
                 </div>
                 <div class="stmt-meta-box">
                   <strong>Rust <code>StatementResult</code></strong>
-                  <code>StatementResult::Affected { matched, met, more, last }</code>
+                  <code>StatementResult::Affected { matched, met, more, last, last_key }</code>
                 </div>
               </div>
             </div>
             <div class="api-panel" id="panel-delete-fields" role="tabpanel">
               <div class="table-wrap"><table class="data">
                 <thead><tr><th>Field</th><th>Type</th><th>Required / default</th><th>Meaning</th></tr></thead>
-                <tbody><tr><td><code>target</code></td><td><code>name</code></td><td><code>required</code></td><td>Target queue or table name.</td></tr><tr><td><code>where / ids / keys</code></td><td><code>selector</code></td><td><code>at least one</code></td><td>where must satisfy the index rule.</td></tr><tr><td><code>leased</code></td><td><code>enum</code></td><td><code>any</code></td><td>Queues only: any (default, delete in any state) or skip (leave unexpired leased items alone).</td></tr><tr><td><code>limit</code></td><td><code>int</code></td><td><code>1000 (max 10000)</code></td><td>Maximum rows deleted in one statement.</td></tr><tr><td><code>on_limit</code></td><td><code>enum</code></td><td><code>reject</code></td><td>reject (limit_exceeded) or step (delete first limit in id order; return more, last).</td></tr><tr><td><code>expect</code></td><td><code>object</code></td><td><code>optional</code></td><td>{min?, max?, on_unmet: reject | report}.</td></tr></tbody>
+                <tbody><tr><td><code>target</code></td><td><code>name</code></td><td><code>required</code></td><td>Target queue or table name.</td></tr><tr><td><code>where / ids / keys</code></td><td><code>selector</code></td><td><code>at least one</code></td><td>where must satisfy the index rule.</td></tr><tr><td><code>leased</code></td><td><code>enum</code></td><td><code>any</code></td><td>Queues only: any (default, delete in any state) or skip (leave unexpired leased items alone).</td></tr><tr><td><code>limit</code></td><td><code>int</code></td><td><code>1000 (max 10000)</code></td><td>Maximum rows deleted in one statement.</td></tr><tr><td><code>step_by</code></td><td><code>enum</code></td><td><code>id</code></td><td>id (default, returns last) or key (requires on_limit: step and a keyed table; returns last_key — scalar for a single-column key, object for composite).</td></tr><tr><td><code>on_limit</code></td><td><code>enum</code></td><td><code>reject</code></td><td>reject (limit_exceeded) or step (delete first limit rows in step_by order; return more, last, and last_key with step_by: key).</td></tr><tr><td><code>expect</code></td><td><code>object</code></td><td><code>optional</code></td><td>{min?, max?, on_unmet: reject | report}.</td></tr></tbody>
               </table></div>
             </div>
             <div class="api-panel" id="panel-delete-rules" role="tabpanel">
-              <ul class="stmt-rules"><li>Symmetric with update: locks up to limit + 1 rows in id order before deleting.</li><li>Use on_limit: step for run retirement so bulk deletes never stall single-writer NVMe claims.</li></ul>
+              <ul class="stmt-rules"><li>Symmetric with update: locks up to limit + 1 rows in step_by order before deleting.</li><li>Use on_limit: step for run retirement so bulk deletes never stall single-writer NVMe claims.</li></ul>
               <div class="stmt-result-grid">
                 <div class="stmt-meta-box">
                   <strong>Result shape</strong>
-                  <code>{matched, met?, more?, last?}</code>
+                  <code>{matched, met?, more?, last?, last_key?}</code>
                 </div>
                 <div class="stmt-meta-box">
                   <strong>Possible rejections</strong>
@@ -944,7 +944,7 @@
           </div>
           <div class="table-wrap"><table class="data">
             <thead><tr><th>Key</th><th>Default</th><th>Meaning</th></tr></thead>
-            <tbody><tr><td><code>version</code></td><td><code>—</code></td><td>Strictly increasing integer (starts at 1). Passed as expected version to apply_schema.</td></tr><tr><td><code>request_retention</code></td><td><code>1d</code></td><td>How long request_id replay records are retained before sweep advances the horizon. May only grow.</td></tr><tr><td><code>queues.&lt;name&gt;</code></td><td><code>{}</code></td><td>Work queue declaration: max_attempts (default 10 or &#x27;unlimited&#x27;), retention (default 7d), priority (asc | desc), fields.</td></tr><tr><td><code>tables.&lt;name&gt;</code></td><td><code>{}</code></td><td>Keyed (key: [field, ...]) or sequenced (sequenced: true) table with optional expire_after_write and fields.</td></tr><tr><td><code>fields.&lt;name&gt;</code></td><td><code>{}</code></td><td>Typed column: type, index: true (on new objects only), merge (tables only: add_only for text_set, non_decreasing for int/float/timestamp).</td></tr><tr><td><code>reads</code></td><td><code>[]</code></td><td>Named, versioned select queries with typed params. Immutable once declared; add a new version to evolve.</td></tr></tbody>
+            <tbody><tr><td><code>version</code></td><td><code>—</code></td><td>Strictly increasing integer (starts at 1). Passed as expected version to apply_schema.</td></tr><tr><td><code>request_retention</code></td><td><code>1d</code></td><td>How long request_id replay records are retained before sweep advances the horizon. May only grow.</td></tr><tr><td><code>queues.&lt;name&gt;</code></td><td><code>{}</code></td><td>Work queue declaration: max_attempts (default 10 or &#x27;unlimited&#x27;), retention (default 7d), priority (asc | desc), fields.</td></tr><tr><td><code>tables.&lt;name&gt;</code></td><td><code>{}</code></td><td>Keyed (key: [field, ...]) or sequenced (sequenced: true) table with optional expire_after_write and fields. A keyed table may declare a user field named id (stored as f_id, shadowing the internal row id in DSL expressions); sequenced tables reserve id.</td></tr><tr><td><code>fields.&lt;name&gt;</code></td><td><code>{}</code></td><td>Typed column: type, index: true (on new objects only), merge (tables only: add_only for text_set, non_decreasing for int/float/timestamp).</td></tr><tr><td><code>reads</code></td><td><code>[]</code></td><td>Named, versioned select queries with typed params. Immutable once declared; add a new version to evolve.</td></tr></tbody>
           </table></div>
           <div class="prose"><h3>Field types</h3></div>
           <div class="table-wrap"><table class="data">
