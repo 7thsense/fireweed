@@ -8,8 +8,12 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 ## [Unreleased]
 
-- Added `fireweed::open_with_clock` to supply a shared clock for program and
+## [0.44.0] - 2026-12-16
+
+- `fireweed`: added `fireweed::open_with_clock` to supply a shared clock for program and
   sweep transactions on PostgreSQL and Turso.
+- `fireweed-umf`: refuse bounded set and delete actions with limits outside `0..=u32::MAX`;
+  corrected API-010 function signatures and the outbox table name. (#74)
 
 ## [0.43.0] - 2026-12-11
 
