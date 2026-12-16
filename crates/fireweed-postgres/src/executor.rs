@@ -4,6 +4,7 @@
 use std::future::Future;
 use std::sync::Mutex;
 
+use fireweed_dsl::time::Clock;
 use fireweed_dsl::{Applied, BoxFuture, Error, Executor, Program, Response, Result, Schema, Swept};
 use tokio_postgres::{Client, NoTls};
 
@@ -22,6 +23,7 @@ pub struct PgExecutor {
     connect: Connect,
     idle: Mutex<Vec<Client>>,
     max_idle: usize,
+    clock: Option<Clock>,
 }
 
 impl PgExecutor {
@@ -49,12 +51,19 @@ impl PgExecutor {
             connect: Box::new(move || Box::pin(connect())),
             idle: Mutex::new(Vec::new()),
             max_idle: 16,
+            clock: None,
         }
     }
 
     /// How many idle connections to keep between calls (default 16).
     pub fn max_idle(mut self, n: usize) -> Self {
         self.max_idle = n;
+        self
+    }
+
+    /// Uses the supplied clock for program and sweep transactions.
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = Some(clock);
         self
     }
 
@@ -120,7 +129,8 @@ impl Executor for PgExecutor {
     ) -> BoxFuture<'a, Result<Response>> {
         Box::pin(async move {
             let mut c = self.take().await?;
-            let r = crate::execute(&mut c, tenant, space, program).await;
+            let r = crate::execute_with_clock(&mut c, tenant, space, program, self.clock.as_ref())
+                .await;
             self.give(c);
             r
         })
@@ -134,7 +144,14 @@ impl Executor for PgExecutor {
     ) -> BoxFuture<'a, Result<Vec<Result<Response>>>> {
         Box::pin(async move {
             let mut c = self.take().await?;
-            let r = crate::execute_batch(&mut c, tenant, space, programs).await;
+            let r = crate::execute_batch_with_clock(
+                &mut c,
+                tenant,
+                space,
+                programs,
+                self.clock.as_ref(),
+            )
+            .await;
             self.give(c);
             r
         })
@@ -148,7 +165,8 @@ impl Executor for PgExecutor {
     ) -> BoxFuture<'a, Result<Swept>> {
         Box::pin(async move {
             let mut c = self.take().await?;
-            let r = crate::sweep(&mut c, tenant, space, batch).await;
+            let r =
+                crate::sweep_with_clock(&mut c, tenant, space, batch, self.clock.as_ref()).await;
             self.give(c);
             r
         })

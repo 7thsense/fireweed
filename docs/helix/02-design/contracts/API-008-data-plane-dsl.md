@@ -715,12 +715,18 @@ by name or as a write's default.
 
 ## Time
 
-Each space has one authoritative clock (the executor's storage clock; tests
-may fix an instant per session, ADR-027 D2). All statements in a program
-observe the same transaction timestamp `now`.
+Each space uses the executor's storage clock by default (ADR-027 D2).
+Hosts can supply a clock at startup through
+`fireweed::open_with_clock(&config, clock)` on PostgreSQL or Turso.
+`fireweed::Clock` is an `Arc` wrapping a thread-safe callback that returns
+an RFC 3339 timestamp. A program, batch, or sweep samples the callback
+once per transaction attempt. All statements in the transaction observe
+the same `now`, including claim eligibility, insert timestamp defaults,
+and the future and retention limits on `issued_at`. Callers using a shared
+clock should stamp `issued_at` from that clock too.
 
-Time-driven transitions are lazy predicates over stored timestamps — no
-caller drives a clock (ADR-027 D1):
+Time-driven transitions are lazy predicates over stored timestamps
+(ADR-027 D1):
 - A `pending` item is claimable when `due_at <= now` (or `<= eligible_at`
   when passed to `claim`).
 - A `leased` item with `due_at <= now` is claimable again if it has

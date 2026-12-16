@@ -24,9 +24,10 @@
 //! grant. [`ship::Ownership::All`] makes the engine the one writer for every
 //! space under its prefix.
 //!
-//! **Time.** The request time is the engine's clock, which never goes back
-//! for a space while it is open. A [`Session`] can fix it, as PostgreSQL's
-//! `fireweed.now` setting does in tests.
+//! **Time.** By default each space uses the system clock with a
+//! nondecreasing floor while the space is open. [`TursoExecutor::with_clock`]
+//! supplies timestamps directly. A [`Session`] can also fix its timestamp,
+//! as PostgreSQL's `fireweed.now` setting does in conformance tests.
 //!
 //! **Durability** (ADR-027 §Durability): `fire_and_forget` commits without
 //! an fsync; `tracked` after an fsync; `durable` (the default) once the
@@ -60,6 +61,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
+use fireweed_dsl::time::Clock;
 use fireweed_dsl::{Applied, Durability, Error, Program, Response, Result, Schema, Swept};
 use fireweed_dsl::{check, time};
 
@@ -245,6 +247,7 @@ struct Shared {
 #[derive(Clone)]
 pub struct TursoExecutor {
     shared: Arc<Shared>,
+    clock: Option<Clock>,
 }
 
 /// A handle on an engine with its own clock setting, like a database
@@ -253,6 +256,7 @@ pub struct TursoExecutor {
 pub struct Session {
     shared: Arc<Shared>,
     now: Option<i64>,
+    clock: Option<Clock>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -276,13 +280,23 @@ impl TursoExecutor {
                 checkpointer: OnceLock::new(),
                 abandoned: AtomicBool::new(false),
             }),
+            clock: None,
         })
+    }
+
+    /// Uses the supplied clock for every transaction, schema changes
+    /// included: each transaction samples it once, as PostgreSQL sets
+    /// `fireweed.now` per transaction attempt.
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = Some(clock);
+        self
     }
 
     pub fn session(&self) -> Session {
         Session {
             shared: self.shared.clone(),
             now: None,
+            clock: self.clock.clone(),
         }
     }
 
@@ -399,16 +413,26 @@ impl TursoExecutor {
 type Wait = Option<(Arc<ship::SpaceShipper>, u64)>;
 
 impl Session {
-    /// Fixes the request time (`None`: the engine's clock), as PostgreSQL's
-    /// `SET fireweed.now` does.
+    /// Fixes the request time, as PostgreSQL's `SET fireweed.now` does.
+    /// Pass `None` to return to the executor's clock.
     pub fn set_now(&mut self, at: Option<&str>) -> Result<()> {
         self.now = at.map(lower::timestamp).transpose()?;
         Ok(())
     }
 
-    /// The request time now, as RFC 3339.
+    /// The request time now, as RFC 3339. Takes its sample the way a
+    /// transaction does: the session's fixed instant, else one reading of
+    /// the engine's clock rendered canonically, else the system clock. An
+    /// unreadable clock reading is reported as it came; a transaction that
+    /// reads it refuses it with [`Error::Invalid`].
     pub fn now_text(&self) -> String {
-        time::format(self.now.unwrap_or_else(system_now))
+        match (&self.now, &self.clock) {
+            (None, Some(clock)) => {
+                let at = clock();
+                lower::timestamp(&at).map(time::format).unwrap_or(at)
+            }
+            _ => time::format(self.now.unwrap_or_else(system_now)),
+        }
     }
 
     fn path(&self, key: &SpaceKey) -> PathBuf {
@@ -419,13 +443,18 @@ impl Session {
             .join(ship::hex(&key.space))
     }
 
-    fn now(&self, sp: &mut OpenSpace) -> i64 {
-        match self.now {
-            Some(t) => t,
-            None => {
+    /// One sample of a transaction's time: the session's fixed instant,
+    /// else the engine's clock, else the system clock held up by the space
+    ///'s floor. Every transaction takes it this way, schema changes
+    /// included.
+    fn now(&self, sp: &mut OpenSpace) -> Result<i64> {
+        match (self.now, &self.clock) {
+            (Some(t), _) => Ok(t),
+            (None, Some(clock)) => lower::timestamp(&clock()),
+            (None, None) => {
                 let t = system_now().max(sp.floor);
                 sp.floor = t;
-                t
+                Ok(t)
             }
         }
     }
@@ -726,7 +755,7 @@ impl Session {
             let uncommitted = Cell::new(false);
             let r = catch_unwind(AssertUnwindSafe(|| {
                 this.ready(&key, sp, write)?;
-                let now = this.now(sp);
+                let now = this.now(sp)?;
                 sp.db().set_sync(fsync)?;
                 if create {
                     sp.db().begin_ddl()?;
