@@ -93,8 +93,12 @@ and sub-program setup is pipelined inside one transaction with one commit.
 
 ## Time and durability
 
-- **Time.** `fireweed.now()` returns `now()` (the transaction start time),
-  unless the session setting `fireweed.now` overrides it for tests.
+- **Time.** `fireweed.now()` defaults to `now()` (the transaction start
+  time). PostgreSQL conformance tests override the session setting
+  `fireweed.now`. When a host supplies a clock through
+  `fireweed::open_with_clock`, the executor sets `fireweed.now` locally for
+  each program, batch, or sweep transaction. Transaction end clears the
+  override before the executor reuses the connection.
 - **Durability.** PostgreSQL is assumed fully replicated (ADR-027 D14):
   `durable` and `tracked` use a normal commit (both reported as `durable`);
   `fire_and_forget` sets `SET LOCAL synchronous_commit = off`.

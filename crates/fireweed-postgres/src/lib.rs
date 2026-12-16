@@ -21,6 +21,7 @@ mod lower;
 mod run;
 
 use fireweed_dsl::check;
+use fireweed_dsl::time::{self, Clock};
 use fireweed_dsl::{Applied, Durability, Error, Program, Response, Result, Schema, Swept};
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Client, Row, Transaction};
@@ -207,23 +208,23 @@ pub async fn apply_schema(
 
 /// Runs a program as one transaction (API-008 §Transactions).
 pub async fn execute(c: &mut Client, tenant: &str, space: &str, p: &Program) -> Result<Response> {
+    execute_with_clock(c, tenant, space, p, None).await
+}
+
+async fn execute_with_clock(
+    c: &mut Client,
+    tenant: &str,
+    space: &str,
+    p: &Program,
+    clock: Option<&Clock>,
+) -> Result<Response> {
     let request = check::request(p)?;
     let achieved = achieved_durability(p);
     let sync_off = achieved == Some(Durability::FireAndForget);
     for _ in 0..RETRIES {
+        let settings = setup(sync_off, clock)?;
         let tx = c.transaction().await.map_err(db)?;
-        match program(
-            &tx,
-            tenant,
-            space,
-            None,
-            p,
-            &request,
-            &setup(sync_off),
-            achieved,
-        )
-        .await
-        {
+        match program(&tx, tenant, space, None, p, &request, &settings, achieved).await {
             Ok(r) => match tx.commit().await {
                 Ok(()) => return Ok(r),
                 Err(e) if retryable(&e) => continue,
@@ -245,6 +246,16 @@ pub async fn execute_batch(
     tenant: &str,
     space: &str,
     programs: &[Program],
+) -> Result<Vec<Result<Response>>> {
+    execute_batch_with_clock(c, tenant, space, programs, None).await
+}
+
+async fn execute_batch_with_clock(
+    c: &mut Client,
+    tenant: &str,
+    space: &str,
+    programs: &[Program],
+    clock: Option<&Clock>,
 ) -> Result<Vec<Result<Response>>> {
     if programs.len() > check::MAX_BATCH {
         return Err(Error::Invalid(format!(
@@ -269,8 +280,9 @@ pub async fn execute_batch(
             .any(|&i| achieved_durability(&programs[i]) == Some(Durability::Durable));
         let any_write = pending.iter().any(|&i| program_writes(&programs[i]));
         let sync_off = any_write && !any_durable;
+        let settings = setup(sync_off, clock)?;
         let tx = c.transaction().await.map_err(db)?;
-        let sp = match load_in_tx(&tx, tenant, space, &setup(sync_off)).await {
+        let sp = match load_in_tx(&tx, tenant, space, &settings).await {
             Ok(Some(sp)) => sp,
             Ok(None) => return Err(Error::SpaceNotFound),
             Err(Attempt::Retry) => continue,
@@ -329,7 +341,7 @@ fn achieved_durability(p: &Program) -> Option<Durability> {
 /// duplicate request's record is bounded. The checker admits only
 /// statements with an index path (API-008 §Index rule), so the planner is
 /// told to take it rather than read a whole table it judges small.
-fn setup(sync_off: bool) -> String {
+fn setup(sync_off: bool, clock: Option<&Clock>) -> Result<String> {
     let mut s = String::from(
         "SET LOCAL TimeZone = 'UTC'; SET LOCAL statement_timeout = '5s'; \
          SET LOCAL enable_seqscan = off;",
@@ -337,7 +349,25 @@ fn setup(sync_off: bool) -> String {
     if sync_off {
         s.push_str(" SET LOCAL synchronous_commit = off;");
     }
-    s
+    clock_setting(s, clock)
+}
+
+fn clock_setting(mut settings: String, clock: Option<&Clock>) -> Result<String> {
+    use std::fmt::Write;
+
+    if let Some(clock) = clock {
+        let at = clock();
+        let micros =
+            time::parse(&at).ok_or_else(|| Error::Invalid(format!("not a timestamp: {at:?}")))?;
+        // Render the parsed instant so only canonical timestamp text enters SQL.
+        write!(
+            settings,
+            " SET LOCAL fireweed.now = '{}';",
+            time::format(micros)
+        )
+        .unwrap();
+    }
+    Ok(settings)
 }
 
 async fn load_in_tx(
@@ -521,16 +551,28 @@ async fn program(
 /// at most `batch` rows per object (API-008 §Time). Rows other
 /// transactions hold are skipped.
 pub async fn sweep(c: &mut Client, tenant: &str, space: &str, batch: u32) -> Result<Swept> {
+    sweep_with_clock(c, tenant, space, batch, None).await
+}
+
+async fn sweep_with_clock(
+    c: &mut Client,
+    tenant: &str,
+    space: &str,
+    batch: u32,
+    clock: Option<&Clock>,
+) -> Result<Swept> {
     let (id, schema) = load(c, tenant, space).await?.ok_or(Error::SpaceNotFound)?;
     let sp = Space {
         id,
         schema_name: ddl::schema_name(id),
         schema,
     };
+    let settings = clock_setting(
+        "SET LOCAL TimeZone = 'UTC'; SET LOCAL statement_timeout = '5s';".into(),
+        clock,
+    )?;
     let tx = c.transaction().await.map_err(db)?;
-    tx.batch_execute("SET LOCAL TimeZone = 'UTC'; SET LOCAL statement_timeout = '5s';")
-        .await
-        .map_err(db)?;
+    tx.batch_execute(&settings).await.map_err(db)?;
     let out = run::sweep(&tx, &sp, batch as i64).await.map_err(db)?;
     tx.commit().await.map_err(db)?;
     Ok(out)

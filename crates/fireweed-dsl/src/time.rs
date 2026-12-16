@@ -2,6 +2,13 @@
 //! Unix epoch. The checker parses every timestamp in a program here, so no
 //! backend reads one by rules of its own.
 
+/// A shared source of RFC 3339 timestamps for an executor.
+///
+/// The source may be called concurrently by different transactions. Each
+/// transaction that uses time samples it once, including each retry attempt.
+/// An invalid timestamp causes the operation to fail with [`crate::Error::Invalid`].
+pub type Clock = std::sync::Arc<dyn Fn() -> String + Send + Sync>;
+
 /// Days since 1970-01-01 of a proleptic Gregorian date.
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };

@@ -240,6 +240,161 @@ async fn turso_serves_only_granted_spaces() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(any(feature = "turso", feature = "postgres"))]
+async fn clock_roundtrip(config: &Config) {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use fireweed::open_with_clock;
+    use fireweed_dsl::{Error, from_yaml, time};
+
+    const HOUR: i64 = 3_600_000_000;
+    let start = time::parse(&now()).unwrap();
+    let at = Arc::new(AtomicI64::new(start));
+    let backend = open_with_clock(
+        config,
+        Arc::new({
+            let at = at.clone();
+            move || time::format(at.load(Ordering::Relaxed))
+        }),
+    )
+    .unwrap();
+    let standard = open(config).unwrap();
+    let (tenant, space) = (unique("clock"), unique("space"));
+    let exec = backend.executor();
+    let default_exec = standard.executor();
+    // Test the standard clock on a separate space so Turso's file locks are
+    // independent and both backends exercise the same test.
+    let default_space = unique("default");
+    exec.apply_schema(&tenant, &space, &schema(), None)
+        .await
+        .unwrap();
+    default_exec
+        .apply_schema(&tenant, &default_space, &schema(), None)
+        .await
+        .unwrap();
+
+    let request = |issued: i64, statements: &str| -> Program {
+        from_yaml(&format!(
+            "request_id: {}\nissued_at: {}\nstatements:\n{statements}",
+            unique("clock-request"),
+            time::format(issued),
+        ))
+        .unwrap()
+    };
+    let insert = request(
+        start,
+        "  - insert: {into: work, rows: [{key: later, after: 1h}]}",
+    );
+    assert_eq!(
+        exec.execute(&tenant, &space, &insert).await.unwrap().status,
+        Status::Committed
+    );
+
+    let claim = "  - claim: {from: work, limit: 1, lease: 30s, worker: w}";
+    let before = exec
+        .execute(&tenant, &space, &request(start, claim))
+        .await
+        .unwrap();
+    assert_eq!(before.results[0], json!([]));
+
+    let later = start + HOUR;
+    let future_claim = request(later, claim);
+    let err = default_exec
+        .execute(&tenant, &default_space, &future_claim)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Invalid(message) if message.contains("ahead")));
+    assert_eq!(
+        default_exec
+            .execute(&tenant, &default_space, &enqueue(None))
+            .await
+            .unwrap()
+            .status,
+        Status::Committed
+    );
+    assert_eq!(
+        default_exec
+            .execute(&tenant, &default_space, &request(start, claim))
+            .await
+            .unwrap()
+            .results[0]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    at.store(later, Ordering::Relaxed);
+    let claimed = exec
+        .execute_batch(&tenant, &space, &[future_claim])
+        .await
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.results[0][0]["key"], "later");
+
+    let select_later = "  - select: {from: work, where: {eq: [key, later]}, fields: [created_at, due_at], limit: 1}";
+    let selected = exec
+        .execute(&tenant, &space, &request(later, select_later))
+        .await
+        .unwrap();
+    assert_eq!(
+        selected.results[0],
+        json!([{
+            "created_at": time::format(start),
+            "due_at": time::format(later + 30_000_000),
+        }])
+    );
+
+    let insert_default = request(later, "  - insert: {into: work, rows: [{key: immediate}]}");
+    assert_eq!(
+        exec.execute(&tenant, &space, &insert_default)
+            .await
+            .unwrap()
+            .status,
+        Status::Committed
+    );
+    let select = "  - select: {from: work, where: {eq: [key, immediate]}, fields: [created_at, due_at], limit: 1}";
+    let selected = exec
+        .execute(&tenant, &space, &request(later, select))
+        .await
+        .unwrap();
+    assert_eq!(
+        selected.results[0],
+        json!([{"created_at": time::format(later), "due_at": time::format(later)}])
+    );
+
+    let old = request(start - 24 * HOUR + HOUR / 2, claim);
+    assert!(matches!(
+        exec.execute(&tenant, &space, &old).await,
+        Err(Error::RequestExpired)
+    ));
+    drop((exec, default_exec));
+    backend.close().unwrap();
+    standard.close().unwrap();
+}
+
+#[cfg(feature = "turso")]
+#[tokio::test(flavor = "multi_thread")]
+async fn turso_clock() {
+    let dir = tmp("clock");
+    let config = Config::from_yaml(&format!("backend: turso\ndir: {}\n", dir.display())).unwrap();
+    clock_roundtrip(&config).await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn postgres_clock() {
+    let url = std::env::var("FIREWEED_PG_TEST_URL")
+        .expect("FIREWEED_PG_TEST_URL must be set to run ignored PostgreSQL tests");
+    let config = Config::from_yaml(&format!("backend: postgres\nurl: {url}\n")).unwrap();
+    clock_roundtrip(&config).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn postgres() {

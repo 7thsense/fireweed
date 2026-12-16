@@ -60,6 +60,7 @@ use std::sync::Arc;
 
 pub use fireweed_dsl;
 use fireweed_dsl::Executor;
+pub use fireweed_dsl::time::Clock;
 use serde::Deserialize;
 
 /// Which backend to open, and its settings.
@@ -265,14 +266,45 @@ impl Backend {
 /// Opens the backend `config` names. PostgreSQL connects on first use, so
 /// a bad host shows up then, not here.
 pub fn open(config: &Config) -> Result<Backend, Error> {
+    open_backend(config, None)
+}
+
+/// Opens either backend with a custom executor clock.
+///
+/// Pass an `Arc` wrapping a thread-safe callback that returns an RFC 3339
+/// timestamp. Program and sweep transactions use one sample for claim
+/// eligibility, default timestamps, lease timing, and request age checks.
+/// Stamp program `issued_at` values from the same clock.
+///
+/// ```
+/// # fn example(config: &fireweed::Config) -> Result<(), fireweed::Error> {
+/// use std::sync::{Arc, atomic::{AtomicI64, Ordering}};
+///
+/// let now = Arc::new(AtomicI64::new(1_893_456_000_000_000));
+/// let clock = {
+///     let now = now.clone();
+///     Arc::new(move || fireweed::fireweed_dsl::time::format(now.load(Ordering::Relaxed)))
+/// };
+/// let backend = fireweed::open_with_clock(config, clock)?;
+/// let executor = backend.executor();
+/// // Submit a program, advance one hour, then submit the next program.
+/// now.fetch_add(3_600_000_000, Ordering::Relaxed);
+/// # Ok(())
+/// # }
+/// ```
+pub fn open_with_clock(config: &Config, clock: Clock) -> Result<Backend, Error> {
+    open_backend(config, Some(clock))
+}
+
+fn open_backend(config: &Config, clock: Option<Clock>) -> Result<Backend, Error> {
     match config {
-        Config::Turso(c) => open_turso(c),
-        Config::Postgres(c) => open_postgres(c),
+        Config::Turso(c) => open_turso(c, clock),
+        Config::Postgres(c) => open_postgres(c, clock),
     }
 }
 
 #[cfg(feature = "postgres")]
-fn open_postgres(c: &PostgresConfig) -> Result<Backend, Error> {
+fn open_postgres(c: &PostgresConfig, clock: Option<Clock>) -> Result<Backend, Error> {
     let mut cfg: tokio_postgres::Config = c.url.parse().map_err(err)?;
     let mut pg = match &c.tls {
         None
@@ -308,6 +340,9 @@ fn open_postgres(c: &PostgresConfig) -> Result<Backend, Error> {
     };
     if let Some(n) = c.max_idle {
         pg = pg.max_idle(n);
+    }
+    if let Some(clock) = clock {
+        pg = pg.with_clock(clock);
     }
     Ok(Backend {
         executor: Arc::new(pg),
@@ -447,19 +482,19 @@ mod pg_tls {
 }
 
 #[cfg(not(feature = "postgres"))]
-fn open_postgres(_: &PostgresConfig) -> Result<Backend, Error> {
+fn open_postgres(_: &PostgresConfig, _: Option<Clock>) -> Result<Backend, Error> {
     Err(err(
         "backend postgres: built without the `postgres` feature",
     ))
 }
 
 #[cfg(not(feature = "turso"))]
-fn open_turso(_: &TursoConfig) -> Result<Backend, Error> {
+fn open_turso(_: &TursoConfig, _: Option<Clock>) -> Result<Backend, Error> {
     Err(err("backend turso: built without the `turso` feature"))
 }
 
 #[cfg(feature = "turso")]
-fn open_turso(c: &TursoConfig) -> Result<Backend, Error> {
+fn open_turso(c: &TursoConfig, clock: Option<Clock>) -> Result<Backend, Error> {
     use fireweed_turso::ship::{DirLogStore, LogStore, Ownership, Shipping};
     use std::time::Duration;
 
@@ -494,7 +529,10 @@ fn open_turso(c: &TursoConfig) -> Result<Backend, Error> {
         }
         tc.shipping = Some(sh);
     }
-    let t = fireweed_turso::TursoExecutor::open(tc).map_err(err)?;
+    let mut t = fireweed_turso::TursoExecutor::open(tc).map_err(err)?;
+    if let Some(clock) = clock {
+        t = t.with_clock(clock);
+    }
     Ok(Backend {
         executor: Arc::new(t.clone()),
         turso: Some(t),

@@ -8,6 +8,9 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 ## [Unreleased]
 
+- Added `fireweed::open_with_clock` to supply a shared clock for program and
+  sweep transactions on PostgreSQL and Turso.
+
 ## [0.43.0] - 2026-12-11
 
 - `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`, `fireweed-conformance`:
