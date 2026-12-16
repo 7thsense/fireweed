@@ -143,7 +143,7 @@ and ADR-027 question 31.
 
 Queue retention removes finished items and table `expire_after_write` removes
 expiring rows. Non-expiring rows keyed by a run, including admission chunks or
-per-run re-entry state, stay forever. Today's cleanup runs inside `sweep` and
+per-run re-entry state, remain until a caller deletes them. Today's cleanup runs inside `sweep` and
 deletes only by those two bounds: finished queue items once past their queue's
 `retention`, and table rows once past their `expire_after_write` expiry; no
 code path deletes rows keyed by `run`. ADR-027 question 42 keeps one unadopted
