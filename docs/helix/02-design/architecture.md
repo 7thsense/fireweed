@@ -60,6 +60,13 @@ runs the same programs on Turso. Both implement one `Executor` trait
 (one PostgreSQL schema per space, one table per queue and table) and each
 statement's SQL.
 
+## Model, diagrams and data design
+
+The [architecture model](architecture-model.toml) is the source for the
+[overview and internals diagrams](diagrams/). [Data design](data-design.md)
+records the physical layouts, indexes, time authority, shipping thresholds,
+and open ADR-027 questions.
+
 ## Quality attributes
 
 | Attribute | How it is met | How it is checked |

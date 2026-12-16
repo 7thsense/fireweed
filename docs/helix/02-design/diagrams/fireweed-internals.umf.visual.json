@@ -1,0 +1,1014 @@
+{
+  "umf": "0.10.0",
+  "id": "visual:fireweed-internals",
+  "vocabularies": {
+    "umf.visual": {
+      "version": "1.5.0"
+    }
+  },
+  "extensions": {
+    "umf.visual": {
+      "id": "fireweed-internals",
+      "kind": "flow",
+      "form": "architecture",
+      "title": "Fireweed Durable Queue, Lease Fencing & UMF Action Internals",
+      "question": "How do UMF action lowering, index/limit checking, horizon replay, SKIP LOCKED claims, lease fencing, and S3 epoch shipping operate inside a single transaction?",
+      "takeaway": "Every program passes static limit/index checks and open_space horizon validation before running index-bound SQL, token-fenced lease mutations, and monotonic sweep/shipping.",
+      "source": {
+        "path": "fireweed-architecture-model.toml",
+        "view": "fireweed-internals"
+      },
+      "invariants": [
+        {
+          "id": "inv-token-fencing",
+          "label": "Token & Version Fencing",
+          "value": "Never time-ordered",
+          "detail": "settle and renew match (id, lease_token, optional version) with an unexpired lease check (IS TRUE keeping it off stale indexes); stale tokens never mutate or settle.",
+          "scope": [
+            "skip-locked-claimer",
+            "lease-token-fencer",
+            "settle-retry-deadletter",
+            "ei-forbid-direct-lease"
+          ]
+        },
+        {
+          "id": "inv-monotonic-horizon",
+          "label": "Horizon & Rejection Replay",
+          "value": "Savepoint rollback-keep",
+          "detail": "Recorded programs carry request_id + issued_at (<= +5m skew) and SHA-256 fingerprint; rejections roll back to SAVEPOINT program while persisting the rejection receipt until sweep advances horizon.",
+          "scope": [
+            "dsl-program-checker",
+            "horizon-replay-gate",
+            "retention-sweeper"
+          ]
+        },
+        {
+          "id": "inv-clock-authority",
+          "label": "Database Clock Authority",
+          "value": "Lazy effective state",
+          "detail": "An embedder may inject fireweed::Clock through open_with_clock; PostgreSQL then sets SET LOCAL fireweed.now once per transaction attempt, and Turso samples the injected clock once per transaction with no floor. Without a Clock, PostgreSQL transaction time and Turso's nondecreasing microsecond floor decide claimability.",
+          "scope": [
+            "pg-space-queue-layout",
+            "skip-locked-claimer",
+            "retention-sweeper"
+          ]
+        },
+        {
+          "id": "inv-epoch-fencing",
+          "label": "S3 Put-If-Absent Fence",
+          "value": "If-None-Match: *",
+          "detail": "Turso log shipping writes Takeover, Frames, BaseRef, and DeltaRef objects sequentially under <prefix>/<tenant>/<space>/log/<seq> using If-None-Match: *; higher-epoch contention permanently fences the old writer with NotOwner.",
+          "scope": [
+            "turso-epoch-shipper",
+            "audit-response-telemetry"
+          ]
+        }
+      ],
+      "groups": [
+        {
+          "id": "tier-admission",
+          "label": "UMF Lowering, Checking & Replay Gate",
+          "detail": "Zero-UTF16 action lowering, index/limit checking, and open_space replay gate",
+          "role": "zone",
+          "tier": 1,
+          "layout": {
+            "kind": "flow",
+            "order": [
+              "umf-action-lowerer",
+              "dsl-program-checker",
+              "horizon-replay-gate"
+            ]
+          },
+          "summary": "Validates UMF capability admission, bounds set/delete limits to u32 (PR #74), resolves operands/indexes in Rust, and opens the DB transaction + fw_requests replay lock."
+        },
+        {
+          "id": "tier-pqueue-claims",
+          "label": "Space Layout, Claims & Guarded Writes",
+          "detail": "q_<name>/t_<name> DDL, SKIP LOCKED claim index, and FOR SHARE / stepped guards",
+          "role": "zone",
+          "tier": 2,
+          "layout": {
+            "kind": "flow",
+            "order": [
+              "pg-space-queue-layout",
+              "skip-locked-claimer",
+              "guarded-table-mutator"
+            ]
+          },
+          "summary": "Executes single-SQL statements over partial claim indexes, fillfactor=80 queue tables, key-stepped updates/deletes, FOR SHARE asserts, and monotonic merge rules."
+        },
+        {
+          "id": "tier-fencing-lifecycle",
+          "label": "Lease Fencing, Settle & Epoch Shipping",
+          "detail": "Token/version fencing, retry/release transitions, and Turso S3 epoch puts",
+          "role": "zone",
+          "tier": 3,
+          "layout": {
+            "kind": "flow",
+            "order": [
+              "lease-token-fencer",
+              "settle-retry-deadletter",
+              "turso-epoch-shipper"
+            ]
+          },
+          "summary": "Applies fenced renew/settle batches, retries PG 40001/40P01 contention 5x, and streams Turso MVCC frames plus checkpoint images (a full base or a page delta, cut when the log passes the 16 MiB shipped-generation threshold) to S3."
+        },
+        {
+          "id": "tier-sweep-telemetry",
+          "label": "Sweep, Horizon & Response Audit",
+          "detail": "Materialized bounded sweep, horizon pruning, and typed StatementResult / ActionOutcome",
+          "role": "zone",
+          "tier": 4,
+          "layout": {
+            "kind": "flow",
+            "order": [
+              "audit-response-telemetry",
+              "retention-sweeper"
+            ]
+          },
+          "summary": "Materializes expired leases and retention deletes in bounded batches, advances horizon ahead of fw_requests cleanup, and decodes typed outcomes."
+        }
+      ],
+      "nodes": [
+        {
+          "id": "umf-action-lowerer",
+          "label": "UMF Action & Schema Lowerer",
+          "detail": "Typed IR, u32 limit guard & outbox",
+          "group": "tier-admission",
+          "role": "own",
+          "provider": "umf",
+          "status": "built",
+          "statusLabel": "API-010 / PR #74 Qualified",
+          "beside": [
+            "dsl-program-checker"
+          ],
+          "summary": "Compiles UMF `RecordDecl` (with user `id` -> `f_id` shadowing and merge rules) and `ReadDecl` schemas, checks `ExecutorCapabilities` (`pg_capabilities` vs `turso_capabilities`), enforces `0..=u32::MAX` bounds on `set`/`delete` limits (PR #74), and lowers 7 portable profiles + `FireweedActionProgram` into one API-008 `Program` staging `emit` rows in `outbox` (`OUTBOX_TABLE`).",
+          "parts": [
+            {
+              "id": "umf-ir-admission",
+              "label": "check_admission",
+              "detail": "ReadCommitted vs Serializable / Predicate"
+            },
+            {
+              "id": "umf-ir-lower",
+              "label": "lower_action_doc & lower_fireweed_action",
+              "detail": "Zero UTF-16 Value tree; PR #74 u32 limits"
+            },
+            {
+              "id": "umf-outbox",
+              "label": "OUTBOX_TABLE (\"outbox\")",
+              "detail": "Deterministic derive_emit_message_id"
+            }
+          ],
+          "attributes": [
+            {
+              "label": "Admission Profiles",
+              "value": "tx/2, sets/1, emit/1, insert/1, read/1, patch/1, merge/1"
+            },
+            {
+              "label": "PR #74 Gap Note",
+              "value": "API-010 doc table updated; CAP_MERGE_RULES & lower_fireweed_action still missing from API-010 prose"
+            }
+          ],
+          "artifacts": [
+            "crates/fireweed-umf/src/actions.rs",
+            "crates/fireweed-umf/tests/actions_tx.rs",
+            "docs/helix/02-design/contracts/API-010-umf-actions-qualification.md"
+          ],
+          "evidence": [
+            {
+              "path": "crates/fireweed-umf/src/actions.rs",
+              "contains": "pub const OUTBOX_TABLE: &str = \"outbox\";"
+            },
+            {
+              "path": "docs/helix/02-design/contracts/API-010-umf-actions-qualification.md",
+              "contains": "refuses a `limit` that is not an integer from 0 to `u32::MAX`"
+            }
+          ]
+        },
+        {
+          "id": "dsl-program-checker",
+          "label": "DSL Checker & Limits Gate",
+          "detail": "Index rule, types, 8 MiB & 64 stmts",
+          "group": "tier-admission",
+          "role": "own",
+          "provider": "rust",
+          "status": "built",
+          "statusLabel": "Deterministic Rust Resolver",
+          "beside": [
+            "umf-action-lowerer",
+            "horizon-replay-gate"
+          ],
+          "summary": "Validates program byte size (`8 MiB`), statement count (`64`), batch size (`64`), RFC 3339 timestamps, strict operand types without implicit casts, index access terms (`eq`, `in`, `contains` or covering aggregate index), sequenced-table last-write ordering, and ADR-027 D72 `request_id` omission eligibility.",
+          "parts": [
+            {
+              "id": "chk-limits",
+              "label": "Limits & Timestamp Check",
+              "detail": "8 MiB JSON, 64 stmts, strict RFC 3339"
+            },
+            {
+              "id": "chk-index",
+              "label": "Index Rule & Resolution",
+              "detail": "No implicit casts; params & operands bound"
+            }
+          ],
+          "attributes": [
+            {
+              "label": "Fingerprint",
+              "value": "SHA-256 over canonical JSON (request_id present)"
+            },
+            {
+              "label": "Unrecorded Writes (D72)",
+              "value": "claim, settle, and lease-only renew may omit request_id"
+            }
+          ],
+          "artifacts": [
+            "crates/fireweed-dsl/src/check.rs",
+            "crates/fireweed-dsl/src/doc.rs"
+          ],
+          "evidence": [
+            {
+              "path": "crates/fireweed-dsl/src/check.rs",
+              "contains": "pub const MAX_PROGRAM_BYTES: usize = 8 << 20;"
+            }
+          ]
+        },
+        {
+          "id": "horizon-replay-gate",
+          "label": "open_space & Replay Gate",
+          "detail": "fw_requests, +5m skew & savepoints",
+          "group": "tier-admission",
+          "role": "own",
+          "provider": "postgres",
+          "status": "built",
+          "statusLabel": "Pipelined Flight + Savepoints",
+          "beside": [
+            "dsl-program-checker"
+          ],
+          "summary": "Pipelined transaction flight sets UTC timezone, 5s `statement_timeout`, `enable_seqscan = off`, and optional `synchronous_commit = off`; invokes `fireweed.open_space` to reject >5m future skew (`Invalid`) and pre-horizon IDs (`RequestExpired`), lock/insert `fw_requests`, replay committed/rejected responses, and roll back rejected writes to `SAVEPOINT program`.",
+          "parts": [
+            {
+              "id": "gate-open",
+              "label": "fireweed.open_space",
+              "detail": "Horizon re-check + ON CONFLICT DO NOTHING"
+            },
+            {
+              "id": "gate-savepoint",
+              "label": "Savepoint Envelope",
+              "detail": "SAVEPOINT open -> SAVEPOINT program"
+            }
+          ],
+          "attributes": [
+            {
+              "label": "Rejection Replay",
+              "value": "Rolls back to SAVEPOINT program; commits rejection in fw_requests"
+            },
+            {
+              "label": "Batch Amortization",
+              "value": "execute_batch loads space once; 64 savepointed sub-programs"
+            }
+          ],
+          "artifacts": [
+            "crates/fireweed-postgres/src/lib.rs",
+            "crates/fireweed-postgres/src/ddl.rs"
+          ],
+          "evidence": [
+            {
+              "path": "crates/fireweed-postgres/src/ddl.rs",
+              "contains": "CREATE OR REPLACE FUNCTION fireweed.open_space"
+            }
+          ]
+        },
+        {
+          "id": "pg-space-queue-layout",
+          "label": "Space Tables & Index Layout",
+          "detail": "q_<name>, t_<name>, fw_versions & GIN",
+          "group": "tier-pqueue-claims",
+          "role": "store",
+          "provider": "postgres",
+          "status": "built",
+          "statusLabel": "API-009 DDL Parity",
+          "beside": [
+            "skip-locked-claimer"
+          ],
+          "summary": "Physical DDL matching UMF `umf.tables` (`postgresql18/0.1`): per-space schema `fws_<id>` (or per-space Turso SQLite file), `q_<name>` (`fillfactor = 80`), `t_<name>`, declared `f_<name>` columns (`COLLATE \"C\"`), partial claim index `(due_at, priority, id) WHERE state IN ('pending', 'leased')`, `(state, due_at, attempts)` sweep index, GIN arrays (or Turso `x_` side tables); PostgreSQL draws statement versions from the monotonic `fw_versions` sequence, while Turso keeps them in the `fw_counters` table (the row named `version`).",
+          "parts": [
+            {
+              "id": "ddl-queues",
+              "label": "Queue Partial Indexes",
+              "detail": "due_at partial index (no claim_at column!)"
+            },
+            {
+              "id": "ddl-tables",
+              "label": "Keyed & Sequenced Tables",
+              "detail": "f_id user shadowing + gapless fw_sequences"
+            }
+          ],
+          "attributes": [
+            {
+              "label": "HOT Optimization",
+              "value": "fillfactor=80 keeps lease-omitted renew off all indexes"
+            }
+          ],
+          "artifacts": [
+            "crates/fireweed-postgres/src/ddl.rs",
+            "crates/fireweed-turso/src/ddl.rs",
+            "crates/fireweed-umf/tests/umf.rs"
+          ],
+          "evidence": [
+            {
+              "path": "crates/fireweed-postgres/src/ddl.rs",
+              "contains": "WITH (fillfactor = 80);"
+            }
+          ]
+        },
+        {
+          "id": "skip-locked-claimer",
+          "label": "SKIP LOCKED Queue Claimer",
+          "detail": "(due_at, priority, id) + DB clock",
+          "group": "tier-pqueue-claims",
+          "role": "own",
+          "provider": "postgres",
+          "status": "built",
+          "statusLabel": "Non-Blocking Claim Order",
+          "beside": [
+            "pg-space-queue-layout",
+            "guarded-table-mutator"
+          ],
+          "summary": "Selects up to `limit` claimable items (pending with `due_at <= eligible_at/now` or expired leases with remaining attempts) in claim-index order using `FOR UPDATE SKIP LOCKED` on PostgreSQL (or single-writer indexed seek on Turso), ignoring paused queues via `fw_queue_state`, assigning a random `lease_token`, incrementing `attempts`, and advancing `version`.",
+          "parts": [
+            {
+              "id": "claim-clock",
+              "label": "Lazy Time Predicates",
+              "detail": "fireweed.now() & eligible_at eligibility"
+            },
+            {
+              "id": "claim-pause",
+              "label": "Pause & Priority Filter",
+              "detail": "Checks fw_queue_state + not-exists exclusions"
+            }
+          ],
+          "attributes": [
+            {
+              "label": "Claim Replay",
+              "value": "fw_requests stores compact id+token; replay re-reads live fields"
+            },
+            {
+              "label": "Attempt Budget",
+              "value": "Expired lease counts against max_attempts (unless unlimited)"
+            }
+          ],
+          "artifacts": [
+            "crates/fireweed-postgres/src/run.rs",
+            "crates/fireweed-turso/src/run.rs"
+          ],
+          "evidence": [
+            {
+              "path": "crates/fireweed-postgres/src/run.rs",
+              "contains": "FOR UPDATE SKIP LOCKED"
+            }
+          ]
+        },
+        {
+          "id": "guarded-table-mutator",
+          "label": "Guarded & Stepped Mutator",
+          "detail": "FOR SHARE, step_by: key & merge",
+          "group": "tier-pqueue-claims",
+          "role": "own",
+          "provider": "rust",
+          "status": "built",
+          "statusLabel": "v0.43.0 Step-Key & Patch",
+          "beside": [
+            "skip-locked-claimer"
+          ],
+          "summary": "Executes `insert` (`skip | reject | update | merge`), `update`/`delete` (`on_limit: step`, `step_by: id | key` with `last_key`, `leased: skip | preserve | break`), `assert` (`FOR SHARE`), ordered JSON-pointer `patches` (`set | remove | append(keep_last) | replace`), and `select`/`read` with exact `percentile_disc`.",
+          "parts": [
+            {
+              "id": "mut-merge",
+              "label": "Monotonic Merge",
+              "detail": "add_only union & non_decreasing max"
+            },
+            {
+              "id": "mut-step",
+              "label": "Key-Ordered Stepping",
+              "detail": "limit+1 CTE -> step_by: key + last_key"
+            }
+          ],
+          "attributes": [
+            {
+              "label": "Guard Locking",
+              "value": "update/delete lock FOR UPDATE; assert locks FOR SHARE"
+            },
+            {
+              "label": "Concurrency Caveat",
+              "value": "READ COMMITTED cannot lock nonexistent rows against concurrent insert"
+            }
+          ],
+          "artifacts": [
+            "crates/fireweed-postgres/src/run.rs",
+            "crates/fireweed-dsl/src/doc.rs"
+          ],
+          "evidence": [
+            {
+              "path": "crates/fireweed-postgres/src/run.rs",
+              "contains": "LIMIT {cap} FOR SHARE"
+            }
+          ]
+        },
+        {
+          "id": "lease-token-fencer",
+          "label": "Lease Token & Version Fencer",
+          "detail": "Unified renew, per-item params & IS TRUE",
+          "group": "tier-fencing-lifecycle",
+          "role": "own",
+          "provider": "rust",
+          "status": "built",
+          "statusLabel": "D71 Batch Fencing",
+          "beside": [
+            "settle-retry-deadletter"
+          ],
+          "summary": "Joins `jsonb_to_recordset($items)` (up to 1,000 items) by primary key `id`, verifying `lease_token`, optional compare-and-set `version`, and `(state = 'leased' AND due_at > now) IS TRUE` (keeping the predicate off stale state indexes) while binding heterogeneous per-item `params` for 1-statement intent recording.",
+          "parts": [
+            {
+              "id": "fence-hot",
+              "label": "Lease-Omitted HOT Renew",
+              "detail": "Updates set/body/version without rewriting due_at index"
+            },
+            {
+              "id": "fence-items",
+              "label": "Per-Item Params & CAS",
+              "detail": "Distinct params & optional expected version"
+            }
+          ],
+          "attributes": [
+            {
+              "label": "D71 Throughput Gain",
+              "value": "18,214 items/s PG / 4,944 items/s Turso+40ms S3 (12.4x over per-item)"
+            },
+            {
+              "label": "Partial vs Atomic",
+              "value": "require_all: false returns Applied/Stale; true rejects stale_lease"
+            }
+          ],
+          "artifacts": [
+            "crates/fireweed-postgres/src/run.rs",
+            "crates/fireweed-dsl/src/doc.rs",
+            "docs/helix/02-design/postgres-executor.md"
+          ],
+          "evidence": [
+            {
+              "path": "docs/helix/02-design/postgres-executor.md",
+              "contains": "IS TRUE"
+            }
+          ]
+        },
+        {
+          "id": "settle-retry-deadletter",
+          "label": "Settle, Retry & Dead-Letter",
+          "detail": "complete | fail | retry | release",
+          "group": "tier-fencing-lifecycle",
+          "role": "own",
+          "provider": "rust",
+          "status": "built",
+          "statusLabel": "Atomic Transitions & 5x Retry",
+          "beside": [
+            "lease-token-fencer",
+            "turso-epoch-shipper"
+          ],
+          "summary": "Transitions fenced items into `complete`, `failed`, `pending` (`retry` when attempts remain, else `failed`), or non-charging `release` (`attempts = greatest(attempts - 1, 0)`), clears `lease_token`/`lease_owner`, applies `set` + `body` patches, and retries PG `40001`/`40P01` deadlocks up to 5 times before `Error::Contention`.",
+          "parts": [
+            {
+              "id": "settle-outcomes",
+              "label": "4 Settle Outcomes",
+              "detail": "complete, fail, retry (max_attempts), release"
+            },
+            {
+              "id": "settle-retry",
+              "label": "Deadlock Retry Loop",
+              "detail": "RETRIES = 5 on 40001 / 40P01 -> Contention"
+            }
+          ],
+          "attributes": [
+            {
+              "label": "Non-Charging Wait (D39)",
+              "value": "release + after re-arms timer without spending an attempt"
+            },
+            {
+              "label": "Failure Modes",
+              "value": "Unmet guard -> Rejected; >5 deadlocks -> Error::Contention"
+            }
+          ],
+          "artifacts": [
+            "crates/fireweed-postgres/src/run.rs",
+            "crates/fireweed-postgres/src/lib.rs"
+          ],
+          "evidence": [
+            {
+              "path": "crates/fireweed-postgres/src/run.rs",
+              "contains": "attempts = greatest(o.attempts - 1, 0)"
+            }
+          ]
+        },
+        {
+          "id": "turso-epoch-shipper",
+          "label": "Turso Epoch & S3 Shipper",
+          "detail": "Space lane, base/delta images & fence",
+          "group": "tier-fencing-lifecycle",
+          "role": "store",
+          "provider": "s3",
+          "status": "built",
+          "statusLabel": "Put-If-Absent + Crash Tested",
+          "beside": [
+            "settle-retry-deadletter"
+          ],
+          "summary": "Coordinates per-space single-writer lanes (`Lane`), disables Turso auto-checkpoints (`-1`), runs concurrent background `Passive` checkpoints every 4 MiB, defers `Truncate` checkpoints past reply, and streams ordered `Frames`, `Takeover`, and checkpoint images under S3 `If-None-Match: *` with 64 MiB backpressure (`RetryLater`). A generation is cut at the 16 MiB threshold; an image is a full base (`BaseRef`) or a page delta (`DeltaRef`).",
+          "parts": [
+            {
+              "id": "ship-log",
+              "label": "Contiguous Log Objects",
+              "detail": "<prefix>/<tenant>/<space>/log/<seq>"
+            },
+            {
+              "id": "ship-fence",
+              "label": "Epoch Conflict Fence",
+              "detail": "Higher epoch -> InstanceSuperseded -> NotOwner"
+            }
+          ],
+          "attributes": [
+            {
+              "label": "Thresholds (ship.rs)",
+              "value": "10ms interval, 10s durable_wait, 16 MiB checkpoint, 64 MiB max_unshipped"
+            },
+            {
+              "label": "SIGKILL Verified",
+              "value": "Crash suite tests reopen & torn-log refusal"
+            }
+          ],
+          "artifacts": [
+            "crates/fireweed-turso/src/ship.rs",
+            "crates/fireweed-turso/src/s3.rs",
+            "crates/fireweed-turso/tests/crash.rs"
+          ],
+          "evidence": [
+            {
+              "path": "crates/fireweed-turso/src/ship.rs",
+              "contains": "If-None-Match: *"
+            }
+          ]
+        },
+        {
+          "id": "retention-sweeper",
+          "label": "Bounded Sweep & Horizon",
+          "detail": "WITH s AS MATERIALIZED + horizon",
+          "group": "tier-sweep-telemetry",
+          "role": "own",
+          "provider": "postgres",
+          "status": "built",
+          "statusLabel": "Batch-Bounded Maintenance",
+          "beside": [
+            "audit-response-telemetry"
+          ],
+          "summary": "Materializes bounded batches (`WITH s AS MATERIALIZED ... LIMIT $batch`) to write back expired leases, prune finished queue items and expired table rows, advance `fireweed.spaces.horizon` monotonically to `now - request_retention`, and delete pruned `fw_requests` records safely.",
+          "parts": [
+            {
+              "id": "sweep-leases",
+              "label": "Expired Lease Materializer",
+              "detail": "pending or failed (max_attempts) + version++"
+            },
+            {
+              "id": "sweep-horizon",
+              "label": "Monotonic Horizon & Prune",
+              "detail": "greatest(horizon, now - retention) before DELETE"
+            }
+          ],
+          "attributes": [
+            {
+              "label": "Correctness Guarantee",
+              "value": "Lazy SQL state predicates make correctness independent of sweep cadence"
+            },
+            {
+              "label": "Gap (ADR-027 Q42)",
+              "value": "Non-expiring workflow run tables still rely on caller stepped delete"
+            }
+          ],
+          "artifacts": [
+            "crates/fireweed-postgres/src/run.rs",
+            "crates/fireweed-turso/src/run.rs"
+          ],
+          "evidence": [
+            {
+              "path": "crates/fireweed-postgres/src/run.rs",
+              "contains": "WITH s AS MATERIALIZED"
+            }
+          ]
+        },
+        {
+          "id": "audit-response-telemetry",
+          "label": "Response & Telemetry Seam",
+          "detail": "StatementResult + tracing hook gap",
+          "group": "tier-sweep-telemetry",
+          "role": "own",
+          "provider": "rust",
+          "status": "decided",
+          "statusLabel": "Typed Decode Built • Tracing Gap",
+          "beside": [
+            "retention-sweeper"
+          ],
+          "summary": "Emits `Response` (`status`, `rejected`, `results`, `Option<Durability>`, `replayed`), decodes typed `StatementResult` and `ActionOutcome` (`emitted_message_ids`, `steps`), and surfaces `is_retryable` / `is_rate_limited` / `is_superseded`. **Identified architectural gap:** zero `tracing` spans or `metrics` hooks exist today for S3 lag, 40001 contention retries, or horizon sweeps.",
+          "parts": [
+            {
+              "id": "resp-typed",
+              "label": "StatementResult & ActionOutcome",
+              "detail": "committed_at_least() + step last_key cursors"
+            },
+            {
+              "id": "resp-telemetry-gap",
+              "label": "Proposed Telemetry Seam",
+              "detail": "tracing spans + unshipped_bytes / retry gauges",
+              "status": "decided"
+            }
+          ],
+          "attributes": [
+            {
+              "label": "Observability Gap",
+              "value": "Zero tracing/metrics dependencies across all 7 workspace crates"
+            },
+            {
+              "label": "CLI Timing Only",
+              "value": "Only fireweed-cli reports per-line wall microseconds (us)"
+            }
+          ],
+          "artifacts": [
+            "crates/fireweed-dsl/src/doc.rs",
+            "crates/fireweed-umf/src/actions.rs"
+          ],
+          "evidence": [
+            {
+              "path": "crates/fireweed-dsl/src/doc.rs",
+              "contains": "pub fn committed_at_least(&self, minimum: Durability) -> bool"
+            }
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "id": "ei-umf-check",
+          "from": "umf-action-lowerer",
+          "to": "dsl-program-checker",
+          "label": "Lowered Program",
+          "kind": "data",
+          "status": "built",
+          "why": "lower_action_doc and lower_fireweed_action emit a single API-008 Program validated by check::request.",
+          "evidence": [
+            {
+              "path": "crates/fireweed-umf/src/actions.rs",
+              "contains": "pub struct ActionLowering"
+            }
+          ]
+        },
+        {
+          "id": "ei-check-gate",
+          "from": "dsl-program-checker",
+          "to": "horizon-replay-gate",
+          "label": "SHA-256 + Limits",
+          "kind": "control",
+          "status": "built",
+          "why": "check::request enforces 8 MiB/64 statements, validates RFC 3339 issued_at, and computes the canonical SHA-256 fingerprint.",
+          "evidence": [
+            {
+              "path": "crates/fireweed-postgres/src/lib.rs",
+              "contains": "let request = check::request(p)?;"
+            }
+          ]
+        },
+        {
+          "id": "ei-umf-layout",
+          "from": "umf-action-lowerer",
+          "to": "pg-space-queue-layout",
+          "label": "Schema & Outbox",
+          "kind": "data",
+          "status": "built",
+          "why": "schema_from_record_decls compiles UMF records, reads, user id columns (f_id), and optional outbox table DDL.",
+          "evidence": [
+            {
+              "path": "crates/fireweed-umf/src/actions.rs",
+              "contains": "pub fn schema_from_record_decls("
+            }
+          ]
+        },
+        {
+          "id": "ei-gate-claim",
+          "from": "horizon-replay-gate",
+          "to": "skip-locked-claimer",
+          "label": "Tx + Clock",
+          "kind": "control",
+          "status": "built",
+          "why": "Passes open space metadata and transaction clock inside SAVEPOINT program to SKIP LOCKED claim queries.",
+          "evidence": [
+            {
+              "path": "crates/fireweed-postgres/src/lib.rs",
+              "contains": "SAVEPOINT program"
+            }
+          ]
+        },
+        {
+          "id": "ei-gate-mutate",
+          "from": "horizon-replay-gate",
+          "to": "guarded-table-mutator",
+          "label": "Savepoint Writes",
+          "kind": "action",
+          "status": "built",
+          "why": "Executes insert, update, delete, assert, select, and read sequentially inside one atomic transaction.",
+          "evidence": [
+            {
+              "path": "crates/fireweed-postgres/src/lib.rs",
+              "contains": "if !results.push(run::statement(tx, sp, st).await?) {"
+            }
+          ]
+        },
+        {
+          "id": "ei-layout-claim",
+          "from": "pg-space-queue-layout",
+          "to": "skip-locked-claimer",
+          "label": "Partial Claim Index",
+          "kind": "data",
+          "status": "built",
+          "why": "Partial index (due_at, priority, id) WHERE state IN ('pending', 'leased') bounds claim seeks regardless of sleeping/done rows.",
+          "evidence": [
+            {
+              "path": "crates/fireweed-postgres/src/ddl.rs",
+              "contains": "(due_at, priority{desc}, id)"
+            }
+          ]
+        },
+        {
+          "id": "ei-forbid-direct-lease",
+          "from": "guarded-table-mutator",
+          "to": "lease-token-fencer",
+          "label": "No Forged Tokens",
+          "kind": "forbidden",
+          "status": "built",
+          "why": "Generic update cannot set lease_owner, lease_token, or attempts; only claim/settle/renew modify active leases.",
+          "evidence": [
+            {
+              "path": "docs/helix/02-design/contracts/API-008-data-plane-dsl.md",
+              "contains": "Only `claim`, `settle` and `renew` write lease columns"
+            }
+          ]
+        },
+        {
+          "id": "ei-claim-fencer",
+          "from": "skip-locked-claimer",
+          "to": "lease-token-fencer",
+          "label": "id + lease_token",
+          "kind": "action",
+          "status": "built",
+          "why": "claim grants fresh random lease tokens and version bumps used by fenced renew and settle batches.",
+          "evidence": [
+            {
+              "path": "crates/fireweed-postgres/src/run.rs",
+              "contains": "async fn claim(tx: &Transaction<'_>, sp: &Space, c: &RClaim) -> R"
+            }
+          ]
+        },
+        {
+          "id": "ei-fencer-settle",
+          "from": "lease-token-fencer",
+          "to": "settle-retry-deadletter",
+          "label": "Fenced Outcome",
+          "kind": "action",
+          "status": "built",
+          "why": "Token and optional version checks gate terminal settlement, retry backoff, or attempt-refunding release.",
+          "evidence": [
+            {
+              "path": "crates/fireweed-postgres/src/run.rs",
+              "contains": "async fn lease_update("
+            }
+          ]
+        },
+        {
+          "id": "ei-mutate-ship",
+          "from": "guarded-table-mutator",
+          "to": "turso-epoch-shipper",
+          "label": "MVCC Log Frames",
+          "kind": "data",
+          "status": "built",
+          "why": "Committed mutations queue contiguous Turso space.db-log byte ranges for background S3 shipping.",
+          "evidence": [
+            {
+              "path": "crates/fireweed-turso/src/ship.rs",
+              "contains": "A byte range of the local log, shipped straight from the file."
+            }
+          ]
+        },
+        {
+          "id": "ei-settle-sweep",
+          "from": "settle-retry-deadletter",
+          "to": "retention-sweeper",
+          "label": "finished_at TTL",
+          "kind": "data",
+          "status": "built",
+          "why": "Settled complete/failed items stamp finished_at so bounded sweep batches prune rows after queue retention.",
+          "evidence": [
+            {
+              "path": "crates/fireweed-postgres/src/run.rs",
+              "contains": "let done = aged(\"finished_at\");"
+            }
+          ]
+        },
+        {
+          "id": "ei-settle-resp",
+          "from": "settle-retry-deadletter",
+          "to": "audit-response-telemetry",
+          "label": "StatementResult",
+          "kind": "return",
+          "status": "built",
+          "why": "Returns per-item Applied/Stale statuses, new versions, and compact claim snapshots.",
+          "evidence": [
+            {
+              "path": "crates/fireweed-dsl/src/doc.rs",
+              "contains": "StatementResult::LeaseItems"
+            }
+          ]
+        },
+        {
+          "id": "ei-ship-resp",
+          "from": "turso-epoch-shipper",
+          "to": "audit-response-telemetry",
+          "label": "Durability Tier",
+          "kind": "data",
+          "status": "built",
+          "why": "Reports FireAndForget, Tracked, or Durable (only after S3 put confirmation) or NotOwner/RetryLater errors.",
+          "evidence": [
+            {
+              "path": "crates/fireweed-turso/src/lib.rs",
+              "contains": "[`ship::Shipping`] a `durable` program reaches `tracked`."
+            }
+          ]
+        },
+        {
+          "id": "ei-sweep-horizon",
+          "from": "retention-sweeper",
+          "to": "horizon-replay-gate",
+          "label": "Horizon",
+          "kind": "return",
+          "status": "built",
+          "why": "Sweep advances fireweed.spaces.horizon atomically before deleting old fw_requests so pruned request_ids always refuse with RequestExpired.",
+          "evidence": [
+            {
+              "path": "crates/fireweed-postgres/src/ddl.rs",
+              "contains": "IF p_issued < greatest(hz, fireweed.now() - retention * interval '1 millisecond') THEN"
+            }
+          ]
+        },
+        {
+          "id": "ei-forbid-unbounded-scan",
+          "from": "dsl-program-checker",
+          "to": "pg-space-queue-layout",
+          "label": "No Seq Scan",
+          "kind": "forbidden",
+          "presentation": "implicit",
+          "status": "built",
+          "why": "The checker rejects predicates lacking an equality/in/contains access term and PostgreSQL executes with enable_seqscan = off.",
+          "evidence": [
+            {
+              "path": "crates/fireweed-dsl/src/check.rs",
+              "contains": "a claim's where needs an access term (API-008 §Index rule)"
+            }
+          ]
+        }
+      ],
+      "flows": [
+        {
+          "id": "flow-claim-renew-settle-retry",
+          "title": "1. Claim -> Fenced Renew -> Settle & Sweep",
+          "summary": "How an active work item moves from SKIP LOCKED claim through HOT-friendly renew, terminal/retry/release settle, and horizon sweep.",
+          "goal": "Scale claim and lease work with batch size rather than total queue depth.",
+          "invariant": "Only (id, lease_token, optional version) with an unexpired lease updates or settles an item; release refunds attempts.",
+          "steps": [
+            {
+              "id": "in-s1-1",
+              "title": "Claim active items via partial index",
+              "caption": "open_space opens the transaction clock; SKIP LOCKED Claimer fetches up to limit items from (due_at, priority, id) WHERE state IN ('pending', 'leased').",
+              "focus": [
+                "horizon-replay-gate",
+                "ei-gate-claim",
+                "pg-space-queue-layout",
+                "ei-layout-claim",
+                "skip-locked-claimer"
+              ]
+            },
+            {
+              "id": "in-s1-2",
+              "title": "Fence batch renew & HOT field patches",
+              "caption": "Lease Token Fencer checks id + lease_token + IS TRUE expiry; omitting lease updates fields/body in-page (fillfactor=80) without touching claim indexes.",
+              "focus": [
+                "skip-locked-claimer",
+                "ei-claim-fencer",
+                "lease-token-fencer"
+              ]
+            },
+            {
+              "id": "in-s1-3",
+              "title": "Settle outcome & decode StatementResult",
+              "caption": "Settle transitions items to complete/failed/retry/release (refunding attempts on release), advances version, and returns LeaseItems.",
+              "focus": [
+                "lease-token-fencer",
+                "ei-fencer-settle",
+                "settle-retry-deadletter",
+                "ei-settle-resp",
+                "audit-response-telemetry"
+              ]
+            },
+            {
+              "id": "in-s1-4",
+              "title": "Sweep retention & advance monotonic horizon",
+              "caption": "Bounded MATERIALIZED sweep materializes expired leases, deletes finished/expired rows, and advances fireweed.spaces.horizon before pruning fw_requests.",
+              "focus": [
+                "settle-retry-deadletter",
+                "ei-settle-sweep",
+                "retention-sweeper",
+                "ei-sweep-horizon",
+                "horizon-replay-gate"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "flow-umf-tx2-emit-rollback",
+          "title": "2. UMF tx/2, emit/1 Rollback & Replay",
+          "summary": "How an emit-staged UMF action rolls back business and outbox writes atomically on expect_unmet while persisting its rejection receipt.",
+          "goal": "Guarantee emit/1 messages never publish on rejected transactions and subsequent retries replay deterministically.",
+          "invariant": "Rejected programs roll back to SAVEPOINT program, commit the rejection into fw_requests, and replay identically until horizon.",
+          "steps": [
+            {
+              "id": "in-s2-1",
+              "title": "Lower UMF action & validate u32 bounds",
+              "caption": "umf-action-lowerer checks capabilities, rejects out-of-range u32 limits (PR #74), stages emit into outbox, and hands the Program to DSL Checker.",
+              "focus": [
+                "umf-action-lowerer",
+                "ei-umf-check",
+                "dsl-program-checker",
+                "ei-umf-layout",
+                "pg-space-queue-layout"
+              ]
+            },
+            {
+              "id": "in-s2-2",
+              "title": "Lock request_id & stage guarded writes",
+              "caption": "open_space inserts fw_requests and sets SAVEPOINT program; Guarded Mutator stages outbox insert + sets/update before evaluating FOR SHARE expect.",
+              "focus": [
+                "dsl-program-checker",
+                "ei-check-gate",
+                "horizon-replay-gate",
+                "ei-gate-mutate",
+                "guarded-table-mutator"
+              ]
+            },
+            {
+              "id": "in-s2-3",
+              "title": "Rollback savepoint on expect_unmet & replay",
+              "caption": "When expect fails, executor runs ROLLBACK TO SAVEPOINT program, writes Rejection into fw_requests, commits, and decodes ActionOutcome::Rejected.",
+              "focus": [
+                "horizon-replay-gate",
+                "settle-retry-deadletter",
+                "ei-settle-resp",
+                "audit-response-telemetry"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "flow-turso-s3-epoch-fence",
+          "title": "3. Turso NVMe + S3 Epoch Fencing",
+          "summary": "How Turso lanes flush local NVMe MVCC commits, stream log frames to S3 with If-None-Match: *, and fence superseded owners.",
+          "goal": "Isolate slow S3 PUT latency behind batched background frames while preserving strict per-space linearizability across handovers.",
+          "invariant": "Any S3 put colliding with a higher epoch permanently fences that space lane with InstanceSuperseded -> Error::NotOwner.",
+          "steps": [
+            {
+              "id": "in-s3-1",
+              "title": "Commit MVCC & queue log frame bytes",
+              "caption": "Guarded Mutator commits locally on the single-writer space lane (fsync = tracked) and queues the contiguous space.db-log byte range for upload.",
+              "focus": [
+                "guarded-table-mutator",
+                "ei-mutate-ship",
+                "turso-epoch-shipper"
+              ]
+            },
+            {
+              "id": "in-s3-2",
+              "title": "Put-if-absent to S3 & return Durability or NotOwner",
+              "caption": "Background uploader writes Frames / 16 MiB BaseRef/DeltaRef with If-None-Match: *; success reports Durable, whereas epoch collision returns NotOwner.",
+              "focus": [
+                "turso-epoch-shipper",
+                "ei-ship-resp",
+                "audit-response-telemetry"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "modules": []
+}
