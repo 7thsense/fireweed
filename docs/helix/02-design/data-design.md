@@ -66,7 +66,8 @@ representations:
   `q_<name>_done` on non-null `finished_at`. There is no active `claim_at`
   column in the current layout; `layout_upgrade` installs the partial index.
 - Scalar field indexes are `(f_<field>, id)` btrees. Indexed `text_set`
-  values use `x_<object>_<field>(value, id)` side tables instead of GIN.
+  values use `(value, id)` side tables instead of GIN, named
+  `x_q_<name>_<field>` for queues and `x_t_<name>_<field>` for tables.
 - Queue keys and table keys have unique indexes; queue state and table expiry
   have their supporting indexes. The Turso planner uses the partial index when
   the claim predicate matches it.
@@ -142,10 +143,12 @@ and ADR-027 question 31.
 
 Queue retention removes finished items and table `expire_after_write` removes
 expiring rows. Non-expiring rows keyed by a run, including admission chunks or
-per-run re-entry state, remain unless callers issue bounded stepped deletes.
-Today's behaviour is caller-managed deletes keyed by `run`; ADR-027's draft
-packages one unadopted proposal — declare a run key, add a single
-`retire(tenant, space, run, batch)` operation, and let the embedder decide
-when a run closes — and question 42 remains open. Evidence:
+per-run re-entry state, stay forever. Today's cleanup runs inside `sweep` and
+deletes only by those two bounds: finished queue items once past their queue's
+`retention`, and table rows once past their `expire_after_write` expiry; no
+code path deletes rows keyed by `run`. ADR-027 question 42 keeps one unadopted
+draft — declare a run key, add a single `retire(tenant, space, run, batch)`
+operation beside `sweep`, and let the embedder call it when a run closes — and
+question 42 remains open. Evidence:
 `crates/fireweed-postgres/src/run.rs`, `crates/fireweed-turso/src/run.rs`,
 and ADR-027 question 42.

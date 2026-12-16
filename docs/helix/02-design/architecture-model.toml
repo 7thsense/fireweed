@@ -3,7 +3,7 @@ id = "fireweed"
 name = "Fireweed"
 tagline = "Queues and tables for durable workflow data, changed by typed programs and UMF actions that run as plain SQL"
 repo = "telepathdata/fireweed"
-summary = "Fireweed is the headless Rust data-plane compiler and executor for Snorri and Cayce (v0.43.0, GitHub main eae0ccd0): space schemas (API-008 YAML/JSON or API-009 UMF umf.tables + fireweed.space) and atomic DSL programs or 7-profile UMF actions (API-010 / ADR-028, incl. PR #74 u32 limit bounds & outbox table) lower directly to index-bounded SQL on PostgreSQL 18 or local NVMe Turso MVCC with S3 conditional-put log shipping."
+summary = "Fireweed is the headless Rust data-plane compiler and executor for Snorri and Cayce (v0.43.0, GitHub main ea0f7f09): space schemas (API-008 YAML/JSON or API-009 UMF umf.tables + fireweed.space) and atomic DSL programs or 7-profile UMF actions (API-010 / ADR-028, incl. PR #74 u32 limit bounds & outbox table) lower directly to index-bounded SQL on PostgreSQL 18 or local NVMe Turso MVCC with S3 conditional-put log shipping."
 
 [theme]
 accent = "#0F766E"
@@ -383,7 +383,7 @@ provider = "postgres"
 status = "built"
 tier = 2
 zone = "tier-pqueue-claims"
-job = "Generates fillfactor=80 queue tables, keyed/sequenced tables, partial due_at/finished_at indexes, GIN or Turso x_ side tables, and fw_versions."
+job = "Generates fillfactor=80 queue tables, keyed/sequenced tables, partial due_at/finished_at indexes, and GIN arrays (or Turso x_ side tables); statement versions come from PostgreSQL's monotonic fw_versions sequence or Turso's fw_counters row named version."
 evidence = [
   { path = "crates/fireweed-postgres/src/ddl.rs", contains = "CREATE TABLE {t}" },
   { path = "crates/fireweed-postgres/src/ddl.rs", contains = 'fw_versions;' },
@@ -460,14 +460,14 @@ evidence = [
 [[element]]
 id = "turso-epoch-shipper"
 name = "Turso Epoch & S3 Shipper"
-detail = "Space lane, 16 MiB base/delta & fence"
+detail = "Space lane, base/delta images & fence"
 kind = "store"
 owner = "fireweed"
 provider = "s3"
 status = "built"
 tier = 3
 zone = "tier-fencing-lifecycle"
-job = "Streams MVCC log frames and 16 MiB page-delta images to S3 with If-None-Match: * and fails fenced writers with NotOwner."
+job = "Streams MVCC log frames and checkpoint images — a full base or a page delta, cut when the local log passes the 16 MiB shipped-generation threshold — to S3 with If-None-Match: * and fails fenced writers with NotOwner."
 evidence = [
   { path = "crates/fireweed-turso/src/ship.rs", contains = "If-None-Match: *" },
   { path = "crates/fireweed-turso/src/ship.rs", contains = "InstanceSuperseded" },

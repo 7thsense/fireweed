@@ -388,7 +388,7 @@
           "role": "own",
           "provider": "rust",
           "status": "built",
-          "statusLabel": "v0.43.0 Published Crate",
+          "statusLabel": "Main, Unreleased (ships in 0.44.0)",
           "beside": [
             "fireweed-facade"
           ],
@@ -466,7 +466,7 @@
             },
             {
               "label": "PR #74 Baseline",
-              "value": "GitHub main eae0ccd0"
+              "value": "GitHub main ea0f7f09"
             }
           ],
           "artifacts": [

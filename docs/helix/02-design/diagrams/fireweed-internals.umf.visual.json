@@ -111,7 +111,7 @@
               "turso-epoch-shipper"
             ]
           },
-          "summary": "Applies fenced renew/settle batches, retries PG 40001/40P01 contention 5x, and streams Turso MVCC frames + 16 MiB base/delta images to S3."
+          "summary": "Applies fenced renew/settle batches, retries PG 40001/40P01 contention 5x, and streams Turso MVCC frames plus checkpoint images (a full base or a page delta, cut when the log passes the 16 MiB shipped-generation threshold) to S3."
         },
         {
           "id": "tier-sweep-telemetry",
@@ -291,7 +291,7 @@
           "beside": [
             "skip-locked-claimer"
           ],
-          "summary": "Physical DDL matching UMF `umf.tables` (`postgresql18/0.1`): per-space schema `fws_<id>` (or per-space Turso SQLite file), `q_<name>` (`fillfactor = 80`), `t_<name>`, declared `f_<name>` columns (`COLLATE \"C\"`), partial claim index `(due_at, priority, id) WHERE state IN ('pending', 'leased')`, `(state, due_at, attempts)` sweep index, GIN arrays (or Turso `x_` side tables), and monotonic `fw_versions` sequence.",
+          "summary": "Physical DDL matching UMF `umf.tables` (`postgresql18/0.1`): per-space schema `fws_<id>` (or per-space Turso SQLite file), `q_<name>` (`fillfactor = 80`), `t_<name>`, declared `f_<name>` columns (`COLLATE \"C\"`), partial claim index `(due_at, priority, id) WHERE state IN ('pending', 'leased')`, `(state, due_at, attempts)` sweep index, GIN arrays (or Turso `x_` side tables); PostgreSQL draws statement versions from the monotonic `fw_versions` sequence, while Turso keeps them in the `fw_counters` table (the row named `version`).",
           "parts": [
             {
               "id": "ddl-queues",
@@ -305,10 +305,6 @@
             }
           ],
           "attributes": [
-            {
-              "label": "Doc Drift Found",
-              "value": "API-008 §Turso still mentions dropped claim_at column; ddl.rs uses partial index"
-            },
             {
               "label": "HOT Optimization",
               "value": "fillfactor=80 keeps lease-omitted renew off all indexes"
@@ -516,7 +512,7 @@
         {
           "id": "turso-epoch-shipper",
           "label": "Turso Epoch & S3 Shipper",
-          "detail": "Space lane, 16 MiB base/delta & fence",
+          "detail": "Space lane, base/delta images & fence",
           "group": "tier-fencing-lifecycle",
           "role": "store",
           "provider": "s3",
