@@ -294,11 +294,19 @@ between calls:
 The Turso executor is its space's single writer (§10), so it holds what
 being that writer takes: each open space's database handle with its
 prepared statements, a lock that runs the space's programs one at a time,
-the clock floor that keeps request time from going back, and the space's
-log-shipping state. It holds no loaded copies of queues or tables and no
-cached schemas.
+the clock floor that keeps request time from going back, the space's
+log-shipping state, and the schema it last read for each open space. It
+holds no loaded copies of queues or tables.
 
-Each call reads the space's schema row, checks the program, and runs it.
+Each open space caches the schema it last read together with the
+`fw_space.version` it was read at (`OpenSpace.schema`,
+`crates/fireweed-turso/src/lib.rs`). Every call reads the space's schema
+row's version and horizon, checks the program, and runs it: while the
+stored version still matches the cache, the parsed schema is reused
+without re-reading the document; when the version differs — or after a
+schema is applied or the database closes, which both clear the cache —
+the document is read and parsed again (`cached_schema`,
+`crates/fireweed-turso/src/lib.rs`).
 
 | Statement | SQL on PostgreSQL |
 |-----------|-------------------|
@@ -531,16 +539,26 @@ decides which node writes a space and fences old writers (D15, D28):
   already committed locally before the fence was observed, its outcome is
   unknown until the new owner answers a resend of the same `request_id` and
   `issued_at` (API-008). Fencing is isolated per space.
-- **Checkpoints and restore.** Turso's automatic checkpoints are disabled so
-  log truncation never races shipping. Past `checkpoint_bytes` (default
-  4 MiB), the engine captures unshipped log bytes, runs a `TRUNCATE`
-  checkpoint, and uploads a page-delta (or full base once deltas outgrow the
-  database) under `img/` before publishing its `BaseRef`/`DeltaRef` log
-  object. Opening at a higher epoch replaces local files from the latest
-  base plus deltas and contiguous frames; reopening at the same epoch keeps
-  local files and ships a fresh base.
-- **Backpressure.** When unshipped bytes exceed `max_unshipped_bytes`, new
-  writes fail with `retry_later { after_ms }` until the uploader catches up.
+- **Checkpoints and restore.** Turso's automatic in-commit checkpoints are
+  disabled so log truncation never races shipping. Background `Passive`
+  checkpoints run every 4 MiB of log (`PASSIVE_CHECKPOINT_BYTES`) off the
+  commit path; a generation-cutting `TRUNCATE` checkpoint is deferred until
+  after the committing caller receives its reply. With a shipper, a space
+  truncates and uploads its image when the log passes the shipped
+  generation threshold `checkpoint_bytes` (default 16 MiB since v0.42.0,
+  raised from 4 MiB to reduce image write amplification;
+  `checkpoint_due` in `crates/fireweed-turso/src/ship.rs`, consulted by
+  `prepare_checkpoint` in `crates/fireweed-turso/src/lib.rs`): the engine
+  captures unshipped log bytes and uploads a page-delta (or full base once
+  deltas outgrow the database) under `img/` before publishing its
+  `BaseRef`/`DeltaRef` log object. Without a shipper, the same `Truncate`
+  checkpoint instead fires at 32 MiB of local log
+  (`LOCAL_TRUNCATE_BYTES`). Opening at a higher epoch replaces local
+  files from the latest base plus deltas and contiguous frames; reopening at
+  the same epoch keeps local files and ships a fresh base.
+- **Backpressure.** When unshipped bytes exceed `max_unshipped_bytes`
+  (default 64 MiB, `crates/fireweed-turso/src/ship.rs`), new writes fail with
+  `retry_later { after_ms }` until the uploader catches up.
 - **S3 verification.** CI runs `fireweed-turso --features s3` and
   `fireweed --features s3` against MinIO (`If-None-Match: *`). Before
   cutting a release that changes `s3.rs` or `ship.rs`, run the same

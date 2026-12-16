@@ -558,8 +558,8 @@ docker run --rm -d --name fireweed-pg -e POSTGRES_PASSWORD=fireweed \\
 FIREWEED_PG_TEST_URL=postgres://postgres:fireweed@127.0.0.1:5432/postgres \\
   cargo test --workspace"""
     deps = """[dependencies]
-fireweed = "0.40"      # config-driven facade (PostgreSQL 18 + Turso; feature "s3" for S3 log shipping)
-fireweed-dsl = "0.40"  # Schema, Program, Response, Executor trait (no I/O)
+fireweed = "0.43"      # config-driven facade (PostgreSQL 18 + Turso; feature "s3" for S3 log shipping)
+fireweed-dsl = "0.43"  # Schema, Program, Response, Executor trait (no I/O)
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }"""
     cli_usage = """# Build the CLI runner (reads JSON-lines requests on stdin, writes responses on stdout)
@@ -670,7 +670,8 @@ def page_support(meta: dict) -> str:
           <p>
             Fireweed is five published crates in one repository (plus the
             <code>fireweed-cli</code> binary): the config facade, the DSL, two
-            executors and the UMF schema mapping. All share one version.
+            executors, the UMF schema mapping, and qualified UMF transactional
+            actions. All share one version.
           </p>
         </div>
         <table class="data">
@@ -680,7 +681,7 @@ def page_support(meta: dict) -> str:
             <tr><td><code>fireweed-dsl</code></td><td><span class="badge ok">on crates.io</span></td><td>The language: schema and program types, YAML and JSON reading, the checker, typed results (<code>StatementResult</code>), and the <code>Executor</code> trait. No I/O.</td></tr>
             <tr><td><code>fireweed-postgres</code></td><td><span class="badge ok">on crates.io</span></td><td>The executor for PostgreSQL 18: DDL from a schema, one SQL statement per DSL statement, amortized batch execution. <code>PgExecutor</code> runs over a pool of connections.</td></tr>
             <tr><td><code>fireweed-turso</code></td><td><span class="badge ok">on crates.io</span></td><td>The executor for Turso MVCC: one database per space on local NVMe, one writer per space, 5 s statement timeout, and log shipping to S3 with feature <code>s3</code>. <code>TursoExecutor</code>.</td></tr>
-            <tr><td><code>fireweed-umf</code></td><td><span class="badge ok">on crates.io</span></td><td>Space schemas as UMF core 0.10 documents with the <code>fireweed.space</code> extension (API-009).</td></tr>
+            <tr><td><code>fireweed-umf</code></td><td><span class="badge ok">on crates.io</span></td><td>Space schemas as UMF core 0.10 documents with the <code>fireweed.space</code> extension (API-009), plus qualified UMF transactional actions lowered to API-008 programs (<code>fireweed_umf::actions</code>, ADR-028, API-010).</td></tr>
           </tbody>
         </table>
         <div class="prose">

@@ -26,7 +26,7 @@ is due. The executor keeps nothing in the process between calls.
 |-------|------------|
 | `fireweed-dsl` | Schema and program documents, the checker that resolves a program against a schema, and the `Executor` trait every backend implements. |
 | `fireweed-postgres` | The PostgreSQL 18 executor: `PgExecutor` implements `Executor` over a pool of connections; the same operations are functions over one connection. |
-| `fireweed-umf` | Space schemas as UMF core 0.10 documents with the `fireweed.space` extension (API-009). |
+| `fireweed-umf` | Space schemas as UMF core 0.10 documents with the `fireweed.space` extension (API-009), plus qualified UMF transactional actions lowered to API-008 programs (`fireweed_umf::actions`, ADR-028, API-010). |
 | `fireweed-turso` | The Turso executor: one database per space on local disk, with the log optionally shipped to S3 (feature `s3`); `TursoExecutor` implements `Executor`. |
 | `fireweed` | Opens an executor from a config (`backend: postgres` or `turso`, with its log shipped to a directory or S3) as `Arc<dyn Executor>`, for the binary that starts one. |
 
@@ -34,11 +34,11 @@ All five are on crates.io (`fireweed-postgres` and `fireweed-turso` were `firewe
 
 ```toml
 [dependencies]
-fireweed-dsl = "0.39"
-fireweed-postgres = "0.39"
-fireweed-umf = "0.39"   # only for UMF schema documents
-fireweed-turso = "0.39"   # only for the in-process Turso executor
-fireweed = "0.39"   # only in the binary that opens an executor from a config
+fireweed-dsl = "0.43"
+fireweed-postgres = "0.43"
+fireweed-umf = "0.43"   # only for UMF schema documents
+fireweed-turso = "0.43"   # only for the in-process Turso executor
+fireweed = "0.43"   # only in the binary that opens an executor from a config
 ```
 
 Application code depends on `fireweed-dsl` alone and takes an

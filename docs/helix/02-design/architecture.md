@@ -18,7 +18,9 @@ ddx:
 ADR-027 and API-008 govern. Consumers declare queues and tables in a schema
 document and change them with programs of typed statements, one transaction
 each. A schema can also be a UMF document with Fireweed's extension
-(API-009). An executor creates real tables and indexes and runs each statement as
+(API-009), and operations can be declared as qualified UMF transactional
+actions lowered through `fireweed_umf::actions` (ADR-028, API-010). An executor
+creates real tables and indexes and runs each statement as
 one SQL statement. PostgreSQL 18 is the first executor; the local engine
 runs the same programs on Turso. Both implement one `Executor` trait
 (ADR-027 D67).
@@ -41,8 +43,8 @@ runs the same programs on Turso. Both implement one `Executor` trait
 | `fireweed-postgres` | The PostgreSQL executor: DDL from a schema, one SQL statement per DSL statement, request records, sweep | `PgExecutor` (an `Executor` over a pool); `apply_schema`, `get_schema`, `execute`, `execute_batch`, `sweep` over one connection | `fireweed-dsl`, `tokio-postgres` | In-process state between calls |
 | `fireweed-turso` | The Turso executor: one database per space, a single writer per space, the log shipped to object storage | `TursoExecutor`, `Session` (each an `Executor`), `Config`, `ship`, `s3` (feature) | `fireweed-dsl`, `turso_core`, `tokio` (blocking pool); the AWS SDK with `s3` | Any other database driver; loaded rows between statements |
 | `fireweed-conformance` (not published) | The cases every executor runs, through its `Executor` | `suite!`, `Conn`, `Harness`, `interface` | `fireweed-dsl`, `tokio` | Any executor |
-| `fireweed-umf` | Space schemas as UMF documents (API-009) | `resources`, `export`, `load`, `derive`, `deployment`, `Semantics` | `fireweed-dsl`, UMF | Any executor |
-| `fireweed` | Config-driven host facade selecting an executor (ADR-027 D70) | `Config`, `Backend`, `open` | `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso` | — |
+| `fireweed-umf` | Space schemas as UMF documents (API-009) and qualification/lowering of UMF transactional actions (`fireweed_umf::actions`, ADR-028, API-010) | `resources`, `export`, `load`, `derive`, `deployment`, `Semantics`, `actions` | `fireweed-dsl`, UMF | Any executor |
+| `fireweed` | Config-driven host facade selecting an executor (ADR-027 D70); optional PostgreSQL TLS (`PostgresTlsConfig` / `PostgresTlsMode`: `disable \| require \| verify`) and per-space ownership (`Backend::acquire` / `release` / `close`) | `Config`, `Backend` (`executor`, `acquire`, `release`, `close`), `open`, `PostgresTlsConfig`, `PostgresTlsMode` | `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso` | — |
 | `fireweed-cli` (binary) | Stdin/stdout JSON-lines runner (`fireweed`) for scripting and perf benchmarks | CLI binary | `fireweed`, `fireweed-dsl`, `tokio` | — |
 
 ## Running a program
@@ -70,7 +72,7 @@ and open ADR-027 questions.
 | Attribute | How it is met | How it is checked |
 |-----------|---------------|-------------------|
 | Work bounded by indexes | The index rule; sequential scans off in program transactions | Tests assert no sequential scan and few index reads over thousands of items |
-| No in-process state | Every call reads the schema and request record from the database. The Turso executor holds only what its space's single writer needs (ADR-027 §4) | Code review; no crate holds loaded rows, cached schemas or statics |
+| No in-process state | Every call reads the schema and request record from the database, except the Turso open-space lane, which parses each schema once per version and reuses it while `fw_space.version` still matches its cache (`OpenSpace.schema`, cleared whenever a schema is applied or the database closes; ADR-027 §4) | Code review; no crate holds loaded rows or statics, and the per-space cached schema handle is version-checked against `fw_space.version` before reuse (`cached_schema`, `crates/fireweed-turso/src/lib.rs`) |
 | Exact replay | Request records written in the program's transaction; horizon refusal | Replay, conflict and expiry tests |
 | Concurrency | Row locks, `SKIP LOCKED` claims, deadlock retries | Several connections claiming one queue without leasing an item twice |
 
@@ -78,4 +80,6 @@ and open ADR-027 questions.
 
 ADR-027 records the decision and the owner's rulings. Its open questions
 (PostgreSQL layout, cohorts, a narrow lease table, run retirement) are the
-remaining design work; UMF schema documents are proposed in API-009.
+remaining design work; UMF schema documents are accepted in API-009, and
+qualified UMF transactional actions lower through `fireweed_umf::actions`
+under ADR-028 and API-010.
