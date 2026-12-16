@@ -1,0 +1,1055 @@
+[system]
+id = "fireweed"
+name = "Fireweed"
+tagline = "Queues and tables for durable workflow data, changed by typed programs and UMF actions that run as plain SQL"
+repo = "telepathdata/fireweed"
+summary = "Fireweed is the headless Rust data-plane compiler and executor for Snorri and Cayce (v0.43.0, GitHub main 3a0864d87): space schemas (API-008 YAML/JSON or API-009 UMF umf.tables + fireweed.space) and atomic DSL programs or 7-profile UMF actions (API-010 / ADR-028, incl. PR #74 u32 limit bounds & outbox table) lower directly to index-bounded SQL on PostgreSQL 18 or local NVMe Turso MVCC with S3 conditional-put log shipping."
+
+[theme]
+accent = "#0F766E"
+accent_name = "Fireweed Teal"
+ground = "#F7F6F1"
+ground_name = "Field Notebook Paper"
+
+# --- System Invariants ([[pillar]] -> umf.visual invariants[]) ---
+
+[[pillar]]
+id = "inv-index-bounded"
+label = "Index-Bounded Work"
+value = "enable_seqscan = off"
+detail = "Every selection requires an equality, in, or contains access term on an indexed column (or a covering aggregate index). PostgreSQL disables sequential scans per transaction and Turso ScanProbe enforces index seeks."
+scope = ["fireweed-dsl-core", "pg-executor-store", "turso-s3-store", "dsl-program-checker", "skip-locked-claimer"]
+
+[[pillar]]
+id = "inv-zero-hidden-state"
+label = "No Hidden Process State"
+value = "DB clock & rows only"
+detail = "PgExecutor holds zero cached rows, schemas, or locks between calls; TursoExecutor holds only open space file locks, shipping state, and a version-checked schema handle per space lane."
+scope = ["pg-executor-store", "turso-s3-store", "fireweed-facade", "horizon-replay-gate"]
+
+[[pillar]]
+id = "inv-umf-typed-ir"
+label = "Zero-UTF16 Typed UMF IR"
+value = "PR #74 u32 & outbox"
+detail = "fireweed_umf::actions deserializes UMF core profiles (tx/2, sets/1, emit/1, insert/1, read/1, patch/1, merge/1) straight into umf_codegen::actions::ir, bounds set/delete limits to 0..=u32::MAX (PR #74), and stages emit rows in outbox."
+scope = ["fireweed-umf-bridge", "umf-action-lowerer", "audit-response-telemetry"]
+
+[[pillar]]
+id = "inv-space-isolation"
+label = "Per-Workflow Space Scope"
+value = "No tenant counters"
+detail = "Each space is at most one Snorri workflow or Cayce campaign; tenant-wide send caps (Dragonfly), suppression masters (Control Plane), and entity profiles/exhaust (Niflheim) stay strictly outside Fireweed."
+scope = ["snorri-workers", "cayce-campaign-host", "control-plane-dragonfly", "niflheim-exhaust-plane"]
+
+[[pillar]]
+id = "inv-token-fencing"
+label = "Token & Version Fencing"
+value = "Never time-ordered"
+detail = "settle and renew match (id, lease_token, optional version) with an unexpired lease check (IS TRUE keeping it off stale indexes); stale tokens never mutate or settle."
+scope = ["skip-locked-claimer", "lease-token-fencer", "settle-retry-deadletter"]
+
+[[pillar]]
+id = "inv-monotonic-horizon"
+label = "Horizon & Rejection Replay"
+value = "Savepoint rollback-keep"
+detail = "Recorded programs carry request_id + issued_at (<= +5m skew) and SHA-256 fingerprint; rejections roll back to SAVEPOINT program while persisting the rejection receipt until sweep advances horizon."
+scope = ["dsl-program-checker", "horizon-replay-gate", "retention-sweeper"]
+
+[[pillar]]
+id = "inv-clock-authority"
+label = "Database Clock Authority"
+value = "Lazy effective state"
+detail = "fireweed.now() defaults to the PostgreSQL transaction timestamp; fireweed::Clock supplied through open_with_clock is sampled once per PostgreSQL transaction attempt and applied with SET LOCAL fireweed.now, or once per Turso transaction. Turso retains its nondecreasing microsecond floor."
+scope = ["pg-space-queue-layout", "skip-locked-claimer", "retention-sweeper"]
+
+[[pillar]]
+id = "inv-epoch-fencing"
+label = "S3 Put-If-Absent Fence"
+value = "If-None-Match: *"
+detail = "Turso log shipping writes Takeover, Frames, BaseRef, and DeltaRef objects sequentially under <prefix>/<tenant>/<space>/log/<seq> using If-None-Match: *; higher-epoch contention permanently fences the old writer with NotOwner."
+scope = ["turso-s3-store", "turso-epoch-shipper", "audit-response-telemetry"]
+
+# --- Zones: View 1 (fireweed-overview) ---
+
+[[zone]]
+id = "tier-consumers"
+view = "fireweed-overview"
+name = "Consumer Hosts & Agent Harnesses"
+tier = 1
+role = "zone"
+caption = "Snorri workflow engine, Cayce campaign host, and UMF/CLI clients"
+
+[[zone]]
+id = "tier-language-boundary"
+view = "fireweed-overview"
+name = "Data-Plane DSL & UMF Boundary"
+tier = 2
+role = "boundary"
+caption = "Backend-neutral Executor trait, config facade, and UMF space/actions compiler"
+
+[[zone]]
+id = "tier-executors-stores"
+view = "fireweed-overview"
+name = "SQL Executors & Durable Storage"
+tier = 3
+role = "zone"
+caption = "PostgreSQL 18 schema-per-space pool and Turso MVCC + S3 conditional-put log"
+
+[[zone]]
+id = "tier-external-planes"
+view = "fireweed-overview"
+name = "Excluded External Planes (ADR-027)"
+tier = 4
+role = "foundation"
+caption = "Control Plane, Dragonfly caps, and Niflheim identity/exhaust outside Fireweed"
+
+# --- Zones: View 2 (fireweed-internals) ---
+
+[[zone]]
+id = "tier-admission"
+view = "fireweed-internals"
+name = "UMF Lowering, Checking & Replay Gate"
+tier = 1
+role = "zone"
+caption = "Zero-UTF16 action lowering, index/limit checking, and open_space replay gate"
+
+[[zone]]
+id = "tier-pqueue-claims"
+view = "fireweed-internals"
+name = "Space Layout, Claims & Guarded Writes"
+tier = 2
+role = "zone"
+caption = "q_<name>/t_<name> DDL, SKIP LOCKED claim index, and FOR SHARE / stepped guards"
+
+[[zone]]
+id = "tier-fencing-lifecycle"
+view = "fireweed-internals"
+name = "Lease Fencing, Settle & Epoch Shipping"
+tier = 3
+role = "zone"
+caption = "Token/version fencing, retry/release transitions, and Turso S3 epoch puts"
+
+[[zone]]
+id = "tier-sweep-telemetry"
+view = "fireweed-internals"
+name = "Sweep, Horizon & Response Audit"
+tier = 4
+role = "zone"
+caption = "Materialized bounded sweep, horizon pruning, and typed StatementResult / ActionOutcome"
+
+# --- Elements: View 1 (fireweed-overview) ---
+
+[[element]]
+id = "snorri-workers"
+name = "Snorri Workflow Engine"
+detail = "Instances, awaits, effects & Deferred"
+kind = "external"
+system = "snorri"
+provider = "rust"
+status = "built"
+tier = 1
+zone = "tier-consumers"
+job = "Runs durable workflow transitions, at-most-once effect dispatch, and re-entry tables over a per-workflow Fireweed space."
+evidence = [
+  { path = "docs/helix/02-design/consumer-mappings.md", contains = "At-most-once effect dispatch" },
+  { path = "docs/helix/02-design/contracts/API-008-data-plane-dsl.md", contains = "max_attempts: unlimited" },
+]
+
+[[element]]
+id = "cayce-campaign-host"
+name = "Cayce Campaign Host"
+detail = "Suppression sync, entity guards & UI reads"
+kind = "external"
+system = "cayce"
+provider = "user"
+status = "built"
+tier = 1
+zone = "tier-consumers"
+job = "Propagates D54 suppression tables with host_cursors, runs not-exists entity guards, and serves Calm Sheet via declared reads."
+evidence = [
+  { path = "docs/helix/02-design/consumer-mappings.md", contains = "host_cursors" },
+  { path = "docs/helix/02-design/adr/ADR-027-data-plane-interface-is-the-implementation-boundary.md", contains = "Cayce reads queue data only through versioned, named, declared reads" },
+]
+
+[[element]]
+id = "umf-cli-harnesses"
+name = "UMF Consumers & CLI"
+detail = "fireweed-cli JSONL & UMF action callers"
+kind = "person"
+provider = "umf"
+status = "built"
+tier = 1
+zone = "tier-consumers"
+job = "Invokes portable umf.actions.* payloads (API-010) or runs JSON-line benchmarks via fireweed --config."
+evidence = [
+  { path = "crates/fireweed-cli/src/main.rs", contains = "usage: fireweed --config FILE" },
+  { path = "crates/fireweed-umf/src/actions.rs", contains = "pub struct Invocation" },
+]
+
+[[element]]
+id = "fireweed-dsl-core"
+name = "fireweed-dsl & Executor"
+detail = "Typed AST, index checker & Executor trait"
+kind = "container"
+owner = "fireweed"
+provider = "rust"
+status = "built"
+tier = 2
+zone = "tier-language-boundary"
+drilldown = "fireweed-internals"
+job = "Defines Schema, Program, Statement, Response::statement_result, and the 5-method Executor trait with zero DB drivers."
+evidence = [
+  { path = "crates/fireweed-dsl/src/executor.rs", contains = "pub trait Executor: Send + Sync" },
+  { path = "crates/fireweed-dsl/src/check.rs", contains = "pub const MAX_STATEMENTS: usize = 64;" },
+]
+
+[[element]]
+id = "fireweed-facade"
+name = "fireweed Host Facade"
+detail = "YAML Config -> Arc<dyn Executor> + grants"
+kind = "container"
+owner = "fireweed"
+provider = "rust"
+status = "built"
+tier = 2
+zone = "tier-language-boundary"
+job = "Selects PgExecutor (with rustls TLS) or TursoExecutor from YAML config and exposes acquire/release/close."
+evidence = [
+  { path = "crates/fireweed/src/lib.rs", contains = "pub fn open(config: &Config) -> Result<Backend, Error>" },
+  { path = "crates/fireweed/src/lib.rs", contains = "pub enum PostgresTlsMode" },
+]
+
+[[element]]
+id = "fireweed-clock"
+name = "Injectable Executor Clock"
+detail = "fireweed::Clock + open_with_clock"
+kind = "container"
+owner = "fireweed"
+provider = "rust"
+status = "built"
+tier = 2
+zone = "tier-language-boundary"
+job = "Supplies one authoritative instant per transaction attempt to both executors for claims, leases, request admission, and sweep."
+evidence = [
+  { path = "crates/fireweed/src/lib.rs", contains = "pub use fireweed_dsl::time::Clock;" },
+  { path = "crates/fireweed/src/lib.rs", contains = "pub fn open_with_clock(config: &Config, clock: Clock) -> Result<Backend, Error>" },
+  { path = "crates/fireweed-postgres/src/lib.rs", contains = "SET LOCAL fireweed.now" },
+  { path = "crates/fireweed-turso/src/lib.rs", contains = "let at = clock();" },
+]
+
+[[element]]
+id = "fireweed-umf-bridge"
+name = "fireweed-umf Bridge"
+detail = "fireweed.space + 7 UMF action profiles"
+kind = "container"
+owner = "fireweed"
+provider = "umf"
+status = "built"
+tier = 2
+zone = "tier-language-boundary"
+drilldown = "fireweed-internals"
+job = "Compiles UMF core 0.10 schemas and lowers umf.actions.* + fireweed.actions programs directly to API-008 via umf_codegen::actions::ir."
+evidence = [
+  { path = "crates/fireweed-umf/src/lib.rs", contains = "pub const EXTENSION_ID: &str = \"fireweed.space\";" },
+  { path = "crates/fireweed-umf/src/lib.rs", contains = "pub const ACTIONS_EXTENSION_ID: &str = \"fireweed.actions\";" },
+  { path = "crates/fireweed-umf/tests/actions_tx.rs", contains = "fn lower_action_refuses_limits_that_do_not_fit_u32()" },
+]
+
+[[element]]
+id = "pg-executor-store"
+name = "PgExecutor + PostgreSQL 18"
+detail = "Schema-per-space fws_<id> & SKIP LOCKED"
+kind = "store"
+owner = "fireweed"
+provider = "postgres"
+status = "built"
+tier = 3
+zone = "tier-executors-stores"
+drilldown = "fireweed-internals"
+job = "Runs unprepared text-bound SQL over fws_<id> tables with fillfactor=80, enable_seqscan=off, and 5s lock/statement timeouts."
+evidence = [
+  { path = "crates/fireweed-postgres/src/lib.rs", contains = "SET LOCAL enable_seqscan = off;" },
+  { path = "crates/fireweed-postgres/src/ddl.rs", contains = "CREATE TABLE IF NOT EXISTS fireweed.spaces" },
+]
+
+[[element]]
+id = "turso-s3-store"
+name = "TursoExecutor + S3 Log"
+detail = "Single-writer MVCC + If-None-Match S3"
+kind = "store"
+owner = "fireweed"
+provider = "s3"
+status = "built"
+tier = 3
+zone = "tier-executors-stores"
+drilldown = "fireweed-internals"
+job = "Executes per-space lanes on local NVMe Turso MVCC with async 4 MiB passive checkpoints and 16 MiB S3 frame/image generations."
+evidence = [
+  { path = "crates/fireweed-turso/src/lib.rs", contains = "const PASSIVE_CHECKPOINT_BYTES: u64 = 4 << 20;" },
+  { path = "crates/fireweed-turso/src/ship.rs", contains = "pub trait LogStore: Send + Sync" },
+]
+
+[[element]]
+id = "control-plane-dragonfly"
+name = "Control Plane & Dragonfly"
+detail = "Tenant caps, grants & suppression master"
+kind = "external"
+provider = "external"
+status = "built"
+tier = 4
+zone = "tier-external-planes"
+job = "Stores tenant config, suppression masters, Turso space placement epochs, and cross-workflow Dragonfly counters."
+evidence = [
+  { path = "docs/helix/02-design/adr/ADR-027-data-plane-interface-is-the-implementation-boundary.md", contains = "Fireweed holds no tenant-wide counters" },
+  { path = "docs/helix/02-design/architecture.md", contains = "Dragonfly" },
+]
+
+[[element]]
+id = "niflheim-exhaust-plane"
+name = "Niflheim Exhaust & Identity"
+detail = "Entity resolution, profiles & raw logs"
+kind = "external"
+system = "niflheim"
+provider = "external"
+status = "built"
+tier = 4
+zone = "tier-external-planes"
+job = "Owns tenant-wide identity graphs, historical exhaust, and contact-keyed inbound webhooks."
+evidence = [
+  { path = "docs/helix/02-design/adr/ADR-027-data-plane-interface-is-the-implementation-boundary.md", contains = "Entity resolution, profiles and enrichment are Niflheim's." },
+]
+
+# --- Elements: View 2 (fireweed-internals) ---
+
+[[element]]
+id = "umf-action-lowerer"
+name = "UMF Action & Schema Lowerer"
+detail = "Typed IR, u32 limit guard & outbox"
+kind = "container"
+owner = "fireweed"
+provider = "umf"
+status = "built"
+tier = 1
+zone = "tier-admission"
+job = "Checks executor capabilities, lowers 7 portable umf.actions.* profiles + fireweed.actions effects, and enforces PR #74 0..=u32::MAX limits."
+evidence = [
+  { path = "crates/fireweed-umf/src/actions.rs", contains = "pub const OUTBOX_TABLE: &str = \"outbox\";" },
+  { path = "crates/fireweed-umf/src/actions.rs", contains = "pub fn check_admission(" },
+  { path = "crates/fireweed-umf/src/actions.rs", contains = "pub fn lower_action_doc(" },
+  { path = "crates/fireweed-umf/src/actions.rs", contains = "pub fn lower_fireweed_action(" },
+  { path = "docs/helix/02-design/contracts/API-010-umf-actions-qualification.md", contains = "refuses a `limit` that is not an integer from 0 to `u32::MAX`" },
+]
+
+[[element]]
+id = "dsl-program-checker"
+name = "DSL Checker & Limits Gate"
+detail = "Index rule, types, 8 MiB & 64 stmts"
+kind = "container"
+owner = "fireweed"
+provider = "rust"
+status = "built"
+tier = 1
+zone = "tier-admission"
+job = "Resolves parameters and operands with zero implicit casts, rejects unindexed predicates, and enforces request_id omission rules (D72)."
+evidence = [
+  { path = "crates/fireweed-dsl/src/check.rs", contains = "pub const MAX_UPDATE: u32 = 10_000;" },
+  { path = "crates/fireweed-dsl/src/check.rs", contains = "pub const MAX_PROGRAM_BYTES: usize = 8 << 20;" },
+  { path = "crates/fireweed-dsl/src/doc.rs", contains = "pub fn allows_no_request_id(&self) -> bool" },
+]
+
+[[element]]
+id = "horizon-replay-gate"
+name = "open_space & Replay Gate"
+detail = "fw_requests, +5m skew & savepoints"
+kind = "container"
+owner = "fireweed"
+provider = "postgres"
+status = "built"
+tier = 1
+zone = "tier-admission"
+job = "Refuses expired/future-skewed issued_at, checks SHA-256 fingerprint conflicts, replays claims, and rolls back rejections to SAVEPOINT program."
+evidence = [
+  { path = "crates/fireweed-postgres/src/ddl.rs", contains = "CREATE OR REPLACE FUNCTION fireweed.open_space" },
+  { path = "crates/fireweed-postgres/src/lib.rs", contains = "ROLLBACK TO SAVEPOINT program" },
+]
+
+[[element]]
+id = "pg-space-queue-layout"
+name = "Space Tables & Index Layout"
+detail = "q_<name>, t_<name>, fw_versions & GIN"
+kind = "store"
+owner = "fireweed"
+provider = "postgres"
+status = "built"
+tier = 2
+zone = "tier-pqueue-claims"
+job = "Generates fillfactor=80 queue tables, keyed/sequenced tables, partial due_at/finished_at indexes, GIN or Turso x_ side tables, and fw_versions."
+evidence = [
+  { path = "crates/fireweed-postgres/src/ddl.rs", contains = "CREATE TABLE {t}" },
+  { path = "crates/fireweed-postgres/src/ddl.rs", contains = 'fw_versions;' },
+  { path = "crates/fireweed-turso/src/ddl.rs", contains = "pub fn set_table(object_table: &str, field: &str)" },
+]
+
+[[element]]
+id = "skip-locked-claimer"
+name = "SKIP LOCKED Queue Claimer"
+detail = "(due_at, priority, id) + DB clock"
+kind = "container"
+owner = "fireweed"
+provider = "postgres"
+status = "built"
+tier = 2
+zone = "tier-pqueue-claims"
+job = "Claims active or lease-expired items in (due_at, priority, id) order via FOR UPDATE SKIP LOCKED while skipping paused queues."
+evidence = [
+  { path = "crates/fireweed-postgres/src/run.rs", contains = "FOR UPDATE SKIP LOCKED" },
+  { path = "crates/fireweed-postgres/src/run.rs", contains = "lease_token = gen_random_uuid()::text" },
+  { path = "crates/fireweed-postgres/src/ddl.rs", contains = "CREATE OR REPLACE FUNCTION fireweed.now()" },
+]
+
+[[element]]
+id = "guarded-table-mutator"
+name = "Guarded & Stepped Mutator"
+detail = "FOR SHARE, step_by: key & merge"
+kind = "container"
+owner = "fireweed"
+provider = "rust"
+status = "built"
+tier = 2
+zone = "tier-pqueue-claims"
+job = "Runs expect guards, on_limit: step cursor pagination (step_by: id | key), JSON patches, and add_only/non_decreasing merge convergence."
+evidence = [
+  { path = "crates/fireweed-postgres/src/run.rs", contains = "LIMIT {cap} FOR SHARE" },
+  { path = "crates/fireweed-dsl/src/doc.rs", contains = "pub enum StepOrder" },
+  { path = "crates/fireweed-dsl/src/doc.rs", contains = "pub enum MergeRule" },
+]
+
+[[element]]
+id = "lease-token-fencer"
+name = "Lease Token & Version Fencer"
+detail = "Unified renew, per-item params & IS TRUE"
+kind = "container"
+owner = "fireweed"
+provider = "rust"
+status = "built"
+tier = 3
+zone = "tier-fencing-lifecycle"
+job = "Fences renew and settle updates by (id, lease_token, version) and keeps HOT updates off the claim index when lease is omitted."
+evidence = [
+  { path = "crates/fireweed-dsl/src/doc.rs", contains = "pub struct Renew" },
+  { path = "crates/fireweed-dsl/src/doc.rs", contains = "pub enum LeaseStatus" },
+  { path = "docs/helix/02-design/postgres-executor.md", contains = "IS TRUE" },
+]
+
+[[element]]
+id = "settle-retry-deadletter"
+name = "Settle, Retry & Dead-Letter"
+detail = "complete | fail | retry | release"
+kind = "container"
+owner = "fireweed"
+provider = "rust"
+status = "built"
+tier = 3
+zone = "tier-fencing-lifecycle"
+job = "Transitions items on complete, fail, max_attempts-checked retry, or non-charging release (attempts - 1), and retries PG deadlocks 5x."
+evidence = [
+  { path = "crates/fireweed-postgres/src/run.rs", contains = "attempts = greatest(o.attempts - 1, 0)" },
+  { path = "crates/fireweed-postgres/src/lib.rs", contains = "const RETRIES: usize = 5;" },
+]
+
+[[element]]
+id = "turso-epoch-shipper"
+name = "Turso Epoch & S3 Shipper"
+detail = "Space lane, 16 MiB base/delta & fence"
+kind = "store"
+owner = "fireweed"
+provider = "s3"
+status = "built"
+tier = 3
+zone = "tier-fencing-lifecycle"
+job = "Streams MVCC log frames and 16 MiB page-delta images to S3 with If-None-Match: * and fails fenced writers with NotOwner."
+evidence = [
+  { path = "crates/fireweed-turso/src/ship.rs", contains = "If-None-Match: *" },
+  { path = "crates/fireweed-turso/src/ship.rs", contains = "InstanceSuperseded" },
+  { path = "crates/fireweed/src/lib.rs", contains = "pub fn acquire(&self, tenant: &str, space: &str, epoch: u64)" },
+]
+
+[[element]]
+id = "retention-sweeper"
+name = "Bounded Sweep & Horizon"
+detail = "WITH s AS MATERIALIZED + horizon"
+kind = "container"
+owner = "fireweed"
+provider = "postgres"
+status = "built"
+tier = 4
+zone = "tier-sweep-telemetry"
+job = "Materializes batch-capped lease expiries, deletes expired items/rows, and monotonically advances fireweed.spaces.horizon."
+evidence = [
+  { path = "crates/fireweed-postgres/src/run.rs", contains = "WITH s AS MATERIALIZED" },
+  { path = "crates/fireweed-postgres/src/run.rs", contains = "UPDATE fireweed.spaces SET horizon = greatest(horizon" },
+  { path = "crates/fireweed-dsl/src/executor.rs", contains = "pub struct Swept" },
+]
+
+[[element]]
+id = "audit-response-telemetry"
+name = "Response & Telemetry Seam"
+detail = "StatementResult + tracing hook gap"
+kind = "container"
+owner = "fireweed"
+provider = "rust"
+status = "decided"
+tier = 4
+zone = "tier-sweep-telemetry"
+job = "Decodes typed StatementResult, ActionOutcome, and Durability; runtime tracing/metrics hooks are an identified gap to add."
+evidence = [
+  { path = "crates/fireweed-dsl/src/doc.rs", contains = "pub fn committed_at_least(&self, minimum: Durability) -> bool" },
+  { path = "crates/fireweed-dsl/src/doc.rs", contains = "pub fn statement_result(" },
+  { path = "crates/fireweed-umf/src/actions.rs", contains = "pub fn decode_action_response(" },
+]
+
+# --- Relations: View 1 (fireweed-overview) ---
+
+[[relation]]
+id = "e-snorri-dsl"
+from = "snorri-workers"
+to = "fireweed-dsl-core"
+label = "Arc<dyn Executor>"
+kind = "action"
+status = "built"
+why = "Snorri depends solely on fireweed-dsl and executes instance/input/effect programs atomically per workflow space."
+evidence = [
+  { path = "docs/helix/02-design/adr/ADR-027-data-plane-interface-is-the-implementation-boundary.md", contains = "A consumer depends on `fireweed-dsl` only and holds an `Arc<dyn Executor>`" },
+]
+
+[[relation]]
+id = "e-cayce-dsl"
+from = "cayce-campaign-host"
+to = "fireweed-dsl-core"
+label = "Programs & Reads"
+kind = "action"
+status = "built"
+why = "Cayce writes D54 suppression merges and serves Calm Sheet UI lists/counts solely through declared reads."
+evidence = [
+  { path = "docs/helix/02-design/consumer-mappings.md", contains = "Declared reads." },
+]
+
+[[relation]]
+id = "e-cayce-facade"
+from = "cayce-campaign-host"
+to = "fireweed-facade"
+label = "Config & Grants"
+kind = "control"
+status = "built"
+why = "Host binaries open PostgreSQL or Turso from YAML via fireweed::open and manage Turso space epoch grants."
+evidence = [
+  { path = "crates/fireweed/src/lib.rs", contains = "pub fn release(&self, tenant: &str, space: &str) -> Result<(), Error>" },
+]
+
+[[relation]]
+id = "e-umf-bridge"
+from = "umf-cli-harnesses"
+to = "fireweed-umf-bridge"
+label = "UMF Docs"
+kind = "data"
+status = "built"
+why = "UMF consumers supply umf.tables + fireweed.space schemas and typed umf.actions.* invocation payloads."
+evidence = [
+  { path = "docs/helix/02-design/contracts/API-009-umf-space-documents.md", contains = "The crate `fireweed-umf` implements this contract" },
+]
+
+[[relation]]
+id = "e-cli-facade"
+from = "umf-cli-harnesses"
+to = "fireweed-facade"
+label = "CLI"
+kind = "action"
+status = "built"
+why = "fireweed-cli streams apply_schema, execute, execute_batch, sweep, acquire, and release over stdin/stdout."
+evidence = [
+  { path = "crates/fireweed-cli/src/main.rs", contains = "let backend = Arc::new(fireweed::open(&cfg)?);" },
+]
+
+[[relation]]
+id = "e-bridge-dsl"
+from = "fireweed-umf-bridge"
+to = "fireweed-dsl-core"
+label = "DSL IR"
+kind = "data"
+status = "built"
+why = "fireweed-umf lowers UMF schemas and action IR into fireweed_dsl::Schema and Program without UTF-16 hot-path trees."
+evidence = [
+  { path = "crates/fireweed-umf/src/actions.rs", contains = "pub struct ActionLowering" },
+]
+
+[[relation]]
+id = "e-facade-clock"
+from = "fireweed-facade"
+to = "fireweed-clock"
+label = "open_with_clock"
+kind = "control"
+status = "built"
+why = "The facade accepts a shared RFC 3339 callback and injects it into the selected executor."
+evidence = [
+  { path = "crates/fireweed/src/lib.rs", contains = "pub fn open_with_clock(config: &Config, clock: Clock) -> Result<Backend, Error>" },
+]
+
+[[relation]]
+id = "e-facade-pg"
+from = "fireweed-facade"
+to = "pg-executor-store"
+label = "Open PG"
+kind = "control"
+status = "built"
+why = "Opens PgExecutor with Disable/Require/Verify rustls TLS and max_idle connection pooling."
+evidence = [
+  { path = "crates/fireweed/src/lib.rs", contains = "fn open_postgres(c: &PostgresConfig, clock: Option<Clock>) -> Result<Backend, Error>" },
+]
+
+[[relation]]
+id = "e-facade-turso"
+from = "fireweed-facade"
+to = "turso-s3-store"
+label = "Open Turso"
+kind = "control"
+status = "built"
+why = "Opens TursoExecutor with DirLogStore or S3LogStore shipping and Ownership::Granted vs All."
+evidence = [
+  { path = "crates/fireweed/src/lib.rs", contains = "fn open_turso(c: &TursoConfig, clock: Option<Clock>) -> Result<Backend, Error>" },
+]
+
+[[relation]]
+id = "e-dsl-pg"
+from = "fireweed-dsl-core"
+to = "pg-executor-store"
+label = "PG SQL"
+kind = "action"
+status = "built"
+why = "Runs verified programs as single PostgreSQL 18 transactions over fws_<id> schemas."
+evidence = [
+  { path = "crates/fireweed-postgres/src/lib.rs", contains = "pub async fn execute(c: &mut Client, tenant: &str, space: &str, p: &Program) -> Result<Response>" },
+]
+
+[[relation]]
+id = "e-dsl-turso"
+from = "fireweed-dsl-core"
+to = "turso-s3-store"
+label = "Turso SQL"
+kind = "action"
+status = "built"
+why = "Runs the identical conformance-checked programs on single-writer Turso MVCC per space."
+evidence = [
+  { path = "crates/fireweed-turso/src/executor.rs", contains = "executor!(TursoExecutor);" },
+]
+
+[[relation]]
+id = "e-forbid-raw-sql"
+from = "cayce-campaign-host"
+to = "pg-executor-store"
+label = "No Raw SQL"
+kind = "forbidden"
+status = "built"
+why = "Consumers never issue raw SQL, ad-hoc unindexed queries, or cross-table joins against engine tables (ADR-027 D10/D12)."
+evidence = [
+  { path = "docs/helix/02-design/adr/ADR-027-data-plane-interface-is-the-implementation-boundary.md", contains = "No SQL from consumers." },
+]
+
+[[relation]]
+id = "e-cayce-dragonfly"
+from = "cayce-campaign-host"
+to = "control-plane-dragonfly"
+label = "Send Caps & Masters"
+kind = "data"
+presentation = "implicit"
+status = "built"
+why = "Cayce reads suppression masters from the control plane and enforces cross-workflow send caps in Dragonfly."
+evidence = [
+  { path = "docs/helix/02-design/adr/ADR-027-data-plane-interface-is-the-implementation-boundary.md", contains = "The master list, with its per-account event sequence," },
+]
+
+[[relation]]
+id = "e-snorri-niflheim"
+from = "snorri-workers"
+to = "niflheim-exhaust-plane"
+label = "Archive & Inbound"
+kind = "data"
+presentation = "implicit"
+status = "built"
+why = "Full workflow exhaust and contact-keyed inbound webhooks route to Niflheim rather than Fireweed spaces."
+evidence = [
+  { path = "docs/helix/02-design/consumer-mappings.md", contains = "Full history goes to Niflheim." },
+]
+
+[[relation]]
+id = "e-forbid-tenant-counters"
+from = "fireweed-dsl-core"
+to = "control-plane-dragonfly"
+label = "No Tenant Counters"
+kind = "forbidden"
+presentation = "implicit"
+status = "built"
+why = "Fireweed spaces are strictly per-workflow/per-campaign; tenant-wide counters stay in Dragonfly (ADR-027 D45/D49)."
+evidence = [
+  { path = "docs/helix/02-design/adr/ADR-027-data-plane-interface-is-the-implementation-boundary.md", contains = "and nothing in these specs describes it (D45–D49)." },
+]
+
+[[relation]]
+id = "e-forbid-exhaust-blobs"
+from = "pg-executor-store"
+to = "niflheim-exhaust-plane"
+label = "No Large Blobs"
+kind = "forbidden"
+presentation = "implicit"
+status = "built"
+why = "Fireweed stores short-lived state and small references, never unbounded payload blobs or tenant analytics."
+evidence = [
+  { path = "docs/helix/02-design/adr/ADR-027-data-plane-interface-is-the-implementation-boundary.md", contains = "not stored (D16); a field holds a reference." },
+]
+
+# --- Relations: View 2 (fireweed-internals) ---
+
+[[relation]]
+id = "ei-umf-check"
+from = "umf-action-lowerer"
+to = "dsl-program-checker"
+label = "Lowered Program"
+kind = "data"
+status = "built"
+why = "lower_action_doc and lower_fireweed_action emit a single API-008 Program validated by check::request."
+evidence = [
+  { path = "crates/fireweed-umf/src/actions.rs", contains = "pub struct ActionLowering" },
+]
+
+[[relation]]
+id = "ei-check-gate"
+from = "dsl-program-checker"
+to = "horizon-replay-gate"
+label = "SHA-256 + Limits"
+kind = "control"
+status = "built"
+why = "check::request enforces 8 MiB/64 statements, validates RFC 3339 issued_at, and computes the canonical SHA-256 fingerprint."
+evidence = [
+  { path = "crates/fireweed-postgres/src/lib.rs", contains = "let request = check::request(p)?;" },
+]
+
+[[relation]]
+id = "ei-umf-layout"
+from = "umf-action-lowerer"
+to = "pg-space-queue-layout"
+label = "Schema & Outbox"
+kind = "data"
+status = "built"
+why = "schema_from_record_decls compiles UMF records, reads, user id columns (f_id), and optional outbox table DDL."
+evidence = [
+  { path = "crates/fireweed-umf/src/actions.rs", contains = "pub fn schema_from_record_decls(" },
+]
+
+[[relation]]
+id = "ei-gate-claim"
+from = "horizon-replay-gate"
+to = "skip-locked-claimer"
+label = "Tx + Clock"
+kind = "control"
+status = "built"
+why = "Passes open space metadata and transaction clock inside SAVEPOINT program to SKIP LOCKED claim queries."
+evidence = [
+  { path = "crates/fireweed-postgres/src/lib.rs", contains = "SAVEPOINT program" },
+]
+
+[[relation]]
+id = "ei-gate-mutate"
+from = "horizon-replay-gate"
+to = "guarded-table-mutator"
+label = "Savepoint Writes"
+kind = "action"
+status = "built"
+why = "Executes insert, update, delete, assert, select, and read sequentially inside one atomic transaction."
+evidence = [
+  { path = "crates/fireweed-postgres/src/lib.rs", contains = "if !results.push(run::statement(tx, sp, st).await?) {" },
+]
+
+[[relation]]
+id = "ei-layout-claim"
+from = "pg-space-queue-layout"
+to = "skip-locked-claimer"
+label = "Partial Claim Index"
+kind = "data"
+status = "built"
+why = "Partial index (due_at, priority, id) WHERE state IN ('pending', 'leased') bounds claim seeks regardless of sleeping/done rows."
+evidence = [
+  { path = "crates/fireweed-postgres/src/ddl.rs", contains = "(due_at, priority{desc}, id)" },
+]
+
+[[relation]]
+id = "ei-forbid-direct-lease"
+from = "guarded-table-mutator"
+to = "lease-token-fencer"
+label = "No Forged Tokens"
+kind = "forbidden"
+status = "built"
+why = "Generic update cannot set lease_owner, lease_token, or attempts; only claim/settle/renew modify active leases."
+evidence = [
+  { path = "docs/helix/02-design/contracts/API-008-data-plane-dsl.md", contains = "Only `claim`, `settle` and `renew` write lease columns" },
+]
+
+[[relation]]
+id = "ei-claim-fencer"
+from = "skip-locked-claimer"
+to = "lease-token-fencer"
+label = "id + lease_token"
+kind = "action"
+status = "built"
+why = "claim grants fresh random lease tokens and version bumps used by fenced renew and settle batches."
+evidence = [
+  { path = "crates/fireweed-postgres/src/run.rs", contains = "async fn claim(tx: &Transaction<'_>, sp: &Space, c: &RClaim) -> R" },
+]
+
+[[relation]]
+id = "ei-fencer-settle"
+from = "lease-token-fencer"
+to = "settle-retry-deadletter"
+label = "Fenced Outcome"
+kind = "action"
+status = "built"
+why = "Token and optional version checks gate terminal settlement, retry backoff, or attempt-refunding release."
+evidence = [
+  { path = "crates/fireweed-postgres/src/run.rs", contains = "async fn lease_update(" },
+]
+
+[[relation]]
+id = "ei-mutate-ship"
+from = "guarded-table-mutator"
+to = "turso-epoch-shipper"
+label = "MVCC Log Frames"
+kind = "data"
+status = "built"
+why = "Committed mutations queue contiguous Turso space.db-log byte ranges for background S3 shipping."
+evidence = [
+  { path = "crates/fireweed-turso/src/ship.rs", contains = "A byte range of the local log, shipped straight from the file." },
+]
+
+[[relation]]
+id = "ei-settle-sweep"
+from = "settle-retry-deadletter"
+to = "retention-sweeper"
+label = "finished_at TTL"
+kind = "data"
+status = "built"
+why = "Settled complete/failed items stamp finished_at so bounded sweep batches prune rows after queue retention."
+evidence = [
+  { path = "crates/fireweed-postgres/src/run.rs", contains = "let done = aged(\"finished_at\");" },
+]
+
+[[relation]]
+id = "ei-settle-resp"
+from = "settle-retry-deadletter"
+to = "audit-response-telemetry"
+label = "StatementResult"
+kind = "return"
+status = "built"
+why = "Returns per-item Applied/Stale statuses, new versions, and compact claim snapshots."
+evidence = [
+  { path = "crates/fireweed-dsl/src/doc.rs", contains = "StatementResult::LeaseItems" },
+]
+
+[[relation]]
+id = "ei-ship-resp"
+from = "turso-epoch-shipper"
+to = "audit-response-telemetry"
+label = "Durability Tier"
+kind = "data"
+status = "built"
+why = "Reports FireAndForget, Tracked, or Durable (only after S3 put confirmation) or NotOwner/RetryLater errors."
+evidence = [
+  { path = "crates/fireweed-turso/src/lib.rs", contains = "[`ship::Shipping`] a `durable` program reaches `tracked`." },
+]
+
+[[relation]]
+id = "ei-sweep-horizon"
+from = "retention-sweeper"
+to = "horizon-replay-gate"
+label = "Horizon"
+kind = "return"
+status = "built"
+why = "Sweep advances fireweed.spaces.horizon atomically before deleting old fw_requests so pruned request_ids always refuse with RequestExpired."
+evidence = [
+  { path = "crates/fireweed-postgres/src/ddl.rs", contains = "IF p_issued < greatest(hz, fireweed.now() - retention * interval '1 millisecond') THEN" },
+]
+
+[[relation]]
+id = "ei-forbid-unbounded-scan"
+from = "dsl-program-checker"
+to = "pg-space-queue-layout"
+label = "No Seq Scan"
+kind = "forbidden"
+presentation = "implicit"
+status = "built"
+why = "The checker rejects predicates lacking an equality/in/contains access term and PostgreSQL executes with enable_seqscan = off."
+evidence = [
+  { path = "crates/fireweed-dsl/src/check.rs", contains = "a claim's where needs an access term (API-008 §Index rule)" },
+]
+
+# --- Journeys & Views ---
+
+[[journey]]
+id = "flow-snorri-at-most-once"
+title = "1. Snorri At-Most-Once Effect Dispatch"
+takeaway = "Claim tracked without request_id, fence dispatch intent durably with request_id + renew, then execute and settle."
+
+[[journey.step]]
+from = "snorri-workers"
+to = "fireweed-dsl-core"
+label = "Claim effects at tracked without request_id"
+
+[[journey.step]]
+from = "fireweed-dsl-core"
+to = "pg-executor-store"
+label = "Record durable dispatch intent via fenced renew + per-item params"
+
+[[journey.step]]
+from = "snorri-workers"
+to = "niflheim-exhaust-plane"
+label = "Archive full transition history to Niflheim after durable settle"
+
+[[journey]]
+id = "flow-cayce-suppression-and-reads"
+title = "2. Cayce Suppression Sync & Declared Reads"
+takeaway = "Cayce mirrors control-plane suppression masters into each workflow space via on_conflict: merge and queries UI counts via declared reads."
+
+[[journey.step]]
+from = "cayce-campaign-host"
+to = "control-plane-dragonfly"
+label = "Read suppression master deltas and send caps outside Fireweed"
+
+[[journey.step]]
+from = "cayce-campaign-host"
+to = "fireweed-dsl-core"
+label = "Apply batched insert on_conflict: merge into suppression + host_cursors"
+
+[[journey.step]]
+from = "fireweed-dsl-core"
+to = "pg-executor-store"
+label = "Execute versioned Statement::Read counts over indexed columns"
+
+[[journey]]
+id = "flow-umf-actions-and-fencing"
+title = "3. UMF Actions & Turso Epoch Grant Flow"
+takeaway = "UMF action docs validate u32 limits (PR #74), lower to API-008 programs, and run on PostgreSQL or granted Turso+S3 spaces."
+
+[[journey.step]]
+from = "umf-cli-harnesses"
+to = "fireweed-umf-bridge"
+label = "Submit UMF ActionDoc + InvokeRequest via fireweed_umf::actions"
+
+[[journey.step]]
+from = "fireweed-umf-bridge"
+to = "fireweed-dsl-core"
+label = "Validate u32 bounds and lower to single API-008 Program with outbox"
+
+[[journey.step]]
+from = "fireweed-dsl-core"
+to = "turso-s3-store"
+label = "Commit on granted space lane and ship log frame to S3 with If-None-Match"
+
+[[journey]]
+id = "flow-claim-renew-settle-retry"
+title = "1. Claim -> Fenced Renew -> Settle & Sweep"
+takeaway = "Database clock and partial claim index drive SKIP LOCKED claims, HOT-friendly renew, and bounded sweep."
+
+[[journey.step]]
+from = "horizon-replay-gate"
+to = "skip-locked-claimer"
+label = "Open space transaction at DB clock and claim due items"
+
+[[journey.step]]
+from = "skip-locked-claimer"
+to = "lease-token-fencer"
+label = "Renew lease or patch fields/body fenced by (id, token, version)"
+
+[[journey.step]]
+from = "lease-token-fencer"
+to = "settle-retry-deadletter"
+label = "Settle complete/fail/retry/release and return LeaseItems"
+
+[[journey.step]]
+from = "settle-retry-deadletter"
+to = "retention-sweeper"
+label = "Prune expired items and advance horizon monotonically"
+
+[[journey]]
+id = "flow-umf-tx2-emit-rollback"
+title = "2. UMF tx/2, emit/1 Rollback & Replay"
+takeaway = "Outbox emit stages alongside sets/insert/patch writes and rolls back to SAVEPOINT program on expect_unmet while recording rejection."
+
+[[journey.step]]
+from = "umf-action-lowerer"
+to = "dsl-program-checker"
+label = "Check admission, validate u32 limits, and stage outbox insert"
+
+[[journey.step]]
+from = "dsl-program-checker"
+to = "horizon-replay-gate"
+label = "Record request_id + SHA-256 fingerprint under SAVEPOINT program"
+
+[[journey.step]]
+from = "horizon-replay-gate"
+to = "guarded-table-mutator"
+label = "Evaluate FOR SHARE guards; rollback savepoint if expect_unmet"
+
+[[journey.step]]
+from = "settle-retry-deadletter"
+to = "audit-response-telemetry"
+label = "Persist rejection receipt in fw_requests and decode ActionOutcome"
+
+[[journey]]
+id = "flow-turso-s3-epoch-fence"
+title = "3. Turso NVMe + S3 Epoch Fencing"
+takeaway = "Single-writer lanes ship contiguous log frames and 16 MiB base/delta checkpoints; higher-epoch conflicts fence immediately."
+
+[[journey.step]]
+from = "guarded-table-mutator"
+to = "turso-epoch-shipper"
+label = "Append space.db-log frames after local NVMe fsync (tracked)"
+
+[[journey.step]]
+from = "turso-epoch-shipper"
+to = "audit-response-telemetry"
+label = "Acknowledge durable after S3 If-None-Match put or return NotOwner"
+
+[[view]]
+id = "fireweed-overview"
+title = "Fireweed System & Consumer Boundary Architecture"
+question = "How do Snorri, Cayce, UMF consumers, the DSL/UMF boundary, PostgreSQL 18 / Turso+S3 executors, and excluded external planes fit together?"
+takeaway = "Consumers interact solely through typed DSL programs or UMF actions over Arc<dyn Executor>, never raw SQL or tenant counters, while PostgreSQL 18 and Turso+S3 pass one conformance boundary."
+elements = [
+  "snorri-workers",
+  "cayce-campaign-host",
+  "umf-cli-harnesses",
+  "fireweed-dsl-core",
+  "fireweed-facade",
+  "fireweed-clock",
+  "fireweed-umf-bridge",
+  "pg-executor-store",
+  "turso-s3-store",
+  "control-plane-dragonfly",
+  "niflheim-exhaust-plane",
+]
+
+[[view]]
+id = "fireweed-internals"
+title = "Fireweed Durable Queue, Lease Fencing & UMF Action Internals"
+question = "How do UMF action lowering, index/limit checking, horizon replay, SKIP LOCKED claims, lease fencing, and S3 epoch shipping operate inside a single transaction?"
+takeaway = "Every program passes static limit/index checks and open_space horizon validation before running index-bound SQL, token-fenced lease mutations, and monotonic sweep/shipping."
+elements = [
+  "umf-action-lowerer",
+  "dsl-program-checker",
+  "horizon-replay-gate",
+  "pg-space-queue-layout",
+  "skip-locked-claimer",
+  "guarded-table-mutator",
+  "lease-token-fencer",
+  "settle-retry-deadletter",
+  "turso-epoch-shipper",
+  "retention-sweeper",
+  "audit-response-telemetry",
+]
