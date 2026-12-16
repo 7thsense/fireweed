@@ -46,7 +46,7 @@
           "id": "inv-clock-authority",
           "label": "Database Clock Authority",
           "value": "Lazy effective state",
-          "detail": "fireweed.now() (PG transaction timestamp) and monotonic microsecond floors (Turso) decide claimability, lease expiry, and attempt exhaustion lazily in SQL without any caller tick.",
+          "detail": "An embedder may inject fireweed::Clock through open_with_clock; PostgreSQL then sets SET LOCAL fireweed.now once per transaction attempt, and Turso samples the injected clock once per transaction with no floor. Without a Clock, PostgreSQL transaction time and Turso's nondecreasing microsecond floor decide claimability.",
           "scope": [
             "pg-space-queue-layout",
             "skip-locked-claimer",
@@ -525,7 +525,7 @@
           "beside": [
             "settle-retry-deadletter"
           ],
-          "summary": "Coordinates per-space single-writer lanes (`Lane`), disables Turso auto-checkpoints (`-1`), runs concurrent background `Passive` checkpoints every 4 MiB, defers `Truncate` checkpoints past reply, and streams ordered `Frames`, `Takeover`, and 16 MiB `BaseRef`/`DeltaRef` images under S3 `If-None-Match: *` with 64 MiB backpressure (`RetryLater`).",
+          "summary": "Coordinates per-space single-writer lanes (`Lane`), disables Turso auto-checkpoints (`-1`), runs concurrent background `Passive` checkpoints every 4 MiB, defers `Truncate` checkpoints past reply, and streams ordered `Frames`, `Takeover`, and checkpoint images under S3 `If-None-Match: *` with 64 MiB backpressure (`RetryLater`). A generation is cut at the 16 MiB threshold; an image is a full base (`BaseRef`) or a page delta (`DeltaRef`).",
           "parts": [
             {
               "id": "ship-log",

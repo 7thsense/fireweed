@@ -128,15 +128,14 @@ measured; its few-hundred-space operating range is an extrapolation. Layout B
 shares tables with `space_id` leading keys and indexes and measured better on
 the high-space-count steady-state measures.
 
-The owner named these options for consideration after beta:
-
-- Keep Layout A for lower counts and use space-affinity pooling.
-- Place bulk-mailing workloads in a shared bulk-mailing space.
-- Automatically retire spaces when their workflow lifetime ends.
-- Adopt Layout B for high-space-count PostgreSQL deployments.
-
-The SPIKE-002 measurements are evidence for evaluation, not a selected option.
-See [`spikes/SPIKE-002-postgres-space-layout.md`](spikes/SPIKE-002-postgres-space-layout.md)
+SPIKE-002 ties the measured layout choice to spaces per database: at roughly
+1,024 spaces and above, Layout B did better on every steady-state measure;
+at a few hundred spaces or fewer, Layout A is reasonable with connections
+given space affinity and autovacuum/analyze thresholds raised for small
+tables; counts below 1,024 were not measured. These are the spike's measured
+choices recorded as evidence, not adopted decisions, and ADR-027 question 31
+remains open. See
+[`spikes/SPIKE-002-postgres-space-layout.md`](spikes/SPIKE-002-postgres-space-layout.md)
 and ADR-027 question 31.
 
 ### Q42: long-lived run garbage collection
@@ -144,9 +143,9 @@ and ADR-027 question 31.
 Queue retention removes finished items and table `expire_after_write` removes
 expiring rows. Non-expiring rows keyed by a run, including admission chunks or
 per-run re-entry state, remain unless callers issue bounded stepped deletes.
-ADR-027 proposes declaring a run key and an executor retirement operation,
-with the embedder deciding when a run is closed; neither mechanism is adopted
-here. Evidence: `crates/fireweed-postgres/src/run.rs`,
-`crates/fireweed-turso/src/run.rs`, and ADR-027 question 42. Options remain an
-explicit run key plus stepped deletion, an executor retirement operation, or
-continued caller-managed deletes by `run`.
+Today's behaviour is caller-managed deletes keyed by `run`; ADR-027's draft
+packages one unadopted proposal — declare a run key, add a single
+`retire(tenant, space, run, batch)` operation, and let the embedder decide
+when a run closes — and question 42 remains open. Evidence:
+`crates/fireweed-postgres/src/run.rs`, `crates/fireweed-turso/src/run.rs`,
+and ADR-027 question 42.

@@ -3,7 +3,7 @@ id = "fireweed"
 name = "Fireweed"
 tagline = "Queues and tables for durable workflow data, changed by typed programs and UMF actions that run as plain SQL"
 repo = "telepathdata/fireweed"
-summary = "Fireweed is the headless Rust data-plane compiler and executor for Snorri and Cayce (v0.43.0, GitHub main 3a0864d87): space schemas (API-008 YAML/JSON or API-009 UMF umf.tables + fireweed.space) and atomic DSL programs or 7-profile UMF actions (API-010 / ADR-028, incl. PR #74 u32 limit bounds & outbox table) lower directly to index-bounded SQL on PostgreSQL 18 or local NVMe Turso MVCC with S3 conditional-put log shipping."
+summary = "Fireweed is the headless Rust data-plane compiler and executor for Snorri and Cayce (v0.43.0, GitHub main eae0ccd0): space schemas (API-008 YAML/JSON or API-009 UMF umf.tables + fireweed.space) and atomic DSL programs or 7-profile UMF actions (API-010 / ADR-028, incl. PR #74 u32 limit bounds & outbox table) lower directly to index-bounded SQL on PostgreSQL 18 or local NVMe Turso MVCC with S3 conditional-put log shipping."
 
 [theme]
 accent = "#0F766E"
@@ -59,7 +59,7 @@ scope = ["dsl-program-checker", "horizon-replay-gate", "retention-sweeper"]
 id = "inv-clock-authority"
 label = "Database Clock Authority"
 value = "Lazy effective state"
-detail = "fireweed.now() defaults to the PostgreSQL transaction timestamp; fireweed::Clock supplied through open_with_clock is sampled once per PostgreSQL transaction attempt and applied with SET LOCAL fireweed.now, or once per Turso transaction. Turso retains its nondecreasing microsecond floor."
+detail = "fireweed.now() defaults to the PostgreSQL transaction timestamp; fireweed::Clock supplied through open_with_clock is sampled once per PostgreSQL transaction attempt and applied with SET LOCAL fireweed.now, or once per Turso transaction. Turso's nondecreasing microsecond floor applies only when no Clock is set; an injected clock is sampled once per transaction with no floor."
 scope = ["pg-space-queue-layout", "skip-locked-claimer", "retention-sweeper"]
 
 [[pillar]]
@@ -266,7 +266,7 @@ status = "built"
 tier = 3
 zone = "tier-executors-stores"
 drilldown = "fireweed-internals"
-job = "Runs unprepared text-bound SQL over fws_<id> tables with fillfactor=80, enable_seqscan=off, and 5s lock/statement timeouts."
+job = "Runs unprepared text-bound SQL over fws_<id> tables with fillfactor=80 and enable_seqscan=off; program setup sets a 5s statement_timeout each transaction, and apply_schema additionally bounds lock waits with a 5s lock_timeout."
 evidence = [
   { path = "crates/fireweed-postgres/src/lib.rs", contains = "SET LOCAL enable_seqscan = off;" },
   { path = "crates/fireweed-postgres/src/ddl.rs", contains = "CREATE TABLE IF NOT EXISTS fireweed.spaces" },

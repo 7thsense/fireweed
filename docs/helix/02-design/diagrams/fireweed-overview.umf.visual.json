@@ -94,10 +94,11 @@
             "order": [
               "fireweed-dsl-core",
               "fireweed-umf-bridge",
-              "fireweed-facade"
+              "fireweed-facade",
+              "fireweed-clock"
             ]
           },
-          "summary": "Defines Schema/Program ASTs, static checking, host config opening, and zero-UTF16 UMF lowering (`fireweed.space` + `fireweed.actions` + 7 `umf.actions.*` profiles)."
+          "summary": "Defines Schema/Program ASTs, static checking, host config opening with an injectable per-transaction clock, and zero-UTF16 UMF lowering (`fireweed.space` + `fireweed.actions` + 7 `umf.actions.*` profiles)."
         },
         {
           "id": "tier-executors-stores",
@@ -380,6 +381,53 @@
           ]
         },
         {
+          "id": "fireweed-clock",
+          "label": "Injectable Executor Clock",
+          "detail": "fireweed::Clock + open_with_clock",
+          "group": "tier-language-boundary",
+          "role": "own",
+          "provider": "rust",
+          "status": "built",
+          "statusLabel": "v0.43.0 Published Crate",
+          "beside": [
+            "fireweed-facade"
+          ],
+          "summary": "Supplies one authoritative instant per transaction attempt to both executors: `fireweed::open_with_clock` hands a `Clock` to PgExecutor, which samples it once per transaction attempt and applies it with `SET LOCAL fireweed.now`, and to TursoExecutor, which samples it once per transaction without its no-clock microsecond floor.",
+          "attributes": [
+            {
+              "label": "Injection",
+              "value": "pub fn open_with_clock(config, clock) -> Backend"
+            },
+            {
+              "label": "Default Without Clock",
+              "value": "PG transaction time; Turso system clock with nondecreasing floor"
+            }
+          ],
+          "artifacts": [
+            "crates/fireweed/src/lib.rs",
+            "crates/fireweed-postgres/src/lib.rs",
+            "crates/fireweed-turso/src/lib.rs"
+          ],
+          "evidence": [
+            {
+              "path": "crates/fireweed/src/lib.rs",
+              "contains": "pub use fireweed_dsl::time::Clock;"
+            },
+            {
+              "path": "crates/fireweed/src/lib.rs",
+              "contains": "pub fn open_with_clock(config: &Config, clock: Clock) -> Result<Backend, Error>"
+            },
+            {
+              "path": "crates/fireweed-postgres/src/lib.rs",
+              "contains": "SET LOCAL fireweed.now"
+            },
+            {
+              "path": "crates/fireweed-turso/src/lib.rs",
+              "contains": "let at = clock();"
+            }
+          ]
+        },
+        {
           "id": "fireweed-umf-bridge",
           "label": "fireweed-umf Bridge",
           "detail": "fireweed.space + 7 UMF action profiles",
@@ -418,7 +466,7 @@
             },
             {
               "label": "PR #74 Baseline",
-              "value": "GitHub main 3a0864d87 (ahead of local 2793fbf5)"
+              "value": "GitHub main eae0ccd0"
             }
           ],
           "artifacts": [
@@ -451,7 +499,7 @@
             "turso-s3-store"
           ],
           "drilldown": "fireweed-internals",
-          "summary": "Stateless connection-pooled executor over PostgreSQL 18 (`READ COMMITTED`, `enable_seqscan = off`, 5s lock/statement timeouts). Each space receives schema `fws_<id>` with `fillfactor=80` queue tables, partial claim/retention indexes, `fw_requests`, `fw_queue_state`, `fw_sequences`, and `fw_versions`.",
+          "summary": "Stateless connection-pooled executor over PostgreSQL 18 (`READ COMMITTED`, `enable_seqscan = off`, 5s `statement_timeout` set at program setup and a 5s `lock_timeout` on `apply_schema` DDL). Each space receives schema `fws_<id>` with `fillfactor=80` queue tables, partial claim/retention indexes, `fw_requests`, `fw_queue_state`, `fw_sequences`, and `fw_versions`.",
           "parts": [
             {
               "id": "pg-catalog",
@@ -515,7 +563,7 @@
             {
               "id": "turso-ckpt",
               "label": "Background Passive Ckpt",
-              "detail": "4 MiB passive / 16 MiB ship / 32 MiB trunc"
+              "detail": "4 MiB passive / 16 MiB shipped-generation threshold / 32 MiB local truncate only when not shipping"
             },
             {
               "id": "turso-s3",
