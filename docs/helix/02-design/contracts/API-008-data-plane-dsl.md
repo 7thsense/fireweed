@@ -905,19 +905,22 @@ observable ways (ADR-027 §4, §10):
 2. **Integer-microsecond timestamps.** Timestamps are stored internally as
    signed 64-bit Unix microseconds (`INTEGER`) and formatted back to UTC
    RFC 3339 on read, matching PostgreSQL `timestamptz` microsecond precision.
-3. **Partial claim index, no `claim_at` column.** Queue tables carry a
+3. **Partial claim index.** Queue tables carry a
    partial claim index `q_<name>_due` on `(due_at, priority [DESC], id)
    WHERE state IN ('pending', 'leased')`, mirroring PostgreSQL's claim
    index; a claim repeats that predicate and names the index, so Turso's
    planner uses it. Earlier layouts materialized a `claim_at` column under a
-   full index; `layout_upgrade` moves an existing space off them
-   (`crates/fireweed-turso/src/ddl.rs`).
+   full index; `layout_upgrade` replaces those indexes with the current ones
+   but leaves the old `claim_at` column in place, unused and null for new
+   rows (`crates/fireweed-turso/src/ddl.rs`).
 4. **Indexed `text_set` side tables.** Each indexed `text_set` field stores
-   its normalized elements in a companion `(row_id, val)` table
-   (`x_<object>_<field>`) instead of a PostgreSQL GIN array index; `contains`
-   predicates join through that side table.
-5. **Monotonic version bump per statement.** Version counters live in
-   `fw_versions` and advance monotonically across updates, settlements,
+   its normalized elements in a companion `(value, id)` table, keyed
+   `PRIMARY KEY (value, id)` with an index on `id` (`x_<object>_<field>`),
+   instead of a PostgreSQL GIN array index; `contains` predicates join
+   through that side table.
+5. **Monotonic version bump per statement.** Version counters live in the
+   `fw_counters` table (one row per counter, including the row named
+   `version`) and advance monotonically across updates, settlements,
    renewals, and reinserts; a statement touching multiple items allocates a
    fresh higher version for each modified row.
 6. **Durability ceiling without shipping.** Without an object-storage log

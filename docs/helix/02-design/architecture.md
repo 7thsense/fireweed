@@ -65,7 +65,7 @@ statement's SQL.
 | Attribute | How it is met | How it is checked |
 |-----------|---------------|-------------------|
 | Work bounded by indexes | The index rule; sequential scans off in program transactions | Tests assert no sequential scan and few index reads over thousands of items |
-| No in-process state | Every call reads the schema and request record from the database, except the Turso open-space lane, which reuses the last schema while `fw_space.version` still matches its cache (`OpenSpace.schema`, cleared whenever a schema is applied; ADR-027 §4) | Code review; no crate holds loaded rows or statics, and the one cached schema handle is version-checked against `fw_space.version` before reuse (`crates/fireweed-turso/src/lib.rs`) |
+| No in-process state | Every call reads the schema and request record from the database, except the Turso open-space lane, which parses each schema once per version and reuses it while `fw_space.version` still matches its cache (`OpenSpace.schema`, cleared whenever a schema is applied or the database closes; ADR-027 §4) | Code review; no crate holds loaded rows or statics, and the per-space cached schema handle is version-checked against `fw_space.version` before reuse (`cached_schema`, `crates/fireweed-turso/src/lib.rs`) |
 | Exact replay | Request records written in the program's transaction; horizon refusal | Replay, conflict and expiry tests |
 | Concurrency | Row locks, `SKIP LOCKED` claims, deadlock retries | Several connections claiming one queue without leasing an item twice |
 

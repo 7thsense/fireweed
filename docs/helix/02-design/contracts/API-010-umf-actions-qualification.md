@@ -137,12 +137,13 @@ ADR-028):
   `leased` policies, lease tokens, and `attempts`);
 - engine durability tiers (`fire_and_forget`, `tracked`, `durable`, `committed_at_least`);
 - sequenced append-only tables (`sequenced: true`), row-id stepping (`step_by: id`), and table row TTLs (`expire_after_write`);
-- exact discrete `percentiles` aggregates on `select`.
+- exact discrete `percentiles` aggregates on `select`, which stay an API-008 DSL feature rather than a declaration in either package.
 
 The `queue_policy` constructs ADR-028 §3 declares in this package — leased-item
 mutation policies (`leased: skip | preserve | break | any`) and `step_by: id | key`
-stepping — plus the `select` `percentiles` aggregate extension are declared in
-`fireweed-actions-0.1.0.package.json` but are not yet lowered by
-`FireweedEffect` / `lower_fireweed_action`; they remain expressible as direct
-API-008 statements (`update` / `delete` `leased` and `step_by`, `select`
+stepping — are declared in `fireweed-actions-0.1.0.package.json` but are not yet
+lowered by `FireweedEffect` / `lower_fireweed_action`; they remain expressible as
+direct API-008 statements (`update` / `delete` `leased` and `step_by`). The
+package declares no `select` or percentile schema: the `percentiles` aggregate
+extension remains expressible only as a direct API-008 statement (`select`
 aggregates with `{percentile: [field, p]}`).
