@@ -34,11 +34,11 @@ All five are on crates.io (`fireweed-postgres` and `fireweed-turso` were `firewe
 
 ```toml
 [dependencies]
-fireweed-dsl = "0.43"
-fireweed-postgres = "0.43"
-fireweed-umf = "0.43"   # only for UMF schema documents
-fireweed-turso = "0.43"   # only for the in-process Turso executor
-fireweed = "0.43"   # only in the binary that opens an executor from a config
+fireweed-dsl = "0.44"
+fireweed-postgres = "0.44"
+fireweed-umf = "0.44"   # only for UMF schema documents
+fireweed-turso = "0.44"   # only for the in-process Turso executor
+fireweed = "0.44"   # only in the binary that opens an executor from a config
 ```
 
 Application code depends on `fireweed-dsl` alone and takes an
