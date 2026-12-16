@@ -284,7 +284,9 @@ impl TursoExecutor {
         })
     }
 
-    /// Uses the supplied clock for program and sweep transactions.
+    /// Uses the supplied clock for every transaction, schema changes
+    /// included: each transaction samples it once, as PostgreSQL sets
+    /// `fireweed.now` per transaction attempt.
     pub fn with_clock(mut self, clock: Clock) -> Self {
         self.clock = Some(clock);
         self
@@ -418,10 +420,17 @@ impl Session {
         Ok(())
     }
 
-    /// The request time now, as RFC 3339.
+    /// The request time now, as RFC 3339. Takes its sample the way a
+    /// transaction does: the session's fixed instant, else one reading of
+    /// the engine's clock rendered canonically, else the system clock. An
+    /// unreadable clock reading is reported as it came; a transaction that
+    /// reads it refuses it with [`Error::Invalid`].
     pub fn now_text(&self) -> String {
         match (&self.now, &self.clock) {
-            (None, Some(clock)) => clock(),
+            (None, Some(clock)) => {
+                let at = clock();
+                lower::timestamp(&at).map(time::format).unwrap_or(at)
+            }
             _ => time::format(self.now.unwrap_or_else(system_now)),
         }
     }
@@ -434,11 +443,15 @@ impl Session {
             .join(ship::hex(&key.space))
     }
 
-    fn now(&self, sp: &mut OpenSpace, schema_change: bool) -> Result<i64> {
+    /// One sample of a transaction's time: the session's fixed instant,
+    /// else the engine's clock, else the system clock held up by the space
+    ///'s floor. Every transaction takes it this way, schema changes
+    /// included.
+    fn now(&self, sp: &mut OpenSpace) -> Result<i64> {
         match (self.now, &self.clock) {
             (Some(t), _) => Ok(t),
-            (None, Some(clock)) if !schema_change => lower::timestamp(&clock()),
-            _ => {
+            (None, Some(clock)) => lower::timestamp(&clock()),
+            (None, None) => {
                 let t = system_now().max(sp.floor);
                 sp.floor = t;
                 Ok(t)
@@ -742,7 +755,7 @@ impl Session {
             let uncommitted = Cell::new(false);
             let r = catch_unwind(AssertUnwindSafe(|| {
                 this.ready(&key, sp, write)?;
-                let now = this.now(sp, create)?;
+                let now = this.now(sp)?;
                 sp.db().set_sync(fsync)?;
                 if create {
                     sp.db().begin_ddl()?;

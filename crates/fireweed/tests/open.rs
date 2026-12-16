@@ -300,6 +300,14 @@ async fn clock_roundtrip(config: &Config) {
 
     let later = start + HOUR;
     let future_claim = request(later, claim);
+    // The injected clock refuses a request issued more than five minutes
+    // ahead of itself, leaving no record behind: the same request runs
+    // once the clock moves forward, below.
+    let err = exec
+        .execute(&tenant, &space, &future_claim)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Invalid(message) if message.contains("ahead")));
     let err = default_exec
         .execute(&tenant, &default_space, &future_claim)
         .await
@@ -371,6 +379,14 @@ async fn clock_roundtrip(config: &Config) {
         exec.execute(&tenant, &space, &old).await,
         Err(Error::RequestExpired)
     ));
+    // Sweep reads the injected clock: the lease claimed at `later` is live
+    // until its due time, and expires when the clock alone passes it — no
+    // real wait between the two sweeps.
+    let live = exec.sweep(&tenant, &space, 10).await.unwrap();
+    assert_eq!(live.expired_leases, 0, "{live:?}");
+    at.store(later + 60_000_000, Ordering::Relaxed);
+    let swept = exec.sweep(&tenant, &space, 10).await.unwrap();
+    assert_eq!(swept.expired_leases, 1, "{swept:?}");
     drop((exec, default_exec));
     backend.close().unwrap();
     standard.close().unwrap();
