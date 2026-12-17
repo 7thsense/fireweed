@@ -35,20 +35,20 @@ use lower::Q;
 /// How many times a program retries a deadlock or serialization failure.
 const RETRIES: usize = 5;
 
-// Bind the timeout settings confirmed for the operation that failed.
-macro_rules! db_with {
-    ($scope:ident) => {{
+// Maximum lock wait configured by apply_schema.
+const SCHEMA_LOCK_TIMEOUT_MS: u64 = 5_000;
+
+fn db(e: tokio_postgres::Error) -> Error {
+    db_with_scope(
+        e,
         #[cfg(feature = "telemetry")]
-        let map = |e| db(e, telemetry::TimeoutScope::$scope);
-        #[cfg(not(feature = "telemetry"))]
-        let map = db;
-        map
-    }};
+        telemetry::CancellationScope::Ambiguous,
+    )
 }
 
-fn db(
+fn db_with_scope(
     e: tokio_postgres::Error,
-    #[cfg(feature = "telemetry")] scope: telemetry::TimeoutScope,
+    #[cfg(feature = "telemetry")] scope: telemetry::CancellationScope,
 ) -> Error {
     let diagnostic = e.as_db_error();
     #[cfg(feature = "telemetry")]
@@ -105,7 +105,7 @@ async fn load(c: &Client, tenant: &str, space: &str) -> Result<Option<(i64, Sche
         {
             return Ok(None);
         }
-        Err(e) => return Err(db_with!(Unset)(e)),
+        Err(e) => return Err(db(e)),
     };
     match row {
         None => Ok(None),
@@ -134,11 +134,11 @@ pub async fn apply_schema(
     expected: Option<i64>,
 ) -> Result<Applied> {
     check::schema(schema)?;
-    let tx = c.transaction().await.map_err(db_with!(Unset))?;
+    let tx = c.transaction().await.map_err(db)?;
     // One catalog change at a time, across every process.
     tx.batch_execute("SELECT pg_advisory_xact_lock(7342651001)")
         .await
-        .map_err(db_with!(Unset))?;
+        .map_err(db)?;
     // Skip re-executing catalog DDL once installed so apply_schema never queues
     // ACCESS EXCLUSIVE locks on fireweed.spaces behind concurrent execute() calls.
     let catalog_ready: bool = tx
@@ -151,16 +151,18 @@ pub async fn apply_schema(
             &[],
         )
         .await
-        .map_err(db_with!(Unset))?
+        .map_err(db)?
         .get(0);
     if !catalog_ready {
-        tx.batch_execute(CATALOG).await.map_err(db_with!(Unset))?;
+        tx.batch_execute(CATALOG).await.map_err(db)?;
     }
     // ALTER TABLE waits for an exclusive lock, and claims would queue behind
     // that wait: bound both lock wait and statement duration (API-008 §Limits).
-    tx.batch_execute("SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '5s';")
-        .await
-        .map_err(db_with!(Unset))?;
+    tx.batch_execute(&format!(
+        "SET LOCAL lock_timeout = '{SCHEMA_LOCK_TIMEOUT_MS}ms'; SET LOCAL statement_timeout = '5s';"
+    ))
+    .await
+    .map_err(db)?;
     let doc = serde_json::to_string(schema).expect("schemas serialize");
     let version = schema.version.to_string();
     let row = tx
@@ -169,7 +171,17 @@ pub async fn apply_schema(
             &[(&tenant, Type::TEXT), (&space, Type::TEXT)],
         )
         .await
-        .map_err(db_with!(Schema))?;
+        .map_err(|e| {
+            // This blocking read of Fireweed's catalog table invokes no
+            // triggers and has no NOWAIT clause.
+            db_with_scope(
+                e,
+                #[cfg(feature = "telemetry")]
+                telemetry::CancellationScope::CatalogRowLock {
+                    limit_ms: SCHEMA_LOCK_TIMEOUT_MS,
+                },
+            )
+        })?;
     let applied = match row {
         None => {
             if expected.is_some() {
@@ -181,11 +193,11 @@ pub async fn apply_schema(
                     &[(&tenant, Type::TEXT), (&space, Type::TEXT), (&version, Type::TEXT), (&doc, Type::TEXT)],
                 )
                 .await
-                .map_err(db_with!(Schema))?
+                .map_err(db)?
                 .get(0);
             tx.batch_execute(&ddl::create(&ddl::schema_name(id), schema))
                 .await
-                .map_err(db_with!(Schema))?;
+                .map_err(db)?;
             Applied {
                 version: schema.version,
                 changed: true,
@@ -209,21 +221,21 @@ pub async fn apply_schema(
             check::change(&old, schema)?;
             tx.batch_execute(&ddl::change(&ddl::schema_name(id), &old, schema))
                 .await
-                .map_err(db_with!(Schema))?;
+                .map_err(db)?;
             let id = id.to_string();
             tx.execute_typed(
                 "UPDATE fireweed.spaces SET version = $2::bigint, schema_doc = $3::jsonb WHERE id = $1::bigint",
                 &[(&id, Type::TEXT), (&version, Type::TEXT), (&doc, Type::TEXT)],
             )
             .await
-            .map_err(db_with!(Schema))?;
+            .map_err(db)?;
             Applied {
                 version: schema.version,
                 changed: true,
             }
         }
     };
-    tx.commit().await.map_err(db_with!(Schema))?;
+    tx.commit().await.map_err(db)?;
     Ok(applied)
 }
 
@@ -261,7 +273,7 @@ async fn execute_inner(
     let sync_off = achieved == Some(Durability::FireAndForget);
     for _attempt in 0..RETRIES {
         let settings = setup(sync_off, clock)?;
-        let tx = c.transaction().await.map_err(db_with!(Unset))?;
+        let tx = c.transaction().await.map_err(db)?;
         match program(&tx, tenant, space, None, p, &request, &settings, achieved).await {
             Ok(r) => match tx.commit().await {
                 Ok(()) => return Ok(r),
@@ -270,7 +282,7 @@ async fn execute_inner(
                     commit_retry(&e, "execute", _attempt + 2);
                     continue;
                 }
-                Err(e) => return Err(db_with!(Statement)(e)),
+                Err(e) => return Err(db(e)),
             },
             Err(Attempt::Retry {
                 #[cfg(feature = "telemetry")]
@@ -349,7 +361,7 @@ async fn execute_batch_inner(
         let any_write = pending.iter().any(|&i| program_writes(&programs[i]));
         let sync_off = any_write && !any_durable;
         let settings = setup(sync_off, clock)?;
-        let tx = c.transaction().await.map_err(db_with!(Unset))?;
+        let tx = c.transaction().await.map_err(db)?;
         let sp = match load_in_tx(&tx, tenant, space, &settings).await {
             Ok(Some(sp)) => sp,
             Ok(None) => return Err(Error::SpaceNotFound),
@@ -378,7 +390,7 @@ async fn execute_batch_inner(
             } else {
                 "ROLLBACK TO SAVEPOINT open; RELEASE SAVEPOINT open"
             };
-            tx.batch_execute(undo).await.map_err(db_with!(Statement))?;
+            tx.batch_execute(undo).await.map_err(db)?;
             match r {
                 Ok(resp) => done.push((i, Ok(resp))),
                 Err(Attempt::Failed(e)) => done.push((i, Err(e))),
@@ -407,7 +419,7 @@ async fn execute_batch_inner(
                 #[cfg(feature = "telemetry")]
                 commit_retry(&e, "execute_batch", _attempt + 2);
             }
-            Err(e) => return Err(db_with!(Statement)(e)),
+            Err(e) => return Err(db(e)),
         }
     }
     Ok(out
@@ -484,16 +496,14 @@ fn commit_retry(e: &tokio_postgres::Error, operation: &'static str, next_attempt
 struct SqlFailure {
     error: tokio_postgres::Error,
     phase: telemetry::Phase,
-    scope: telemetry::TimeoutScope,
 }
 
 macro_rules! pg_query {
-    ($future:expr, $phase:ident, $scope:expr) => {{
+    ($future:expr, $phase:ident) => {{
         #[cfg(feature = "telemetry")]
         let future = futures::TryFutureExt::map_err($future, |error| SqlFailure {
             error,
             phase: telemetry::Phase::$phase,
-            scope: $scope,
         });
         #[cfg(not(feature = "telemetry"))]
         let future = $future;
@@ -520,18 +530,13 @@ async fn load_in_tx(
 ) -> std::result::Result<Option<Space>, Attempt> {
     let params: [(&(dyn ToSql + Sync), Type); 2] = [(&tenant, Type::TEXT), (&space, Type::TEXT)];
     let (_, row) = match futures::try_join!(
-        pg_query!(
-            tx.batch_execute(setup),
-            Load,
-            telemetry::TimeoutScope::Unset
-        ),
+        pg_query!(tx.batch_execute(setup), Load),
         pg_query!(
             tx.query_typed_opt(
                 "SELECT id, schema_doc::text FROM fireweed.spaces WHERE tenant = $1 AND space = $2",
                 &params,
             ),
-            Load,
-            telemetry::TimeoutScope::Statement
+            Load
         ),
     ) {
         Ok(x) => x,
@@ -563,7 +568,6 @@ impl From<tokio_postgres::Error> for Attempt {
         return SqlFailure {
             error: e,
             phase: telemetry::Phase::Program,
-            scope: telemetry::TimeoutScope::Statement,
         }
         .into();
         #[cfg(not(feature = "telemetry"))]
@@ -578,17 +582,13 @@ impl From<tokio_postgres::Error> for Attempt {
 #[cfg(feature = "telemetry")]
 impl From<SqlFailure> for Attempt {
     fn from(failure: SqlFailure) -> Self {
-        let SqlFailure {
-            error,
-            phase,
-            scope,
-        } = failure;
+        let SqlFailure { error, phase } = failure;
         if retryable(&error) {
             Attempt::Retry {
                 detail: telemetry::Retry::capture(phase, error.code().unwrap().code()),
             }
         } else {
-            Attempt::Failed(db(error, scope))
+            Attempt::Failed(db(error))
         }
     }
 }
@@ -637,24 +637,10 @@ async fn program(
             (&issued, Type::TEXT),
         ];
         let first = format!("{setup} SAVEPOINT open;");
-        #[cfg(feature = "telemetry")]
-        let first_scope = if loaded.is_some() {
-            telemetry::TimeoutScope::Statement
-        } else {
-            telemetry::TimeoutScope::Unset
-        };
         let (_, row, _) = match futures::try_join!(
-            pg_query!(tx.batch_execute(&first), Program, first_scope),
-            pg_query!(
-                tx.query_typed_one(open, &open_params),
-                Load,
-                telemetry::TimeoutScope::Statement
-            ),
-            pg_query!(
-                tx.batch_execute("SAVEPOINT program"),
-                Program,
-                telemetry::TimeoutScope::Statement
-            ),
+            pg_query!(tx.batch_execute(&first), Program),
+            pg_query!(tx.query_typed_one(open, &open_params), Load),
+            pg_query!(tx.batch_execute("SAVEPOINT program"), Program),
         ) {
             Ok(x) => x,
             // No catalog yet: no space exists.
@@ -754,12 +740,10 @@ async fn sweep_with_clock(
         "SET LOCAL TimeZone = 'UTC'; SET LOCAL statement_timeout = '5s';".into(),
         clock,
     )?;
-    let tx = c.transaction().await.map_err(db_with!(Unset))?;
-    tx.batch_execute(&settings).await.map_err(db_with!(Unset))?;
-    let out = run::sweep(&tx, &sp, batch as i64)
-        .await
-        .map_err(db_with!(Statement))?;
-    tx.commit().await.map_err(db_with!(Statement))?;
+    let tx = c.transaction().await.map_err(db)?;
+    tx.batch_execute(&settings).await.map_err(db)?;
+    let out = run::sweep(&tx, &sp, batch as i64).await.map_err(db)?;
+    tx.commit().await.map_err(db)?;
     #[cfg(feature = "telemetry")]
     telemetry::sweep(&out);
     Ok(out)

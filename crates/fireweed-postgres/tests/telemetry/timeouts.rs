@@ -1,12 +1,17 @@
 use super::*;
 
-fn unavailable(result: Result<impl std::fmt::Debug, Error>, expected: &str) {
-    assert_eq!(result.unwrap_err(), Error::Unavailable(expected.into()));
+fn unavailable(result: Result<impl std::fmt::Debug, Error>, sqlstate: &str) -> String {
+    let Error::Unavailable(diagnostic) = result.unwrap_err() else {
+        panic!("expected PostgreSQL diagnostic for {sqlstate}");
+    };
+    let (code, message) = diagnostic.split_once(": ").unwrap();
+    assert_eq!(code, sqlstate, "{diagnostic}");
+    message.to_owned()
 }
 
 #[tokio::test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
-async fn blocked_statement_reports_fireweed_statement_limit() {
+async fn blocked_statement_and_session_lock_timeouts_have_unknown_causes() {
     let Fixture {
         url,
         mut c,
@@ -19,25 +24,100 @@ async fn blocked_statement_reports_fireweed_statement_limit() {
     tx.batch_execute(&format!("LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"))
         .await
         .unwrap();
+    blocked_statement_diagnostics(&mut c, &sp).await;
+    tx.rollback().await.unwrap();
+}
+
+async fn blocked_statement_diagnostics(c: &mut Client, sp: &str) -> [String; 2] {
     let program = insert("sentinel-blocked-key");
-    let (result, mut events) = record(execute(&mut c, TENANT, &sp, &program)).await;
-    unavailable(
-        result,
-        "57014: canceling statement due to statement timeout",
-    );
-    assert_execute(&mut events, "error");
-    assert_eq!(events, [canceled("statement_timeout", 5000)]);
-    c.batch_execute("SET lock_timeout = '50ms'").await.unwrap();
-    let (result, mut events) = record(execute(&mut c, TENANT, &sp, &program)).await;
-    unavailable(result, "55P03: canceling statement due to lock timeout");
-    assert_execute(&mut events, "error");
-    assert_eq!(events, [canceled("lock_timeout", 0)]);
+    let mut messages = Vec::new();
+    for (lock_timeout, sqlstate) in [("0", "57014"), ("50ms", "55P03")] {
+        c.query_one(
+            "SELECT set_config('lock_timeout', $1, false)",
+            &[&lock_timeout],
+        )
+        .await
+        .unwrap();
+        let (result, mut events) = record(execute(c, TENANT, sp, &program)).await;
+        messages.push(unavailable(result, sqlstate));
+        assert_execute(&mut events, "error");
+        assert_eq!(events, [canceled("cancel_cause_unknown", 0)]);
+    }
+    messages.try_into().unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL and an installed non-English PostgreSQL locale"]
+async fn timeouts_have_the_same_telemetry_with_translated_diagnostics() {
+    let Fixture {
+        url,
+        mut c,
+        sp,
+        table,
+        ..
+    } = Fixture::new("localized-timeouts").await;
+    let mut localized = connect(&url).await;
+    let locales = localized
+        .query(
+            "SELECT DISTINCT collcollate FROM pg_catalog.pg_collation
+             WHERE collprovider = 'c' AND collcollate ~ '^(de|es|fr|it|ja|ko|pl|pt|ru|sv|tr|uk|zh)[_.]'
+             ORDER BY collcollate",
+            &[],
+        )
+        .await
+        .unwrap();
+    let mut selected = None;
+    for row in locales {
+        let locale: String = row.get(0);
+        match localized
+            .query_one("SELECT set_config('lc_messages', $1, false)", &[&locale])
+            .await
+        {
+            Ok(_) => {
+                selected = Some(locale);
+                break;
+            }
+            Err(e)
+                if e.code() == Some(&tokio_postgres::error::SqlState::INVALID_PARAMETER_VALUE) =>
+            {
+                continue;
+            }
+            Err(e)
+                if e.code() == Some(&tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE) =>
+            {
+                eprintln!("skipped: PostgreSQL test role cannot set lc_messages");
+                return;
+            }
+            Err(e) => panic!("setting lc_messages to {locale}: {e}"),
+        }
+    }
+    let Some(locale) = selected else {
+        eprintln!(
+            "skipped: PostgreSQL has no usable non-English libc locale with a message catalog"
+        );
+        return;
+    };
+    c.batch_execute("SET lc_messages = 'C'").await.unwrap();
+
+    let mut blocker = connect(&url).await;
+    let tx = blocker.transaction().await.unwrap();
+    tx.batch_execute(&format!("LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"))
+        .await
+        .unwrap();
+    let english = blocked_statement_diagnostics(&mut c, &sp).await;
+    let translated = blocked_statement_diagnostics(&mut localized, &sp).await;
+    for (english, translated) in english.into_iter().zip(translated) {
+        assert_ne!(
+            english, translated,
+            "expected a translated diagnostic in {locale}"
+        );
+    }
     tx.rollback().await.unwrap();
 }
 
 #[tokio::test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
-async fn sweep_body_reports_fireweed_statement_limit() {
+async fn sweep_statement_timeout_has_unknown_cause() {
     let Fixture { url, mut c, sp, .. } = Fixture::new("sweep-timeout").await;
     let mut blocker = connect(&url).await;
     let tx = blocker.transaction().await.unwrap();
@@ -48,11 +128,8 @@ async fn sweep_body_reports_fireweed_statement_limit() {
     .await
     .unwrap();
     let (result, events) = record(sweep(&mut c, TENANT, &sp, 10)).await;
-    unavailable(
-        result,
-        "57014: canceling statement due to statement timeout",
-    );
-    assert_eq!(events, [canceled("statement_timeout", 5000)]);
+    unavailable(result, "57014");
+    assert_eq!(events, [canceled("cancel_cause_unknown", 0)]);
     tx.rollback().await.unwrap();
 }
 
@@ -71,20 +148,15 @@ async fn blocked_schema_reports_the_server_timer() {
     let mut schema: Schema = from_yaml(SCHEMA).unwrap();
     schema.version += 1;
     let (result, events) = record(apply_schema(&mut c, TENANT, &sp, &schema, Some(1))).await;
-    let reason = match result.unwrap_err() {
-        Error::Unavailable(message)
-            if message == "57014: canceling statement due to statement timeout" =>
-        {
-            "statement_timeout"
-        }
-        Error::Unavailable(message)
-            if message == "55P03: canceling statement due to lock timeout" =>
-        {
-            "lock_timeout"
-        }
-        error => panic!("unexpected schema error: {error}"),
+    let Error::Unavailable(diagnostic) = result.unwrap_err() else {
+        panic!("expected a schema timeout");
     };
-    assert_eq!(events, [canceled(reason, 5000)]);
+    let expected = match diagnostic.split_once(": ").unwrap().0 {
+        "57014" => canceled("cancel_cause_unknown", 0),
+        "55P03" => canceled("lock_timeout", 5000),
+        _ => panic!("unexpected schema diagnostic: {diagnostic}"),
+    };
+    assert_eq!(events, [expected]);
     tx.rollback().await.unwrap();
 }
 
@@ -133,7 +205,7 @@ async fn manual_cancel_reports_unknown_cause() {
         record(execute(&mut c, TENANT, &sp, &program)),
         cancel_blocked,
     );
-    unavailable(result, "57014: canceling statement due to user request");
+    unavailable(result, "57014");
     assert_execute(&mut events, "error");
     assert_eq!(events, [canceled("cancel_cause_unknown", 0)]);
     tx.rollback().await.unwrap();
@@ -141,7 +213,7 @@ async fn manual_cancel_reports_unknown_cause() {
 
 #[tokio::test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
-async fn nowait_55p03_remains_silent() {
+async fn nowait_55p03_has_unknown_cause() {
     let Fixture {
         url,
         mut c,
@@ -175,11 +247,8 @@ async fn nowait_55p03_remains_silent() {
     .unwrap();
     let program = insert("sentinel-blocked-key");
     let (result, mut events) = record(execute(&mut c, TENANT, &sp, &program)).await;
-    unavailable(
-        result,
-        "55P03: could not obtain lock on row in relation \"q_work\"",
-    );
+    unavailable(result, "55P03");
     assert_execute(&mut events, "error");
-    assert!(events.is_empty());
+    assert_eq!(events, [canceled("cancel_cause_unknown", 0)]);
     tx.rollback().await.unwrap();
 }

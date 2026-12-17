@@ -167,7 +167,7 @@ async fn batch_savepoint_cleanup_error_aborts_whole_batch() {
 
 #[tokio::test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
-async fn catalog_lookup_retries_the_whole_batch_and_schema_maps_lock_timeout() {
+async fn catalog_lookup_retries_the_whole_batch_and_schema_trigger_has_unknown_cause() {
     // The fixtures replace catalog objects, so keep them away from the
     // catalog used by other tests and run the assertions after dropping it.
     let url = Pg::require().url;
@@ -184,8 +184,8 @@ async fn catalog_lookup_retries_the_whole_batch_and_schema_maps_lock_timeout() {
     apply_schema(&mut c, TENANT, "first", &schema, None)
         .await
         .unwrap();
-    // Both configured timers are 5s, so contention alone can report either
-    // timer. Inject a server lock-timeout diagnostic to exercise that branch.
+    // A trigger can raise 55P03 during a schema write even with a Fireweed
+    // lock timeout configured. Use timeout-shaped text to guard against matching it.
     c.batch_execute(
         "CREATE FUNCTION fireweed.fail_schema() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
@@ -232,7 +232,7 @@ async fn catalog_lookup_retries_the_whole_batch_and_schema_maps_lock_timeout() {
             "55P03: canceling statement due to lock timeout".into()
         ))
     );
-    assert_eq!(schema_events, [canceled("lock_timeout", 5000)]);
+    assert_eq!(schema_events, [canceled("cancel_cause_unknown", 0)]);
     assert_eq!(
         batch.unwrap()[0].as_ref().unwrap().status,
         Status::Committed

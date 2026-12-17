@@ -116,37 +116,30 @@ pub(super) fn sweep(out: &Swept) {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum TimeoutScope {
-    Unset,
-    Statement,
-    Schema,
+pub(super) enum CancellationScope {
+    Ambiguous,
+    CatalogRowLock { limit_ms: u64 },
 }
 
-pub(super) fn canceled(error: &DbError, scope: TimeoutScope) {
-    if !statement_canceled::enabled() {
-        return;
+pub(super) fn canceled(error: &DbError, scope: CancellationScope) {
+    if statement_canceled::enabled()
+        && let Some((reason, limit_ms)) = classify_cancel(error.code().code(), scope)
+    {
+        statement_canceled::emit(reason, limit_ms);
     }
-    let (reason, configured_limit_ms) = match error.code().code() {
-        "57014" if error.message() == "canceling statement due to statement timeout" => (
-            "statement_timeout",
-            match scope {
-                TimeoutScope::Statement | TimeoutScope::Schema => 5000,
-                TimeoutScope::Unset => 0,
-            },
-        ),
-        "57014" => ("cancel_cause_unknown", 0),
-        "55P03" if error.message() == "canceling statement due to lock timeout" => (
-            "lock_timeout",
-            if matches!(scope, TimeoutScope::Schema) {
-                5000
-            } else {
-                0
-            },
-        ),
-        _ => return,
-    };
-    statement_canceled::emit(reason, configured_limit_ms);
+}
+
+fn classify_cancel(sqlstate: &str, scope: CancellationScope) -> Option<(&'static str, u64)> {
+    match (sqlstate, scope) {
+        ("55P03", CancellationScope::CatalogRowLock { limit_ms }) => {
+            Some(("lock_timeout", limit_ms))
+        }
+        // Statement timeouts and external cancels (such as pg_cancel_backend)
+        // both use 57014. Elsewhere 55P03 can be raised by NOWAIT, including
+        // in database hooks, or by a timeout Fireweed did not configure.
+        ("57014" | "55P03", _) => Some(("cancel_cause_unknown", 0)),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -202,6 +195,28 @@ fn record_work() {
 mod tests {
     use super::*;
     use tracing::span::{Attributes, Id, Record};
+
+    #[test]
+    fn cancellation_classification_uses_sqlstate_and_scope() {
+        let unknown = Some(("cancel_cause_unknown", 0));
+        for (sqlstate, ambiguous, catalog_lock) in [
+            ("57014", unknown, unknown),
+            ("55P03", unknown, Some(("lock_timeout", 1_234))),
+            ("40P01", None, None),
+        ] {
+            assert_eq!(
+                classify_cancel(sqlstate, CancellationScope::Ambiguous),
+                ambiguous
+            );
+            assert_eq!(
+                classify_cancel(
+                    sqlstate,
+                    CancellationScope::CatalogRowLock { limit_ms: 1_234 }
+                ),
+                catalog_lock
+            );
+        }
+    }
 
     struct Reject;
 
