@@ -85,7 +85,7 @@ Queries are sent unprepared with every parameter typed `text` and cast in
 SQL, so each costs one round trip and nothing is prepared or cached per
 connection. `enable_seqscan = off` ensures the planner uses the index path
 the checker required even on small tables. `apply_schema` runs under
-`SET LOCAL lock_timeout = '1s'` so `ALTER TABLE` never stalls claims behind
+`SET LOCAL lock_timeout = '4s'` so `ALTER TABLE` never stalls claims behind
 an unbounded lock wait.
 
 For `execute_batch`, space and schema lookup are amortized once per batch
@@ -104,7 +104,7 @@ supersedes the pending item details, and savepoint cleanup errors abort.
 to that transaction's lock timeout. Every other `57014` or `55P03` reports
 `cancel_cause_unknown` with limit 0, including statement timeouts configured
 by Fireweed. Events omit diagnostics and SQL. Execute, batch, sweep and schema
-apply set a 5 s statement timeout. Schema apply also sets a 1 s lock timeout.
+apply set a 5 s statement timeout. Schema apply also sets a 4 s lock timeout.
 
 ## Time and durability
 

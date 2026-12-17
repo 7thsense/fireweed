@@ -161,7 +161,7 @@ async fn blocked_schema_diagnostic(c: &mut Client, sp: &str) -> String {
     let (result, events) = record(apply_schema(c, TENANT, sp, &schema, Some(1))).await;
     let message = unavailable(result, "55P03");
     eprintln!("blocked apply_schema catalog lookup observed SQLSTATE 55P03: {message}");
-    assert_eq!(events, [canceled("lock_timeout", 1_000)]);
+    assert_eq!(events, [canceled("lock_timeout", 4_000)]);
     message
 }
 

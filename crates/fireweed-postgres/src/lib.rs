@@ -37,7 +37,7 @@ const RETRIES: usize = 5;
 
 // Keep the schema lock wait below the 5 s statement timeout so lock waits
 // reach their own deadline first.
-const SCHEMA_LOCK_TIMEOUT_MS: u64 = 1_000;
+const SCHEMA_LOCK_TIMEOUT_MS: u64 = 4_000;
 
 fn db(e: tokio_postgres::Error) -> Error {
     db_with_scope(

@@ -266,7 +266,7 @@ status = "built"
 tier = 3
 zone = "tier-executors-stores"
 drilldown = "fireweed-internals"
-job = "Runs unprepared text-bound SQL over fws_<id> tables with fillfactor=80 and enable_seqscan=off; program setup sets a 5s statement_timeout each transaction, and apply_schema additionally bounds lock waits with a 1s lock_timeout."
+job = "Runs unprepared text-bound SQL over fws_<id> tables with fillfactor=80 and enable_seqscan=off; program setup sets a 5s statement_timeout each transaction, and apply_schema additionally bounds lock waits with a 4s lock_timeout."
 evidence = [
   { path = "crates/fireweed-postgres/src/lib.rs", contains = "SET LOCAL enable_seqscan = off;" },
   { path = "crates/fireweed-postgres/src/ddl.rs", contains = "CREATE TABLE IF NOT EXISTS fireweed.spaces" },

@@ -324,7 +324,7 @@ examples:
     tags: [schema, apply_schema, read]
     category: schema
     perf:
-      index: "Metadata-only ALTER TABLE ADD COLUMN (1 s lock_timeout on PG)"
+      index: "Metadata-only ALTER TABLE ADD COLUMN (4 s lock_timeout on PG)"
       durability: "durable schema commit"
       measured: "Additive changes take milliseconds and never rewrite existing rows or build blocking indexes."
     documents:
