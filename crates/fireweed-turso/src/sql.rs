@@ -362,9 +362,15 @@ pub struct PassiveCheckpoint {
 
 impl PassiveCheckpoint {
     pub fn run(self) {
-        let _ = self.conn.checkpoint(turso_core::CheckpointMode::Passive {
+        #[cfg(feature = "telemetry")]
+        let start = crate::telemetry::start_checkpoint();
+        let result = self.conn.checkpoint(turso_core::CheckpointMode::Passive {
             upper_bound_inclusive: None,
         });
+        #[cfg(feature = "telemetry")]
+        crate::telemetry::checkpoint(start, "passive", &result);
+        #[cfg(not(feature = "telemetry"))]
+        let _ = result;
         // `Drop` releases `gate` even if `checkpoint` returns an error or panics.
     }
 }
@@ -767,6 +773,10 @@ mod tests {
 
     #[test]
     fn statement_timeout_defaults_to_5s_and_cancels_slow_queries() {
+        #[cfg(feature = "telemetry")]
+        let events = crate::telemetry_test::Entries::default();
+        #[cfg(feature = "telemetry")]
+        let _subscriber = tracing::subscriber::set_default(events.subscriber(|| true));
         let dir = std::env::temp_dir().join(format!("fw-sql-timeout-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -795,8 +805,44 @@ mod tests {
         db.set_query_timeout(STATEMENT_TIMEOUT);
         let rows = db.query("SELECT 42", &[]).unwrap();
         assert_eq!(rows[0][0].int().unwrap(), 42);
+        #[cfg(feature = "telemetry")]
+        assert!(events.take().is_empty());
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn passive_checkpoint_reports_success_and_failure_and_releases_gate() {
+        use crate::telemetry_test::{Entries, Value};
+
+        let events = Entries::default();
+        let _subscriber = tracing::subscriber::set_default(events.subscriber(|| true));
+        let dir =
+            std::env::temp_dir().join(format!("fw-passive-checkpoint-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut db = Db::open(
+            &dir.join("space.db"),
+            #[cfg(feature = "probe")]
+            None,
+        )
+        .unwrap();
+        db.batch("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        db.try_start_passive_checkpoint().unwrap().run();
+        db.ckpt_conn.close().unwrap();
+        db.try_start_passive_checkpoint().unwrap().run();
+        assert!(!db.ckpt_gate.is_busy());
+
+        let events = events.take();
+        assert_eq!(events.len(), 2, "{events:?}");
+        for (event, ok) in events.iter().zip([true, false]) {
+            assert_eq!(event.name, "checkpoint_finished");
+            assert_eq!(event.fields["mode"], Value::Str("passive".into()));
+            assert_eq!(event.fields["ok"], Value::Bool(ok));
+        }
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(feature = "probe")]

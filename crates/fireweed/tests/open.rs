@@ -4,13 +4,20 @@
 //! `--features s3` and `FIREWEED_S3_TEST_ENDPOINT` (a MinIO/RustFS with user
 //! `spike` / password `spikespike`).
 
+#[cfg(any(feature = "turso", feature = "postgres"))]
 use std::path::PathBuf;
+#[cfg(any(feature = "turso", feature = "postgres"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fireweed::{Config, PostgresTlsMode, open};
+#[cfg(any(feature = "turso", feature = "postgres"))]
+use fireweed::open;
+use fireweed::{Config, PostgresTlsMode};
+#[cfg(any(feature = "turso", feature = "postgres"))]
 use fireweed_dsl::{Durability, Program, Schema, Status};
+#[cfg(any(feature = "turso", feature = "postgres"))]
 use serde_json::json;
 
+#[cfg(any(feature = "turso", feature = "postgres"))]
 fn unique(tag: &str) -> String {
     static N: AtomicU64 = AtomicU64::new(0);
     let t = std::time::SystemTime::now()
@@ -24,15 +31,18 @@ fn unique(tag: &str) -> String {
     )
 }
 
+#[cfg(any(feature = "turso", feature = "postgres"))]
 fn tmp(tag: &str) -> PathBuf {
     std::env::temp_dir().join(unique(tag))
 }
 
+#[cfg(any(feature = "turso", feature = "postgres"))]
 fn schema() -> Schema {
     serde_json::from_value(json!({"version": 1, "queues": {"work": {"fields": {}}}})).unwrap()
 }
 
 /// Now as RFC 3339 UTC.
+#[cfg(any(feature = "turso", feature = "postgres"))]
 fn now() -> String {
     let t = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -40,6 +50,7 @@ fn now() -> String {
     fireweed_dsl::time::format(t.as_micros() as i64)
 }
 
+#[cfg(any(feature = "turso", feature = "postgres"))]
 fn enqueue(durability: Option<&str>) -> Program {
     let mut p = json!({
         "request_id": unique("r"),
@@ -54,6 +65,7 @@ fn enqueue(durability: Option<&str>) -> Program {
 
 /// Grants the space, applies the schema, enqueues, and returns the
 /// durability reached.
+#[cfg(any(feature = "turso", feature = "postgres"))]
 async fn roundtrip(config: &Config, tenant: &str) -> Durability {
     let backend = open(config).unwrap();
     let exec = backend.executor();
@@ -122,6 +134,7 @@ fn reads_each_backend() {
     }
 }
 
+#[cfg(feature = "postgres")]
 #[test]
 fn postgres_tls_validation() {
     let bad_ca = tmp("missing-ca.pem");
@@ -170,6 +183,7 @@ fn postgres_tls_validation() {
     b.close().unwrap();
 }
 
+#[cfg(feature = "turso")]
 #[test]
 fn ship_needs_exactly_one_store() {
     let dir = tmp("fw-open");
@@ -184,6 +198,7 @@ fn ship_needs_exactly_one_store() {
     }
 }
 
+#[cfg(feature = "turso")]
 #[tokio::test(flavor = "multi_thread")]
 async fn turso_without_shipping_reaches_tracked() {
     let dir = tmp("fw-open");
@@ -196,6 +211,7 @@ async fn turso_without_shipping_reaches_tracked() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "turso")]
 #[tokio::test(flavor = "multi_thread")]
 async fn turso_ships_to_a_directory() {
     let dir = tmp("fw-open");
@@ -212,6 +228,7 @@ async fn turso_ships_to_a_directory() {
 
 /// Without `ship.epoch` the engine serves only the spaces it is granted;
 /// a released space refuses requests again.
+#[cfg(feature = "turso")]
 #[tokio::test(flavor = "multi_thread")]
 async fn turso_serves_only_granted_spaces() {
     let dir = tmp("fw-open");
@@ -411,6 +428,7 @@ async fn postgres_clock() {
     clock_roundtrip(&config).await;
 }
 
+#[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn postgres() {
@@ -420,6 +438,7 @@ async fn postgres() {
     assert_eq!(roundtrip(&c, &unique("t")).await, Durability::Durable);
 }
 
+#[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires FIREWEED_PG_TLS_TEST_URL"]
 async fn postgres_tls() {
