@@ -112,6 +112,18 @@ These defaults and sequencing are implemented in
 [`crates/fireweed-turso/src/ship.rs`](../../../crates/fireweed-turso/src/ship.rs)
 and exposed by [`crates/fireweed/src/lib.rs`](../../../crates/fireweed/src/lib.rs).
 
+## Runtime telemetry and storage
+
+When the executor's optional `telemetry` feature is enabled, successful sweeps
+on both backends report the returned expired-lease and deleted counts, including
+zero. Turso reports nonzero shipping backlog changes after releasing its lock;
+samples can arrive out of order. Checkpoint events time the complete passive or
+truncate sequence and report success or failure; shipped truncate includes
+capture and image queueing, while upload continues asynchronously. A conflicting
+upload emits one fencing event after the old writer is fenced and waiters are
+notified. Open-time supersession and subsequent fenced calls do not emit another
+fencing transition. See API-008 for the event fields and privacy contract.
+
 ## Open ADR-027 questions
 
 The following are unresolved owner questions, not design decisions.

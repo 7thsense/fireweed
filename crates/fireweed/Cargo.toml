@@ -25,6 +25,7 @@ tokio-postgres-rustls = { version = "0.13", optional = true }
 
 [features]
 default = ["turso", "postgres"]
+telemetry = ["fireweed-postgres?/telemetry", "fireweed-turso?/telemetry"]
 # `backend: turso`.
 turso = ["dep:fireweed-turso"]
 # `backend: postgres`.

@@ -50,6 +50,11 @@ mod run;
 pub mod s3;
 pub mod ship;
 mod sql;
+#[cfg(feature = "telemetry")]
+mod telemetry;
+#[cfg(all(test, feature = "telemetry"))]
+#[path = "../tests/support/telemetry.rs"]
+mod telemetry_test;
 #[cfg(test)]
 mod upgrade_test;
 
@@ -412,6 +417,22 @@ impl TursoExecutor {
 /// What a commit waits on for `durable`: the shipper and the commit index.
 type Wait = Option<(Arc<ship::SpaceShipper>, u64)>;
 
+// Keep early returns inside the timed operation when telemetry is enabled.
+macro_rules! with_completion {
+    ($start:ident, $finish:ident $(, $field:expr)*; $body:block) => {{
+        #[cfg(feature = "telemetry")]
+        {
+            let start = telemetry::$start();
+            let run = || $body;
+            let result = run();
+            telemetry::$finish(start, $($field,)* &result);
+            result
+        }
+        #[cfg(not(feature = "telemetry"))]
+        $body
+    }};
+}
+
 impl Session {
     /// Fixes the request time, as PostgreSQL's `SET fireweed.now` does.
     /// Pass `None` to return to the executor's clock.
@@ -568,9 +589,11 @@ impl Session {
         }
         upgrade_layout(&mut db)?;
         if opened.needs_base || !opened.shipper.matches_local_log()? {
-            opened.shipper.before_checkpoint()?;
-            db.checkpoint()?;
-            opened.shipper.after_checkpoint()?;
+            shipped_truncate_checkpoint(
+                || opened.shipper.before_checkpoint(),
+                || db.checkpoint(),
+                || opened.shipper.after_checkpoint(),
+            )?;
         } else {
             opened.shipper.after_commit()?;
         }
@@ -705,26 +728,26 @@ impl Session {
     /// Runs the synchronous generation-cutting `Truncate` checkpoint after the
     /// committing caller has already received its reply.
     fn run_truncate_checkpoint(sp: &mut OpenSpace) {
-        if let Some(sh) = sp.shipper.clone() {
-            let ok = sh
-                .before_checkpoint()
-                .and_then(|()| sp.db().checkpoint())
-                .and_then(|()| sh.after_checkpoint().map(drop));
-            match ok {
-                Ok(()) => {
-                    sp.last_passive_off = 0;
-                    sp.passive_pre_flushed = false;
-                }
-                Err(_) => sp.close_db(),
-            }
+        let result = if let Some(sh) = sp.shipper.clone() {
+            shipped_truncate_checkpoint(
+                || sh.before_checkpoint(),
+                || sp.db().checkpoint(),
+                || sh.after_checkpoint(),
+            )
         } else {
-            match sp.db().checkpoint() {
-                Ok(()) => {
-                    sp.last_passive_off = 0;
-                    sp.passive_pre_flushed = false;
-                }
-                Err(_) => sp.close_db(),
+            #[cfg(feature = "telemetry")]
+            let start = telemetry::start_checkpoint();
+            let result = sp.db().checkpoint();
+            #[cfg(feature = "telemetry")]
+            telemetry::checkpoint(start, "truncate", &result);
+            result
+        };
+        match result {
+            Ok(()) => {
+                sp.last_passive_off = 0;
+                sp.passive_pre_flushed = false;
             }
+            Err(_) => sp.close_db(),
         }
     }
 
@@ -945,26 +968,28 @@ impl Session {
     /// [`Executor::execute`](fireweed_dsl::Executor::execute), on the calling
     /// thread: runs a program as one transaction (API-008 §Transactions).
     pub fn blocking_execute(&self, tenant: &str, space: &str, p: &Program) -> Result<Response> {
-        let request = check::request(p)?;
-        let write = p.request_id.is_some() || p.statements.iter().any(|s| s.writes());
-        let asked = asked_durability(p);
-        let fsync = write && asked != Some(Durability::FireAndForget);
-        let need_wait = asked == Some(Durability::Durable);
-        let key = SpaceKey::new(tenant, space);
-        let p = p.clone();
-        let (mut resp, wait) = self.transaction(
-            &key,
-            false,
-            write,
-            fsync,
-            need_wait,
-            move |db, now, counters| program(db, now, &p, &request, asked, counters),
-        )?;
-        resp.durability = match asked {
-            Some(d) => Some(Self::reached(d, &wait)?),
-            None => None,
-        };
-        Ok(resp)
+        with_completion!(start_execute, execute; {
+            let request = check::request(p)?;
+            let write = p.request_id.is_some() || p.statements.iter().any(|s| s.writes());
+            let asked = asked_durability(p);
+            let fsync = write && asked != Some(Durability::FireAndForget);
+            let need_wait = asked == Some(Durability::Durable);
+            let key = SpaceKey::new(tenant, space);
+            let p = p.clone();
+            let (mut resp, wait) = self.transaction(
+                &key,
+                false,
+                write,
+                fsync,
+                need_wait,
+                move |db, now, counters| program(db, now, &p, &request, asked, counters),
+            )?;
+            resp.durability = match asked {
+                Some(d) => Some(Self::reached(d, &wait)?),
+                None => None,
+            };
+            Ok(resp)
+        })
     }
 
     /// [`Executor::execute_batch`](fireweed_dsl::Executor::execute_batch), on
@@ -977,73 +1002,75 @@ impl Session {
         space: &str,
         programs: &[Program],
     ) -> Result<Vec<Result<Response>>> {
-        if programs.len() > check::MAX_BATCH {
-            return Err(Error::Invalid(format!(
-                "a batch has at most {} programs",
-                check::MAX_BATCH
-            )));
-        }
-        let key = SpaceKey::new(tenant, space);
-        let any_write = programs
-            .iter()
-            .any(|p| p.request_id.is_some() || p.statements.iter().any(|s| s.writes()));
-        let any_durable = programs
-            .iter()
-            .any(|p| asked_durability(p) == Some(Durability::Durable));
-        let fsync = any_write
-            && programs.iter().any(|p| {
-                (p.request_id.is_some() || p.statements.iter().any(|s| s.writes()))
-                    && asked_durability(p) != Some(Durability::FireAndForget)
-            });
-        let owned = programs.to_vec();
-        let (out, wait) = self.transaction(
-            &key,
-            false,
-            any_write,
-            fsync,
-            any_durable,
-            move |db, now, counters| {
-                let mut out = vec![];
-                let mut replays = true;
-                for p in &owned {
-                    let p_asked = asked_durability(p);
-                    let r = check::request(p).and_then(|request| {
-                        db.batch("SAVEPOINT open")?;
-                        let r = program(db, now, p, &request, p_asked, counters);
-                        let undo = if r.is_ok() {
-                            "RELEASE SAVEPOINT open"
-                        } else {
-                            "ROLLBACK TO SAVEPOINT open; RELEASE SAVEPOINT open"
-                        };
-                        for s in undo.split("; ") {
-                            db.batch(s)?;
-                        }
-                        r
-                    });
-                    replays &= r.as_ref().is_ok_and(|(_, replay)| *replay);
-                    out.push(r.map(|(resp, _)| resp));
-                }
-                Ok((out, replays))
-            },
-        )?;
-        out.into_iter()
-            .zip(programs)
-            .map(|(r, p)| {
-                Ok(match r {
-                    Ok(mut resp) => match asked_durability(p) {
-                        Some(d) => Self::reached(d, &wait).map(|reached| {
-                            resp.durability = Some(reached);
-                            resp
-                        }),
-                        None => {
-                            resp.durability = None;
-                            Ok(resp)
-                        }
-                    },
-                    Err(e) => Err(e),
+        with_completion!(start_batch, batch, programs.len(); {
+            if programs.len() > check::MAX_BATCH {
+                return Err(Error::Invalid(format!(
+                    "a batch has at most {} programs",
+                    check::MAX_BATCH
+                )));
+            }
+            let key = SpaceKey::new(tenant, space);
+            let any_write = programs
+                .iter()
+                .any(|p| p.request_id.is_some() || p.statements.iter().any(|s| s.writes()));
+            let any_durable = programs
+                .iter()
+                .any(|p| asked_durability(p) == Some(Durability::Durable));
+            let fsync = any_write
+                && programs.iter().any(|p| {
+                    (p.request_id.is_some() || p.statements.iter().any(|s| s.writes()))
+                        && asked_durability(p) != Some(Durability::FireAndForget)
+                });
+            let owned = programs.to_vec();
+            let (out, wait) = self.transaction(
+                &key,
+                false,
+                any_write,
+                fsync,
+                any_durable,
+                move |db, now, counters| {
+                    let mut out = vec![];
+                    let mut replays = true;
+                    for p in &owned {
+                        let p_asked = asked_durability(p);
+                        let r = check::request(p).and_then(|request| {
+                            db.batch("SAVEPOINT open")?;
+                            let r = program(db, now, p, &request, p_asked, counters);
+                            let undo = if r.is_ok() {
+                                "RELEASE SAVEPOINT open"
+                            } else {
+                                "ROLLBACK TO SAVEPOINT open; RELEASE SAVEPOINT open"
+                            };
+                            for s in undo.split("; ") {
+                                db.batch(s)?;
+                            }
+                            r
+                        });
+                        replays &= r.as_ref().is_ok_and(|(_, replay)| *replay);
+                        out.push(r.map(|(resp, _)| resp));
+                    }
+                    Ok((out, replays))
+                },
+            )?;
+            out.into_iter()
+                .zip(programs)
+                .map(|(r, p)| {
+                    Ok(match r {
+                        Ok(mut resp) => match asked_durability(p) {
+                            Some(d) => Self::reached(d, &wait).map(|reached| {
+                                resp.durability = Some(reached);
+                                resp
+                            }),
+                            None => {
+                                resp.durability = None;
+                                Ok(resp)
+                            }
+                        },
+                        Err(e) => Err(e),
+                    })
                 })
-            })
-            .collect()
+                .collect()
+        })
     }
 
     /// Writes back time-driven state and deletes what retention has
@@ -1062,6 +1089,8 @@ impl Session {
                 };
                 Ok((run.sweep(batch as i64, schema.request_retention.0)?, false))
             })?;
+        #[cfg(feature = "telemetry")]
+        telemetry::sweep(&out);
         Ok(out)
     }
 
@@ -1085,6 +1114,22 @@ impl Session {
         )?;
         Ok(r.and_then(|r| r[0].opt_text().ok().flatten().map(str::to_owned)))
     }
+}
+
+/// A shipped generation cut completes once its checkpoint image is queued.
+fn shipped_truncate_checkpoint(
+    before: impl FnOnce() -> err::DpResult<()>,
+    truncate: impl FnOnce() -> err::DpResult<()>,
+    after: impl FnOnce() -> err::DpResult<u64>,
+) -> err::DpResult<()> {
+    #[cfg(feature = "telemetry")]
+    let start = telemetry::start_checkpoint();
+    let result = before()
+        .and_then(|()| truncate())
+        .and_then(|()| after().map(drop));
+    #[cfg(feature = "telemetry")]
+    telemetry::checkpoint(start, "truncate", &result);
+    result
 }
 
 /// `CREATE TABLE` / `CREATE INDEX` with `IF NOT EXISTS`, so opening a space

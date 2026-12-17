@@ -47,6 +47,15 @@ runs the same programs on Turso. Both implement one `Executor` trait
 | `fireweed` | Config-driven host facade selecting an executor (ADR-027 D70); optional PostgreSQL TLS (`PostgresTlsConfig` / `PostgresTlsMode`: `disable \| require \| verify`) and per-space ownership (`Backend::acquire` / `release` / `close`) | `Config`, `Backend` (`executor`, `acquire`, `release`, `close`), `open`, `PostgresTlsConfig`, `PostgresTlsMode` | `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso` | — |
 | `fireweed-cli` (binary) | Stdin/stdout JSON-lines runner (`fireweed`) for scripting and perf benchmarks | CLI binary | `fireweed`, `fireweed-dsl`, `tokio` | — |
 
+## Runtime instrumentation
+
+Executor-owned, default-off `telemetry` features emit the anonymous
+`fireweed::runtime` tracing events specified in API-008. The facade forwards
+opt-in to enabled executors; the host owns the process-wide subscriber, filtering
+and export. Fireweed installs no subscriber, and the DSL stays independent of
+runtime instrumentation. Subscriber callbacks run synchronously and must be
+fast and avoid executor re-entry.
+
 ## Running a program
 
 1. One pipelined flight sets the transaction's settings, opens the space

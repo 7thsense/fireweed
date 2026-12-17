@@ -41,6 +41,10 @@ fireweed-turso = "0.44"   # only for the in-process Turso executor
 fireweed = "0.44"   # only in the binary that opens an executor from a config
 ```
 
+Runtime tracing is optional: enable the `telemetry` feature on `fireweed`,
+`fireweed-postgres`, or `fireweed-turso` and install a tracing subscriber in
+the host. See the [telemetry setup and event schema](docs/site/api/rust.html#telemetry).
+
 Application code depends on `fireweed-dsl` alone and takes an
 `Arc<dyn fireweed_dsl::Executor>`; only the binary that starts it names a
 backend, in a config it gives to `fireweed::open`:

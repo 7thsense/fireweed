@@ -8,6 +8,15 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 ## [Unreleased]
 
+- Added default-off `telemetry` features to PostgreSQL and Turso executors and
+  the `fireweed` facade, emitting anonymous runtime tracing events to a
+  host-installed subscriber. PostgreSQL cancellation telemetry is locale-independent.
+  SQLSTATE `55P03` on the blocking `apply_schema` catalog `FOR UPDATE` lookup
+  reports `lock_timeout` with `configured_limit_ms` equal to that transaction's
+  lock timeout. Every other `57014` or `55P03` reports `cancel_cause_unknown`
+  with limit 0, including statement timeouts configured by Fireweed. See
+  API-008 for the event schema and boundaries.
+
 ## [0.44.0] - 2026-12-16
 
 - `fireweed`: added `fireweed::open_with_clock` to supply a shared clock for program and

@@ -1141,7 +1141,15 @@ impl SpaceShipper {
         });
         let start = st.read_off;
         st.read_off = len;
-        Ok(self.enqueue(&mut st, Work::Frames(range), start))
+        let commit = self.enqueue(&mut st, Work::Frames(range), start);
+        #[cfg(feature = "telemetry")]
+        {
+            let bytes = st.unshipped_bytes;
+            let limit = self.cfg.max_unshipped_bytes;
+            drop(st);
+            crate::telemetry::backlog(bytes, limit, "captured");
+        }
+        Ok(commit)
     }
 
     /// Whether a checkpoint image is currently being hashed or uploaded from
@@ -1374,13 +1382,29 @@ impl SpaceShipper {
                     st.unshipped_bytes -= nbytes;
                     st.last_error = None;
                     self.cv.notify_all();
+                    #[cfg(feature = "telemetry")]
+                    if nbytes > 0 {
+                        let bytes = st.unshipped_bytes;
+                        let limit = self.cfg.max_unshipped_bytes;
+                        drop(st);
+                        crate::telemetry::backlog(bytes, limit, "stored");
+                    }
                 }
                 Err(None) => {
                     // A different object at our next sequence: a takeover by
                     // another epoch. Stop for good.
+                    #[cfg(feature = "telemetry")]
+                    let transitioned = !st.fenced;
                     st.fenced = true;
                     st.running = false;
                     self.cv.notify_all();
+                    #[cfg(feature = "telemetry")]
+                    {
+                        drop(st);
+                        if transitioned {
+                            crate::telemetry::fenced();
+                        }
+                    }
                     return;
                 }
                 Err(Some(e)) => {
@@ -1584,5 +1608,93 @@ fn remove_staged(db_path: &Path) {
                 let _ = std::fs::remove_file(e.path());
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "telemetry"))]
+mod telemetry_tests {
+    use super::*;
+    use crate::telemetry_test::{Entries, Value};
+
+    #[test]
+    fn ship_subscriber_checks_and_events_run_after_releasing_state() {
+        let dir = std::env::temp_dir().join(format!("fw-ship-telemetry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("space.db");
+        let log = dir.join("space.db-log");
+        let store = Arc::new(DirLogStore::new(dir.join("store")));
+        let mut cfg = Shipping::new(store.clone(), "fleet", Ownership::All(1));
+        cfg.interval = Duration::ZERO;
+        // Drive uploader rounds on this thread so the lock probe cannot race a worker.
+        let uploader = Uploader {
+            pool: Arc::new(Pool {
+                q: Mutex::default(),
+                cv: Condvar::new(),
+            }),
+        };
+        let key = SpaceKey::new("tenant-private", "space-private");
+        let shipper = SpaceShipper::open(&cfg, 1, &key, &db, &uploader)
+            .unwrap()
+            .shipper;
+        let weak = Arc::downgrade(&shipper);
+        let events = Entries::default();
+        let _subscriber = tracing::subscriber::set_default(events.subscriber(move || {
+            let shipper = weak.upgrade().unwrap();
+            assert!(
+                shipper.st.try_lock().is_ok(),
+                "ship state held during dispatch"
+            );
+            true
+        }));
+
+        std::fs::write(&log, b"frames").unwrap();
+        let commit = shipper.after_commit().unwrap();
+        assert_eq!(shipper.after_commit().unwrap(), commit);
+        shipper.run_round();
+        {
+            let mut st = shipper.lock();
+            shipper.enqueue(
+                &mut st,
+                Work::Image {
+                    kind: Kind::BaseRef,
+                    nonce: 0,
+                    ready: true,
+                },
+                0,
+            );
+        }
+        shipper.run_round();
+        let seq = shipper.lock().next_seq;
+        assert!(
+            store
+                .put_if_absent(&format!("{}{seq:020}", shipper.log_prefix), b"conflict")
+                .unwrap()
+        );
+
+        std::fs::write(&log, b"framesmore").unwrap();
+        shipper.after_commit().unwrap();
+        shipper.run_round();
+        assert!(shipper.is_fenced());
+        shipper.run_round();
+
+        let events = events.take();
+        assert_eq!(events.len(), 4, "{events:?}");
+        for (event, (change, bytes)) in
+            events
+                .iter()
+                .zip([("captured", 6), ("stored", 0), ("captured", 4)])
+        {
+            assert_eq!(event.name, "shipping_backlog");
+            assert_eq!(event.fields["change"], Value::Str(change.into()));
+            assert_eq!(event.fields["unshipped_bytes"], Value::U64(bytes));
+            assert_eq!(
+                event.fields["max_unshipped_bytes"],
+                Value::U64(cfg.max_unshipped_bytes)
+            );
+        }
+        assert_eq!(events[3].name, "ownership_fenced");
+        assert_eq!(events[3].fields["reason"], Value::Str("newer_owner".into()));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

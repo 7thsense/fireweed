@@ -499,7 +499,7 @@
             "turso-s3-store"
           ],
           "drilldown": "fireweed-internals",
-          "summary": "Stateless connection-pooled executor over PostgreSQL 18 (`READ COMMITTED`, `enable_seqscan = off`, 5s `statement_timeout` set at program setup and a 5s `lock_timeout` on `apply_schema` DDL). Each space receives schema `fws_<id>` with `fillfactor=80` queue tables, partial claim/retention indexes, `fw_requests`, `fw_queue_state`, `fw_sequences`, and `fw_versions`.",
+          "summary": "Stateless connection-pooled executor over PostgreSQL 18 (`READ COMMITTED`, `enable_seqscan = off`, 5s `statement_timeout` set at program setup and a 4s `lock_timeout` on `apply_schema` DDL). Each space receives schema `fws_<id>` with `fillfactor=80` queue tables, partial claim/retention indexes, `fw_requests`, `fw_queue_state`, `fw_sequences`, and `fw_versions`.",
           "parts": [
             {
               "id": "pg-catalog",

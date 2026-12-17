@@ -14,7 +14,61 @@ use fireweed_turso::ship::{DirLogStore, LogStore, Ownership, Shipping};
 use fireweed_turso::{Config, Session, SpaceKey, TursoExecutor};
 use serde_json::json;
 
+#[cfg(feature = "telemetry")]
+#[path = "support/telemetry.rs"]
+mod telemetry;
+#[cfg(feature = "telemetry")]
+use telemetry::{Entries, Entry, Value};
+
 const T0: &str = "2030-01-01T00:00:00Z";
+
+/// Isolate fixtures with a process-wide subscriber from concurrently running
+/// engine tests, since events from the lane and uploader have no space labels.
+#[cfg(feature = "telemetry")]
+fn record() -> Option<Entries> {
+    const CHILD: &str = "FIREWEED_TURSO_TELEMETRY_TEST";
+    let thread = std::thread::current();
+    let test = thread.name().expect("named test thread");
+    if std::env::var(CHILD).as_deref() == Ok(test) {
+        let events = Entries::default();
+        tracing::subscriber::set_global_default(events.subscriber(|| true)).unwrap();
+        Some(events)
+    } else {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, test)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        None
+    }
+}
+
+#[cfg(feature = "telemetry")]
+fn wait_for_events(events: &Entries, ready: impl Fn(&[Entry]) -> bool) -> Vec<Entry> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut seen = Vec::new();
+    loop {
+        seen.extend(events.take());
+        if ready(&seen) {
+            return seen;
+        }
+        assert!(std::time::Instant::now() < deadline, "{seen:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(feature = "telemetry")]
+fn is_stored_zero(event: &Entry) -> bool {
+    event.name == "shipping_backlog"
+        && event.fields["change"] == Value::Str("stored".into())
+        && event.fields["unshipped_bytes"] == Value::U64(0)
+}
 
 fn scratch(tag: &str) -> PathBuf {
     static N: AtomicU64 = AtomicU64::new(0);
@@ -237,6 +291,10 @@ fn clean_handover_keeps_tracked_commits() {
 /// The new owner has every durable commit.
 #[test]
 fn higher_epoch_fences_the_old_writer() {
+    #[cfg(feature = "telemetry")]
+    let Some(events) = record() else {
+        return;
+    };
     let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(scratch("store")));
     let (a, sa) = local(&scratch("a"), Some(shipping(&store, 1)));
     create(&sa);
@@ -257,6 +315,45 @@ fn higher_epoch_fences_the_old_writer() {
     .unwrap();
     let e = sa.blocking_execute("t", "s", &p).unwrap_err();
     assert!(e == Error::NotOwner && !e.is_retryable(), "{e}");
+    #[cfg(feature = "telemetry")]
+    {
+        let stale = engine(&scratch("stale"), Some(shipping(&store, 1)));
+        assert_eq!(
+            stale.blocking_execute("t", "s", &p).unwrap_err(),
+            Error::NotOwner
+        );
+        assert_eq!(
+            stale.blocking_execute_batch("t", "s", &[p]).unwrap_err(),
+            Error::NotOwner
+        );
+        let events = wait_for_events(&events, |seen| {
+            seen.iter().any(|event| event.name == "ownership_fenced")
+        });
+        let fences: Vec<_> = events
+            .iter()
+            .filter(|event| event.name == "ownership_fenced")
+            .collect();
+        assert_eq!(fences.len(), 1, "{events:?}");
+        assert_eq!(fences[0].fields["reason"], Value::Str("newer_owner".into()));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.name == "execute_finished"
+                    && event.fields["outcome"] == Value::Str("not_owner".into()))
+                .count(),
+            4
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.name == "execute_batch_finished"
+                    && event.fields["outcome"] == Value::Str("not_owner".into())
+                    && event.fields["program_count"] == Value::U64(1)
+                    && event.fields["item_errors"] == Value::U64(0))
+                .count(),
+            1
+        );
+    }
     let got = drain_keys(&b, "d");
     assert_eq!(got.len(), 15, "{got:?}");
     assert!(!got.iter().any(|k| k.starts_with('x')));
@@ -400,6 +497,10 @@ impl LogStore for Gate {
 /// reports `durable`.
 #[test]
 fn held_shipping_reports_tracked_then_backpressure() {
+    #[cfg(feature = "telemetry")]
+    let Some(events) = record() else {
+        return;
+    };
     let gate = Arc::new(Gate {
         inner: DirLogStore::new(scratch("store")),
         hold: AtomicBool::new(false),
@@ -410,6 +511,11 @@ fn held_shipping_reports_tracked_then_backpressure() {
     s.max_unshipped_bytes = 200 << 10;
     let (a, sa) = local(&scratch("a"), Some(s));
     create(&sa);
+    #[cfg(feature = "telemetry")]
+    {
+        a.shipper(&key()).unwrap().flush().unwrap();
+        wait_for_events(&events, |seen| seen.iter().any(is_stored_zero));
+    }
     gate.hold.store(true, Ordering::SeqCst);
     let r = enqueue(&sa, "e1", keys("p", 5), Some(Durability::Durable)).unwrap();
     assert_eq!(r.durability, Some(Durability::Tracked));
@@ -427,6 +533,24 @@ fn held_shipping_reports_tracked_then_backpressure() {
             .is_some_and(|e| matches!(e, Error::RetryLater { .. }) && e.is_retryable()),
         "{refused:?}"
     );
+    #[cfg(feature = "telemetry")]
+    {
+        let mut last = 0;
+        for event in events
+            .take()
+            .iter()
+            .filter(|event| event.name == "shipping_backlog")
+        {
+            assert_eq!(event.fields["change"], Value::Str("captured".into()));
+            assert_eq!(event.fields["max_unshipped_bytes"], Value::U64(200 << 10));
+            let Value::U64(bytes) = event.fields["unshipped_bytes"] else {
+                unreachable!()
+            };
+            assert!(bytes > last, "{event:?}");
+            last = bytes;
+        }
+        assert!(last > 200 << 10);
+    }
     gate.hold.store(false, Ordering::SeqCst);
     let sh = a.shipper(&key()).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -435,9 +559,35 @@ fn held_shipping_reports_tracked_then_backpressure() {
     }
     let (captured, shipped) = sh.watermarks();
     assert_eq!(captured, shipped);
+    #[cfg(feature = "telemetry")]
+    {
+        let samples = wait_for_events(&events, |seen| seen.iter().any(is_stored_zero));
+        let bytes: Vec<_> = samples
+            .iter()
+            .filter(|event| event.name == "shipping_backlog")
+            .map(|event| {
+                assert_eq!(event.fields["change"], Value::Str("stored".into()));
+                let Value::U64(bytes) = event.fields["unshipped_bytes"] else {
+                    unreachable!()
+                };
+                bytes
+            })
+            .collect();
+        assert!(
+            bytes.windows(2).all(|pair| pair[0] > pair[1]),
+            "{samples:?}"
+        );
+    }
     let r = enqueue(&sa, "e1", keys("p", 5), Some(Durability::Durable)).unwrap();
     assert!(r.replayed);
     assert_eq!(r.durability, Some(Durability::Durable));
+    #[cfg(feature = "telemetry")]
+    assert!(
+        events
+            .take()
+            .iter()
+            .all(|event| event.name != "shipping_backlog")
+    );
 }
 
 /// A store with a per-put delay for keys matching a pattern, and a switch
@@ -969,6 +1119,10 @@ fn durable_request_wakes_uploader_before_ship_interval() {
 /// every committed row at epoch 2.
 #[test]
 fn passive_and_truncate_checkpoints_restore_cleanly() {
+    #[cfg(feature = "telemetry")]
+    let Some(events) = record() else {
+        return;
+    };
     let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(scratch("store")));
     let mut s = shipping(&store, 1);
     // Larger than PASSIVE_CHECKPOINT_BYTES (4 MiB) so background Passive
@@ -976,6 +1130,17 @@ fn passive_and_truncate_checkpoints_restore_cleanly() {
     s.checkpoint_bytes = 5 << 20;
     let (a, sa) = local(&scratch("a"), Some(s));
     create(&sa);
+    #[cfg(feature = "telemetry")]
+    {
+        let startup = events.take();
+        let checkpoints: Vec<_> = startup
+            .iter()
+            .filter(|event| event.name == "checkpoint_finished")
+            .collect();
+        assert_eq!(checkpoints.len(), 1, "{startup:?}");
+        assert_eq!(checkpoints[0].fields["mode"], Value::Str("truncate".into()));
+        assert_eq!(checkpoints[0].fields["ok"], Value::Bool(true));
+    }
     let mut expected = BTreeSet::new();
     // Each batch of 500 items with 1 KiB bodies writes ~600 KiB to the log;
     // 10 batches (~6 MiB) crosses both the 4 MiB Passive and 5 MiB Truncate
@@ -998,8 +1163,176 @@ fn passive_and_truncate_checkpoints_restore_cleanly() {
         .unwrap();
         sa.blocking_execute("t", "s", &p).unwrap();
     }
+    #[cfg(feature = "telemetry")]
+    {
+        let checkpoint = |event: &Entry, mode: &str| {
+            event.name == "checkpoint_finished" && event.fields["mode"] == Value::Str(mode.into())
+        };
+        let mut checkpoints = wait_for_events(&events, |seen| {
+            seen.iter().any(|e| checkpoint(e, "passive"))
+        });
+        // A commit arriving during the passive checkpoint can defer truncate
+        // until the next write, so keep issuing writes until the cut runs.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        for n in 0.. {
+            if checkpoints.iter().any(|e| checkpoint(e, "truncate")) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{checkpoints:?}");
+            let key = format!("after-passive-{n}");
+            enqueue(&sa, &key, [key.clone()], Some(Durability::Tracked)).unwrap();
+            expected.insert(key);
+            std::thread::sleep(Duration::from_millis(10));
+            checkpoints.extend(events.take());
+        }
+        assert!(
+            checkpoints
+                .iter()
+                .filter(|event| event.name == "checkpoint_finished")
+                .all(|event| event.fields["ok"] == Value::Bool(true)),
+            "{checkpoints:?}"
+        );
+    }
     a.close().unwrap();
 
     let (_b, sb) = local(&scratch("b"), Some(shipping(&store, 2)));
     assert_eq!(drain_keys(&sb, "after-passive-truncate"), expected);
+}
+
+#[cfg(feature = "telemetry")]
+#[test]
+fn runtime_events_cover_blocking_async_and_sweep_without_user_values() {
+    use fireweed_dsl::{Executor, Status, Swept, check};
+
+    let Some(events) = record() else {
+        return;
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let tenant = "private-tenant";
+    let space = "private-space";
+    let schema: Schema = from_yaml(
+        "version: 1\nrequest_retention: 10m\nqueues:\n  private_object: {max_attempts: unlimited}\n",
+    )
+    .unwrap();
+    let program = |id, statement: serde_json::Value| {
+        serde_json::from_value::<Program>(json!({
+            "request_id": id, "issued_at": T0, "statements": [statement],
+        }))
+        .unwrap()
+    };
+    let insert = |id| {
+        program(
+            id,
+            json!({"insert": {"into": "private_object", "on_conflict": "reject",
+                          "rows": [{"key": "private-key", "body": {"data": "private-payload"}}]}}),
+        )
+    };
+    let claim = program(
+        "private-claim",
+        json!({"claim": {"from": "private_object", "limit": 1, "lease": "60s", "worker": "private-worker"}}),
+    );
+
+    let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(scratch("telemetry-store")));
+    for ship in [None, Some(shipping(&store, 1))] {
+        let (engine, mut session) = local(&scratch("telemetry"), ship);
+        session
+            .blocking_apply_schema(tenant, space, &schema, None)
+            .unwrap();
+
+        let committed = session
+            .blocking_execute(tenant, space, &insert("private-insert"))
+            .unwrap();
+        assert_eq!(committed.status, Status::Committed);
+        rt.block_on(async {
+            let rejected = session
+                .execute(tenant, space, &insert("private-reject"))
+                .await
+                .unwrap();
+            assert_eq!(rejected.status, Status::Rejected);
+            assert!(matches!(
+                session.execute(tenant, space, &insert("")).await,
+                Err(Error::Invalid(_))
+            ));
+            let batch = session
+                .execute_batch(
+                    tenant,
+                    space,
+                    &[claim.clone(), insert("private-batch"), insert("")],
+                )
+                .await
+                .unwrap();
+            assert_eq!(batch[0].as_ref().unwrap().status, Status::Committed);
+            assert_eq!(batch[1].as_ref().unwrap().status, Status::Rejected);
+            assert!(matches!(batch[2], Err(Error::Invalid(_))));
+        });
+        assert!(matches!(
+            session.blocking_execute_batch(
+                tenant,
+                space,
+                &vec![claim.clone(); check::MAX_BATCH + 1]
+            ),
+            Err(Error::Invalid(_))
+        ));
+
+        session.set_now(Some("2030-01-01T00:11:00Z")).unwrap();
+        let swept = rt.block_on(session.sweep(tenant, space, 100)).unwrap();
+        assert_eq!(swept.expired_leases, 1);
+        assert!(swept.deleted > 0);
+        let empty = session.blocking_sweep(tenant, space, 100).unwrap();
+        assert_eq!(empty, Swept::default());
+        assert_eq!(
+            session.blocking_sweep(tenant, "missing", 100),
+            Err(Error::SpaceNotFound)
+        );
+        engine.close().unwrap();
+
+        let events = events.take();
+        let rendered = format!("{events:?}");
+        for private in [
+            tenant,
+            space,
+            "private_object",
+            "private-key",
+            "private-payload",
+            "private-insert",
+            "private-worker",
+        ] {
+            assert!(!rendered.contains(private), "{rendered}");
+        }
+        let executions: Vec<_> = events
+            .iter()
+            .filter(|e| e.name == "execute_finished")
+            .collect();
+        assert_eq!(executions.len(), 3, "{events:?}");
+        for (event, outcome) in executions.iter().zip(["committed", "rejected", "error"]) {
+            assert_eq!(event.fields["outcome"], Value::Str(outcome.into()));
+        }
+
+        let batches: Vec<_> = events
+            .iter()
+            .filter(|e| e.name == "execute_batch_finished")
+            .collect();
+        assert_eq!(batches.len(), 2, "{events:?}");
+        for (event, (outcome, programs, errors)) in batches
+            .iter()
+            .zip([("ok", 3, 1), ("error", (check::MAX_BATCH + 1) as u64, 0)])
+        {
+            assert_eq!(event.fields["outcome"], Value::Str(outcome.into()));
+            assert_eq!(event.fields["program_count"], Value::U64(programs));
+            assert_eq!(event.fields["item_errors"], Value::U64(errors));
+        }
+
+        let sweeps: Vec<_> = events
+            .iter()
+            .filter(|e| e.name == "sweep_finished")
+            .collect();
+        assert_eq!(sweeps.len(), 2, "{events:?}");
+        for (event, expected) in sweeps.iter().zip([swept, empty]) {
+            assert_eq!(
+                event.fields["expired_leases"],
+                Value::U64(expected.expired_leases)
+            );
+            assert_eq!(event.fields["deleted"], Value::U64(expected.deleted));
+        }
+    }
 }

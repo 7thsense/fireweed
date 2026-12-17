@@ -830,6 +830,41 @@ pub trait Executor: Send + Sync {
 Calls may run concurrently across Tokio tasks. Dropping a future mid-call
 must never leave a leaked transaction or poisoned connection.
 
+### Runtime telemetry
+
+The PostgreSQL and Turso executor crates offer a default-off `telemetry` Cargo
+feature; the `fireweed` facade forwards it to the enabled backends. Enable the
+feature and install a process-wide `tracing` subscriber in the host to receive
+Turso worker-thread events. Fireweed installs no subscriber. The default build
+emits no events and compiles out telemetry work. Events are synchronous on the
+emitting thread: keep subscribers fast and do not re-enter executors from their
+callbacks. No executor interface or wire format changes are required.
+
+Events are explicit roots on target `fireweed::runtime`. Each has a `backend`
+string (`postgres` or `turso`); the remaining fields are listed below. Strings
+are fixed labels. Events exclude tenant and space IDs, rows, keys, request IDs,
+SQL, user values, error text, paths, object names, and epochs.
+
+| Event (level; backend) | Additional fields | Boundary |
+|---|---|---|
+| `execute_finished` (INFO; both) | `elapsed_us: u64`, `outcome: &str` (`committed`, `rejected`, `error`, `not_owner`) | Normal return from execute, including validation, retries and durability waits; timing starts after PostgreSQL checkout or Turso blocking-pool dispatch. |
+| `execute_batch_finished` (INFO; both) | `elapsed_us: u64`, `outcome: &str` (`ok`, `error`, `not_owner`), `program_count: u64`, `item_errors: u64` | One per normal batch return, with the same timing boundary. `ok` means the outer result succeeded; `item_errors` counts errors in its returned vector, or zero without a vector. DSL rejections are responses. |
+| `contention_retry` (WARN; PostgreSQL) | `operation: &str` (`execute`, `execute_batch`), `phase: &str` (`load`, `program`, `commit`), `sqlstate: &str` (`40001`, `40P01`), `next_attempt: u64` | A retry that will actually run; the next attempt is one-based (2–5). Batch item retries are reported after successful commit. |
+| `statement_canceled` (WARN; PostgreSQL) | `reason: &str` (`lock_timeout`, `cancel_cause_unknown`), `configured_limit_ms: u64` | Once per mapped PostgreSQL error with SQLSTATE `57014` or `55P03`. The limit is zero for `cancel_cause_unknown`. |
+| `sweep_finished` (INFO; both) | `expired_leases: u64`, `deleted: u64` | After successful sweep commit, including zero counts. |
+| `shipping_backlog` (DEBUG; Turso) | `unshipped_bytes: u64`, `max_unshipped_bytes: u64`, `change: &str` (`captured`, `stored`) | After a nonzero byte change and release of the ship-state lock; samples may arrive out of mutation order. |
+| `checkpoint_finished` (DEBUG; Turso) | `mode: &str` (`passive`, `truncate`), `elapsed_us: u64`, `ok: bool` | Once for the full checkpoint sequence on success or error. Shipped truncate includes capture and image queueing; upload is asynchronous. |
+| `ownership_fenced` (WARN; Turso) | `reason: &str` (`newer_owner`) | Once after a conflicting upload fences the writer, notifies waiters and releases the ship-state lock. |
+
+SQLSTATE `55P03` on the blocking `apply_schema` catalog `FOR UPDATE` lookup
+reports `lock_timeout` with `configured_limit_ms` equal to that transaction's
+lock timeout. Every other `57014` or `55P03` reports `cancel_cause_unknown`
+with limit 0, including statement timeouts configured by Fireweed. PostgreSQL
+uses `57014` for statement timeouts and external cancellations such as
+`pg_cancel_backend`. Session settings and database code such as a trigger
+using `NOWAIT` can also produce `55P03`. Classification uses SQLSTATE and the
+scope of the failed statement.
+
 ### Error classification
 
 `fireweed_dsl::Error` is `#[non_exhaustive]` and exposes backend-neutral

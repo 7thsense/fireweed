@@ -413,9 +413,20 @@ async fn deadlock_retry_then_contention() {
         "request_id: dl-ok\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: work, rows: [{{key: k1}}]}}\n"
     ))
     .unwrap();
-    let r = fireweed_postgres::execute(&mut c, "t", &sp, &p1)
-        .await
-        .unwrap();
+    let execution = fireweed_postgres::execute(&mut c, "t", &sp, &p1);
+    #[cfg(feature = "telemetry")]
+    let (execution, mut events) = telemetry::record(execution).await;
+    #[cfg(not(feature = "telemetry"))]
+    let execution = execution.await;
+    let r = execution.unwrap();
+    #[cfg(feature = "telemetry")]
+    {
+        telemetry::assert_execute(&mut events, "committed");
+        assert_eq!(
+            events,
+            [2, 3].map(|next| telemetry::retry("execute", "program", "40P01", next))
+        );
+    }
     assert_eq!(r.status, Status::Committed);
 
     // Fail for more than RETRIES (5) attempts -> returns Error::Contention.
@@ -426,10 +437,20 @@ async fn deadlock_retry_then_contention() {
         "request_id: dl-fail\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: work, rows: [{{key: k2}}]}}\n"
     ))
     .unwrap();
-    let err = fireweed_postgres::execute(&mut c, "t", &sp, &p2)
-        .await
-        .unwrap_err();
-    assert_eq!(err, fireweed_dsl::Error::Contention);
+    let execution = fireweed_postgres::execute(&mut c, "t", &sp, &p2);
+    #[cfg(feature = "telemetry")]
+    let (execution, mut events) = telemetry::record(execution).await;
+    #[cfg(not(feature = "telemetry"))]
+    let execution = execution.await;
+    assert_eq!(execution.unwrap_err(), fireweed_dsl::Error::Contention);
+    #[cfg(feature = "telemetry")]
+    {
+        telemetry::assert_execute(&mut events, "error");
+        assert_eq!(
+            events,
+            [2, 3, 4, 5].map(|next| telemetry::retry("execute", "program", "40P01", next))
+        );
+    }
 }
 
 /// Guarded `assert` holds shared locks on matched rows so a concurrent update
@@ -563,3 +584,6 @@ async fn guard_race_past_max_rejects() {
         .count();
     assert_eq!((committed, rejected), (1, 1), "r1={r1:?} r2={r2:?}");
 }
+
+#[cfg(feature = "telemetry")]
+mod telemetry;

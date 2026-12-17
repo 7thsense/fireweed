@@ -1078,6 +1078,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-postgres",
+ "tracing",
 ]
 
 [[package]]
@@ -1094,6 +1095,7 @@ dependencies = [
  "http-body",
  "serde_json",
  "tokio",
+ "tracing",
  "turso_core",
  "turso_sqlite",
 ]

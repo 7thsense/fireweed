@@ -530,3 +530,15 @@ limits:
   - {name: Program size (canonical JSON), value: "8 MiB"}
   - {name: Programs per execute_batch, value: "64"}
   - {name: Statement timeout, value: "5 s"}
+
+telemetry:
+  target: "fireweed::runtime"
+  events:
+    - {name: execute_finished, level: INFO, backend: both, fields: "elapsed_us: u64; outcome: committed | rejected | error | not_owner", boundary: "Normal execute return; timing includes validation, retries and durability waits after PostgreSQL checkout or Turso blocking-pool dispatch."}
+    - {name: execute_batch_finished, level: INFO, backend: both, fields: "elapsed_us: u64; outcome: ok | error | not_owner; program_count: u64; item_errors: u64", boundary: "One per normal batch return, with the same timing boundary; ok is outer success and item_errors counts errors in the returned vector (zero without one). Rejections are responses."}
+    - {name: contention_retry, level: WARN, backend: postgres, fields: "operation: execute | execute_batch; phase: load | program | commit; sqlstate: 40001 | 40P01; next_attempt: u64", boundary: "A retry that will run, numbered 2–5; batch item retries are emitted after successful commit."}
+    - {name: statement_canceled, level: WARN, backend: postgres, fields: "reason: lock_timeout | cancel_cause_unknown; configured_limit_ms: u64", boundary: "Once per mapped PostgreSQL error with SQLSTATE 57014 or 55P03. SQLSTATE 55P03 on the blocking apply_schema catalog FOR UPDATE lookup reports lock_timeout with that transaction's lock timeout as configured_limit_ms. Every other 57014 or 55P03 reports cancel_cause_unknown with limit 0, including statement timeouts configured by Fireweed."}
+    - {name: sweep_finished, level: INFO, backend: both, fields: "expired_leases: u64; deleted: u64", boundary: "After successful sweep commit, including zero counts."}
+    - {name: shipping_backlog, level: DEBUG, backend: turso, fields: "unshipped_bytes: u64; max_unshipped_bytes: u64; change: captured | stored", boundary: "After a nonzero byte change and lock release; samples can arrive out of order."}
+    - {name: checkpoint_finished, level: DEBUG, backend: turso, fields: "mode: passive | truncate; elapsed_us: u64; ok: bool", boundary: "Full checkpoint sequence on success or error; shipped truncate includes capture and image queueing, with asynchronous upload."}
+    - {name: ownership_fenced, level: WARN, backend: turso, fields: "reason: newer_owner", boundary: "Once after a conflicting upload fences the writer, notifies waiters and releases the lock."}
