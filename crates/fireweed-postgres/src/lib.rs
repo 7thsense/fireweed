@@ -35,8 +35,9 @@ use lower::Q;
 /// How many times a program retries a deadlock or serialization failure.
 const RETRIES: usize = 5;
 
-// Maximum lock wait configured by apply_schema.
-const SCHEMA_LOCK_TIMEOUT_MS: u64 = 5_000;
+// Keep the schema lock wait below the 5 s statement timeout so lock waits
+// reach their own deadline first.
+const SCHEMA_LOCK_TIMEOUT_MS: u64 = 1_000;
 
 fn db(e: tokio_postgres::Error) -> Error {
     db_with_scope(

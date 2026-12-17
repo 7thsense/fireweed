@@ -85,7 +85,7 @@ Queries are sent unprepared with every parameter typed `text` and cast in
 SQL, so each costs one round trip and nothing is prepared or cached per
 connection. `enable_seqscan = off` ensures the planner uses the index path
 the checker required even on small tables. `apply_schema` runs under
-`SET LOCAL lock_timeout = '5s'` so `ALTER TABLE` never stalls claims behind
+`SET LOCAL lock_timeout = '1s'` so `ALTER TABLE` never stalls claims behind
 an unbounded lock wait.
 
 For `execute_batch`, space and schema lookup are amortized once per batch
@@ -98,12 +98,13 @@ With `telemetry` enabled, direct and pooled calls emit API-008 runtime events.
 SQLSTATE `40001` or `40P01` only when another attempt will run. Batch item
 retry events wait for a successful transaction commit; a retryable commit
 supersedes the pending item details, and savepoint cleanup errors abort.
-`statement_canceled` classifies raw PostgreSQL errors once: confirmed statement
-or lock timeouts report the applicable Fireweed-set limit, while ambiguous
-cancellation reports `cancel_cause_unknown` and zero. Unrelated lock errors
-are silent. Diagnostics and SQL are never emitted. Execute, batch and sweep set
-a 5 s statement timeout; schema apply also sets a 5 s lock timeout. A failure
-before the relevant setting is confirmed reports a zero limit.
+`statement_canceled` fires once per mapped PostgreSQL error with SQLSTATE
+`57014` or `55P03`. SQLSTATE `55P03` on the blocking `apply_schema` catalog
+`FOR UPDATE` lookup reports `lock_timeout` with `configured_limit_ms` equal
+to that transaction's lock timeout. Every other `57014` or `55P03` reports
+`cancel_cause_unknown` with limit 0, including statement timeouts configured
+by Fireweed. Events omit diagnostics and SQL. Execute, batch, sweep and schema
+apply set a 5 s statement timeout. Schema apply also sets a 1 s lock timeout.
 
 ## Time and durability
 

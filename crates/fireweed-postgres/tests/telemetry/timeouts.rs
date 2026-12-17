@@ -112,6 +112,13 @@ async fn timeouts_have_the_same_telemetry_with_translated_diagnostics() {
             "expected a translated diagnostic in {locale}"
         );
     }
+    lock_catalog_row(&tx, &sp).await;
+    let english = blocked_schema_diagnostic(&mut c, &sp).await;
+    let translated = blocked_schema_diagnostic(&mut localized, &sp).await;
+    assert_ne!(
+        english, translated,
+        "expected a translated catalog lock timeout diagnostic in {locale}"
+    );
     tx.rollback().await.unwrap();
 }
 
@@ -121,12 +128,7 @@ async fn sweep_statement_timeout_has_unknown_cause() {
     let Fixture { url, mut c, sp, .. } = Fixture::new("sweep-timeout").await;
     let mut blocker = connect(&url).await;
     let tx = blocker.transaction().await.unwrap();
-    tx.query_one(
-        "SELECT id FROM fireweed.spaces WHERE tenant = $1 AND space = $2 FOR UPDATE",
-        &[&TENANT, &sp],
-    )
-    .await
-    .unwrap();
+    lock_catalog_row(&tx, &sp).await;
     let (result, events) = record(sweep(&mut c, TENANT, &sp, 10)).await;
     unavailable(result, "57014");
     assert_eq!(events, [canceled("cancel_cause_unknown", 0)]);
@@ -135,29 +137,32 @@ async fn sweep_statement_timeout_has_unknown_cause() {
 
 #[tokio::test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
-async fn blocked_schema_reports_the_server_timer() {
+async fn blocked_schema_reports_lock_timeout() {
     let Fixture { url, mut c, sp, .. } = Fixture::new("schema-lock-timeout").await;
     let mut blocker = connect(&url).await;
     let tx = blocker.transaction().await.unwrap();
+    lock_catalog_row(&tx, &sp).await;
+    blocked_schema_diagnostic(&mut c, &sp).await;
+    tx.rollback().await.unwrap();
+}
+
+async fn lock_catalog_row(tx: &tokio_postgres::Transaction<'_>, sp: &str) {
     tx.query_one(
         "SELECT id FROM fireweed.spaces WHERE tenant = $1 AND space = $2 FOR UPDATE",
         &[&TENANT, &sp],
     )
     .await
     .unwrap();
+}
+
+async fn blocked_schema_diagnostic(c: &mut Client, sp: &str) -> String {
     let mut schema: Schema = from_yaml(SCHEMA).unwrap();
     schema.version += 1;
-    let (result, events) = record(apply_schema(&mut c, TENANT, &sp, &schema, Some(1))).await;
-    let Error::Unavailable(diagnostic) = result.unwrap_err() else {
-        panic!("expected a schema timeout");
-    };
-    let expected = match diagnostic.split_once(": ").unwrap().0 {
-        "57014" => canceled("cancel_cause_unknown", 0),
-        "55P03" => canceled("lock_timeout", 5000),
-        _ => panic!("unexpected schema diagnostic: {diagnostic}"),
-    };
-    assert_eq!(events, [expected]);
-    tx.rollback().await.unwrap();
+    let (result, events) = record(apply_schema(c, TENANT, sp, &schema, Some(1))).await;
+    let message = unavailable(result, "55P03");
+    eprintln!("blocked apply_schema catalog lookup observed SQLSTATE 55P03: {message}");
+    assert_eq!(events, [canceled("lock_timeout", 1_000)]);
+    message
 }
 
 #[tokio::test]
