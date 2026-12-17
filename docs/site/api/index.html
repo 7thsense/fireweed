@@ -987,6 +987,16 @@
           </table></div>
         </section>
 
+        <section class="api-section" id="telemetry">
+          <h2>Runtime telemetry</h2>
+          <div class="prose"><p>Opt in to events on target <code>fireweed::runtime</code>.
+            Every event has a <code>backend: &amp;str</code> field (<code>postgres</code> or <code>turso</code>);
+            other string fields are fixed labels. Events omit identifiers, data, SQL, error text and paths.
+            See <a href="rust.html#telemetry">Rust setup</a>.</p></div>
+          <div class="table-wrap"><table class="data"><thead><tr><th>Event</th><th>Level</th><th>Backend</th><th>Additional fields</th><th>Boundary</th></tr></thead>
+            <tbody><tr><td><code>execute_finished</code></td><td>INFO</td><td>both</td><td><code>elapsed_us: u64; outcome: committed | rejected | error | not_owner</code></td><td>Normal execute return; timing includes validation, retries and durability waits after PostgreSQL checkout or Turso blocking-pool dispatch.</td></tr><tr><td><code>execute_batch_finished</code></td><td>INFO</td><td>both</td><td><code>elapsed_us: u64; outcome: ok | error | not_owner; program_count: u64; item_errors: u64</code></td><td>One per normal batch return, with the same timing boundary; ok is outer success and item_errors counts errors in the returned vector (zero without one). Rejections are responses.</td></tr><tr><td><code>contention_retry</code></td><td>WARN</td><td>postgres</td><td><code>operation: execute | execute_batch; phase: load | program | commit; sqlstate: 40001 | 40P01; next_attempt: u64</code></td><td>A retry that will run, numbered 2–5; batch item retries are emitted after successful commit.</td></tr><tr><td><code>statement_canceled</code></td><td>WARN</td><td>postgres</td><td><code>reason: statement_timeout | lock_timeout | cancel_cause_unknown; configured_limit_ms: u64</code></td><td>Once per classified raw error; zero limit means unknown or not known to have been set by Fireweed.</td></tr><tr><td><code>sweep_finished</code></td><td>INFO</td><td>both</td><td><code>expired_leases: u64; deleted: u64</code></td><td>After successful sweep commit, including zero counts.</td></tr><tr><td><code>shipping_backlog</code></td><td>DEBUG</td><td>turso</td><td><code>unshipped_bytes: u64; max_unshipped_bytes: u64; change: captured | stored</code></td><td>After a nonzero byte change and lock release; samples can arrive out of order.</td></tr><tr><td><code>checkpoint_finished</code></td><td>DEBUG</td><td>turso</td><td><code>mode: passive | truncate; elapsed_us: u64; ok: bool</code></td><td>Full checkpoint sequence on success or error; shipped truncate includes capture and image queueing, with asynchronous upload.</td></tr><tr><td><code>ownership_fenced</code></td><td>WARN</td><td>turso</td><td><code>reason: newer_owner</code></td><td>Once after a conflicting upload fences the writer, notifies waiters and releases the lock.</td></tr></tbody></table></div>
+        </section>
+
         <section class="api-section" id="limits">
           <h2>Limits</h2>
           <div class="table-wrap"><table class="data">

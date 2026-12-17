@@ -79,6 +79,22 @@
             for a caller that keeps its own connection.
           </p>
         </div>
+        <div class="prose" id="telemetry">
+          <h2>Runtime telemetry</h2>
+          <p>Enable the default-off <code>telemetry</code> feature on the facade or
+            directly on an executor. Choose the dependency version appropriate for
+            your project. The host installs a process-wide subscriber so events from
+            Turso worker threads are captured; Fireweed installs none.</p>
+          <pre><code>[dependencies]
+fireweed = { version = "YOUR_VERSION", features = ["telemetry"] }
+tracing-subscriber = "0.3"</code></pre>
+          <pre><code>// At host startup, before opening an executor:
+tracing_subscriber::fmt().init();</code></pre>
+          <p>Configure the subscriber to enable <code>fireweed::runtime</code> at
+            the levels you need. Events run synchronously: keep the subscriber fast
+            and avoid re-entering executors from callbacks. See the
+            <a href="index.html#telemetry">event schema and timing</a>.</p>
+        </div>
         <div class="prose">
           <h2>Types in <code>fireweed_dsl</code></h2>
         </div>

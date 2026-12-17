@@ -1151,6 +1151,14 @@ def page_api_index(meta: dict, contract: dict) -> str:
         for l in contract["limits"]
     )
 
+    telemetry_rows = "".join(
+        f"<tr><td><code>{html.escape(e['name'])}</code></td>"
+        f"<td>{html.escape(e['level'])}</td><td>{html.escape(e['backend'])}</td>"
+        f"<td><code>{html.escape(e['fields'])}</code></td>"
+        f"<td>{html.escape(e['boundary'])}</td></tr>"
+        for e in contract["telemetry"]["events"]
+    )
+
     body = f"""
         <div class="page-intro">
           <h2>Interactive DSL contract</h2>
@@ -1338,6 +1346,16 @@ def page_api_index(meta: dict, contract: dict) -> str:
           </table>
         </section>
 
+        <section class="api-section" id="telemetry">
+          <h2>Runtime telemetry</h2>
+          <div class="prose"><p>Opt in to events on target <code>{html.escape(contract['telemetry']['target'])}</code>.
+            Every event has a <code>backend: &amp;str</code> field (<code>postgres</code> or <code>turso</code>);
+            other string fields are fixed labels. Events omit identifiers, data, SQL, error text and paths.
+            See <a href="rust.html#telemetry">Rust setup</a>.</p></div>
+          <table class="data"><thead><tr><th>Event</th><th>Level</th><th>Backend</th><th>Additional fields</th><th>Boundary</th></tr></thead>
+            <tbody>{telemetry_rows}</tbody></table>
+        </section>
+
         <section class="api-section" id="limits">
           <h2>Limits</h2>
           <table class="data">
@@ -1403,6 +1421,22 @@ def page_api_rust(meta: dict) -> str:
             operations as functions over one <code>tokio_postgres::Client</code>,
             for a caller that keeps its own connection.
           </p>
+        </div>
+        <div class="prose" id="telemetry">
+          <h2>Runtime telemetry</h2>
+          <p>Enable the default-off <code>telemetry</code> feature on the facade or
+            directly on an executor. Choose the dependency version appropriate for
+            your project. The host installs a process-wide subscriber so events from
+            Turso worker threads are captured; Fireweed installs none.</p>
+          <pre><code>[dependencies]
+fireweed = {{ version = "YOUR_VERSION", features = ["telemetry"] }}
+tracing-subscriber = "0.3"</code></pre>
+          <pre><code>// At host startup, before opening an executor:
+tracing_subscriber::fmt().init();</code></pre>
+          <p>Configure the subscriber to enable <code>fireweed::runtime</code> at
+            the levels you need. Events run synchronously: keep the subscriber fast
+            and avoid re-entering executors from callbacks. See the
+            <a href="index.html#telemetry">event schema and timing</a>.</p>
         </div>
         <div class="prose">
           <h2>Types in <code>fireweed_dsl</code></h2>

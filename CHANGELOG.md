@@ -8,6 +8,10 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 ## [Unreleased]
 
+- Added default-off `telemetry` features to PostgreSQL and Turso executors and
+  the `fireweed` facade, emitting anonymous runtime tracing events to a
+  host-installed subscriber. See API-008 for the event schema and boundaries.
+
 - Added `fireweed::open_with_clock` to supply a shared clock for program and
   sweep transactions on PostgreSQL and Turso.
 

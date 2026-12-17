@@ -91,6 +91,20 @@ an unbounded lock wait.
 For `execute_batch`, space and schema lookup are amortized once per batch
 and sub-program setup is pipelined inside one transaction with one commit.
 
+## Runtime telemetry
+
+With `telemetry` enabled, direct and pooled calls emit API-008 runtime events.
+`contention_retry` identifies the failed load, program or commit phase and
+SQLSTATE `40001` or `40P01` only when another attempt will run. Batch item
+retry events wait for a successful transaction commit; a retryable commit
+supersedes the pending item details, and savepoint cleanup errors abort.
+`statement_canceled` classifies raw PostgreSQL errors once: confirmed statement
+or lock timeouts report the applicable Fireweed-set limit, while ambiguous
+cancellation reports `cancel_cause_unknown` and zero. Unrelated lock errors
+are silent. Diagnostics and SQL are never emitted. Execute, batch and sweep set
+a 5 s statement timeout; schema apply also sets a 5 s lock timeout. A failure
+before the relevant setting is confirmed reports a zero limit.
+
 ## Time and durability
 
 - **Time.** `fireweed.now()` defaults to `now()` (the transaction start
