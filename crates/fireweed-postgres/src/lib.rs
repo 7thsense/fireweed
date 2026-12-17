@@ -19,6 +19,8 @@ mod ddl;
 mod executor;
 mod lower;
 mod run;
+#[cfg(feature = "telemetry")]
+mod telemetry;
 
 use fireweed_dsl::check;
 use fireweed_dsl::time::{self, Clock};
@@ -33,8 +35,27 @@ use lower::Q;
 /// How many times a program retries a deadlock or serialization failure.
 const RETRIES: usize = 5;
 
-pub(crate) fn db(e: tokio_postgres::Error) -> Error {
-    match e.as_db_error() {
+// Bind the timeout settings confirmed for the operation that failed.
+macro_rules! db_with {
+    ($scope:ident) => {{
+        #[cfg(feature = "telemetry")]
+        let map = |e| db(e, telemetry::TimeoutScope::$scope);
+        #[cfg(not(feature = "telemetry"))]
+        let map = db;
+        map
+    }};
+}
+
+fn db(
+    e: tokio_postgres::Error,
+    #[cfg(feature = "telemetry")] scope: telemetry::TimeoutScope,
+) -> Error {
+    let diagnostic = e.as_db_error();
+    #[cfg(feature = "telemetry")]
+    if let Some(diagnostic) = diagnostic {
+        telemetry::canceled(diagnostic, scope);
+    }
+    match diagnostic {
         // Data exceptions: a value didn't convert (a bad timestamp, an
         // overflow, a body path that isn't a number).
         Some(d) if d.code().code().starts_with("22") => Error::Invalid(d.message().to_owned()),
@@ -84,7 +105,7 @@ async fn load(c: &Client, tenant: &str, space: &str) -> Result<Option<(i64, Sche
         {
             return Ok(None);
         }
-        Err(e) => return Err(db(e)),
+        Err(e) => return Err(db_with!(Unset)(e)),
     };
     match row {
         None => Ok(None),
@@ -113,11 +134,11 @@ pub async fn apply_schema(
     expected: Option<i64>,
 ) -> Result<Applied> {
     check::schema(schema)?;
-    let tx = c.transaction().await.map_err(db)?;
+    let tx = c.transaction().await.map_err(db_with!(Unset))?;
     // One catalog change at a time, across every process.
     tx.batch_execute("SELECT pg_advisory_xact_lock(7342651001)")
         .await
-        .map_err(db)?;
+        .map_err(db_with!(Unset))?;
     // Skip re-executing catalog DDL once installed so apply_schema never queues
     // ACCESS EXCLUSIVE locks on fireweed.spaces behind concurrent execute() calls.
     let catalog_ready: bool = tx
@@ -130,16 +151,16 @@ pub async fn apply_schema(
             &[],
         )
         .await
-        .map_err(db)?
+        .map_err(db_with!(Unset))?
         .get(0);
     if !catalog_ready {
-        tx.batch_execute(CATALOG).await.map_err(db)?;
+        tx.batch_execute(CATALOG).await.map_err(db_with!(Unset))?;
     }
     // ALTER TABLE waits for an exclusive lock, and claims would queue behind
     // that wait: bound both lock wait and statement duration (API-008 §Limits).
     tx.batch_execute("SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '5s';")
         .await
-        .map_err(db)?;
+        .map_err(db_with!(Unset))?;
     let doc = serde_json::to_string(schema).expect("schemas serialize");
     let version = schema.version.to_string();
     let row = tx
@@ -148,7 +169,7 @@ pub async fn apply_schema(
             &[(&tenant, Type::TEXT), (&space, Type::TEXT)],
         )
         .await
-        .map_err(db)?;
+        .map_err(db_with!(Schema))?;
     let applied = match row {
         None => {
             if expected.is_some() {
@@ -160,11 +181,11 @@ pub async fn apply_schema(
                     &[(&tenant, Type::TEXT), (&space, Type::TEXT), (&version, Type::TEXT), (&doc, Type::TEXT)],
                 )
                 .await
-                .map_err(db)?
+                .map_err(db_with!(Schema))?
                 .get(0);
             tx.batch_execute(&ddl::create(&ddl::schema_name(id), schema))
                 .await
-                .map_err(db)?;
+                .map_err(db_with!(Schema))?;
             Applied {
                 version: schema.version,
                 changed: true,
@@ -188,21 +209,21 @@ pub async fn apply_schema(
             check::change(&old, schema)?;
             tx.batch_execute(&ddl::change(&ddl::schema_name(id), &old, schema))
                 .await
-                .map_err(db)?;
+                .map_err(db_with!(Schema))?;
             let id = id.to_string();
             tx.execute_typed(
                 "UPDATE fireweed.spaces SET version = $2::bigint, schema_doc = $3::jsonb WHERE id = $1::bigint",
                 &[(&id, Type::TEXT), (&version, Type::TEXT), (&doc, Type::TEXT)],
             )
             .await
-            .map_err(db)?;
+            .map_err(db_with!(Schema))?;
             Applied {
                 version: schema.version,
                 changed: true,
             }
         }
     };
-    tx.commit().await.map_err(db)?;
+    tx.commit().await.map_err(db_with!(Schema))?;
     Ok(applied)
 }
 
@@ -211,7 +232,24 @@ pub async fn execute(c: &mut Client, tenant: &str, space: &str, p: &Program) -> 
     execute_with_clock(c, tenant, space, p, None).await
 }
 
+#[cfg(feature = "telemetry")]
 async fn execute_with_clock(
+    c: &mut Client,
+    tenant: &str,
+    space: &str,
+    p: &Program,
+    clock: Option<&Clock>,
+) -> Result<Response> {
+    let start = telemetry::start_execute();
+    let result = execute_inner(c, tenant, space, p, clock).await;
+    telemetry::execute(start, &result);
+    result
+}
+
+#[cfg(not(feature = "telemetry"))]
+use execute_inner as execute_with_clock;
+
+async fn execute_inner(
     c: &mut Client,
     tenant: &str,
     space: &str,
@@ -221,16 +259,29 @@ async fn execute_with_clock(
     let request = check::request(p)?;
     let achieved = achieved_durability(p);
     let sync_off = achieved == Some(Durability::FireAndForget);
-    for _ in 0..RETRIES {
+    for _attempt in 0..RETRIES {
         let settings = setup(sync_off, clock)?;
-        let tx = c.transaction().await.map_err(db)?;
+        let tx = c.transaction().await.map_err(db_with!(Unset))?;
         match program(&tx, tenant, space, None, p, &request, &settings, achieved).await {
             Ok(r) => match tx.commit().await {
                 Ok(()) => return Ok(r),
-                Err(e) if retryable(&e) => continue,
-                Err(e) => return Err(db(e)),
+                Err(e) if retryable(&e) => {
+                    #[cfg(feature = "telemetry")]
+                    commit_retry(&e, "execute", _attempt + 2);
+                    continue;
+                }
+                Err(e) => return Err(db_with!(Statement)(e)),
             },
-            Err(Attempt::Retry) => continue,
+            Err(Attempt::Retry {
+                #[cfg(feature = "telemetry")]
+                detail,
+            }) => {
+                #[cfg(feature = "telemetry")]
+                if let Some(detail) = detail {
+                    detail.emit("execute", _attempt + 2);
+                }
+                continue;
+            }
             Err(Attempt::Failed(e)) => return Err(e),
         }
     }
@@ -250,7 +301,24 @@ pub async fn execute_batch(
     execute_batch_with_clock(c, tenant, space, programs, None).await
 }
 
+#[cfg(feature = "telemetry")]
 async fn execute_batch_with_clock(
+    c: &mut Client,
+    tenant: &str,
+    space: &str,
+    programs: &[Program],
+    clock: Option<&Clock>,
+) -> Result<Vec<Result<Response>>> {
+    let start = telemetry::start_batch();
+    let result = execute_batch_inner(c, tenant, space, programs, clock).await;
+    telemetry::batch(start, programs.len(), &result);
+    result
+}
+
+#[cfg(not(feature = "telemetry"))]
+use execute_batch_inner as execute_batch_with_clock;
+
+async fn execute_batch_inner(
     c: &mut Client,
     tenant: &str,
     space: &str,
@@ -268,7 +336,7 @@ async fn execute_batch_with_clock(
         .iter()
         .map(|r| r.as_ref().err().cloned().map(Err))
         .collect();
-    for _ in 0..RETRIES {
+    for _attempt in 0..RETRIES {
         let pending: Vec<usize> = (0..programs.len()).filter(|&i| out[i].is_none()).collect();
         if pending.is_empty() {
             break;
@@ -281,14 +349,25 @@ async fn execute_batch_with_clock(
         let any_write = pending.iter().any(|&i| program_writes(&programs[i]));
         let sync_off = any_write && !any_durable;
         let settings = setup(sync_off, clock)?;
-        let tx = c.transaction().await.map_err(db)?;
+        let tx = c.transaction().await.map_err(db_with!(Unset))?;
         let sp = match load_in_tx(&tx, tenant, space, &settings).await {
             Ok(Some(sp)) => sp,
             Ok(None) => return Err(Error::SpaceNotFound),
-            Err(Attempt::Retry) => continue,
+            Err(Attempt::Retry {
+                #[cfg(feature = "telemetry")]
+                detail,
+            }) => {
+                #[cfg(feature = "telemetry")]
+                if let Some(detail) = detail {
+                    detail.emit("execute_batch", _attempt + 2);
+                }
+                continue;
+            }
             Err(Attempt::Failed(e)) => return Err(e),
         };
         let mut done = vec![];
+        #[cfg(feature = "telemetry")]
+        let mut retry_details = Vec::new();
         for &i in &pending {
             let Ok(request) = &requests[i] else { continue };
             let p = &programs[i];
@@ -299,17 +378,36 @@ async fn execute_batch_with_clock(
             } else {
                 "ROLLBACK TO SAVEPOINT open; RELEASE SAVEPOINT open"
             };
-            tx.batch_execute(undo).await.map_err(db)?;
+            tx.batch_execute(undo).await.map_err(db_with!(Statement))?;
             match r {
                 Ok(resp) => done.push((i, Ok(resp))),
                 Err(Attempt::Failed(e)) => done.push((i, Err(e))),
-                Err(Attempt::Retry) => {}
+                Err(Attempt::Retry {
+                    #[cfg(feature = "telemetry")]
+                    detail,
+                }) => {
+                    #[cfg(feature = "telemetry")]
+                    if _attempt + 1 < RETRIES
+                        && let Some(detail) = detail
+                    {
+                        retry_details.push(detail);
+                    }
+                }
             }
         }
         match tx.commit().await {
-            Ok(()) => done.into_iter().for_each(|(i, r)| out[i] = Some(r)),
-            Err(e) if retryable(&e) => {}
-            Err(e) => return Err(db(e)),
+            Ok(()) => {
+                done.into_iter().for_each(|(i, r)| out[i] = Some(r));
+                #[cfg(feature = "telemetry")]
+                for detail in retry_details {
+                    detail.emit("execute_batch", _attempt + 2);
+                }
+            }
+            Err(e) if retryable(&e) => {
+                #[cfg(feature = "telemetry")]
+                commit_retry(&e, "execute_batch", _attempt + 2);
+            }
+            Err(e) => return Err(db_with!(Statement)(e)),
         }
     }
     Ok(out
@@ -370,6 +468,50 @@ fn clock_setting(mut settings: String, clock: Option<&Clock>) -> Result<String> 
     Ok(settings)
 }
 
+#[cfg(feature = "telemetry")]
+fn commit_retry(e: &tokio_postgres::Error, operation: &'static str, next_attempt: usize) {
+    if next_attempt <= RETRIES
+        && let Some(detail) =
+            telemetry::Retry::capture(telemetry::Phase::Commit, e.code().unwrap().code())
+    {
+        detail.emit(operation, next_attempt);
+    }
+}
+
+// Tag each pipelined operation before joining, but keep the raw error until
+// the missing-catalog check. Only the first failing operation is mapped.
+#[cfg(feature = "telemetry")]
+struct SqlFailure {
+    error: tokio_postgres::Error,
+    phase: telemetry::Phase,
+    scope: telemetry::TimeoutScope,
+}
+
+macro_rules! pg_query {
+    ($future:expr, $phase:ident, $scope:expr) => {{
+        #[cfg(feature = "telemetry")]
+        let future = futures::TryFutureExt::map_err($future, |error| SqlFailure {
+            error,
+            phase: telemetry::Phase::$phase,
+            scope: $scope,
+        });
+        #[cfg(not(feature = "telemetry"))]
+        let future = $future;
+        future
+    }};
+}
+
+#[cfg(not(feature = "telemetry"))]
+type SqlFailure = tokio_postgres::Error;
+
+fn missing_catalog(failure: &SqlFailure) -> bool {
+    #[cfg(feature = "telemetry")]
+    let failure = &failure.error;
+    failure
+        .code()
+        .is_some_and(|c| matches!(c.code(), "42883" | "3F000" | "42P01"))
+}
+
 async fn load_in_tx(
     tx: &Transaction<'_>,
     tenant: &str,
@@ -378,19 +520,22 @@ async fn load_in_tx(
 ) -> std::result::Result<Option<Space>, Attempt> {
     let params: [(&(dyn ToSql + Sync), Type); 2] = [(&tenant, Type::TEXT), (&space, Type::TEXT)];
     let (_, row) = match futures::try_join!(
-        tx.batch_execute(setup),
-        tx.query_typed_opt(
-            "SELECT id, schema_doc::text FROM fireweed.spaces WHERE tenant = $1 AND space = $2",
-            &params,
+        pg_query!(
+            tx.batch_execute(setup),
+            Load,
+            telemetry::TimeoutScope::Unset
+        ),
+        pg_query!(
+            tx.query_typed_opt(
+                "SELECT id, schema_doc::text FROM fireweed.spaces WHERE tenant = $1 AND space = $2",
+                &params,
+            ),
+            Load,
+            telemetry::TimeoutScope::Statement
         ),
     ) {
         Ok(x) => x,
-        Err(e)
-            if e.code()
-                .is_some_and(|c| matches!(c.code(), "42883" | "3F000" | "42P01")) =>
-        {
-            return Ok(None);
-        }
+        Err(e) if missing_catalog(&e) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
     let Some(r) = row else { return Ok(None) };
@@ -405,16 +550,45 @@ async fn load_in_tx(
 }
 
 pub(crate) enum Attempt {
-    Retry,
+    Retry {
+        #[cfg(feature = "telemetry")]
+        detail: Option<telemetry::Retry>,
+    },
     Failed(Error),
 }
 
 impl From<tokio_postgres::Error> for Attempt {
     fn from(e: tokio_postgres::Error) -> Self {
+        #[cfg(feature = "telemetry")]
+        return SqlFailure {
+            error: e,
+            phase: telemetry::Phase::Program,
+            scope: telemetry::TimeoutScope::Statement,
+        }
+        .into();
+        #[cfg(not(feature = "telemetry"))]
         if retryable(&e) {
-            Attempt::Retry
+            Attempt::Retry {}
         } else {
             Attempt::Failed(db(e))
+        }
+    }
+}
+
+#[cfg(feature = "telemetry")]
+impl From<SqlFailure> for Attempt {
+    fn from(failure: SqlFailure) -> Self {
+        let SqlFailure {
+            error,
+            phase,
+            scope,
+        } = failure;
+        if retryable(&error) {
+            Attempt::Retry {
+                detail: telemetry::Retry::capture(phase, error.code().unwrap().code()),
+            }
+        } else {
+            Attempt::Failed(db(error, scope))
         }
     }
 }
@@ -463,19 +637,28 @@ async fn program(
             (&issued, Type::TEXT),
         ];
         let first = format!("{setup} SAVEPOINT open;");
+        #[cfg(feature = "telemetry")]
+        let first_scope = if loaded.is_some() {
+            telemetry::TimeoutScope::Statement
+        } else {
+            telemetry::TimeoutScope::Unset
+        };
         let (_, row, _) = match futures::try_join!(
-            tx.batch_execute(&first),
-            tx.query_typed_one(open, &open_params),
-            tx.batch_execute("SAVEPOINT program"),
+            pg_query!(tx.batch_execute(&first), Program, first_scope),
+            pg_query!(
+                tx.query_typed_one(open, &open_params),
+                Load,
+                telemetry::TimeoutScope::Statement
+            ),
+            pg_query!(
+                tx.batch_execute("SAVEPOINT program"),
+                Program,
+                telemetry::TimeoutScope::Statement
+            ),
         ) {
             Ok(x) => x,
             // No catalog yet: no space exists.
-            Err(e)
-                if e.code()
-                    .is_some_and(|c| matches!(c.code(), "42883" | "3F000" | "42P01")) =>
-            {
-                return Err(Attempt::Failed(Error::SpaceNotFound));
-            }
+            Err(e) if missing_catalog(&e) => return Err(Attempt::Failed(Error::SpaceNotFound)),
             Err(e) => return Err(e.into()),
         };
         let Some(id) = row.get::<_, Option<i64>>(0) else {
@@ -571,9 +754,13 @@ async fn sweep_with_clock(
         "SET LOCAL TimeZone = 'UTC'; SET LOCAL statement_timeout = '5s';".into(),
         clock,
     )?;
-    let tx = c.transaction().await.map_err(db)?;
-    tx.batch_execute(&settings).await.map_err(db)?;
-    let out = run::sweep(&tx, &sp, batch as i64).await.map_err(db)?;
-    tx.commit().await.map_err(db)?;
+    let tx = c.transaction().await.map_err(db_with!(Unset))?;
+    tx.batch_execute(&settings).await.map_err(db_with!(Unset))?;
+    let out = run::sweep(&tx, &sp, batch as i64)
+        .await
+        .map_err(db_with!(Statement))?;
+    tx.commit().await.map_err(db_with!(Statement))?;
+    #[cfg(feature = "telemetry")]
+    telemetry::sweep(&out);
     Ok(out)
 }
