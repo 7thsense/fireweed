@@ -206,6 +206,10 @@ struct OpenSpace {
     /// Whether a pre-flush `Passive` checkpoint has already been triggered
     /// ahead of the current generation's `Truncate` checkpoint.
     passive_pre_flushed: bool,
+    /// Whether the last transaction on this space ran with fsync enabled
+    /// (the crate's tests).
+    #[cfg(feature = "probe")]
+    last_sync: Option<bool>,
     lock: Option<File>,
 }
 
@@ -546,6 +550,8 @@ impl Session {
             schema: None,
             last_passive_off: 0,
             passive_pre_flushed: false,
+            #[cfg(feature = "probe")]
+            last_sync: None,
             lock: Some(lock_file),
         })
     }
@@ -780,6 +786,10 @@ impl Session {
                 this.ready(&key, sp, write)?;
                 let now = this.now(sp)?;
                 sp.db().set_sync(fsync)?;
+                #[cfg(feature = "probe")]
+                {
+                    sp.last_sync = Some(fsync);
+                }
                 if create {
                     sp.db().begin_ddl()?;
                 } else {
@@ -1018,8 +1028,10 @@ impl Session {
                 .any(|p| asked_durability(p) == Some(Durability::Durable));
             let fsync = any_write
                 && programs.iter().any(|p| {
-                    (p.request_id.is_some() || p.statements.iter().any(|s| s.writes()))
-                        && asked_durability(p) != Some(Durability::FireAndForget)
+                    matches!(
+                        asked_durability(p),
+                        Some(Durability::Tracked | Durability::Durable)
+                    )
                 });
             let owned = programs.to_vec();
             let (out, wait) = self.transaction(
@@ -1052,24 +1064,32 @@ impl Session {
                     Ok((out, replays))
                 },
             )?;
-            out.into_iter()
+            let mut durable_reached: Option<Result<Durability>> = None;
+            let results = out
+                .into_iter()
                 .zip(programs)
-                .map(|(r, p)| {
-                    Ok(match r {
-                        Ok(mut resp) => match asked_durability(p) {
-                            Some(d) => Self::reached(d, &wait).map(|reached| {
+                .map(|(r, p)| match r {
+                    Ok(mut resp) => match asked_durability(p) {
+                        Some(Durability::Durable) => durable_reached
+                            .get_or_insert_with(|| Self::reached(Durability::Durable, &wait))
+                            .clone()
+                            .map(|reached| {
                                 resp.durability = Some(reached);
                                 resp
                             }),
-                            None => {
-                                resp.durability = None;
-                                Ok(resp)
-                            }
-                        },
-                        Err(e) => Err(e),
-                    })
+                        Some(d) => {
+                            resp.durability = Some(d);
+                            Ok(resp)
+                        }
+                        None => {
+                            resp.durability = None;
+                            Ok(resp)
+                        }
+                    },
+                    Err(e) => Err(e),
                 })
-                .collect()
+                .collect();
+            Ok(results)
         })
     }
 
@@ -1113,6 +1133,17 @@ impl Session {
             &[Val::T(request_id.into())],
         )?;
         Ok(r.and_then(|r| r[0].opt_text().ok().flatten().map(str::to_owned)))
+    }
+
+    /// Whether the space's last transaction ran with fsync enabled (the
+    /// crate's tests).
+    #[cfg(feature = "probe")]
+    pub fn last_sync(&self, tenant: &str, space: &str) -> Result<Option<bool>> {
+        let key = SpaceKey::new(tenant, space);
+        let Some(h) = self.space(&key, false)? else {
+            return Ok(None);
+        };
+        Ok(lock(&h).last_sync)
     }
 }
 
