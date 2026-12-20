@@ -2336,10 +2336,10 @@ impl FireweedEffect {
                 // The `fireweed.actions` schema requires `queue` (with
                 // `additionalProperties: false`); `from` is fireweed-dsl's
                 // internal field name and must never reach the wire.
-                if let Some(obj) = val.as_object_mut() {
-                    if let Some(from) = obj.remove("from") {
-                        obj.insert("queue".to_owned(), from);
-                    }
+                if let Some(obj) = val.as_object_mut()
+                    && let Some(from) = obj.remove("from")
+                {
+                    obj.insert("queue".to_owned(), from);
                 }
                 with_kind("claim", val)
             }

@@ -1432,7 +1432,10 @@ fn claim_effect_json_uses_queue_not_from() {
     let value = effect.to_json();
     assert_eq!(value["kind"], json!("claim"));
     assert_eq!(value["queue"], json!("jobs"), "claim JSON: {value}");
-    assert!(value.get("from").is_none(), "claim JSON must not carry \"from\": {value}");
+    assert!(
+        value.get("from").is_none(),
+        "claim JSON must not carry \"from\": {value}"
+    );
 
     // The wire shape still round-trips back through `from_json`.
     assert_eq!(
@@ -1449,5 +1452,8 @@ fn claim_effect_json_uses_queue_not_from() {
     };
     let program_json = program.to_json();
     let text = program_json.to_string();
-    assert!(!text.contains("\"from\""), "program JSON leaks \"from\": {text}");
+    assert!(
+        !text.contains("\"from\""),
+        "program JSON leaks \"from\": {text}"
+    );
 }
