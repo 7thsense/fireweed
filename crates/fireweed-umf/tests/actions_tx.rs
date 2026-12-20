@@ -1415,3 +1415,39 @@ fn lower_action_refuses_limits_that_do_not_fit_u32() {
         other => panic!("expected update, got {other:?}"),
     }
 }
+
+#[test]
+fn claim_effect_json_uses_queue_not_from() {
+    // The `fireweed.actions` (0.1.0) package schema requires a `queue`
+    // property on claim effects under `additionalProperties: false`; `from`
+    // is fireweed-dsl's internal field name and must never reach the wire.
+    let effect = FireweedEffect::Claim(Claim {
+        from: "jobs".to_owned(),
+        limit: 5,
+        lease: Duration(30_000),
+        worker: "worker-1".to_owned(),
+        filter: None,
+        eligible_at: None,
+    });
+    let value = effect.to_json();
+    assert_eq!(value["kind"], json!("claim"));
+    assert_eq!(value["queue"], json!("jobs"), "claim JSON: {value}");
+    assert!(value.get("from").is_none(), "claim JSON must not carry \"from\": {value}");
+
+    // The wire shape still round-trips back through `from_json`.
+    assert_eq!(
+        FireweedEffect::from_json(&value).expect("claim JSON round-trip"),
+        effect
+    );
+
+    // And inside a composed program, every serialized claim carries `queue`.
+    let program = FireweedActionProgram {
+        id: "claimQueue".to_owned(),
+        profiles: vec![PROFILE_TX_V2.to_owned()],
+        durability: None,
+        effects: vec![effect],
+    };
+    let program_json = program.to_json();
+    let text = program_json.to_string();
+    assert!(!text.contains("\"from\""), "program JSON leaks \"from\": {text}");
+}
