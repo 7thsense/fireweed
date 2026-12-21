@@ -121,7 +121,9 @@ apply set a 5 s statement timeout. Schema apply also sets a 4 s lock timeout.
   read a `fire_and_forget` commit that isn't on disk yet. A read-only program
   that names `durable` therefore ends with
   `pg_logical_emit_message(true, 'fireweed', '')`: the transaction then has a
-  WAL record, and its commit flushes everything before it. Other reads skip
+  WAL record, and its commit flushes everything before it. A replay
+  re-runs no statements and rewrites no request record, so a replayed program
+  that reports `durable` ends with the same record. Other reads skip
   this.
 
 ## Statement SQL lowering

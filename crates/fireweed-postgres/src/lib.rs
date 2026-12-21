@@ -288,8 +288,9 @@ async fn execute_inner(
             Ok(r) => {
                 // A read-only `durable` program's commit flushes nothing on its
                 // own, so it ends with a WAL record that drags any earlier
-                // `fire_and_forget` tail up to disk (design: §Durability).
-                if needs_flush_record(p, achieved) {
+                // `fire_and_forget` tail up to disk (design: §Durability). A
+                // replay writes no WAL at all, so it needs the record too.
+                if needs_flush_record(p, achieved, r.replayed) {
                     tx.batch_execute(FLUSH_RECORD).await.map_err(db)?;
                 }
                 match tx.commit().await {
@@ -416,10 +417,13 @@ async fn execute_batch_inner(
                 "ROLLBACK TO SAVEPOINT open; RELEASE SAVEPOINT open"
             };
             tx.batch_execute(undo).await.map_err(db)?;
-            if r.is_ok() && needs_flush_record(p, achieved) {
+            if let Ok(resp) = &r
+                && needs_flush_record(p, achieved, resp.replayed)
+            {
                 // As in `execute_inner`: the commit of a read-only `durable`
                 // program carries the WAL record that flushes an earlier
-                // `fire_and_forget` tail.
+                // `fire_and_forget` tail; a replay's transaction carries no
+                // WAL at all, so it needs the record too.
                 tx.batch_execute(FLUSH_RECORD).await.map_err(db)?;
             }
             match r {
@@ -471,10 +475,13 @@ fn program_writes(p: &Program) -> bool {
 /// drops it along with the program's work.
 const FLUSH_RECORD: &str = "SELECT pg_logical_emit_message(true, 'fireweed', '')";
 
-/// Whether a program's transaction must end with [`FLUSH_RECORD`]: a
-/// read-only program that asks for `durable` and wrote nothing itself.
-fn needs_flush_record(p: &Program, achieved: Option<Durability>) -> bool {
-    !program_writes(p) && achieved == Some(Durability::Durable)
+/// Whether a program's transaction must end with [`FLUSH_RECORD`]: a program
+/// asking for `durable` whose transaction would otherwise carry no WAL. A
+/// read-only one writes nothing itself; a replay of any program re-runs no
+/// statements and rewrites no request record, so its commit flushes nothing
+/// either without the record.
+fn needs_flush_record(p: &Program, achieved: Option<Durability>, replayed: bool) -> bool {
+    achieved == Some(Durability::Durable) && (replayed || !program_writes(p))
 }
 
 /// Achieved durability on PostgreSQL (API-008 §Durability, ADR-027 D73):

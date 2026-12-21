@@ -650,6 +650,47 @@ async fn guard_race_past_max_rejects() {
     assert_eq!((committed, rejected), (1, 1), "r1={r1:?} r2={r2:?}");
 }
 
+/// Restores `wal_writer_delay` to its previous value when dropped, even
+/// on panic. Shared by the WAL-position tests below. The work runs on a fresh
+/// thread: the calling test's runtime is still active during unwind.
+struct RestoreWalWriterDelay {
+    url: String,
+    prev: String,
+}
+impl Drop for RestoreWalWriterDelay {
+    fn drop(&mut self) {
+        let url = self.url.clone();
+        let restore = format!(
+            "ALTER SYSTEM SET wal_writer_delay = '{}'",
+            self.prev.replace('\'', "''")
+        );
+        let outcome = std::thread::spawn(move || -> std::result::Result<(), String> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            rt.block_on(async {
+                let (c, conn) = match tokio_postgres::connect(&url, NoTls).await {
+                    Ok(x) => x,
+                    Err(e) => return Err(e.to_string()),
+                };
+                tokio::spawn(conn);
+                c.execute(&restore, &[]).await.map_err(|e| e.to_string())?;
+                c.execute("SELECT pg_reload_conf()", &[])
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            })
+        })
+        .join();
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("failed to restore wal_writer_delay: {e}"),
+            Err(e) => eprintln!("restore-wal_writer_delay thread failed: {e:?}"),
+        }
+    }
+}
+
 /// On PostgreSQL a read-only program asking for `durable` must not report
 /// `durable` while an earlier `fire_and_forget` commit is unflushed
 /// (docs/helix/02-design/postgres-executor.md §Durability): the read ends with
@@ -662,47 +703,6 @@ async fn guard_race_past_max_rejects() {
 async fn durable_read_leaves_no_unflushed_fire_and_forget_wal() {
     let pg = Pg::require();
     let url = pg.url.clone();
-
-    /// Restores `wal_writer_delay` to its previous value when dropped, even
-    /// on panic. The work runs on a fresh thread: this test's runtime is still
-    /// active during unwind.
-    struct RestoreWalWriterDelay {
-        url: String,
-        prev: String,
-    }
-    impl Drop for RestoreWalWriterDelay {
-        fn drop(&mut self) {
-            let url = self.url.clone();
-            let restore = format!(
-                "ALTER SYSTEM SET wal_writer_delay = '{}'",
-                self.prev.replace('\'', "''")
-            );
-            let outcome = std::thread::spawn(move || -> std::result::Result<(), String> {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|e| e.to_string())?;
-                rt.block_on(async {
-                    let (c, conn) = match tokio_postgres::connect(&url, NoTls).await {
-                        Ok(x) => x,
-                        Err(e) => return Err(e.to_string()),
-                    };
-                    tokio::spawn(conn);
-                    c.execute(&restore, &[]).await.map_err(|e| e.to_string())?;
-                    c.execute("SELECT pg_reload_conf()", &[])
-                        .await
-                        .map(|_| ())
-                        .map_err(|e| e.to_string())
-                })
-            })
-            .join();
-            match outcome {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => eprintln!("failed to restore wal_writer_delay: {e}"),
-                Err(e) => eprintln!("restore-wal_writer_delay thread failed: {e:?}"),
-            }
-        }
-    }
     let prev: String;
     {
         let (admin, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
@@ -775,6 +775,116 @@ async fn durable_read_leaves_no_unflushed_fire_and_forget_wal() {
         assert!(
             lsn(&flush_after2) >= lsn(&insert_pos2),
             "the durable batch left the insert unflushed: {flush_after2} < {insert_pos2}"
+        );
+    }
+    // The server setting is back to the value it had before the test ran.
+    let (c, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let delay: String = c
+        .query_one("SHOW wal_writer_delay", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(delay, prev);
+}
+
+/// A replayed read-only `durable` program reports durable only once an earlier
+/// unflushed `fire_and_forget` commit is on disk too (design §Durability). The
+/// replay path re-runs no statements and writes no request record, so unless it
+/// ends with the flush marker like every other durable read its transaction
+/// carries no WAL at all and flushes nothing before it. Same shape as the sibling
+/// test above: raise `wal_writer_delay` while running (restored even on panic) so
+/// a tail stays unflushed, freeze the insert position, replay the recorded
+/// request, then compare the flush position against it.
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn replayed_durable_read_leaves_no_unflushed_fire_and_forget_wal() {
+    let pg = Pg::require();
+    let url = pg.url.clone();
+    let prev: String;
+    {
+        let (admin, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+        tokio::spawn(conn);
+        // Remember the server's current delay so the test restores it rather
+        // than resetting it to the default.
+        prev = admin
+            .query_one("SHOW wal_writer_delay", &[])
+            .await
+            .unwrap()
+            .get(0);
+        admin
+            .execute("ALTER SYSTEM SET wal_writer_delay = '10s'", &[])
+            .await
+            .expect("raise wal_writer_delay (needs a superuser connection)");
+        admin.execute("SELECT pg_reload_conf()", &[]).await.unwrap();
+        let _restore = RestoreWalWriterDelay {
+            url: url.clone(),
+            prev: prev.clone(),
+        };
+
+        let (mut c, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+        tokio::spawn(conn);
+        let sp = space("wal-replay");
+        let s: Schema = from_yaml(SCHEMA).unwrap();
+        fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
+            .await
+            .unwrap();
+        // Let the walwriter finish any cycle still scheduled under the old
+        // delay, so its next wake-up is a full 10s away.
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let at: String = c
+            .query_one("SELECT to_json(now()) #>> '{}'", &[])
+            .await
+            .unwrap()
+            .get(0);
+
+        // Phase 1: first run records the request; replaying the same durable
+        // read must flush the unflushed tail before reporting durable.
+        let read: Program = from_yaml(&format!(
+            "request_id: rp-read-1\nissued_at: \"{at}\"\ndurability: durable\nstatements:\n  - select: {{from: work, where: {{eq: [key, seed]}}, fields: [key], limit: 1}}\n"
+        ))
+        .unwrap();
+        let first = fireweed_postgres::execute(&mut c, "t", &sp, &read)
+            .await
+            .unwrap();
+        assert_eq!(first.status, Status::Committed);
+        assert!(!first.replayed, "the first run records the request");
+        let (insert_pos, _flush_before, _key) =
+            unflushed_fire_and_forget(&mut c, "t", &sp, &at, "rpw", "kr").await;
+        let second = fireweed_postgres::execute(&mut c, "t", &sp, &read)
+            .await
+            .unwrap();
+        assert!(second.replayed, "the recorded request id replays");
+        assert!(second.committed_at_least(fireweed_dsl::Durability::Durable));
+        let (_, flush_after) = positions(&c).await;
+        assert!(
+            lsn(&flush_after) >= lsn(&insert_pos),
+            "the replayed durable read left the insert unflushed: {flush_after} < {insert_pos}"
+        );
+
+        // Phase 2: the same guarantee through a batch replay.
+        let read2: Program = from_yaml(&format!(
+            "request_id: rp-read-2\nissued_at: \"{at}\"\ndurability: durable\nstatements:\n  - select: {{from: work, where: {{eq: [key, seed2]}}, fields: [key], limit: 1}}\n"
+        ))
+        .unwrap();
+        let out = fireweed_postgres::execute_batch(&mut c, "t", &sp, std::slice::from_ref(&read2))
+            .await
+            .unwrap();
+        let f2 = out.into_iter().next().unwrap().unwrap();
+        assert_eq!(f2.status, Status::Committed);
+        assert!(!f2.replayed, "the first batch run records the request");
+        let (insert_pos2, _, _) =
+            unflushed_fire_and_forget(&mut c, "t", &sp, &at, "rpb", "kb").await;
+        let out = fireweed_postgres::execute_batch(&mut c, "t", &sp, std::slice::from_ref(&read2))
+            .await
+            .unwrap();
+        let rr2 = out.into_iter().next().unwrap().unwrap();
+        assert!(rr2.replayed, "the recorded request id replays in a batch");
+        assert!(rr2.committed_at_least(fireweed_dsl::Durability::Durable));
+        let (_, flush_after2) = positions(&c).await;
+        assert!(
+            lsn(&flush_after2) >= lsn(&insert_pos2),
+            "the replayed durable batch left the insert unflushed: {flush_after2} < {insert_pos2}"
         );
     }
     // The server setting is back to the value it had before the test ran.
