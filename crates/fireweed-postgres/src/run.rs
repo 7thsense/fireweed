@@ -394,20 +394,25 @@ fn selection(ob: &Obj, q: &mut Q, sel: &Selection) -> String {
         ));
     }
     if let Some(Keys::Table(keys)) = &sel.keys {
-        let tuples: Vec<String> = keys
-            .iter()
-            .map(|k| {
-                format!(
-                    "({})",
-                    k.iter()
-                        .map(|v| ob.operand(q, v))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            })
-            .collect();
-        let cols: Vec<String> = ob.key.iter().map(|k| format!("o.\"f_{k}\"")).collect();
-        conds.push(format!("({}) IN ({})", cols.join(", "), tuples.join(", ")));
+        if keys.is_empty() {
+            // An empty key list addresses no rows; `IN ()` is a syntax error.
+            conds.push("false".into());
+        } else {
+            let tuples: Vec<String> = keys
+                .iter()
+                .map(|k| {
+                    format!(
+                        "({})",
+                        k.iter()
+                            .map(|v| ob.operand(q, v))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                })
+                .collect();
+            let cols: Vec<String> = ob.key.iter().map(|k| format!("o.\"f_{k}\"")).collect();
+            conds.push(format!("({}) IN ({})", cols.join(", "), tuples.join(", ")));
+        }
     }
     conds.join(" AND ")
 }

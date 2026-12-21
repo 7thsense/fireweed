@@ -3762,3 +3762,83 @@ statements:
         })]
     );
 }
+
+/// An empty selection addresses no rows: update, delete and assert over
+/// `keys: []` or `ids: []` match nothing and change nothing, on every
+/// executor.
+pub fn empty_selections_match_no_rows<E: Harness>(e: &E) {
+    let schema: Schema = from_yaml(
+        r#"
+version: 1
+queues:
+  work:
+    fields:
+      step: {type: int}
+tables:
+  slots:
+    key: [contact]
+    fields:
+      contact: {type: text}
+      count:   {type: int}
+"#,
+    )
+    .unwrap();
+    let mut c = e.connect();
+    let sp = space("empty-sel");
+    c.apply_schema(TENANT, &sp, &schema, None).unwrap();
+    run(
+        &mut c,
+        &sp,
+        r#"
+request_id: seed
+statements:
+  - insert: {into: work, rows: [{key: a, step: 1}]}
+  - insert: {into: slots, rows: [{contact: x, count: 0}]}
+"#,
+    );
+
+    // Empty table keys address no slot row: nothing updates or deletes, an
+    // assertion over them sees zero rows, and the stored row is untouched.
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: ek1
+statements:
+  - update: {target: slots, keys: [], set: {count: 9}}
+  - delete: {target: slots, keys: []}
+  - assert: {target: slots, keys: [], expect: {max: 0}}
+  - select: {from: slots, where: {eq: [contact, x]}, fields: [count], limit: 1}
+"#,
+    );
+    assert!(
+        r.rejected.is_none(),
+        "an empty-key selection must not reject: {:?}",
+        r.rejected
+    );
+    assert_eq!(r.results[0]["matched"], json!(0));
+    assert_eq!(r.results[1]["matched"], json!(0));
+    assert_eq!(rows(&r, 3), vec![json!({"count": 0})]);
+
+    // The same holds for empty id lists on a queue.
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: ei1
+statements:
+  - update: {target: work, ids: [], set: {step: 9}}
+  - delete: {target: work, ids: []}
+  - assert: {target: work, ids: [], expect: {max: 0}}
+  - select: {from: work, where: {eq: [key, a]}, fields: [step], limit: 1}
+"#,
+    );
+    assert!(
+        r.rejected.is_none(),
+        "an empty-id selection must not reject: {:?}",
+        r.rejected
+    );
+    assert_eq!(r.results[0]["matched"], json!(0));
+    assert_eq!(r.results[1]["matched"], json!(0));
+    assert_eq!(rows(&r, 3), vec![json!({"step": 1})]);
+}
