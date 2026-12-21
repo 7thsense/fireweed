@@ -143,17 +143,43 @@ const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 /// [`MAX_LINE_BYTES`] of it in memory. Bytes past a line's newline stay in
 /// `pending` for the next call. Returns `Ok(None)` at end of input; a line
 /// whose content passes the limit fails with an error as soon as it is seen,
-/// without reading the rest of the stream.
+/// without reading the rest of the stream. A trailing `\r` before a newline
+/// is stripped, as the old line reader did; bytes that are not valid UTF-8
+/// fail with an [`std::io::ErrorKind::InvalidData`] error.
 async fn read_line(
-    r: &mut impl AsyncRead,
+    r: &mut (impl AsyncRead + Unpin),
     pending: &mut Vec<u8>,
 ) -> std::io::Result<Option<String>> {
     let mut chunk = [0u8; 8192];
+    // Where the newline search resumes: only newly read bytes are searched.
+    // Any newline waiting in `pending` on entry is found first.
+    let mut scanned = pending
+        .iter()
+        .position(|&b| b == b'\n')
+        .unwrap_or(pending.len());
     loop {
-        if let Some(pos) = pending.iter().position(|&b| b == b'\n') {
-            let line = String::from_utf8_lossy(&pending[..pos]).into_owned();
+        if let Some(pos) = pending[scanned..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|i| scanned + i)
+        {
+            let content = &pending[..pos];
+            // Strip a trailing carriage return, as the old line reader did.
+            let content = match content.last() {
+                Some(b'\r') => &content[..content.len() - 1],
+                _ => content,
+            };
             pending.drain(..=pos);
-            return Ok(Some(line));
+            if content.len() > MAX_LINE_BYTES {
+                pending.clear();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("input line exceeds the {MAX_LINE_BYTES} byte limit"),
+                ));
+            }
+            return Ok(Some(String::from_utf8(content.to_vec()).map_err(
+                |err| std::io::Error::new(std::io::ErrorKind::InvalidData, err),
+            )?));
         }
         if pending.len() > MAX_LINE_BYTES {
             pending.clear();
@@ -168,11 +194,13 @@ async fn read_line(
                 return Ok(None);
             }
             // A final line without its newline.
-            let line = String::from_utf8_lossy(pending).into_owned();
-            pending.clear();
-            return Ok(Some(line));
+            let content = std::mem::take(pending);
+            return Ok(Some(String::from_utf8(content).map_err(|err| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, err)
+            })?));
         }
         pending.extend_from_slice(&chunk[..n]);
+        // The bytes just added start at `scanned`; they are searched next.
     }
 }
 
@@ -191,30 +219,40 @@ async fn serve(cfg: fireweed::Config) -> R<()> {
     });
     let mut stdin = tokio::io::stdin();
     let mut pending: Vec<u8> = Vec::new();
+    let mut read_err = None;
     loop {
-        let line = match read_line(&mut stdin, &mut pending).await {
-            Ok(Some(line)) => line,
+        match read_line(&mut stdin, &mut pending).await {
+            Ok(Some(line)) => {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let (b, tx) = (backend.clone(), tx.clone());
+                tokio::spawn(async move {
+                    let v = handle(&b, &line).await;
+                    // Before the send, so the backend is ours once the writer ends.
+                    drop(b);
+                    let _ = tx.send(v);
+                });
+            }
             Ok(None) => break,
-            Err(err) => return Err(format!("reading stdin: {err}").into()),
-        };
-        if line.trim().is_empty() {
-            continue;
+            Err(err) => {
+                read_err = Some(err);
+                break;
+            }
         }
-        let (b, tx) = (backend.clone(), tx.clone());
-        tokio::spawn(async move {
-            let v = handle(&b, &line).await;
-            // Before the send, so the backend is ours once the writer ends.
-            drop(b);
-            let _ = tx.send(v);
-        });
     }
     // Each request task holds a sender; the writer ends when the last ends.
     drop(tx);
     writer.await??;
+    // Whether the input ended cleanly or failed, wait for running requests,
+    // flush their responses, and close the backend before reporting an error.
     Arc::into_inner(backend)
         .ok_or("a request still holds the backend")?
         .close()?;
-    Ok(())
+    match read_err {
+        Some(err) => Err(format!("reading stdin: {err}").into()),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -252,6 +290,58 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("exceeds"));
         assert!(err.to_string().contains(&(MAX_LINE_BYTES.to_string())));
+    }
+
+    /// A line over the limit fails even when its newline arrives in the same
+    /// read as the bytes that cross the limit, instead of slipping through
+    /// the newline branch unchecked.
+    #[tokio::test]
+    async fn refuses_an_overlong_line_whose_newline_shares_its_read() {
+        let (mut writer, mut reader) = tokio::io::duplex(8192);
+        // MAX is a multiple of the 8192-byte read chunk, so the read that
+        // crosses the limit also carries the newline below.
+        let mut payload = vec![b'z'; MAX_LINE_BYTES + 100];
+        payload.push(b'\n');
+        tokio::spawn(async move {
+            writer.write_all(&payload).await.unwrap();
+        });
+        let mut pending = Vec::new();
+        let err = read_line(&mut reader, &mut pending).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds"));
+    }
+
+    /// Bytes that are not valid UTF-8 fail with InvalidData, as they did
+    /// before the line reader changed.
+    #[tokio::test]
+    async fn refuses_invalid_utf8() {
+        let (mut writer, mut reader) = tokio::io::duplex(8192);
+        let mut payload = b"valid prefix \xff\xfe suffix".to_vec();
+        payload.push(b'\n');
+        tokio::spawn(async move {
+            writer.write_all(&payload).await.unwrap();
+        });
+        let mut pending = Vec::new();
+        let err = read_line(&mut reader, &mut pending).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    /// A CRLF-terminated line whose content sits exactly at the limit is read
+    /// whole, with the carriage return stripped.
+    #[tokio::test]
+    async fn reads_a_crlf_line_at_the_limit() {
+        let (mut writer, mut reader) = tokio::io::duplex(8192);
+        let payload = vec![b'w'; MAX_LINE_BYTES];
+        tokio::spawn(async move {
+            writer.write_all(&payload).await.unwrap();
+            writer.write_all(b"\r\n").await.unwrap();
+        });
+        let mut pending = Vec::new();
+        let line = read_line(&mut reader, &mut pending).await.unwrap().unwrap();
+        assert_eq!(line.len(), MAX_LINE_BYTES);
+        assert!(line.bytes().all(|b| b == b'w'));
+        // The newline is consumed; nothing else waits in the buffer.
+        assert!(pending.is_empty());
     }
 }
 
