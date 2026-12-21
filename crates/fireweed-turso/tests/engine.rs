@@ -1675,3 +1675,25 @@ fn empty_ids_are_refused_by_every_entry_point() {
     create(&s);
     assert_eq!(l.open_spaces(), vec![SpaceKey::new("t", "s")]);
 }
+
+/// API-008 §Names: `acquire` and `release` refuse an empty tenant or space
+/// id with `Error::Invalid` too, so no grant or lane is ever recorded under
+/// a key whose "" half would alias another space's storage.
+#[test]
+fn acquire_and_release_refuse_empty_ids() {
+    let dir = scratch("acquire-release-empty");
+    let (l, _s) = local(&dir, None);
+    for (tenant, space) in [("", "acme"), ("acme", ""), ("", "")] {
+        let key = SpaceKey::new(tenant, space);
+        assert!(
+            matches!(l.acquire(&key, 1), Err(Error::Invalid(_))),
+            "acquire {tenant:?}/{space:?}"
+        );
+        assert!(
+            matches!(l.release(&key), Err(Error::Invalid(_))),
+            "release {tenant:?}/{space:?}"
+        );
+    }
+    // No refusal granted or opened a space.
+    assert!(l.open_spaces().is_empty(), "{:?}", l.open_spaces());
+}

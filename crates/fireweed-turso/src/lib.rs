@@ -347,6 +347,7 @@ impl TursoExecutor {
     /// shipping there is no log and no epoch: this only opens the space.
     /// Blocks on object storage; call it from a blocking thread.
     pub fn acquire(&self, key: &SpaceKey, epoch: u64) -> Result<bool> {
+        check::space_ids(&key.tenant, &key.space)?;
         if self.shared.cfg.shipping.is_some() {
             let held = lock(&self.shared.spaces).get(key).cloned();
             let held_at = held.and_then(|s| lock(&s).shipper.as_ref().map(|sh| sh.epoch()));
@@ -367,6 +368,7 @@ impl TursoExecutor {
     /// spaces keep serving. Fails if the space's log could not be shipped
     /// (for example, a later owner fenced it); it is closed regardless.
     pub fn release(&self, key: &SpaceKey) -> Result<()> {
+        check::space_ids(&key.tenant, &key.space)?;
         lock(&self.shared.grants).remove(key);
         lock(&self.shared.lanes).remove(key);
         let Some(h) = lock(&self.shared.spaces).remove(key) else {
