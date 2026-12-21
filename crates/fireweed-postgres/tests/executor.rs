@@ -11,12 +11,41 @@ use fireweed_dsl::{Applied, BoxFuture, Program, Response, Result, Schema, Status
 use tokio::sync::Mutex;
 use tokio_postgres::{Client, NoTls};
 
+/// The exclusive server lock, held for a test's lifetime.
+///
+/// SAFETY: unlocking a `std` mutex from the dropping thread is well-defined,
+/// and every test here takes and drops its guard on the thread that ran it
+/// (each `#[tokio::test]` gets its own current-thread runtime, and the plain
+/// `#[test]` conformance cases run on libtest's threads). The guard targets
+/// `()` — it protects scheduling, not data — so moving it between threads
+/// would also be sound; the `Send`/`Sync` impls exist only because the bare
+/// `MutexGuard` carries those bounds conservatively, and `Harness` requires
+/// `Send + Sync`.
+struct Exclusive(
+    #[expect(dead_code, reason = "held only for its Drop")] std::sync::MutexGuard<'static, ()>,
+);
+unsafe impl Send for Exclusive {}
+unsafe impl Sync for Exclusive {}
+
 struct Pg {
     url: String,
     /// Session settings run on every fresh connection before use; empty
     /// unless a test pins a setting the emitted SQL must not depend on.
     session: Vec<String>,
+    /// Serializes the whole binary; held until the `Pg` drops, that is until
+    /// the test ends.
+    _exclusive: Exclusive,
 }
+
+/// Every ignored test of this binary shares one server and measures things —
+/// WAL flush positions, server-wide settings, replay state — that only hold
+/// when no other test writes concurrently, so each test holds this lock for
+/// its lifetime. [`Pg::require`] takes it, and the generated conformance
+/// tests evaluate their `$make` expression (and thus call `require`) once per
+/// test. Each `#[tokio::test]` runs on its own current-thread runtime, so a
+/// test waiting here parks its own thread rather than a shared worker. A
+/// panicking test poisons the lock; the next one recovers it.
+static SERVER_EXCLUSIVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl Pg {
     fn require() -> Pg {
@@ -25,8 +54,17 @@ impl Pg {
         Pg {
             url,
             session: vec![],
+            _exclusive: exclusive(),
         }
     }
+}
+
+fn exclusive() -> Exclusive {
+    Exclusive(
+        SERVER_EXCLUSIVE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    )
 }
 
 /// One connection as an executor, over the crate's functions, so a
@@ -236,6 +274,7 @@ fn timestamp_grammar_holds_with_standard_conforming_strings_off() {
         url: std::env::var("FIREWEED_PG_TEST_URL")
             .expect("FIREWEED_PG_TEST_URL must be set to run ignored PostgreSQL tests"),
         session: vec!["SET standard_conforming_strings = off".into()],
+        _exclusive: exclusive(),
     };
     fireweed_conformance::cases::body_timestamp_paths_follow_literal_grammar(&pg);
     fireweed_conformance::cases::invalid_body_timestamps_cannot_match_claims(&pg);
@@ -747,6 +786,134 @@ async fn durable_read_leaves_no_unflushed_fire_and_forget_wal() {
         .unwrap()
         .get(0);
     assert_eq!(delay, prev);
+}
+
+/// A durable write must not inherit `synchronous_commit = off` from its role
+/// or the server (API-008 §Durability): the transaction raises it to `on`
+/// when it is off, so the commit itself waits for the WAL flush and reports
+/// `durable` only once the insert is on disk. The test runs as a role pinned
+/// to `synchronous_commit = off`: with the writer left at its normal cadence
+/// and the rest of the binary serialized, the unflushed tail survives the
+/// moment the commit returns unless the commit itself forced the flush.
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn durable_write_does_not_inherit_synchronous_commit_off() {
+    let pg = Pg::require();
+    let url = pg.url.clone();
+    const ROLE: &str = "fw_sync_commit_off";
+    const PASS: &str = "syncoffpw";
+
+    /// Removes the test role (and its backends) when dropped, even on panic.
+    /// The work runs on a fresh thread: this test's runtime is still active
+    /// during unwind.
+    struct RestoreSyncOff {
+        url: String,
+    }
+    impl Drop for RestoreSyncOff {
+        fn drop(&mut self) {
+            let url = self.url.clone();
+            let outcome = std::thread::spawn(move || -> std::result::Result<(), String> {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                rt.block_on(async {
+                    let (c, conn) = match tokio_postgres::connect(&url, NoTls).await {
+                        Ok(x) => x,
+                        Err(e) => return Err(e.to_string()),
+                    };
+                    tokio::spawn(conn);
+                    c.batch_execute(&format!(
+                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '{ROLE}'; \
+                         DROP ROLE IF EXISTS {ROLE};"
+                    ))
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+                })
+            })
+            .join();
+            match outcome {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => eprintln!("failed to restore the sync-off environment: {e}"),
+                Err(e) => eprintln!("restore-sync-off thread failed: {e:?}"),
+            }
+        }
+    }
+
+    let (mut admin, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    admin
+        .batch_execute(&format!(
+            "DROP ROLE IF EXISTS {ROLE}; \
+             CREATE ROLE {ROLE} LOGIN SUPERUSER PASSWORD '{PASS}'; \
+             ALTER ROLE {ROLE} SET synchronous_commit = off;"
+        ))
+        .await
+        .expect("create the synchronous-commit-off role (needs a superuser connection)");
+    let _restore = RestoreSyncOff { url: url.clone() };
+
+    let mut cfg: tokio_postgres::Config = url.parse().unwrap();
+    cfg.user(ROLE).password(PASS);
+    let (mut c, conn) = cfg
+        .connect(NoTls)
+        .await
+        .expect("connect as the sync-off role");
+    tokio::spawn(conn);
+    let sync: String = c
+        .query_one("SHOW synchronous_commit", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        sync, "off",
+        "the role must inherit synchronous_commit = off for this test to mean anything"
+    );
+
+    let sp = space("sync-off");
+    let s: Schema = from_yaml(SCHEMA).unwrap();
+    fireweed_postgres::apply_schema(&mut admin, "t", &sp, &s, None)
+        .await
+        .unwrap();
+    let at: String = admin
+        .query_one("SELECT to_json(now()) #>> '{}'", &[])
+        .await
+        .unwrap()
+        .get(0);
+
+    // Phase 1: a stand-alone durable write commits only once its WAL is on
+    // disk, even though the role turns synchronous commit off.
+    let write: Program = from_yaml(&format!(
+        "request_id: sync-1\nissued_at: \"{at}\"\ndurability: durable\nstatements:\n  - insert: {{into: work, rows: [{{key: k1}}]}}\n"
+    ))
+    .unwrap();
+    let rr = fireweed_postgres::execute(&mut c, "t", &sp, &write)
+        .await
+        .unwrap();
+    assert_eq!(rr.status, Status::Committed);
+    assert!(rr.committed_at_least(fireweed_dsl::Durability::Durable));
+    let (insert_pos, flush_after) = positions(&admin).await;
+    assert!(
+        lsn(&flush_after) >= lsn(&insert_pos),
+        "the durable write reported durable with the tail unflushed: {flush_after} < {insert_pos}"
+    );
+
+    // Phase 2: the same holds for a batch whose pending program asks durable.
+    let write2: Program = from_yaml(&format!(
+        "request_id: sync-2\nissued_at: \"{at}\"\ndurability: durable\nstatements:\n  - insert: {{into: work, rows: [{{key: k2}}]}}\n"
+    ))
+    .unwrap();
+    let out = fireweed_postgres::execute_batch(&mut c, "t", &sp, &[write2])
+        .await
+        .unwrap();
+    let rr2 = out.into_iter().next().unwrap().unwrap();
+    assert_eq!(rr2.status, Status::Committed);
+    assert!(rr2.committed_at_least(fireweed_dsl::Durability::Durable));
+    let (insert_pos2, flush_after2) = positions(&admin).await;
+    assert!(
+        lsn(&flush_after2) >= lsn(&insert_pos2),
+        "the durable batch reported durable with the tail unflushed: {flush_after2} < {insert_pos2}"
+    );
 }
 
 /// Commits one `fire_and_forget` insert and waits for its WAL tail to be

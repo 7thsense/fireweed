@@ -274,9 +274,15 @@ async fn execute_inner(
     check::space_ids(tenant, space)?;
     let request = check::request(p)?;
     let achieved = achieved_durability(p);
-    let sync_off = achieved == Some(Durability::FireAndForget);
+    let sync = match achieved {
+        Some(Durability::FireAndForget) => SyncCommit::Off,
+        // Durable, and `Tracked`, which `achieved_durability` never returns
+        // on this executor.
+        Some(_) => SyncCommit::ForceOn,
+        None => SyncCommit::Leave,
+    };
     for _attempt in 0..RETRIES {
-        let settings = setup(sync_off, clock)?;
+        let settings = setup(sync, clock)?;
         let tx = c.transaction().await.map_err(db)?;
         match program(&tx, tenant, space, None, p, &request, &settings, achieved).await {
             Ok(r) => {
@@ -372,8 +378,14 @@ async fn execute_batch_inner(
             .iter()
             .any(|&i| achieved_durability(&programs[i]) == Some(Durability::Durable));
         let any_write = pending.iter().any(|&i| program_writes(&programs[i]));
-        let sync_off = any_write && !any_durable;
-        let settings = setup(sync_off, clock)?;
+        let sync = if any_durable {
+            SyncCommit::ForceOn
+        } else if any_write {
+            SyncCommit::Off
+        } else {
+            SyncCommit::Leave
+        };
+        let settings = setup(sync, clock)?;
         let tx = c.transaction().await.map_err(db)?;
         let sp = match load_in_tx(&tx, tenant, space, &settings).await {
             Ok(Some(sp)) => sp,
@@ -480,17 +492,40 @@ fn achieved_durability(p: &Program) -> Option<Durability> {
     }
 }
 
+/// What a transaction requires of `synchronous_commit` when it commits
+/// (API-008 §Durability): [`SyncCommit::Off`] for fire-and-forget tails,
+/// [`SyncCommit::ForceOn`] when durability is promised and the role or server
+/// might have turned syncing off, and [`SyncCommit::Leave`] when nothing
+/// promises durability and the session default stands.
+#[derive(Clone, Copy)]
+enum SyncCommit {
+    Off,
+    ForceOn,
+    Leave,
+}
+
 /// A transaction's settings. The timeouts come first, so even a wait on a
 /// duplicate request's record is bounded. The checker admits only
 /// statements with an index path (API-008 §Index rule), so the planner is
 /// told to take it rather than read a whole table it judges small.
-fn setup(sync_off: bool, clock: Option<&Clock>) -> Result<String> {
+fn setup(sync: SyncCommit, clock: Option<&Clock>) -> Result<String> {
     let mut s = String::from(
         "SET LOCAL TimeZone = 'UTC'; SET LOCAL statement_timeout = '5s'; \
          SET LOCAL enable_seqscan = off;",
     );
-    if sync_off {
-        s.push_str(" SET LOCAL synchronous_commit = off;");
+    match sync {
+        SyncCommit::Off => s.push_str(" SET LOCAL synchronous_commit = off;"),
+        // A durable commit must not inherit `synchronous_commit = off` from
+        // its role or the server and report durable before the WAL is flushed:
+        // raise an `off` to `on`, keeping stronger values such as
+        // `remote_apply`. `set_config(..., true)` is this transaction's own
+        // `SET LOCAL`.
+        SyncCommit::ForceOn => s.push_str(concat!(
+            " SELECT set_config('synchronous_commit', CASE WHEN ",
+            "current_setting('synchronous_commit') = 'off' THEN 'on' ",
+            "ELSE current_setting('synchronous_commit') END, true);"
+        )),
+        SyncCommit::Leave => {}
     }
     clock_setting(s, clock)
 }
