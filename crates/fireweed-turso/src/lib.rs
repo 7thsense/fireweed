@@ -1181,33 +1181,39 @@ fn if_not_exists(s: &str) -> String {
 
 /// Opening a space made by an earlier release: gives each queue table the
 /// current indexes (see [`ddl::layout_upgrade`]) in one transaction, once.
-/// A space with no schema yet has nothing to upgrade.
+/// A space with no schema yet has nothing to upgrade. Index builds over big
+/// tables outlast any short statement budget, so the whole upgrade runs
+/// without one ([`Db::run_unbounded`]); each queue commits on its own, so an
+/// interrupted upgrade retries cleanly on the next open.
 fn upgrade_layout(db: &mut Db) -> Result<()> {
-    let Some(row) = db.query_opt("SELECT schema_doc FROM fw_space", &[])? else {
-        return Ok(());
-    };
-    let schema: Schema = serde_json::from_str(row[0].text()?)
-        .map_err(|e| Error::Unavailable(format!("stored schema: {e}")))?;
-    for (name, decl) in &schema.queues {
-        let (index, stmts) = ddl::layout_upgrade(name, decl);
-        let current = db.query_opt(
-            "SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?1",
-            &[Val::T(index)],
-        )?;
-        if current.is_some() {
-            continue;
+    db.run_unbounded(|db| {
+        let Some(row) = db.query_opt("SELECT schema_doc FROM fw_space", &[])? else {
+            return Ok(());
+        };
+        let schema: Schema = serde_json::from_str(row[0].text()?)
+            .map_err(|e| DataPlaneError::Unavailable(format!("stored schema: {e}")))?;
+        for (name, decl) in &schema.queues {
+            let (index, stmts) = ddl::layout_upgrade(name, decl);
+            let current = db.query_opt(
+                "SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?1",
+                &[Val::T(index)],
+            )?;
+            if current.is_some() {
+                continue;
+            }
+            db.begin_ddl()?;
+            let done = stmts
+                .iter()
+                .try_for_each(|s| db.batch(s))
+                .and_then(|()| db.batch("COMMIT"));
+            if done.is_err() {
+                let _ = db.batch("ROLLBACK");
+                done?;
+            }
         }
-        db.begin_ddl()?;
-        let done = stmts
-            .iter()
-            .try_for_each(|s| db.batch(s))
-            .and_then(|()| db.batch("COMMIT"));
-        if let Err(e) = done {
-            let _ = db.batch("ROLLBACK");
-            return Err(e.into());
-        }
-    }
-    Ok(())
+        Ok(())
+    })
+    .map_err(Into::into)
 }
 
 /// The durability level a program asks for (API-008 §Durability, ADR-027 D73).

@@ -21,6 +21,29 @@ use crate::err::{DataPlaneError, DpResult};
 /// Per-statement execution timeout (API-008 §Limits).
 pub const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
+// Test-only injection of a shorter initial per-statement timeout, so tests
+// can reproduce statement-cutoff defects without building huge tables.
+// Thread-local: tests running in parallel never see each other's injection.
+// See [`set_injected_statement_timeout`].
+#[cfg(test)]
+thread_local! {
+    static INJECTED_STATEMENT_TIMEOUT: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test-only: sets the per-statement timeout a newly opened space starts
+/// with (`None` clears the injection). Clear it again afterwards, even if a
+/// test panics.
+#[cfg(test)]
+pub fn set_injected_statement_timeout(d: Option<Duration>) {
+    INJECTED_STATEMENT_TIMEOUT.with(|c| c.set(d));
+}
+
+#[cfg(test)]
+fn injected_statement_timeout() -> Option<Duration> {
+    INJECTED_STATEMENT_TIMEOUT.with(|c| c.get())
+}
+
 /// A bound parameter.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Val {
@@ -471,7 +494,13 @@ impl Db {
         let conn = db
             .connect(ConnectOpts::new(SessionRole::Superuser))
             .map_err(unavailable)?;
-        conn.set_query_timeout(STATEMENT_TIMEOUT);
+        // A test may inject a shorter budget to reproduce cutoff defects;
+        // the standard budget otherwise applies (API-008 §Limits).
+        #[cfg(test)]
+        let conn_timeout = injected_statement_timeout().unwrap_or(STATEMENT_TIMEOUT);
+        #[cfg(not(test))]
+        let conn_timeout = STATEMENT_TIMEOUT;
+        conn.set_query_timeout(conn_timeout);
         let ckpt_conn = db
             .connect(ConnectOpts::new(SessionRole::Superuser))
             .map_err(unavailable)?;
@@ -754,6 +783,19 @@ impl Db {
     pub fn begin_ddl(&mut self) -> DpResult<()> {
         // Turso runs DDL only in an exclusive transaction.
         self.batch("BEGIN")
+    }
+
+    /// Runs slow maintenance DDL outside the per-statement timeout: a layout
+    /// upgrade builds indexes over tables that can hold millions of rows,
+    /// and a cut-off `CREATE INDEX` fails every later operation on the space.
+    /// The connection's normal budget is reinstated even when `f` fails; a
+    /// panicked call leaves the database unusable anyway (see
+    /// [`Db::interrupted`]).
+    pub fn run_unbounded(&mut self, f: impl FnOnce(&mut Self) -> DpResult<()>) -> DpResult<()> {
+        self.conn.set_query_timeout(Duration::ZERO);
+        let res = f(self);
+        self.conn.set_query_timeout(self.timeout);
+        res
     }
 
     /// Sets whether commits fsync. Called outside a transaction.
