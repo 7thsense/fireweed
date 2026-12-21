@@ -163,13 +163,12 @@ async fn read_line(
             .position(|&b| b == b'\n')
             .map(|i| scanned + i)
         {
-            let content = &pending[..pos];
+            let mut content: Vec<u8> = pending.drain(..=pos).collect();
+            content.pop();
             // Strip a trailing carriage return, as the old line reader did.
-            let content = match content.last() {
-                Some(b'\r') => &content[..content.len() - 1],
-                _ => content,
-            };
-            pending.drain(..=pos);
+            if content.last() == Some(&b'\r') {
+                content.pop();
+            }
             if content.len() > MAX_LINE_BYTES {
                 pending.clear();
                 return Err(std::io::Error::new(
@@ -177,9 +176,9 @@ async fn read_line(
                     format!("input line exceeds the {MAX_LINE_BYTES} byte limit"),
                 ));
             }
-            return Ok(Some(String::from_utf8(content.to_vec()).map_err(
-                |err| std::io::Error::new(std::io::ErrorKind::InvalidData, err),
-            )?));
+            return Ok(Some(String::from_utf8(content).map_err(|err| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, err)
+            })?));
         }
         if pending.len() > MAX_LINE_BYTES {
             pending.clear();
@@ -199,6 +198,7 @@ async fn read_line(
                 std::io::Error::new(std::io::ErrorKind::InvalidData, err)
             })?));
         }
+        scanned = pending.len();
         pending.extend_from_slice(&chunk[..n]);
         // The bytes just added start at `scanned`; they are searched next.
     }
@@ -252,6 +252,29 @@ async fn serve(cfg: fireweed::Config) -> R<()> {
     match read_err {
         Some(err) => Err(format!("reading stdin: {err}").into()),
         None => Ok(()),
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let path = match args.as_slice() {
+        [flag, path] if flag == "--config" => path,
+        _ => {
+            eprintln!("usage: fireweed --config FILE");
+            std::process::exit(2);
+        }
+    };
+    let config = std::fs::read_to_string(path)
+        .map_err(|e| e.to_string())
+        .and_then(|text| fireweed::Config::from_yaml(&text).map_err(|e| e.to_string()));
+    let r = match config {
+        Ok(cfg) => serve(cfg).await,
+        Err(e) => Err(format!("{path}: {e}").into()),
+    };
+    if let Err(e) = r {
+        eprintln!("fireweed: {e}");
+        std::process::exit(1);
     }
 }
 
@@ -342,28 +365,5 @@ mod tests {
         assert!(line.bytes().all(|b| b == b'w'));
         // The newline is consumed; nothing else waits in the buffer.
         assert!(pending.is_empty());
-    }
-}
-
-#[tokio::main]
-async fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let path = match args.as_slice() {
-        [flag, path] if flag == "--config" => path,
-        _ => {
-            eprintln!("usage: fireweed --config FILE");
-            std::process::exit(2);
-        }
-    };
-    let config = std::fs::read_to_string(path)
-        .map_err(|e| e.to_string())
-        .and_then(|text| fireweed::Config::from_yaml(&text).map_err(|e| e.to_string()));
-    let r = match config {
-        Ok(cfg) => serve(cfg).await,
-        Err(e) => Err(format!("{path}: {e}").into()),
-    };
-    if let Err(e) = r {
-        eprintln!("fireweed: {e}");
-        std::process::exit(1);
     }
 }
