@@ -505,7 +505,7 @@ impl TursoExecutor {
     /// True once a later owner has taken the space over.
     pub fn is_fenced(&self, key: &SpaceKey) -> bool {
         let space = lock(&self.shared.spaces).get(key).cloned();
-        space.is_some_and(|s| lock(s).shipper.as_ref().is_some_and(|sh| sh.is_fenced()))
+        space.is_some_and(|s| lock(&s).shipper.as_ref().is_some_and(|sh| sh.is_fenced()))
     }
 
     /// Grants this engine the space at `epoch`, as the control plane
@@ -572,7 +572,7 @@ impl TursoExecutor {
 
     pub fn shipper(&self, key: &SpaceKey) -> Option<Arc<ship::SpaceShipper>> {
         let space = lock(&self.shared.spaces).get(key).cloned();
-        space.and_then(|s| lock(s).shipper.clone())
+        space.and_then(|s| lock(&s).shipper.clone())
     }
 
     /// Stops accepting opens, waits for in-flight opens to leave their

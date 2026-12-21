@@ -537,9 +537,8 @@ fn a_newer_epoch_invalidates_an_in_flight_open() {
     );
     let acquired = recv(&acq_rx);
     acq.join().unwrap();
-    assert_eq!(
-        acquired.unwrap(),
-        false,
+    assert!(
+        !acquired.unwrap(),
         "acquire(2) returned a cached epoch-1 space"
     );
     assert!(eng.open_spaces().is_empty());
@@ -712,7 +711,7 @@ fn takeover_fences_the_old_writer_before_database_initialization() {
         let outcome = writer.blocking_execute("t", "a", &claim_prog("before-fence"));
         (outcome, writer)
     });
-    let (before, mut writer) = recv(&wrote);
+    let (before, writer) = recv(&wrote);
     writer_thread.join().unwrap();
     before.unwrap();
     old.shipper(&key).unwrap().flush().unwrap();
