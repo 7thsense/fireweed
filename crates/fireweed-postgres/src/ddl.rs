@@ -7,8 +7,19 @@
 
 use fireweed_dsl::{FieldDecl, FieldType, QueueDecl, Schema, TableDecl};
 
-/// Objects shared by every space. Idempotent; run under the catalog lock.
-pub const CATALOG: &str = r#"
+/// The catalog revision carried inside [`catalog`]'s `fireweed.json_set`
+/// body. Bump it whenever any catalog function body changes:
+/// `apply_schema` reads the tag back from `pg_proc.prosrc`, so a database
+/// whose installed bodies predate the bump gets its catalog reinstalled by
+/// the next `apply_schema`. Unlike a separate marker function, an older build
+/// reinstalling its own bodies drops the tag along the way, so the next
+/// fixed-build apply notices the stale catalog instead of skipping the
+/// upgrade.
+pub(crate) const CATALOG_REVISION: &str = "fireweed-catalog-revision-1";
+
+/// The catalog up to the opening of `fireweed.json_set`'s body; [`catalog`]
+/// splices the revision tag in right after it.
+const CATALOG_HEAD: &str = r#"
 CREATE SCHEMA IF NOT EXISTS fireweed;
 CREATE TABLE IF NOT EXISTS fireweed.spaces (
   id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -76,7 +87,10 @@ CREATE OR REPLACE FUNCTION fireweed.text_set(j jsonb) RETURNS text[] LANGUAGE sq
 $$ SELECT CASE WHEN j IS NULL OR jsonb_typeof(j) = 'null' THEN NULL
   ELSE coalesce((SELECT array_agg(DISTINCT x COLLATE "C" ORDER BY x COLLATE "C") FROM jsonb_array_elements_text(j) x), '{}') END $$;
 CREATE OR REPLACE FUNCTION fireweed.json_set(j jsonb, p text[], v jsonb) RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $$
-DECLARE i int;
+"#;
+
+/// The catalog from `fireweed.json_set`'s declarations onward.
+const CATALOG_TAIL: &str = r#"DECLARE i int;
 BEGIN
   j := coalesce(j, '{}'::jsonb);
   FOR i IN 1 .. coalesce(array_length(p, 1), 0) - 1 LOOP
@@ -93,12 +107,14 @@ CREATE OR REPLACE FUNCTION fireweed.json_append(j jsonb, p text[], v jsonb, keep
     ELSE jsonb_path_query_array(a, '$[$from to last]', jsonb_build_object('from', greatest(jsonb_array_length(a) - keep, 0))) END)
   FROM (SELECT CASE WHEN jsonb_typeof(j #> p) = 'array' THEN j #> p ELSE '[]'::jsonb END || jsonb_build_array(v) AS a) x
 $$;
--- Marks the catalog whose `json_set` keeps array parents; bump when the
--- functions above change, so an installed catalog is reinstalled on the next
--- apply_schema.
-CREATE OR REPLACE FUNCTION fireweed.catalog_json_set_v2() RETURNS boolean LANGUAGE sql IMMUTABLE AS
-$$ SELECT true $$;
 "#;
+
+/// Objects shared by every space. Idempotent; run under the catalog lock.
+pub fn catalog() -> String {
+    format!(
+        "{CATALOG_HEAD}-- {CATALOG_REVISION}: catalog revision; apply_schema reinstalls the catalog whenever the\n-- installed json_set body lacks this tag.\n{CATALOG_TAIL}"
+    )
+}
 
 pub fn schema_name(space_id: i64) -> String {
     format!("fws_{space_id}")

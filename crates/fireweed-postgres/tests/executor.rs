@@ -316,8 +316,9 @@ fn schema_creates_tables_and_indexes() {
 /// An existing database keeps its installed catalog functions across releases,
 /// so a fix to `fireweed.json_set` must be noticed by `apply_schema` instead
 /// of skipped: the old body replaced an array parent with `{}` and could not
-/// set through an array element. With the marker function gone, the next
-/// `apply_schema` reinstalls the catalog, which fixes `json_set` in place.
+/// set through an array element. The installed body carries no revision tag of
+/// this build, so the next `apply_schema` reinstalls the catalog, which fixes
+/// `json_set` in place.
 #[tokio::test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn catalog_upgrade_fixes_json_set() {
@@ -343,10 +344,9 @@ async fn catalog_upgrade_fixes_json_set() {
         .await
         .unwrap();
 
-    // Roll the install back to before the fix: the old body, no marker.
+    // Roll the install back to before the fix: the old body, no revision tag.
     c.batch_execute(
-        r#"DROP FUNCTION IF EXISTS fireweed.catalog_json_set_v2();
-CREATE OR REPLACE FUNCTION fireweed.json_set(j jsonb, p text[], v jsonb) RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $$
+        r#"CREATE OR REPLACE FUNCTION fireweed.json_set(j jsonb, p text[], v jsonb) RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $$
 DECLARE i int;
 BEGIN
   j := coalesce(j, '{}'::jsonb);
@@ -394,6 +394,54 @@ END $$;
         .batch_execute(&format!("DROP DATABASE \"{db}\""))
         .await
         .unwrap();
+}
+
+/// A second `apply_schema` on a database whose catalog is already current must
+/// not rewrite the catalog: every function row's `xmin` moves when
+/// `CREATE OR REPLACE FUNCTION` reinstalls it, and queueing that DDL is exactly
+/// what the readiness check exists to avoid (concurrent applies otherwise each
+/// reinstall the whole catalog behind their ACCESS EXCLUSIVE locks).
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn second_apply_on_an_up_to_date_database_reinstalls_nothing() {
+    let pg = Pg::require();
+    let (mut c, conn) = tokio_postgres::connect(&pg.url, NoTls).await.unwrap();
+    let conn = tokio::spawn(conn);
+    let s: Schema = from_yaml(SCHEMA).unwrap();
+    let sp = space("catalog-upkeep");
+    let first = fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
+        .await
+        .unwrap();
+    assert!(first.changed, "{first:?}");
+
+    // The smallest xmin across the fireweed catalog's functions: reinstalling
+    // any of them rewrites its row and moves this value.
+    async fn catalog_xmin(c: &tokio_postgres::Client) -> i64 {
+        c.query_one(
+            "SELECT coalesce(min(p.xmin::text)::bigint, 0)
+               FROM pg_catalog.pg_proc p
+               JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+              WHERE n.nspname = 'fireweed'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0)
+    }
+    let before = catalog_xmin(&c).await;
+
+    let applied = fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
+        .await
+        .unwrap();
+    assert!(!applied.changed, "{applied:?}");
+    let after = catalog_xmin(&c).await;
+    assert_eq!(
+        before, after,
+        "an up-to-date catalog was reinstalled by apply_schema"
+    );
+
+    drop(c);
+    conn.await.unwrap().unwrap();
 }
 
 /// An insert that waits on a concurrent insert of the same key reports the
