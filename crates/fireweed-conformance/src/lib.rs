@@ -242,6 +242,8 @@ macro_rules! suite {
             versions_never_repeat_after_reinsert,
             batch_programs_are_independent,
             values_round_trip_by_type,
+            order_by_rejects_non_columns_and_text_sets,
+            order_by_places_nulls_consistently,
             aggregates_and_percentiles,
             body_paths_and_patches,
             body_timestamp_paths_are_exact,

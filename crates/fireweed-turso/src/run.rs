@@ -1041,7 +1041,12 @@ impl Run<'_> {
                 .iter()
                 .map(|(n, desc)| {
                     let i = cols.iter().position(|(c, _, _)| c == n).expect("checked") + 1;
-                    format!("{i}{}", if *desc { " DESC" } else { "" })
+                    let direction = if *desc {
+                        "DESC NULLS FIRST"
+                    } else {
+                        "ASC NULLS LAST"
+                    };
+                    format!("{i} {direction}")
                 })
                 .collect();
             format!(" ORDER BY {}", keys.join(", "))

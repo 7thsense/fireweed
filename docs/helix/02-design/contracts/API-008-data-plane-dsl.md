@@ -575,12 +575,19 @@ select:
   fields: [id, key, state, campaign]          # or:
   aggregate: {n: count, total: {sum: amount}, p95: {percentile: [latency, 0.95]}}
   group_by: [campaign]
-  order_by: [{field: due_at, desc: false}]
+  order_by: [{field: campaign, desc: false}]
   limit: 100                                  # required, max 10000
 ```
 
 Supported aggregates: `count`, `{sum|min|max|avg: field}`, and exact
 discrete percentile `{percentile: [field, p]}` (`0 <= p <= 1`).
+
+Each `order_by` entry must name a built-in or schema-declared field on the
+source queue or table. The field must appear in `fields` for a row query
+or in `group_by` for an aggregate query. Sorting by an aggregate result,
+a JSON path, or a `text_set` field returns `Error::Invalid`. Both backends
+place nulls last in ascending order (the default) and first in descending
+order (`desc: true`).
 
 Result: array of row objects.
 

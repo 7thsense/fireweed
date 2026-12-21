@@ -1709,23 +1709,24 @@ pub fn resolve_select(s: &Schema, sel: &Select, params: &Params) -> Result<RSele
         }
         _ => return invalid("select has fields or aggregate"),
     };
-    let names: Vec<String> = match &output {
-        Output::Fields(cols) => cols.iter().map(|c| c.name.clone()).collect(),
-        Output::Aggregate { aggs, group_by } => group_by
-            .iter()
-            .map(|c| c.name.clone())
-            .chain(aggs.iter().map(|(n, _)| n.clone()))
-            .collect(),
+    let output_columns = match &output {
+        Output::Fields(cols) => cols,
+        Output::Aggregate { group_by, .. } => group_by,
     };
     let order_by = sel
         .order_by
         .iter()
         .map(|o| {
-            if names.contains(&o.field) {
-                Ok((o.field.clone(), o.desc))
-            } else {
-                invalid(format!("order_by {} is not in the output", o.field))
+            let Some(col) = output_columns.iter().find(|col| col.name == o.field) else {
+                return invalid(format!(
+                    "order_by {} is not in the output as a field",
+                    o.field
+                ));
+            };
+            if col.ty == FieldType::TextSet {
+                return invalid(format!("order_by {} cannot sort a text_set field", o.field));
             }
+            Ok((o.field.clone(), o.desc))
         })
         .collect::<Result<_>>()?;
     // An access term bounds the rows read. Without one, an aggregate may

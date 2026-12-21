@@ -17,6 +17,68 @@ fn keys(r: &Response, i: usize) -> Vec<String> {
         .collect()
 }
 
+pub fn order_by_rejects_non_columns_and_text_sets<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "sort-invalid");
+    for select in [
+        "fields: [awaits], order_by: [{field: awaits}]",
+        "aggregate: {n: count}, group_by: [awaits], order_by: [{field: awaits}]",
+        "aggregate: {step: count}, order_by: [{field: step}]",
+        "fields: [body], order_by: [{field: body.rank}]",
+    ] {
+        let result = try_run(
+            &mut c,
+            &sp,
+            &format!(
+                "statements:\n  - select: {{from: work, where: {{eq: [campaign, x]}}, {select}, limit: 10}}\n"
+            ),
+        );
+        assert!(
+            matches!(result, Err(Error::Invalid(_))),
+            "{select}: {result:?}"
+        );
+    }
+}
+
+pub fn order_by_places_nulls_consistently<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "sort-nulls");
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: sort-nulls
+statements:
+  - insert:
+      into: work
+      rows:
+        - {key: missing, campaign: x}
+        - {key: high, campaign: x, step: 10}
+        - {key: low, campaign: x, step: 2}
+  - select: {from: work, where: {eq: [campaign, x]}, fields: [key, step], order_by: [{field: step}], limit: 10}
+  - select: {from: work, where: {eq: [campaign, x]}, fields: [key, step], order_by: [{field: step, desc: true}], limit: 10}
+  - select: {from: work, where: {eq: [campaign, x]}, aggregate: {n: count}, group_by: [step], order_by: [{field: step}], limit: 10}
+  - select: {from: work, where: {eq: [campaign, x]}, aggregate: {n: count}, group_by: [step], order_by: [{field: step, desc: true}], limit: 10}
+"#,
+    );
+    assert_eq!(keys(&r, 1), ["low", "high", "missing"]);
+    assert_eq!(keys(&r, 2), ["missing", "high", "low"]);
+    assert_eq!(
+        rows(&r, 3),
+        [
+            json!({"step": 2, "n": 1}),
+            json!({"step": 10, "n": 1}),
+            json!({"step": null, "n": 1})
+        ]
+    );
+    assert_eq!(
+        rows(&r, 4),
+        [
+            json!({"step": null, "n": 1}),
+            json!({"step": 10, "n": 1}),
+            json!({"step": 2, "n": 1})
+        ]
+    );
+}
+
 fn fill<C: Conn>(c: &mut C, sp: &str, tag: &str, items: impl Iterator<Item = String>) {
     let items: Vec<String> = items.collect();
     for (b, chunk) in items.chunks(1000).enumerate() {

@@ -685,14 +685,21 @@ async fn select(tx: &Transaction<'_>, sp: &Space, s: &RSelect) -> R {
             (cols, group)
         }
     };
-    let named: BTreeMap<String, String> = cols.iter().cloned().collect();
     let order = if s.order_by.is_empty() {
         String::new()
     } else {
         let keys: Vec<String> = s
             .order_by
             .iter()
-            .map(|(n, desc)| format!("{}{}", named[n], if *desc { " DESC" } else { "" }))
+            .map(|(n, desc)| {
+                let (_, expr) = cols.iter().find(|(name, _)| name == n).expect("checked");
+                let direction = if *desc {
+                    "DESC NULLS FIRST"
+                } else {
+                    "ASC NULLS LAST"
+                };
+                format!("{expr} {direction}")
+            })
             .collect();
         format!(" ORDER BY {}", keys.join(", "))
     };
