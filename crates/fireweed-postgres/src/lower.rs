@@ -206,6 +206,18 @@ impl Obj {
                         format!("fireweed.text_set({}.body #> {path})", self.alias)
                     }
                     FieldType::Text => format!("({}.body #>> {path})", self.alias),
+                    FieldType::Timestamp => {
+                        let body = format!("{}.body", self.alias);
+                        let value = format!("({body} #>> {path})");
+                        // Truncate fractional seconds before PostgreSQL can round
+                        // them, keeping body comparisons aligned with DSL literals.
+                        format!(
+                            "(CASE WHEN jsonb_typeof({body} #> {path}) = 'string' \
+                               AND {value} !~ ':[0-9]{{2}}[.]([zZ]|[+-][0-9]{{2}}:[0-9]{{2}})$' \
+                             THEN regexp_replace({value}, '(:[0-9]{{2}}[.][0-9]{{6}})[0-9]+', '\\1')::timestamptz \
+                             END)"
+                        )
+                    }
                     other => format!("(({}.body #>> {path})::{})", self.alias, cast(*other)),
                 }
             }

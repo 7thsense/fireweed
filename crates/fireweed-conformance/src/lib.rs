@@ -244,6 +244,7 @@ macro_rules! suite {
             aggregates_and_percentiles,
             body_paths_and_patches,
             body_timestamp_paths_are_exact,
+            invalid_body_timestamps_cannot_match_claims,
             null_patches_keep_the_body,
             patches_apply_in_order,
             sweep_deletes_what_retention_expired,

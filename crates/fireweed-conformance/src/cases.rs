@@ -1339,6 +1339,26 @@ pub fn body_timestamp_paths_are_exact<E: Harness>(e: &E) {
             "1969-12-31T23:59:59.5Z",
             "1969-12-31T23:59:59.500001Z",
         ),
+        (
+            "2030-01-01T00:00:05-15:00",
+            "2030-01-01T15:00:05Z",
+            "2030-01-01T15:00:05.000001Z",
+        ),
+        (
+            "2016-12-31T23:59:60Z",
+            "2017-01-01T00:00:00Z",
+            "2017-01-01T00:00:00.000001Z",
+        ),
+        (
+            "2030-01-01T00:00:05.1234569Z",
+            "2030-01-01T00:00:05.123456Z",
+            "2030-01-01T00:00:05.123457Z",
+        ),
+        (
+            "1969-12-31T23:59:59.9999999Z",
+            "1969-12-31T23:59:59.999999Z",
+            "1970-01-01T00:00:00Z",
+        ),
     ];
     let mut wrong = vec![];
     for (i, (stored, at, later)) in cases.into_iter().enumerate() {
@@ -1365,6 +1385,42 @@ pub fn body_timestamp_paths_are_exact<E: Harness>(e: &E) {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// An invalid body timestamp must never let a claim lease the row.
+pub fn invalid_body_timestamps_cannot_match_claims<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "invalidpaths");
+    let mut matched = vec![];
+    for (i, stored) in [r#""2030-01-01T00:00:00.Z""#, "true", "42"]
+        .into_iter()
+        .enumerate()
+    {
+        run(
+            &mut c,
+            &sp,
+            &format!(
+                "request_id: insert{i}\nstatements:\n  \
+                  - insert: {{into: work, rows: [{{key: bad{i}, body: {{at: {stored}}}}}]}}\n"
+            ),
+        );
+        let r = run(
+            &mut c,
+            &sp,
+            &format!(
+                "request_id: claim{i}\nstatements:\n  \
+                  - claim: {{from: work, limit: 1, lease: 1m, worker: w, \
+                    where: {{and: [{{eq: [key, bad{i}]}}, \
+                    {{lt: [{{path: /at, type: timestamp}}, \"2031-01-01T00:00:00Z\"]}}]}}}}\n"
+            ),
+        );
+        if r.results[0] != json!([]) {
+            matched.push(stored);
+        }
+    }
+    assert!(
+        matched.is_empty(),
+        "claimed rows with timestamps {matched:?}"
+    );
 }
 
 /// A patch whose value is null writes a JSON null at its path and keeps the
