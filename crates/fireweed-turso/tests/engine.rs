@@ -1697,3 +1697,93 @@ fn acquire_and_release_refuse_empty_ids() {
     // No refusal granted or opened a space.
     assert!(l.open_spaces().is_empty(), "{:?}", l.open_spaces());
 }
+
+/// A claim filter written with its operands reversed — the value on the left,
+/// the indexed column on the right, which API-008 §Operands allows for
+/// `{field: name}` — claims through the field index like the normal form:
+/// the same rows come back in the same order, and neither plan walks the
+/// queue whole (API-008 §Index rule; ADR-027 D41).
+#[test]
+fn reversed_claim_filter_claims_through_the_index() {
+    use fireweed_turso::ScanProbe;
+    let probe = Arc::new(ScanProbe::default());
+    let dir = scratch("reversed-claim");
+    let mut cfg = Config::new(&dir);
+    cfg.probe = Some(probe.clone());
+    let mut s = TursoExecutor::open(cfg).unwrap().session();
+    s.set_now(Some(T0)).unwrap();
+    let schema: Schema = from_yaml(
+        r#"
+version: 1
+request_retention: 10m
+queues:
+  work:
+    max_attempts: unlimited
+    fields:
+      campaign: {type: text, index: true}
+"#,
+    )
+    .unwrap();
+    // Two identical spaces: one claimed with the filter in the normal order,
+    // the other with its operands reversed.
+    for space in ["s", "s2"] {
+        s.blocking_apply_schema("t", space, &schema, None).unwrap();
+        let stmts: Vec<_> = (0..2000)
+            .collect::<Vec<usize>>()
+            .chunks(1000)
+            .map(|chunk| {
+                let rows: Vec<_> = chunk
+                    .iter()
+                    .map(|&i| {
+                        json!({"key": format!("w{i:04}"),
+                                     "campaign": if i % 100 == 0 {"hit"} else {"other"}})
+                    })
+                    .collect();
+                json!({"insert": {"into": "work", "rows": rows}})
+            })
+            .collect();
+        let p: Program = serde_json::from_value(json!({
+            "request_id": format!("fill-{space}"), "issued_at": T0,
+            "statements": stmts,
+        }))
+        .unwrap();
+        s.blocking_execute("t", space, &p).unwrap();
+    }
+    let claim = |space: &str, id: &str, filter: serde_json::Value| -> (Vec<String>, u64) {
+        let p: Program = serde_json::from_value(json!({
+            "request_id": id, "issued_at": T0,
+            "statements": [{"claim": {"from": "work", "where": filter,
+                                      "limit": 100, "lease": "60s", "worker": "w"}}],
+        }))
+        .unwrap();
+        let (before_scans, before_reads) = (probe.scans(), probe.index_reads());
+        let r = s.blocking_execute("t", space, &p).unwrap();
+        assert_eq!(probe.scans(), before_scans, "the claim scanned a table");
+        let keys: Vec<String> = r.results[0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["key"].as_str().unwrap().to_owned())
+            .collect();
+        (keys, probe.index_reads() - before_reads)
+    };
+    let (normal, normal_reads) = claim("s", "normal", json!({"eq": ["campaign", "hit"]}));
+    let (reversed, reversed_reads) = claim(
+        "s2",
+        "reversed",
+        json!({"eq": [{"value": "hit"}, {"field": "campaign"}]}),
+    );
+    assert_eq!(normal.len(), 20);
+    assert_eq!(normal, reversed, "both orders claim the same rows");
+    // Both plans seek through the field index: neither walks the 2,000-item
+    // queue through another index, which would read the queue's worth of
+    // entries instead of the twenty that match.
+    assert!(
+        normal_reads < 800,
+        "the normal-order claim read {normal_reads} index entries"
+    );
+    assert!(
+        reversed_reads < 800,
+        "the reversed-order claim read {reversed_reads} index entries"
+    );
+}

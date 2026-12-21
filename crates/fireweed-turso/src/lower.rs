@@ -510,6 +510,16 @@ impl<'a> Obj<'a> {
                 {
                     out.push(c)
                 }
+                // The same comparison with its operands reversed (API-008
+                // §Operands puts `{field: name}` in any operand position)
+                // reads the same index; the checker admits it too (§Index
+                // rule compares an indexed column with a value, whichever
+                // side each sits on).
+                RPred::Cmp(CmpOp::Eq, a, Operand::Column(c))
+                    if !matches!(a, Operand::Column(_) | Operand::Path(..)) =>
+                {
+                    out.push(c)
+                }
                 RPred::In(Operand::Column(c), vs)
                     if vs
                         .iter()
