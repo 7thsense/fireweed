@@ -891,18 +891,74 @@ fn fail_restore_sync(point: RestoreFault) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A space whose local files have been restored from the log but whose
+/// takeover record has not been written yet. The caller writes it only while
+/// the grant the open started under is still current.
+pub(crate) struct PreparedShipper {
+    cfg: Shipping,
+    epoch: u64,
+    log_prefix: String,
+    img_prefix: String,
+    db_path: PathBuf,
+    log_path: PathBuf,
+    st: ShipState,
+    pool: Arc<Pool>,
+    needs_base: bool,
+}
+
+impl PreparedShipper {
+    /// Writes the takeover record at the next sequence. `Ok(None)` means
+    /// another writer took that sequence and the caller must prepare again.
+    pub(crate) fn take_over(self) -> DpResult<Option<Opened>> {
+        let takeover = Obj {
+            kind: Kind::Takeover,
+            epoch: self.epoch,
+            generation: self.st.generation,
+            start: 0,
+            payload: vec![],
+        };
+        let k = format!("{}{:020}", self.log_prefix, self.st.next_seq);
+        if self
+            .cfg
+            .store
+            .put_if_absent(&k, &takeover.encode())
+            .map_err(store_err)?
+        {
+            let mut st = self.st;
+            st.next_seq += 1;
+            let shipper = Arc::new(SpaceShipper {
+                cfg: self.cfg,
+                epoch: self.epoch,
+                log_prefix: self.log_prefix,
+                img_prefix: self.img_prefix,
+                db_path: self.db_path,
+                log_path: self.log_path,
+                log_file: Mutex::new(None),
+                st: Mutex::new(st),
+                cv: Condvar::new(),
+                pool: self.pool,
+            });
+            Ok(Some(Opened {
+                shipper,
+                needs_base: self.needs_base,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
 impl SpaceShipper {
-    /// Takes over the space at `epoch`: restores the local files from the
-    /// log when a lower epoch wrote it last, then writes a takeover record
-    /// at the next sequence. Fails with `InstanceSuperseded` if the log
-    /// already has a higher epoch.
-    pub(crate) fn open(
+    /// Restores the local files from the log when a lower epoch wrote it
+    /// last, without writing a takeover record. Fails with
+    /// `InstanceSuperseded` if the log already has a higher epoch.
+    pub(crate) fn prepare(
         cfg: &Shipping,
         epoch: u64,
         key: &SpaceKey,
         db_path: &Path,
         uploader: &Uploader,
-    ) -> DpResult<Opened> {
+    ) -> DpResult<PreparedShipper> {
         let log_prefix = log_prefix(cfg, key);
         let img_prefix = format!("{}img/", space_prefix(cfg, key));
         let log_path = PathBuf::from(format!("{}-log", db_path.display()));
@@ -917,177 +973,172 @@ impl SpaceShipper {
                 .map_err(store_err)?
                 .ok_or_else(|| DataPlaneError::Internal(format!("the image {k} is missing")))
         };
-        for _ in 0..16 {
-            let keys = cfg.store.list(&log_prefix).map_err(store_err)?;
-            let next_seq = match keys.last() {
-                Some(k) => seq_of(k)? + 1,
-                None => 0,
-            };
-            // Walk back to the latest base.
-            let mut tail = vec![];
-            let mut base = None;
-            let mut newest_epoch = 0;
-            for k in keys.iter().rev() {
-                let b = cfg
-                    .store
-                    .get(k)
-                    .map_err(store_err)?
-                    .ok_or_else(|| DataPlaneError::Unavailable(format!("{k} vanished")))?;
-                let o = Obj::decode(&b)?;
-                newest_epoch = newest_epoch.max(o.epoch);
-                if matches!(o.kind, Kind::Base | Kind::BaseRef) {
-                    base = Some(o);
-                    break;
-                }
-                tail.push(o);
-            }
-            tail.reverse();
-            if newest_epoch > epoch {
-                return Err(DataPlaneError::InstanceSuperseded);
-            }
-            let restore =
-                !keys.is_empty() && (!db_path.exists() || marker.exists() || newest_epoch < epoch);
-            let parent = db_path.parent().expect("the database path has a parent");
-            let mut st = ShipState {
-                next_seq,
-                ..Default::default()
-            };
-            let needs_base = if restore {
-                let base = base.ok_or_else(|| {
-                    DataPlaneError::Internal("the space's log has no base".into())
-                })?;
-                // Apply deltas in order; keep the frames of the generation
-                // the last image starts, checking they are contiguous.
-                let (mut image, mut log) = if base.kind == Kind::BaseRef {
-                    (fetch_image(&base)?, base.payload.clone())
-                } else {
-                    (base.payload.clone(), vec![])
-                };
-                let mut generation = base.generation;
-                let mut since_base = 0u64;
-                for o in &tail {
-                    match o.kind {
-                        Kind::Delta | Kind::DeltaRef => {
-                            if o.kind == Kind::DeltaRef {
-                                let d = fetch_image(o)?;
-                                apply_delta(&mut image, &d)?;
-                                since_base += d.len() as u64;
-                                log = o.payload.clone();
-                            } else {
-                                apply_delta(&mut image, &o.payload)?;
-                                since_base += o.payload.len() as u64;
-                                log.clear();
-                            }
-                            generation = o.generation;
-                        }
-                        Kind::Frames => {
-                            if o.generation != generation || o.start != log.len() as u64 {
-                                return Err(DataPlaneError::Internal(format!(
-                                    "the space's log is not contiguous: generation {} offset {} after {} bytes of generation {}",
-                                    o.generation,
-                                    o.start,
-                                    log.len(),
-                                    generation
-                                )));
-                            }
-                            log.extend_from_slice(&o.payload);
-                        }
-                        _ => {}
-                    }
-                }
-                // The marker goes up before anything is removed and comes
-                // down only after both files and their directory entries
-                // are synced. While the marker stands, the next open redoes
-                // the restore.
-                std::fs::File::create(&marker)
-                    .and_then(|f| f.sync_all())
-                    .map_err(io_err)?;
-                #[cfg(test)]
-                fail_restore_sync(RestoreFault::MarkerSync).map_err(io_err)?;
-                sync_dir(parent).map_err(io_err)?;
-                for ext in ["", "-log", "-wal", "-shm"] {
-                    match std::fs::remove_file(format!("{}{ext}", db_path.display())) {
-                        Ok(()) => {}
-                        // Gone already is the only failure a restore lives
-                        // through; anything else would carry a stale sidecar
-                        // into the new image.
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(io_err(e)),
-                    }
-                }
-                remove_staged(db_path);
-                write_synced(db_path, &image)?;
-                if !log.is_empty() {
-                    write_synced(&log_path, &log)?;
-                }
-                #[cfg(test)]
-                fail_restore_sync(RestoreFault::DirSyncAfterWrite).map_err(io_err)?;
-                sync_dir(parent).map_err(io_err)?;
-                #[cfg(test)]
-                if take_restore_fault(RestoreFault::MarkerUnlink) {
-                    // A directory in the marker's place makes the unlink fail.
-                    std::fs::remove_file(&marker).unwrap();
-                    std::fs::create_dir(&marker).unwrap();
-                }
-                // If the marker cannot come down the open fails: the engine
-                // would take local writes that the next same-epoch restore
-                // discards.
-                std::fs::remove_file(&marker).map_err(io_err)?;
-                st.generation = generation;
-                st.read_off = log.len() as u64;
-                st.page_size = page_size(&image);
-                st.pages = page_hashes(&image, st.page_size);
-                st.delta_since_base = since_base;
-                false
-            } else {
-                remove_staged(db_path);
-                // The next generation after anything the log holds.
-                st.generation = tail
-                    .iter()
-                    .map(|o| o.generation)
-                    .chain(base.map(|b| b.generation))
-                    .max()
-                    .map_or(0, |g| g + 1);
-                true
-            };
-            // A same-epoch retry may see restored files and no marker
-            // after a failed final sync. Sync the directory before
-            // publishing in either case so the marker removal is durable.
-            if !keys.is_empty() {
-                #[cfg(test)]
-                fail_restore_sync(RestoreFault::FinalSync).map_err(io_err)?;
-                sync_dir(parent).map_err(io_err)?;
-            }
-            let takeover = Obj {
-                kind: Kind::Takeover,
-                epoch,
-                generation: st.generation,
-                start: 0,
-                payload: vec![],
-            };
-            let k = format!("{log_prefix}{next_seq:020}");
-            if cfg
+        let keys = cfg.store.list(&log_prefix).map_err(store_err)?;
+        let next_seq = match keys.last() {
+            Some(k) => seq_of(k)? + 1,
+            None => 0,
+        };
+        // Walk back to the latest base.
+        let mut tail = vec![];
+        let mut base = None;
+        let mut newest_epoch = 0;
+        for k in keys.iter().rev() {
+            let b = cfg
                 .store
-                .put_if_absent(&k, &takeover.encode())
+                .get(k)
                 .map_err(store_err)?
-            {
-                st.next_seq += 1;
-                let shipper = Arc::new(Self {
-                    cfg: cfg.clone(),
-                    epoch,
-                    log_prefix,
-                    img_prefix,
-                    db_path: db_path.to_owned(),
-                    log_path,
-                    log_file: Mutex::new(None),
-                    st: Mutex::new(st),
-                    cv: Condvar::new(),
-                    pool: uploader.pool.clone(),
-                });
-                return Ok(Opened {
-                    shipper,
-                    needs_base,
-                });
+                .ok_or_else(|| DataPlaneError::Unavailable(format!("{k} vanished")))?;
+            let o = Obj::decode(&b)?;
+            newest_epoch = newest_epoch.max(o.epoch);
+            if matches!(o.kind, Kind::Base | Kind::BaseRef) {
+                base = Some(o);
+                break;
+            }
+            tail.push(o);
+        }
+        tail.reverse();
+        if newest_epoch > epoch {
+            return Err(DataPlaneError::InstanceSuperseded);
+        }
+        let restore =
+            !keys.is_empty() && (!db_path.exists() || marker.exists() || newest_epoch < epoch);
+        let parent = db_path.parent().expect("the database path has a parent");
+        let mut st = ShipState {
+            next_seq,
+            ..Default::default()
+        };
+        let needs_base = if restore {
+            let base =
+                base.ok_or_else(|| DataPlaneError::Internal("the space's log has no base".into()))?;
+            // Apply deltas in order; keep the frames of the generation
+            // the last image starts, checking they are contiguous.
+            let (mut image, mut log) = if base.kind == Kind::BaseRef {
+                (fetch_image(&base)?, base.payload.clone())
+            } else {
+                (base.payload.clone(), vec![])
+            };
+            let mut generation = base.generation;
+            let mut since_base = 0u64;
+            for o in &tail {
+                match o.kind {
+                    Kind::Delta | Kind::DeltaRef => {
+                        if o.kind == Kind::DeltaRef {
+                            let d = fetch_image(o)?;
+                            apply_delta(&mut image, &d)?;
+                            since_base += d.len() as u64;
+                            log = o.payload.clone();
+                        } else {
+                            apply_delta(&mut image, &o.payload)?;
+                            since_base += o.payload.len() as u64;
+                            log.clear();
+                        }
+                        generation = o.generation;
+                    }
+                    Kind::Frames => {
+                        if o.generation != generation || o.start != log.len() as u64 {
+                            return Err(DataPlaneError::Internal(format!(
+                                "the space's log is not contiguous: generation {} offset {} after {} bytes of generation {}",
+                                o.generation,
+                                o.start,
+                                log.len(),
+                                generation
+                            )));
+                        }
+                        log.extend_from_slice(&o.payload);
+                    }
+                    _ => {}
+                }
+            }
+            // The marker goes up before anything is removed and comes
+            // down only after both files and their directory entries
+            // are synced. While the marker stands, the next open redoes
+            // the restore.
+            std::fs::File::create(&marker)
+                .and_then(|f| f.sync_all())
+                .map_err(io_err)?;
+            #[cfg(test)]
+            fail_restore_sync(RestoreFault::MarkerSync).map_err(io_err)?;
+            sync_dir(parent).map_err(io_err)?;
+            for ext in ["", "-log", "-wal", "-shm"] {
+                match std::fs::remove_file(format!("{}{ext}", db_path.display())) {
+                    Ok(()) => {}
+                    // Gone already is the only failure a restore lives
+                    // through; anything else would carry a stale sidecar
+                    // into the new image.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(io_err(e)),
+                }
+            }
+            remove_staged(db_path);
+            write_synced(db_path, &image)?;
+            if !log.is_empty() {
+                write_synced(&log_path, &log)?;
+            }
+            #[cfg(test)]
+            fail_restore_sync(RestoreFault::DirSyncAfterWrite).map_err(io_err)?;
+            sync_dir(parent).map_err(io_err)?;
+            #[cfg(test)]
+            if take_restore_fault(RestoreFault::MarkerUnlink) {
+                // A directory in the marker's place makes the unlink fail.
+                std::fs::remove_file(&marker).unwrap();
+                std::fs::create_dir(&marker).unwrap();
+            }
+            // If the marker cannot come down the open fails: the engine
+            // would take local writes that the next same-epoch restore
+            // discards.
+            std::fs::remove_file(&marker).map_err(io_err)?;
+            st.generation = generation;
+            st.read_off = log.len() as u64;
+            st.page_size = page_size(&image);
+            st.pages = page_hashes(&image, st.page_size);
+            st.delta_since_base = since_base;
+            false
+        } else {
+            remove_staged(db_path);
+            // The next generation after anything the log holds.
+            st.generation = tail
+                .iter()
+                .map(|o| o.generation)
+                .chain(base.map(|b| b.generation))
+                .max()
+                .map_or(0, |g| g + 1);
+            true
+        };
+        // A same-epoch retry may see restored files and no marker
+        // after a failed final sync. Sync the directory before
+        // publishing in either case so the marker removal is durable.
+        if !keys.is_empty() {
+            #[cfg(test)]
+            fail_restore_sync(RestoreFault::FinalSync).map_err(io_err)?;
+            sync_dir(parent).map_err(io_err)?;
+        }
+        Ok(PreparedShipper {
+            cfg: cfg.clone(),
+            epoch,
+            log_prefix,
+            img_prefix,
+            db_path: db_path.to_owned(),
+            log_path,
+            st,
+            pool: uploader.pool.clone(),
+            needs_base,
+        })
+    }
+
+    /// Takes over the space at `epoch`: restores the local files from the
+    /// log when a lower epoch wrote it last, then writes a takeover record
+    /// at the next sequence. Fails with `InstanceSuperseded` if the log
+    /// already has a higher epoch.
+    pub(crate) fn open(
+        cfg: &Shipping,
+        epoch: u64,
+        key: &SpaceKey,
+        db_path: &Path,
+        uploader: &Uploader,
+    ) -> DpResult<Opened> {
+        for _ in 0..16 {
+            if let Some(opened) = Self::prepare(cfg, epoch, key, db_path, uploader)?.take_over()? {
+                return Ok(opened);
             }
             // Another writer took the sequence; look again.
         }

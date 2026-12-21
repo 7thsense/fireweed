@@ -263,8 +263,10 @@ fn layout_upgrade_outlives_a_tiny_statement_timeout() {
         s.blocking_apply_schema("t", "s", &schema, None).unwrap();
     }
     let path = space_db(&dir);
-    // A backlog large enough that building the four indexes takes orders of
-    // magnitude longer than the injected budget.
+    // A backlog large enough that a single index build takes longer than
+    // the injected budget: without the unbounded upgrade, the per-statement
+    // timeout cuts it off even if the total upgrade time is the only thing
+    // that exceeds the budget.
     seed_pending(&path, 20_000);
     downgrade_to_old_layout(&path, &["q_work"]);
     // Spaces open lazily on first use; the session must be created before
@@ -272,7 +274,7 @@ fn layout_upgrade_outlives_a_tiny_statement_timeout() {
     let s = open(&dir);
     {
         let _restore = RestoreBudget;
-        crate::sql::set_injected_statement_timeout(Some(std::time::Duration::from_millis(100)));
+        crate::sql::set_injected_statement_timeout(Some(std::time::Duration::from_millis(20)));
         // First use opens the space: the layout upgrade must outlive the
         // cutoff-prone budget and the queue must serve normally afterwards.
         assert_eq!(claim(&s, "c1", 3).len(), 3);
