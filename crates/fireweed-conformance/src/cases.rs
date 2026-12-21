@@ -1387,6 +1387,93 @@ pub fn body_timestamp_paths_are_exact<E: Harness>(e: &E) {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Body timestamps use the same grammar and instant as timestamp literals.
+pub fn body_timestamp_paths_follow_literal_grammar<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "timestampgrammar");
+    let shapes = [
+        "2030-01-01T00:00:00Z",
+        "2030-01-01t00:00:00z",
+        "2030-01-01 00:00:00-00:00",
+        "2030-01-01T00:00:00-16:00",
+        "2030-01-01T00:00:00+23:59",
+        "2016-12-31T23:59:60.123456Z",
+        "2030-01-01T00:00:60.123456789-01:30",
+        "2000-02-29T23:59:59.9999999Z",
+        "0000-12-31T23:59:59-00:01",
+        "9999-12-31T23:59:59.999999Z",
+        "tomorrow",
+        "now",
+        "infinity",
+        "epoch",
+        "2030-01-01",
+        "2030-01-01T00:00:00",
+        "2030-01-01T00:00:00 UTC",
+        "2030-01-01T00:00:00+0100",
+        "2030-01-01T00:00:00+24:00",
+        "2030-01-01T00:00:00+00:60",
+        "2030-01-01T00:00:00.Z",
+        "2030-01-01T00:00:00,5Z",
+        "2030-01-01T24:00:00Z",
+        "2030-01-01T00:60:00Z",
+        "2030-01-01T00:00:61Z",
+        "2030-13-01T00:00:00Z",
+        "2030-01-00T00:00:00Z",
+        "2100-02-29T00:00:00Z",
+        "2030-02-30T00:00:00Z",
+        "0000-12-31T23:59:59Z",
+        "0001-01-01T00:00:00+00:01",
+        "9999-12-31T23:59:59-00:01",
+        " 2030-01-01T00:00:00Z",
+        "2030-01-01T00:00:00Z\n",
+        "٢٠٣٠-01-01T00:00:00Z",
+    ];
+    let mut doc = String::from(
+        "request_id: grammar\nstatements:\n  - insert:\n      into: work\n      rows:\n",
+    );
+    let cutoff = fireweed_dsl::time::parse("2031-01-01T00:00:00Z").unwrap();
+    let mut claimable = BTreeSet::new();
+    let mut exact = Vec::new();
+    for (i, shape) in shapes.iter().enumerate() {
+        doc.push_str(&format!(
+            "        - {{key: t{i}, campaign: grammar, body: {{at: {}}}}}\n",
+            json!(shape)
+        ));
+        if let Some(at) = fireweed_dsl::time::parse(shape) {
+            exact.push((i, shape, fireweed_dsl::time::format(at)));
+            if at < cutoff {
+                claimable.insert(format!("t{i}"));
+            }
+        }
+    }
+    for (i, _, at) in &exact {
+        doc.push_str(&format!(
+            "  - select: {{from: work, where: {{and: [{{eq: [key, t{i}]}}, {{eq: [{{path: /at, type: timestamp}}, \"{at}\"]}}]}}, fields: [key], limit: 1}}\n"
+        ));
+    }
+    doc.push_str(
+        "  - select: {from: work, where: {and: [{eq: [campaign, grammar]}, {not_null: {path: /at, type: timestamp}}]}, fields: [key], limit: 50}\n",
+    );
+    doc.push_str(
+        "  - claim: {from: work, limit: 50, lease: 1m, worker: w, where: {and: [{eq: [campaign, grammar]}, {lt: [{path: /at, type: timestamp}, \"2031-01-01T00:00:00Z\"]}]}}\n",
+    );
+    let r = run(&mut c, &sp, &doc);
+    for (n, (i, shape, _)) in exact.iter().enumerate() {
+        assert_eq!(keys(&r, n + 1), [format!("t{i}")], "{shape:?}");
+    }
+    assert_eq!(
+        keys(&r, exact.len() + 1)
+            .into_iter()
+            .collect::<BTreeSet<_>>(),
+        exact.iter().map(|(i, _, _)| format!("t{i}")).collect()
+    );
+    assert_eq!(
+        keys(&r, exact.len() + 2)
+            .into_iter()
+            .collect::<BTreeSet<_>>(),
+        claimable
+    );
+}
+
 /// An invalid body timestamp must never let a claim lease the row.
 pub fn invalid_body_timestamps_cannot_match_claims<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "invalidpaths");

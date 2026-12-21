@@ -130,6 +130,33 @@ impl Obj {
     }
 }
 
+/// Match the grammar of `fireweed_dsl::time::parse` before converting. Build
+/// the instant from numeric parts so PostgreSQL's text parser cannot reject
+/// large offsets, round fractions, or reinterpret special timestamp words.
+fn body_timestamp(alias: &str, path: &str) -> String {
+    format!(
+        r#"(WITH parts AS (
+             SELECT regexp_match(({alias}.body #>> {path}) COLLATE "C",
+               '^([0-9]{{4}})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])[Tt ]([01][0-9]|2[0-3]):([0-5][0-9]):([0-5][0-9]|60)(?:\.([0-9]+))?(?:[Zz]|([+-])([01][0-9]|2[0-3]):([0-5][0-9]))$') AS p
+             WHERE jsonb_typeof({alias}.body #> {path}) = 'string'
+         ), calendar AS (
+             SELECT p, make_date(coalesce(nullif(p[1]::int, 0), -1), p[2]::int, 1)
+                       + (p[3]::int - 1) AS day
+             FROM parts
+         ), utc AS (
+             SELECT day + (p[4]::int * 3600 + p[5]::int * 60 + p[6]::int
+                 + CASE p[8] WHEN '-' THEN p[9]::int * 3600 + p[10]::int * 60
+                             WHEN '+' THEN -(p[9]::int * 3600 + p[10]::int * 60)
+                             ELSE 0 END) * interval '1 second'
+                 + coalesce(rpad(p[7], 6, '0')::int, 0) * interval '1 microsecond' AS instant
+             FROM calendar
+             WHERE extract(month FROM day) = p[2]::int
+         )
+         SELECT instant AT TIME ZONE 'UTC' FROM utc
+         WHERE instant >= timestamp '0001-01-01' AND instant < timestamp '10000-01-01')"#
+    )
+}
+
 pub const NOW: &str = "fireweed.now()";
 
 /// True when `new` keeps a field's merge rule against `old` (ADR-027 D20).
@@ -206,18 +233,7 @@ impl Obj {
                         format!("fireweed.text_set({}.body #> {path})", self.alias)
                     }
                     FieldType::Text => format!("({}.body #>> {path})", self.alias),
-                    FieldType::Timestamp => {
-                        let body = format!("{}.body", self.alias);
-                        let value = format!("({body} #>> {path})");
-                        // Truncate fractional seconds before PostgreSQL can round
-                        // them, keeping body comparisons aligned with DSL literals.
-                        format!(
-                            "(CASE WHEN jsonb_typeof({body} #> {path}) = 'string' \
-                               AND {value} !~ ':[0-9]{{2}}[.]([zZ]|[+-][0-9]{{2}}:[0-9]{{2}})$' \
-                             THEN regexp_replace({value}, '(:[0-9]{{2}}[.][0-9]{{6}})[0-9]+', '\\1')::timestamptz \
-                             END)"
-                        )
-                    }
+                    FieldType::Timestamp => body_timestamp(&self.alias, &path),
                     other => format!("(({}.body #>> {path})::{})", self.alias, cast(*other)),
                 }
             }

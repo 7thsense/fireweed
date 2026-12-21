@@ -173,18 +173,29 @@ fn body_timestamp(alias: &str, path: &str) -> String {
     // Removing the zone gives exactly the digits spelled by the fraction.
     // Right-pad to six digits and truncate before converting to an integer.
     let digits = format!("substr({tail},2,length({tail}) - length({zone}) - 1)");
+    let day = format!("substr({value},1,10)");
+    let secs = format!(
+        "(unixepoch(substr({value},1,17) || \
+                     CASE WHEN {second} = '60' THEN '59' ELSE {second} END || 'Z') \
+          + ({second} = '60') \
+          + CASE substr({zone},1,1) \
+              WHEN '-' THEN {hour} * 3600 + {minute} * 60 \
+              WHEN '+' THEN -({hour} * 3600 + {minute} * 60) \
+              ELSE 0 END)"
+    );
+    // Force calendar normalization to reject dates such as February 30.
+    // Check the year bounds on the UTC instant after applying the offset.
     format!(
         "(CASE WHEN json_type({alias}.body, {path}) = 'text' \
+           AND instr({value}, char(0)) = 0 \
+           AND substr({value},1,19) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][T ][0-2][0-9]:[0-5][0-9]:[0-6][0-9]' \
+           AND substr({value},12,2) <= '23' AND {second} <= '60' \
+           AND date({day}, '+0 days') = {day} \
            AND (NOT ({fraction}) OR substr({tail},2,1) GLOB '[0-9]') \
            AND ({zone} = 'Z' OR ({zone} GLOB '[+-][0-9][0-9]:[0-9][0-9]' \
                                 AND {hour} <= 23 AND {minute} <= 59)) \
-         THEN (unixepoch(substr({value},1,17) || \
-                          CASE WHEN {second} = '60' THEN '59' ELSE {second} END || 'Z') \
-               + ({second} = '60') \
-               + CASE substr({zone},1,1) \
-                   WHEN '-' THEN {hour} * 3600 + {minute} * 60 \
-                   WHEN '+' THEN -({hour} * 3600 + {minute} * 60) \
-                   ELSE 0 END) * 1000000 \
+           AND {secs} BETWEEN unixepoch('0001-01-01') AND unixepoch('9999-12-31T23:59:59Z') \
+         THEN {secs} * 1000000 \
               + CASE WHEN {fraction} THEN CAST(substr({digits} || '000000',1,6) AS INTEGER) \
                      ELSE 0 END \
          END)"
