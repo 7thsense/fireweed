@@ -24,6 +24,18 @@
 //! grant. [`ship::Ownership::All`] makes the engine the one writer for every
 //! space under its prefix.
 //!
+//! The per-space grant mutex protects its epoch and generation. An opener
+//! holds its per-space opening guard and file lock across restore and local
+//! initialization. With an existing log, it validates the grant and writes
+//! the takeover under the grant mutex before opening and upgrading the
+//! database. It checks the grant again before queuing a base and publishing
+//! the handle under that mutex. A new log starts with its base, so a stopped
+//! open cannot leave a takeover without a restorable image.
+//! Release invalidates the grant and waits for the published handle to flush
+//! and close. An unpublished opener can finish local work but cannot publish.
+//! Crash and close stop admission, wait for in-flight open guards, then close
+//! published handles. Crash abandons their uploads and close flushes them.
+//!
 //! **Time.** By default each space uses the system clock with a
 //! nondecreasing floor while the space is open. [`TursoExecutor::with_clock`]
 //! supplies timestamps directly. A [`Session`] can also fix its timestamp,
@@ -241,30 +253,17 @@ impl OpenSpace {
     }
 }
 
-/// A space's grant: the epoch it was granted at, a generation bumped
-/// whenever the grant is released or replaced by a different epoch, and
-/// whether the engine crashed. An opener captures a token of this under the
-/// slot's lock; publication, takeover record and base upload happen only
-/// while that token is still current under the same lock, which release,
-/// acquire and crash take to change it.
+/// A space's explicit epoch and the generation used to revoke openers.
 #[derive(Default)]
 struct GrantSlot {
-    /// The explicit epoch granted by [`TursoExecutor::acquire`]. `None`
-    /// means no explicit grant (with `Ownership::All`, the configured epoch).
     epoch: Option<u64>,
     generation: u64,
-    abandoned: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GrantToken {
     epoch: Option<u64>,
     generation: u64,
-}
-
-struct GrantBook {
-    slots: HashMap<SpaceKey, Arc<Mutex<GrantSlot>>>,
-    abandoned: bool,
 }
 
 /// One caller at a time opens a space while other callers wait; `users`
@@ -284,13 +283,26 @@ impl OpenGuard {
     }
 }
 
+struct Opening<'a> {
+    shared: &'a Shared,
+    key: &'a SpaceKey,
+    guard: Arc<OpenGuard>,
+}
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        // Registration and removal both hold the map lock, including on unwind.
+        let mut guards = lock(&self.shared.opening);
+        if self.guard.users.fetch_sub(1, Ordering::Relaxed) == 1 {
+            guards.remove(self.key);
+        }
+    }
+}
+
 struct Shared {
     cfg: Config,
     spaces: Mutex<HashMap<SpaceKey, Arc<Mutex<OpenSpace>>>>,
-    /// Per-space grants: their epochs, generations and crash state. Locked
-    /// briefly to capture a token, check it around publication/takeover/base
-    /// upload, and by release, acquire and crash to change it.
-    grants: Mutex<GrantBook>,
+    grants: Mutex<HashMap<SpaceKey, Arc<Mutex<GrantSlot>>>>,
     /// Each open space's thread (see [`lane`]).
     lanes: Mutex<HashMap<SpaceKey, Arc<lane::Lane>>>,
     /// Each space's open guard: one caller opens a space at a time, while
@@ -305,9 +317,14 @@ struct Shared {
     /// waits on it, so tests can observe a retry waiting on the same guard.
     #[cfg(test)]
     guard_hook: Mutex<HashMap<SpaceKey, Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    prepared_hook: Mutex<HashMap<SpaceKey, Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    fenced_hook: Mutex<HashMap<SpaceKey, Arc<dyn Fn() + Send + Sync>>>,
     uploader: OnceLock<ship::Uploader>,
     checkpointer: OnceLock<Checkpointer>,
-    abandoned: AtomicBool,
+    stopped: AtomicBool,
+    shutdown: Mutex<()>,
 }
 
 /// An engine over a directory of spaces.
@@ -354,8 +371,7 @@ fn finish_release_space(h: Arc<Mutex<OpenSpace>>) -> Result<()> {
 
 impl Shared {
     fn grant_slot(&self, key: &SpaceKey) -> Arc<Mutex<GrantSlot>> {
-        let mut book = lock(&self.grants);
-        book.slots.entry(key.clone()).or_default().clone()
+        lock(&self.grants).entry(key.clone()).or_default().clone()
     }
 
     /// The epoch a slot currently grants: its explicit epoch, else the
@@ -377,18 +393,10 @@ impl Shared {
     /// Captures the exact grant an open starts under: its epoch and
     /// generation, read atomically from the grant slot.
     fn capture_grant(&self, key: &SpaceKey) -> Result<(Arc<Mutex<GrantSlot>>, GrantToken)> {
-        let slot = {
-            let mut book = lock(&self.grants);
-            if book.abandoned {
-                return Err(Error::Unavailable("the engine was abandoned".into()));
-            }
-            book.slots.entry(key.clone()).or_default().clone()
-        };
+        let slot = self.grant_slot(key);
         let token = {
             let g = lock(&slot);
-            if g.abandoned {
-                return Err(Error::Unavailable("the engine was abandoned".into()));
-            }
+            self.check_running()?;
             let epoch = self.effective_epoch(&g)?;
             GrantToken {
                 epoch,
@@ -398,17 +406,33 @@ impl Shared {
         Ok((slot, token))
     }
 
-    fn grant_is_current(&self, slot: &GrantSlot, token: GrantToken) -> bool {
-        !slot.abandoned
-            && slot.generation == token.generation
-            && self.effective_epoch(slot).is_ok_and(|e| e == token.epoch)
+    fn check_running(&self) -> Result<()> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(Error::Unavailable("the engine is shut down".into()));
+        }
+        Ok(())
     }
 
-    fn stale_grant_error(&self, slot: &GrantSlot) -> Error {
-        if slot.abandoned {
-            Error::Unavailable("the engine was abandoned".into())
-        } else {
-            DataPlaneError::NotGranted.into()
+    fn check_grant(&self, slot: &GrantSlot, token: GrantToken) -> Result<()> {
+        self.check_running()?;
+        if slot.generation != token.generation
+            || !self.effective_epoch(slot).is_ok_and(|e| e == token.epoch)
+        {
+            return Err(DataPlaneError::NotGranted.into());
+        }
+        Ok(())
+    }
+
+    fn stop_opening(&self) {
+        let guards: Vec<_> = {
+            let opening = lock(&self.opening);
+            self.stopped.store(true, Ordering::Release);
+            opening.values().cloned().collect()
+        };
+        for guard in guards {
+            // A waiter that acquires this guard later will fail admission
+            // before it touches any files.
+            drop(lock(&guard.lock));
         }
     }
 }
@@ -420,19 +444,21 @@ impl TursoExecutor {
             shared: Arc::new(Shared {
                 cfg,
                 spaces: Mutex::new(HashMap::new()),
-                grants: Mutex::new(GrantBook {
-                    slots: HashMap::new(),
-                    abandoned: false,
-                }),
+                grants: Mutex::new(HashMap::new()),
                 lanes: Mutex::new(HashMap::new()),
                 opening: Mutex::new(HashMap::new()),
                 #[cfg(test)]
                 open_hook: Mutex::new(HashMap::new()),
                 #[cfg(test)]
                 guard_hook: Mutex::new(HashMap::new()),
+                #[cfg(test)]
+                prepared_hook: Mutex::new(HashMap::new()),
+                #[cfg(test)]
+                fenced_hook: Mutex::new(HashMap::new()),
                 uploader: OnceLock::new(),
                 checkpointer: OnceLock::new(),
-                abandoned: AtomicBool::new(false),
+                stopped: AtomicBool::new(false),
+                shutdown: Mutex::new(()),
             }),
             clock: None,
         })
@@ -458,19 +484,8 @@ impl TursoExecutor {
     /// queued log bytes are dropped, and the spaces' file locks are
     /// released.
     pub fn crash(&self) {
-        self.shared.abandoned.store(true, Ordering::Release);
-        // Invalidate every grant under the grant locks before draining the
-        // published spaces, so an opener already past its local work cannot
-        // publish after crash returns. A snapshot of the slots is enough:
-        // once `abandoned` is set, no new slot/token can be captured.
-        let slots: Vec<_> = {
-            let mut book = lock(&self.shared.grants);
-            book.abandoned = true;
-            book.slots.values().cloned().collect()
-        };
-        for slot in slots {
-            lock(&slot).abandoned = true;
-        }
+        let _shutdown = lock(&self.shared.shutdown);
+        self.shared.stop_opening();
         let spaces: Vec<_> = lock(&self.shared.spaces).drain().map(|(_, v)| v).collect();
         for s in &spaces {
             let mut sp = lock(s);
@@ -489,9 +504,8 @@ impl TursoExecutor {
 
     /// True once a later owner has taken the space over.
     pub fn is_fenced(&self, key: &SpaceKey) -> bool {
-        lock(&self.shared.spaces)
-            .get(key)
-            .is_some_and(|s| lock(s).shipper.as_ref().is_some_and(|sh| sh.is_fenced()))
+        let space = lock(&self.shared.spaces).get(key).cloned();
+        space.is_some_and(|s| lock(s).shipper.as_ref().is_some_and(|sh| sh.is_fenced()))
     }
 
     /// Grants this engine the space at `epoch`, as the control plane
@@ -507,31 +521,20 @@ impl TursoExecutor {
         check::space_ids(&key.tenant, &key.space)?;
         if self.shared.cfg.shipping.is_some() {
             let slot = self.shared.grant_slot(key);
-            let mut to_release = None;
-            {
+            let to_release = {
                 let mut g = lock(&slot);
-                if g.abandoned {
-                    return Err(Error::Unavailable("the engine was abandoned".into()));
-                }
-                // A newer epoch changes the grant generation, so an opener
-                // that captured the old epoch stands down before publishing
-                // any side effect.
+                self.shared.check_running()?;
+                // A published space has the epoch current under this slot.
+                // Remove it atomically with a change of grant.
                 let old = self.shared.effective_epoch(&g).ok().flatten();
+                g.epoch = Some(epoch);
                 if old != Some(epoch) {
                     g.generation += 1;
+                    lock(&self.shared.spaces).remove(key)
+                } else {
+                    None
                 }
-                g.epoch = Some(epoch);
-                // Take a space open at another epoch out of the cache under
-                // the same slot lock as the grant change, so no request can
-                // keep serving it after this grant took effect.
-                let mut spaces = lock(&self.shared.spaces);
-                let wrong = spaces
-                    .get(key)
-                    .is_some_and(|s| lock(s).shipper.as_ref().map(|sh| sh.epoch()) != Some(epoch));
-                if wrong {
-                    to_release = spaces.remove(key);
-                }
-            }
+            };
             if let Some(h) = to_release {
                 lock(&self.shared.lanes).remove(key);
                 // The old grant's flush may fail (fenced, store down); the
@@ -568,22 +571,15 @@ impl TursoExecutor {
     }
 
     pub fn shipper(&self, key: &SpaceKey) -> Option<Arc<ship::SpaceShipper>> {
-        lock(&self.shared.spaces)
-            .get(key)
-            .and_then(|s| lock(s).shipper.clone())
+        let space = lock(&self.shared.spaces).get(key).cloned();
+        space.and_then(|s| lock(s).shipper.clone())
     }
 
-    /// Waits until everything committed has shipped, and closes the spaces.
-    /// An open still in flight stands down instead of publishing after close.
+    /// Stops accepting opens, waits for in-flight opens to leave their
+    /// guards, then flushes and closes the published spaces.
     pub fn close(&self) -> Result<()> {
-        let slots: Vec<_> = {
-            let book = lock(&self.shared.grants);
-            book.slots.values().cloned().collect()
-        };
-        for slot in slots {
-            let mut g = lock(&slot);
-            g.generation += 1;
-        }
+        let _shutdown = lock(&self.shared.shutdown);
+        self.shared.stop_opening();
         let spaces: Vec<_> = lock(&self.shared.spaces).drain().map(|(_, v)| v).collect();
         let mut first_err = None;
         for s in spaces {
@@ -674,9 +670,7 @@ impl Session {
     }
 
     fn space(&self, key: &SpaceKey, create: bool) -> Result<Option<Arc<Mutex<OpenSpace>>>> {
-        if self.shared.abandoned.load(Ordering::Acquire) {
-            return Err(Error::Unavailable("the engine was abandoned".into()));
-        }
+        self.shared.check_running()?;
         if let Some(s) = lock(&self.shared.spaces).get(key) {
             return Ok(Some(s.clone()));
         }
@@ -688,14 +682,19 @@ impl Session {
         // failed. Each caller holds a reference on the guard until its wait
         // ends, so a failed opener removes the entry only after the last
         // waiter/taker is done with it.
-        let guard = {
+        let opening = {
             let mut guards = lock(&self.shared.opening);
+            self.shared.check_running()?;
             let guard = guards
                 .entry(key.clone())
                 .or_insert_with(|| Arc::new(OpenGuard::new()))
                 .clone();
-            guard.users.fetch_add(1, Ordering::AcqRel);
-            guard
+            guard.users.fetch_add(1, Ordering::Relaxed);
+            Opening {
+                shared: &self.shared,
+                key,
+                guard,
+            }
         };
         #[cfg(test)]
         {
@@ -704,17 +703,7 @@ impl Session {
                 hook();
             }
         }
-        let r = self.open_under_guard(key, create, &guard);
-        {
-            let mut guards = lock(&self.shared.opening);
-            guard.users.fetch_sub(1, Ordering::AcqRel);
-            if guard.users.load(Ordering::Acquire) == 0
-                && guards.get(key).is_some_and(|g| Arc::ptr_eq(g, &guard))
-            {
-                guards.remove(key);
-            }
-        }
-        r
+        self.open_under_guard(key, create, &opening.guard)
     }
 
     /// Opens `key` while holding its open guard, and publishes it only while
@@ -726,6 +715,7 @@ impl Session {
         guard: &Arc<OpenGuard>,
     ) -> Result<Option<Arc<Mutex<OpenSpace>>>> {
         let _guard = lock(&guard.lock);
+        self.shared.check_running()?;
         if let Some(s) = lock(&self.shared.spaces).get(key) {
             return Ok(Some(s.clone()));
         }
@@ -776,18 +766,11 @@ impl Session {
         }
         // Fail before restoring, taking over or uploading anything if the
         // grant changed while the open was held at the hook.
-        {
-            let g = lock(slot);
-            if !self.shared.grant_is_current(&g, token) {
-                return Err(self.shared.stale_grant_error(&g));
-            }
-        }
+        self.shared.check_grant(&lock(slot), token)?;
         let Some(ship_cfg) = self.shared.cfg.shipping.as_ref() else {
             let db = self.open_local_db(db_path, true)?;
             let g = lock(slot);
-            if !self.shared.grant_is_current(&g, token) {
-                return Err(self.shared.stale_grant_error(&g));
-            }
+            self.shared.check_grant(&g, token)?;
             let s = Arc::new(Mutex::new(OpenSpace {
                 db: Some(db),
                 floor: i64::MIN,
@@ -809,44 +792,38 @@ impl Session {
             .get_or_init(|| ship::Uploader::start(ship_cfg.upload_threads));
         let epoch = token.epoch.expect("an epoch whenever the engine ships");
         for _ in 0..16 {
-            // Restore local files from the log, but do not write the takeover
-            // record yet: that, the base upload and publication all happen
-            // only while the captured grant is still current below.
             let prepared = ship::SpaceShipper::prepare(ship_cfg, epoch, key, db_path, uploader)?;
+            #[cfg(test)]
             {
+                let hook = lock(&self.shared.prepared_hook).get(key).cloned();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            let opened = {
                 let g = lock(slot);
-                if !self.shared.grant_is_current(&g, token) {
-                    return Err(self.shared.stale_grant_error(&g));
+                self.shared.check_grant(&g, token)?;
+                prepared.take_over()?
+            };
+            let Some(opened) = opened else {
+                // Another writer took the sequence; restore its latest state.
+                continue;
+            };
+            #[cfg(test)]
+            {
+                let hook = lock(&self.shared.fenced_hook).get(key).cloned();
+                if let Some(hook) = hook {
+                    hook();
                 }
             }
             let mut db = self.open_local_db(db_path, false)?;
             let g = lock(slot);
-            if !self.shared.grant_is_current(&g, token) {
-                return Err(self.shared.stale_grant_error(&g));
-            }
-            let Some(opened) = prepared.take_over()? else {
-                // Another writer took the takeover sequence; look again.
-                drop(g);
-                drop(db);
-                continue;
-            };
-            let needs_base = match opened.shipper.matches_local_log() {
-                Ok(matches_local) => opened.needs_base || !matches_local,
-                Err(e) => {
-                    opened.shipper.abandon();
-                    return Err(e.into());
-                }
-            };
-            if needs_base {
-                if let Err(e) = shipped_truncate_checkpoint(
-                    || opened.shipper.before_checkpoint(),
-                    || db.checkpoint(),
-                    || opened.shipper.after_checkpoint(),
-                ) {
-                    opened.shipper.abandon();
-                    return Err(e.into());
-                }
-            } else if let Err(e) = opened.shipper.after_commit() {
+            self.shared.check_grant(&g, token)?;
+            if let Err(e) = shipped_truncate_checkpoint(
+                || opened.shipper.before_checkpoint(),
+                || db.checkpoint(),
+                || opened.shipper.after_base_checkpoint(),
+            ) {
                 opened.shipper.abandon();
                 return Err(e.into());
             }
@@ -929,9 +906,7 @@ impl Session {
         if sp.db.is_some() {
             return Ok(());
         }
-        if self.shared.abandoned.load(Ordering::Acquire) {
-            return Err(Error::Unavailable("the engine was abandoned".into()));
-        }
+        self.shared.check_running()?;
         // Earlier commits ship first: requests may be waiting on them, and
         // their bytes are read from the local log.
         if let Some(sh) = &sp.shipper {

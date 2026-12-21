@@ -6,7 +6,8 @@
 //! put-if-absent (S3 `If-None-Match: *`). An object is one of:
 //!
 //! - **Takeover**: written at the next sequence when an engine opens the
-//!   space at its ownership epoch, before it accepts writes.
+//!   space at its ownership epoch, before it accepts writes. A new log
+//!   starts with a base, which also records its initial ownership epoch.
 //! - **Base** / **Delta**: a full copy of the database file, or the pages
 //!   that changed since the image the log already holds, right after a
 //!   checkpoint the engine ran itself; each starts a new generation. A full
@@ -907,26 +908,33 @@ pub(crate) struct PreparedShipper {
 }
 
 impl PreparedShipper {
-    /// Writes the takeover record at the next sequence. `Ok(None)` means
-    /// another writer took that sequence and the caller must prepare again.
+    /// Fences an existing log at its next sequence. A new log starts with
+    /// its first base at sequence zero, so it is restorable as soon as it
+    /// becomes visible. `Ok(None)` means a writer won the sequence and the
+    /// caller must prepare again.
     pub(crate) fn take_over(self) -> DpResult<Option<Opened>> {
-        let takeover = Obj {
-            kind: Kind::Takeover,
-            epoch: self.epoch,
-            generation: self.st.generation,
-            start: 0,
-            payload: vec![],
-        };
-        let k = format!("{}{:020}", self.log_prefix, self.st.next_seq);
-        if self
-            .cfg
-            .store
-            .put_if_absent(&k, &takeover.encode())
-            .map_err(store_err)?
-        {
-            let mut st = self.st;
+        let mut st = self.st;
+        if st.next_seq != 0 {
+            let takeover = Obj {
+                kind: Kind::Takeover,
+                epoch: self.epoch,
+                generation: st.generation,
+                start: 0,
+                payload: vec![],
+            };
+            let key = format!("{}{:020}", self.log_prefix, st.next_seq);
+            if !self
+                .cfg
+                .store
+                .put_if_absent(&key, &takeover.encode())
+                .map_err(store_err)?
+            {
+                return Ok(None);
+            }
             st.next_seq += 1;
-            let shipper = Arc::new(SpaceShipper {
+        }
+        Ok(Some(Opened {
+            shipper: Arc::new(SpaceShipper {
                 cfg: self.cfg,
                 epoch: self.epoch,
                 log_prefix: self.log_prefix,
@@ -937,14 +945,9 @@ impl PreparedShipper {
                 st: Mutex::new(st),
                 cv: Condvar::new(),
                 pool: self.pool,
-            });
-            Ok(Some(Opened {
-                shipper,
-                needs_base: self.needs_base,
-            }))
-        } else {
-            Ok(None)
-        }
+            }),
+            needs_base: self.needs_base,
+        }))
     }
 }
 
@@ -1340,6 +1343,14 @@ impl SpaceShipper {
     /// full base) and stores beside the log. The next checkpoint waits for
     /// that. The commit does no more than this.
     pub(crate) fn after_checkpoint(self: &Arc<Self>) -> DpResult<u64> {
+        self.queue_checkpoint_image(false)
+    }
+
+    pub(crate) fn after_base_checkpoint(self: &Arc<Self>) -> DpResult<u64> {
+        self.queue_checkpoint_image(true)
+    }
+
+    fn queue_checkpoint_image(self: &Arc<Self>, full_base: bool) -> DpResult<u64> {
         let wal = PathBuf::from(format!("{}-wal", self.db_path.display()));
         if std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0) {
             return Err(DataPlaneError::Internal(
@@ -1352,6 +1363,9 @@ impl SpaceShipper {
             ));
         }
         let mut st = self.lock();
+        if full_base {
+            st.pages.clear();
+        }
         st.generation += 1;
         st.read_off = 0;
         st.imaging = true;

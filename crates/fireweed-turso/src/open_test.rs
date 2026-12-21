@@ -142,8 +142,8 @@ fn a_slow_open_does_not_delay_another_space() {
         "space A's open finished before the request on B"
     );
     held.go.lock().unwrap().send(()).unwrap();
-    opener.join().unwrap();
     assert!(recv(&opener_rx));
+    opener.join().unwrap();
     assert!(opened.load(Ordering::SeqCst));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -503,6 +503,14 @@ fn a_newer_epoch_invalidates_an_in_flight_open() {
         .lock()
         .unwrap()
         .insert(a.clone(), held.hook);
+    let eng_a = eng.clone();
+    let (a_thread, a_rx) = spawn_result(move || {
+        let mut s = eng_a.session();
+        s.set_now(Some(T0)).unwrap();
+        s.blocking_apply_schema("t", "a", &schema(), None)
+    });
+    recv(&held.inside);
+
     let (guard_tx, guard_rx) = mpsc::channel::<()>();
     let guard_tx = Arc::new(Mutex::new(guard_tx));
     let guard_hook = Arc::new(move || {
@@ -513,14 +521,6 @@ fn a_newer_epoch_invalidates_an_in_flight_open() {
         .lock()
         .unwrap()
         .insert(a.clone(), guard_hook);
-
-    let eng_a = eng.clone();
-    let (a_thread, a_rx) = spawn_result(move || {
-        let mut s = eng_a.session();
-        s.set_now(Some(T0)).unwrap();
-        s.blocking_apply_schema("t", "a", &schema(), None)
-    });
-    recv(&held.inside);
 
     let eng_acq = eng.clone();
     let a_acq = a.clone();
@@ -571,9 +571,10 @@ fn crash_invalidates_an_in_flight_open_and_releases_the_file_lock() {
     recv(&held.inside);
     let eng_crash = eng.clone();
     let (crasher, crash_rx) = spawn_result(move || eng_crash.crash());
-    recv_for(&crash_rx, Duration::from_secs(5));
-    crasher.join().unwrap();
+    assert_shutdown_waits(&eng, &crash_rx);
     held.go.lock().unwrap().send(()).unwrap();
+    recv(&crash_rx);
+    crasher.join().unwrap();
     let r = recv(&opener_rx);
     opener.join().unwrap();
     assert!(
@@ -591,6 +592,263 @@ fn crash_invalidates_an_in_flight_open_and_releases_the_file_lock() {
         "replacement executor could not open the directory: {applied:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn assert_shutdown_waits<T>(eng: &TursoExecutor, done: &mpsc::Receiver<T>) {
+    let deadline = Instant::now() + WAIT;
+    while !eng.shared.stopped.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline, "shutdown did not stop admission");
+        std::thread::yield_now();
+    }
+    assert!(
+        matches!(
+            done.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ),
+        "shutdown returned while the opener still held the file lock"
+    );
+}
+
+#[test]
+fn close_waits_for_an_open_and_refuses_further_opens() {
+    let dir = scratch("close-open");
+    let eng = TursoExecutor::open(Config::new(&dir)).unwrap();
+    let held = holding_open();
+    eng.shared
+        .open_hook
+        .lock()
+        .unwrap()
+        .insert(SpaceKey::new("t", "a"), held.hook);
+    let opening = eng.clone();
+    let (opener, opened) = spawn_result(move || {
+        opening
+            .session()
+            .blocking_apply_schema("t", "a", &schema(), None)
+    });
+    recv(&held.inside);
+    let closing = eng.clone();
+    let (closer, closed) = spawn_result(move || closing.close());
+    assert_shutdown_waits(&eng, &closed);
+    held.go.lock().unwrap().send(()).unwrap();
+    recv(&closed).unwrap();
+    closer.join().unwrap();
+    assert!(matches!(recv(&opened), Err(Error::Unavailable(_))));
+    opener.join().unwrap();
+    assert!(eng.open_spaces().is_empty());
+    assert!(matches!(
+        eng.session()
+            .blocking_apply_schema("t", "b", &schema(), None),
+        Err(Error::Unavailable(_))
+    ));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn shipping_engine(dir: &std::path::Path, store: Arc<DirLogStore>) -> TursoExecutor {
+    let mut cfg = Config::new(dir);
+    let mut shipping = Shipping::new(store, "handoff", Ownership::Granted);
+    shipping.interval = Duration::from_millis(2);
+    cfg.shipping = Some(shipping);
+    TursoExecutor::open(cfg).unwrap()
+}
+
+#[test]
+fn acquire_does_not_wait_on_a_published_space_at_the_same_epoch() {
+    let dir = scratch("acquire-published");
+    let store = Arc::new(DirLogStore::new(dir.join("store")));
+    let eng = shipping_engine(&dir.join("db"), store);
+    let key = SpaceKey::new("t", "a");
+    assert!(!eng.acquire(&key, 1).unwrap());
+    eng.session()
+        .blocking_apply_schema("t", "a", &schema(), None)
+        .unwrap();
+    let space = crate::lock(&eng.shared.spaces).get(&key).unwrap().clone();
+    let busy = crate::lock(&space);
+
+    let acquiring = eng.clone();
+    let (acquire, acquired) = spawn_result(move || acquiring.acquire(&key, 1));
+    assert!(recv_for(&acquired, Duration::from_secs(5)).unwrap());
+    acquire.join().unwrap();
+    drop(busy);
+    eng.close().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn takeover_fences_the_old_writer_before_database_initialization() {
+    let dir = scratch("fence");
+    let store = Arc::new(DirLogStore::new(dir.join("store")));
+    let key = SpaceKey::new("t", "a");
+    let old = shipping_engine(&dir.join("old"), store.clone());
+    assert!(!old.acquire(&key, 1).unwrap());
+    let mut writer = old.session();
+    writer.set_now(Some(T0)).unwrap();
+    writer
+        .blocking_apply_schema("t", "a", &schema(), None)
+        .unwrap();
+    old.shipper(&key).unwrap().flush().unwrap();
+
+    let next = shipping_engine(&dir.join("next"), store.clone());
+    let prepared = holding_open();
+    next.shared
+        .prepared_hook
+        .lock()
+        .unwrap()
+        .insert(key.clone(), prepared.hook);
+    let fenced = holding_open();
+    next.shared
+        .fenced_hook
+        .lock()
+        .unwrap()
+        .insert(key.clone(), fenced.hook);
+    let acquiring = next.clone();
+    let acquiring_key = key.clone();
+    let (opener, opened) = spawn_result(move || acquiring.acquire(&acquiring_key, 2));
+
+    // The old owner wins the first sequence. The new owner must prepare
+    // again, fence it, and preserve the commit that won the race.
+    recv(&prepared.inside);
+    next.shared.prepared_hook.lock().unwrap().remove(&key);
+    let (writer_thread, wrote) = spawn_result(move || {
+        let outcome = writer.blocking_execute("t", "a", &claim_prog("before-fence"));
+        (outcome, writer)
+    });
+    let (before, mut writer) = recv(&wrote);
+    writer_thread.join().unwrap();
+    before.unwrap();
+    old.shipper(&key).unwrap().flush().unwrap();
+    prepared.go.lock().unwrap().send(()).unwrap();
+
+    recv(&fenced.inside);
+    let (writer_thread, wrote) =
+        spawn_result(move || writer.blocking_execute("t", "a", &claim_prog("after-fence")));
+    assert!(matches!(recv(&wrote), Err(Error::NotOwner)));
+    writer_thread.join().unwrap();
+    assert!(old.is_fenced(&key));
+    fenced.go.lock().unwrap().send(()).unwrap();
+    assert!(recv(&opened).unwrap());
+    opener.join().unwrap();
+    let mut reader = next.session();
+    reader.set_now(Some(T0)).unwrap();
+    assert!(
+        reader
+            .blocking_execute("t", "a", &claim_prog("before-fence"))
+            .unwrap()
+            .replayed
+    );
+    next.release(&key).unwrap();
+    let logs = store.list(&log_prefix("handoff", &key)).unwrap();
+    let kinds: Vec<_> = logs
+        .iter()
+        .map(|k| store.get(k).unwrap().unwrap()[4])
+        .collect();
+    let takeover = kinds.iter().position(|&kind| kind == 0).unwrap();
+    assert_eq!(
+        kinds[takeover + 1],
+        4,
+        "takeover must be followed by a full base"
+    );
+
+    let remote = shipping_engine(&dir.join("remote"), store);
+    assert!(remote.acquire(&key, 3).unwrap());
+    remote.release(&key).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn release_after_restore_prevents_takeover() {
+    let dir = scratch("release-prepared");
+    let store = Arc::new(DirLogStore::new(dir.join("store")));
+    let key = SpaceKey::new("t", "a");
+    let old = shipping_engine(&dir.join("old"), store.clone());
+    assert!(!old.acquire(&key, 1).unwrap());
+    old.session()
+        .blocking_apply_schema("t", "a", &schema(), None)
+        .unwrap();
+    old.release(&key).unwrap();
+    let prefix = log_prefix("handoff", &key);
+    let before = store.list(&prefix).unwrap();
+
+    let next = shipping_engine(&dir.join("next"), store.clone());
+    let held = holding_open();
+    next.shared
+        .prepared_hook
+        .lock()
+        .unwrap()
+        .insert(key.clone(), held.hook);
+    let acquiring = next.clone();
+    let acquiring_key = key.clone();
+    let (opener, opened) = spawn_result(move || acquiring.acquire(&acquiring_key, 2));
+    recv(&held.inside);
+    let releasing = next.clone();
+    let release_key = key.clone();
+    let (releaser, released) = spawn_result(move || releasing.release(&release_key));
+    recv(&released).unwrap();
+    releaser.join().unwrap();
+    held.go.lock().unwrap().send(()).unwrap();
+    assert!(matches!(recv(&opened), Err(Error::NotOwner)));
+    opener.join().unwrap();
+    assert_eq!(store.list(&prefix).unwrap(), before);
+    assert!(next.open_spaces().is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn release_before_the_first_base_leaves_an_empty_log() {
+    let dir = scratch("release-before-base");
+    let store = Arc::new(DirLogStore::new(dir.join("store")));
+    let key = SpaceKey::new("t", "a");
+    let eng = shipping_engine(&dir.join("first"), store.clone());
+    assert!(!eng.acquire(&key, 1).unwrap());
+
+    let held = holding_open();
+    eng.shared
+        .fenced_hook
+        .lock()
+        .unwrap()
+        .insert(key.clone(), held.hook);
+    let opening = eng.clone();
+    let (opener, opened) = spawn_result(move || {
+        opening
+            .session()
+            .blocking_apply_schema("t", "a", &schema(), None)
+    });
+    recv(&held.inside);
+    let releasing = eng.clone();
+    let release_key = key.clone();
+    let (releaser, released) = spawn_result(move || releasing.release(&release_key));
+    recv(&released).unwrap();
+    releaser.join().unwrap();
+    held.go.lock().unwrap().send(()).unwrap();
+    assert!(matches!(recv(&opened), Err(Error::NotOwner)));
+    opener.join().unwrap();
+    assert!(eng.open_spaces().is_empty());
+    assert!(store.list(&log_prefix("handoff", &key)).unwrap().is_empty());
+    let remote = shipping_engine(&dir.join("remote"), store);
+    assert!(!remote.acquire(&key, 2).unwrap());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn panicking_opener_removes_its_guard() {
+    let dir = scratch("panic-open");
+    let eng = TursoExecutor::open(Config::new(&dir)).unwrap();
+    let key = SpaceKey::new("t", "a");
+    eng.shared
+        .open_hook
+        .lock()
+        .unwrap()
+        .insert(key.clone(), Arc::new(|| panic!("open hook")));
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        eng.session()
+            .blocking_apply_schema("t", "a", &schema(), None)
+    }));
+    assert!(panicked.is_err());
+    assert!(eng.shared.opening.lock().unwrap().is_empty());
+    eng.shared.open_hook.lock().unwrap().remove(&key);
+    eng.session()
+        .blocking_apply_schema("t", "a", &schema(), None)
+        .unwrap();
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A held open of one space must not block a cold open of another space
@@ -633,8 +891,8 @@ fn a_slow_open_does_not_delay_a_cold_open_of_another_space() {
         "space A's open finished before the cold open of B"
     );
     held.go.lock().unwrap().send(()).unwrap();
-    opener.join().unwrap();
     assert!(recv(&opener_rx));
+    opener.join().unwrap();
     assert!(opened.load(Ordering::SeqCst));
     let _ = std::fs::remove_dir_all(&dir);
 }
