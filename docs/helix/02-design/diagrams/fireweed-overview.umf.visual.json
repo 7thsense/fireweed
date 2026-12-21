@@ -267,7 +267,7 @@
             },
             {
               "label": "Workspace Version",
-              "value": "0.43.0 (Rust 1.99.0, edition 2024)"
+              "value": "0.44.0 (Rust 1.99.0, edition 2024)"
             }
           ],
           "artifacts": [
@@ -289,7 +289,7 @@
           "role": "own",
           "provider": "rust",
           "status": "built",
-          "statusLabel": "v0.43.0 Published Crate (No I/O)",
+          "statusLabel": "v0.44.0 Published Crate (No I/O)",
           "beside": [
             "fireweed-umf-bridge"
           ],
@@ -342,7 +342,7 @@
           "role": "own",
           "provider": "rust",
           "status": "built",
-          "statusLabel": "v0.43.0 Published Crate",
+          "statusLabel": "v0.44.0 Published Crate",
           "beside": [
             "fireweed-umf-bridge"
           ],
@@ -388,7 +388,7 @@
           "role": "own",
           "provider": "rust",
           "status": "built",
-          "statusLabel": "Main, Unreleased (ships in 0.44.0)",
+          "statusLabel": "v0.44.0 Published Crate (open_with_clock)",
           "beside": [
             "fireweed-facade"
           ],
@@ -435,7 +435,7 @@
           "role": "own",
           "provider": "umf",
           "status": "built",
-          "statusLabel": "v0.43.0 Published Crate (PR #74)",
+          "statusLabel": "v0.44.0 Published Crate (PR #74, #76)",
           "beside": [
             "fireweed-dsl-core",
             "fireweed-facade"
@@ -465,8 +465,8 @@
               "value": "umf-core 0.10.18, umf-codegen 0.10.18 (no JSON-LD/RDF)"
             },
             {
-              "label": "PR #74 Baseline",
-              "value": "GitHub main ea0f7f09"
+              "label": "Release Baseline",
+              "value": "v0.44.0 (PR #74 u32 limits + PR #76 claim queue JSON)"
             }
           ],
           "artifacts": [
@@ -494,7 +494,7 @@
           "role": "store",
           "provider": "postgres",
           "status": "built",
-          "statusLabel": "Production Executor (v0.43.0)",
+          "statusLabel": "Production Executor (v0.44.0)",
           "beside": [
             "turso-s3-store"
           ],
@@ -548,7 +548,7 @@
           "role": "store",
           "provider": "s3",
           "status": "built",
-          "statusLabel": "Local + S3 Executor (v0.43.0)",
+          "statusLabel": "Local + S3 Executor (v0.44.0)",
           "beside": [
             "pg-executor-store"
           ],
@@ -764,7 +764,7 @@
           "evidence": [
             {
               "path": "crates/fireweed/src/lib.rs",
-              "contains": "fn open_postgres(c: &PostgresConfig) -> Result<Backend, Error>"
+              "contains": "fn open_postgres(c: &PostgresConfig, clock: Option<Clock>) -> Result<Backend, Error>"
             }
           ]
         },
@@ -779,7 +779,7 @@
           "evidence": [
             {
               "path": "crates/fireweed/src/lib.rs",
-              "contains": "fn open_turso(c: &TursoConfig) -> Result<Backend, Error>"
+              "contains": "fn open_turso(c: &TursoConfig, clock: Option<Clock>) -> Result<Backend, Error>"
             }
           ]
         },

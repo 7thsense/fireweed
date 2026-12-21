@@ -44,7 +44,7 @@ runs the same programs on Turso. Both implement one `Executor` trait
 | `fireweed-turso` | The Turso executor: one database per space, a single writer per space, the log shipped to object storage | `TursoExecutor`, `Session` (each an `Executor`), `Config`, `ship`, `s3` (feature) | `fireweed-dsl`, `turso_core`, `tokio` (blocking pool); the AWS SDK with `s3` | Any other database driver; loaded rows between statements |
 | `fireweed-conformance` (not published) | The cases every executor runs, through its `Executor` | `suite!`, `Conn`, `Harness`, `interface` | `fireweed-dsl`, `tokio` | Any executor |
 | `fireweed-umf` | Space schemas as UMF documents (API-009) and qualification/lowering of UMF transactional actions (`fireweed_umf::actions`, ADR-028, API-010) | `resources`, `export`, `load`, `derive`, `deployment`, `Semantics`, `actions` | `fireweed-dsl`, UMF | Any executor |
-| `fireweed` | Config-driven host facade selecting an executor (ADR-027 D70); optional PostgreSQL TLS (`PostgresTlsConfig` / `PostgresTlsMode`: `disable \| require \| verify`) and per-space ownership (`Backend::acquire` / `release` / `close`) | `Config`, `Backend` (`executor`, `acquire`, `release`, `close`), `open`, `PostgresTlsConfig`, `PostgresTlsMode` | `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso` | — |
+| `fireweed` | Config-driven host facade selecting an executor (ADR-027 D70); optional PostgreSQL TLS (`PostgresTlsConfig` / `PostgresTlsMode`: `disable \| require \| verify`), injectable clock (`Clock` / `open_with_clock`), and per-space ownership (`Backend::acquire` / `release` / `close`) | `Config`, `Backend` (`executor`, `acquire`, `release`, `close`), `open`, `open_with_clock`, `Clock`, `PostgresTlsConfig`, `PostgresTlsMode` | `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso` | — |
 | `fireweed-cli` (binary) | Stdin/stdout JSON-lines runner (`fireweed`) for scripting and perf benchmarks | CLI binary | `fireweed`, `fireweed-dsl`, `tokio` | — |
 
 ## Runtime instrumentation
@@ -72,9 +72,14 @@ statement's SQL.
 ## Model, diagrams and data design
 
 The [architecture model](architecture-model.toml) is the source for the
-[overview and internals diagrams](diagrams/). [Data design](data-design.md)
-records the physical layouts, indexes, time authority, shipping thresholds,
-and open ADR-027 questions.
+[overview](diagrams/fireweed-overview.svg) and
+[internals](diagrams/fireweed-internals.svg) diagrams
+(`umf.visual` 1.5.0). [Data design](data-design.md) records the physical
+layouts, indexes, time authority, shipping thresholds, and open ADR-027
+questions.
+
+<!-- architecture-view: fireweed-overview -> diagrams/fireweed-overview.svg -->
+<!-- architecture-view: fireweed-internals -> diagrams/fireweed-internals.svg -->
 
 ## Quality attributes
 
