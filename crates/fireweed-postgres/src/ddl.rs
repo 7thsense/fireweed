@@ -17,6 +17,14 @@ use fireweed_dsl::{FieldDecl, FieldType, QueueDecl, Schema, TableDecl};
 /// upgrade.
 pub(crate) const CATALOG_REVISION: &str = "fireweed-catalog-revision-2";
 
+/// The SHA-256 of [`catalog`]'s SQL, recorded beside [`CATALOG_REVISION`].
+/// A test pins it (no database needed): any change to the catalog SQL must
+/// come with a revision bump so installed catalogs are reinstalled, and an
+/// updated digest here. See `catalog_sql_hash_pins_the_revision`.
+#[cfg(test)]
+pub(crate) const CATALOG_SQL_SHA256: &str =
+    "086ba3406fa817e73eef42be2fe7bcb217415e2fcfadb5ae4fbc2989dffb9cbb";
+
 /// The catalog up to the opening of `fireweed.json_set`'s body; [`catalog`]
 /// splices the revision tag in right after it.
 const CATALOG_HEAD: &str = r#"
@@ -317,4 +325,30 @@ fn fields(
             )
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The catalog SQL is pinned by the digest recorded beside the revision:
+    /// when [`catalog`] changes without [`CATALOG_REVISION`] being bumped,
+    /// databases that already have the old bodies would keep them forever,
+    /// because apply_schema reads the tag back from pg_proc.prosrc and skips
+    /// the reinstall. Needs no database.
+    #[test]
+    fn catalog_sql_hash_pins_the_revision() {
+        use sha2::Digest;
+        let sql = catalog();
+        let digest: String = sha2::Sha256::digest(sql.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            digest, CATALOG_SQL_SHA256,
+            "the catalog SQL changed but CATALOG_REVISION did not: \
+             bump CATALOG_REVISION in ddl.rs and set CATALOG_SQL_SHA256 to \
+             the new digest ({digest})"
+        );
+    }
 }

@@ -147,9 +147,10 @@ pub async fn apply_schema(
     // Readiness is read from the installed catalog itself: signatures resolve
     // through to_regprocedure (to_regproc takes no argument list and misses every
     // signature form), and fireweed.json_set must carry this build's revision tag
-    // in its prosrc. An older build reinstalling its own bodies drops the tag with
-    // them, so the next apply_schema here notices the stale catalog instead of
-    // skipping the upgrade.
+    // in its prosrc, matched with the tag's trailing colon so revision 1 does not
+    // match a catalog installed by a revision-10 build. An older build reinstalling
+    // its own bodies drops the tag with them, so the next apply_schema here notices
+    // the stale catalog instead of skipping the upgrade.
     let catalog_ready: bool = tx
         .query_one(
             &format!(
@@ -161,7 +162,7 @@ pub async fn apply_schema(
                    AND EXISTS (
                      SELECT 1 FROM pg_catalog.pg_proc
                       WHERE oid = to_regprocedure('fireweed.json_set(jsonb,text[],jsonb)')
-                        AND strpos(prosrc, '{}' ) > 0
+                        AND strpos(prosrc, '{}:' ) > 0
                    )",
                 ddl::CATALOG_REVISION
             ),
