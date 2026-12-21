@@ -265,6 +265,7 @@ macro_rules! suite {
             keyed_table_user_id_and_key_ordered_stepping,
             table_json_column_patches,
             empty_selections_match_no_rows,
+            empty_ids_are_refused,
             site_examples_run_as_their_pages_describe,
             site_create_queue,
             site_enqueue_once,

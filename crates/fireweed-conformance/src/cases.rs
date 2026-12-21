@@ -4119,3 +4119,50 @@ statements:
     assert_eq!(r.results[1]["matched"], json!(0));
     assert_eq!(rows(&r, 3), vec![json!({"step": 1})]);
 }
+
+/// Space and tenant ids are any non-empty UTF-8 string (API-008 §Names):
+/// every executor entry point refuses an empty one with `Error::Invalid`,
+/// before it touches storage, so an empty id can never alias a real space.
+pub fn empty_ids_are_refused<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "empty-ids");
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+    let read: Program = from_yaml(
+        "statements:\n  - select: {from: work, where: {eq: [key, k]}, fields: [id], limit: 1}\n",
+    )
+    .unwrap();
+    let schema: Schema = from_yaml(SCHEMA).unwrap();
+
+    for (tenant, space) in [("", sp.as_str()), (TENANT, ""), ("", "")] {
+        let err = c.execute(tenant, space, &read).unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "execute {tenant:?}/{space:?}: {err}"
+        );
+        let err = c.get_schema(tenant, space).unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "get_schema {tenant:?}/{space:?}: {err}"
+        );
+        let err = c.apply_schema(tenant, space, &schema, None).unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "apply_schema {tenant:?}/{space:?}: {err}"
+        );
+        let err = c
+            .execute_batch(tenant, space, std::slice::from_ref(&read))
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "batch {tenant:?}/{space:?}: {err}"
+        );
+        let err = c.sweep(tenant, space, 1).unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "sweep {tenant:?}/{space:?}: {err}"
+        );
+    }
+
+    // A well-formed pair still runs.
+    let r = c.execute(TENANT, &sp, &read).unwrap();
+    assert_eq!(r.status, Status::Committed);
+}

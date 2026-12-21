@@ -1625,3 +1625,53 @@ fn batch_waits_at_most_once_for_durable_programs() {
     );
     assert_eq!(sa.last_sync("t", "s").unwrap(), Some(true));
 }
+
+/// API-008 §Names: an empty tenant or space id is refused with a typed
+/// `Error::Invalid` by every entry point. The hex of "" is empty and
+/// `PathBuf::join` skips it, so ("", x) and (x, "") would otherwise alias one
+/// directory; refusing the ids up front keeps each space its own files.
+#[test]
+fn empty_ids_are_refused_by_every_entry_point() {
+    let dir = scratch("empty-ids");
+    let (l, s) = local(&dir, None);
+    let read: Program = from_yaml(
+        "statements:\n  - select: {from: work, where: {eq: [key, k]}, fields: [id], limit: 1}\n",
+    )
+    .unwrap();
+    let schema: Schema = from_yaml(
+        "version: 1\nrequest_retention: 10m\nqueues:\n  work: {max_attempts: unlimited}\n",
+    )
+    .unwrap();
+
+    for (tenant, space) in [("", "acme"), ("acme", ""), ("", "")] {
+        assert!(
+            matches!(
+                s.blocking_execute(tenant, space, &read),
+                Err(Error::Invalid(_))
+            ),
+            "execute {tenant:?}/{space:?}"
+        );
+        assert!(matches!(
+            s.blocking_get_schema(tenant, space),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            s.blocking_apply_schema(tenant, space, &schema, None),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            s.blocking_execute_batch(tenant, space, std::slice::from_ref(&read)),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            s.blocking_sweep(tenant, space, 1),
+            Err(Error::Invalid(_))
+        ));
+    }
+    // No refusal opened or created a space.
+    assert!(l.open_spaces().is_empty(), "{:?}", l.open_spaces());
+
+    // The engine still serves a well-formed pair afterwards.
+    create(&s);
+    assert_eq!(l.open_spaces(), vec![SpaceKey::new("t", "s")]);
+}

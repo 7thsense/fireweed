@@ -34,6 +34,19 @@ pub fn valid_name(n: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
 }
 
+/// Space and tenant ids are any non-empty UTF-8 string (API-008 §Names).
+/// Executors key storage on the pair, so an empty id is refused before it
+/// can alias another space.
+pub fn space_ids(tenant: &str, space: &str) -> Result<()> {
+    if tenant.is_empty() {
+        return Err(Error::Invalid("the tenant id is empty".into()));
+    }
+    if space.is_empty() {
+        return Err(Error::Invalid("the space id is empty".into()));
+    }
+    Ok(())
+}
+
 /// A queue's system columns.
 pub const QUEUE_COLUMNS: &[(&str, FieldType)] = &[
     ("id", FieldType::Int),

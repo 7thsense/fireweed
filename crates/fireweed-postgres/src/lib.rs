@@ -121,6 +121,7 @@ async fn load(c: &Client, tenant: &str, space: &str) -> Result<Option<(i64, Sche
 
 /// The stored schema of a space, if it exists.
 pub async fn get_schema(c: &Client, tenant: &str, space: &str) -> Result<Option<Schema>> {
+    check::space_ids(tenant, space)?;
     Ok(load(c, tenant, space).await?.map(|(_, s)| s))
 }
 
@@ -134,6 +135,7 @@ pub async fn apply_schema(
     schema: &Schema,
     expected: Option<i64>,
 ) -> Result<Applied> {
+    check::space_ids(tenant, space)?;
     check::schema(schema)?;
     let tx = c.transaction().await.map_err(db)?;
     // One catalog change at a time, across every process.
@@ -269,6 +271,7 @@ async fn execute_inner(
     p: &Program,
     clock: Option<&Clock>,
 ) -> Result<Response> {
+    check::space_ids(tenant, space)?;
     let request = check::request(p)?;
     let achieved = achieved_durability(p);
     let sync_off = achieved == Some(Durability::FireAndForget);
@@ -276,15 +279,23 @@ async fn execute_inner(
         let settings = setup(sync_off, clock)?;
         let tx = c.transaction().await.map_err(db)?;
         match program(&tx, tenant, space, None, p, &request, &settings, achieved).await {
-            Ok(r) => match tx.commit().await {
-                Ok(()) => return Ok(r),
-                Err(e) if retryable(&e) => {
-                    #[cfg(feature = "telemetry")]
-                    commit_retry(&e, "execute", _attempt + 2);
-                    continue;
+            Ok(r) => {
+                // A read-only `durable` program's commit flushes nothing on its
+                // own, so it ends with a WAL record that drags any earlier
+                // `fire_and_forget` tail up to disk (design: §Durability).
+                if needs_flush_record(p, achieved) {
+                    tx.batch_execute(FLUSH_RECORD).await.map_err(db)?;
                 }
-                Err(e) => return Err(db(e)),
-            },
+                match tx.commit().await {
+                    Ok(()) => return Ok(r),
+                    Err(e) if retryable(&e) => {
+                        #[cfg(feature = "telemetry")]
+                        commit_retry(&e, "execute", _attempt + 2);
+                        continue;
+                    }
+                    Err(e) => return Err(db(e)),
+                }
+            }
             Err(Attempt::Retry {
                 #[cfg(feature = "telemetry")]
                 detail,
@@ -338,6 +349,7 @@ async fn execute_batch_inner(
     programs: &[Program],
     clock: Option<&Clock>,
 ) -> Result<Vec<Result<Response>>> {
+    check::space_ids(tenant, space)?;
     if programs.len() > check::MAX_BATCH {
         return Err(Error::Invalid(format!(
             "a batch has at most {} programs",
@@ -392,6 +404,12 @@ async fn execute_batch_inner(
                 "ROLLBACK TO SAVEPOINT open; RELEASE SAVEPOINT open"
             };
             tx.batch_execute(undo).await.map_err(db)?;
+            if r.is_ok() && needs_flush_record(p, achieved) {
+                // As in `execute_inner`: the commit of a read-only `durable`
+                // program carries the WAL record that flushes an earlier
+                // `fire_and_forget` tail.
+                tx.batch_execute(FLUSH_RECORD).await.map_err(db)?;
+            }
             match r {
                 Ok(resp) => done.push((i, Ok(resp))),
                 Err(Attempt::Failed(e)) => done.push((i, Err(e))),
@@ -431,6 +449,20 @@ async fn execute_batch_inner(
 
 fn program_writes(p: &Program) -> bool {
     p.request_id.is_some() || p.statements.iter().any(fireweed_dsl::Statement::writes)
+}
+
+/// The WAL record a read-only `durable` program ends its transaction with
+/// (docs/helix/02-design/postgres-executor.md §Durability): a read-only
+/// commit writes no WAL and flushes nothing, so without this record an
+/// earlier `fire_and_forget` commit could still be unflushed when the
+/// response reports `durable`. The message is transactional, so a rollback
+/// drops it along with the program's work.
+const FLUSH_RECORD: &str = "SELECT pg_logical_emit_message(true, 'fireweed', '')";
+
+/// Whether a program's transaction must end with [`FLUSH_RECORD`]: a
+/// read-only program that asks for `durable` and wrote nothing itself.
+fn needs_flush_record(p: &Program, achieved: Option<Durability>) -> bool {
+    !program_writes(p) && achieved == Some(Durability::Durable)
 }
 
 /// Achieved durability on PostgreSQL (API-008 §Durability, ADR-027 D73):
@@ -731,6 +763,7 @@ async fn sweep_with_clock(
     batch: u32,
     clock: Option<&Clock>,
 ) -> Result<Swept> {
+    check::space_ids(tenant, space)?;
     let (id, schema) = load(c, tenant, space).await?.ok_or(Error::SpaceNotFound)?;
     let sp = Space {
         id,
