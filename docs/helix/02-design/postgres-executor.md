@@ -124,7 +124,9 @@ apply set a 5 s statement timeout. Schema apply also sets a 4 s lock timeout.
   WAL record, and its commit flushes everything before it. A replay
   re-runs no statements and rewrites no request record, so a replayed program
   that reports `durable` ends with the same record. Other reads skip
-  this.
+  this. A record the server refuses — a hot standby, or a revoked EXECUTE —
+  fails the program that asked instead of reporting a durable commit that
+  never reached disk; in a batch only that program fails.
 
 ## Statement SQL lowering
 

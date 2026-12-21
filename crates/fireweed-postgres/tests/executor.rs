@@ -898,6 +898,117 @@ async fn replayed_durable_read_leaves_no_unflushed_fire_and_forget_wal() {
     assert_eq!(delay, prev);
 }
 
+/// A flush record the server refuses fails only the program that asked
+/// `durable` (design §Durability): a hot standby or a revoked EXECUTE makes
+/// `pg_logical_emit_message` raise, and no response may claim a durable
+/// commit that never reached disk. In a batch the refusal stays with that
+/// program: the ordinary reads beside it still run and commit. The test
+/// shadows `pg_logical_emit_message` with a function that always raises: an
+/// explicit `search_path` puts the shadow ahead of `pg_catalog`, and the
+/// setting lives only on this session, so nothing else on the server sees
+/// it. A shadow a panicked earlier run left behind is dropped and replanted
+/// below; other sessions never resolve it because their default path searches
+/// `pg_catalog` first.
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn refused_flush_record_fails_only_the_durable_program() {
+    let pg = Pg::require();
+    let url = pg.url.clone();
+    let (admin, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    admin
+        .batch_execute(
+            "DROP SCHEMA IF EXISTS fw_shadow CASCADE; \
+             CREATE SCHEMA fw_shadow; \
+             CREATE FUNCTION fw_shadow.pg_logical_emit_message(transactional boolean, prefix text, message text) \
+             RETURNS text LANGUAGE plpgsql AS $fw$ \
+             BEGIN RAISE EXCEPTION 'emit blocked by test'; END \
+             $fw$;",
+        )
+        .await
+        .unwrap();
+
+    let (mut c, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    // From here every unqualified `pg_logical_emit_message` on this
+    // connection resolves to the raising shadow.
+    c.simple_query("SET search_path TO fw_shadow, pg_catalog")
+        .await
+        .unwrap();
+
+    let sp = space("refused-flush");
+    let s: Schema = from_yaml(SCHEMA).unwrap();
+    fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
+        .await
+        .unwrap();
+    let at: String = c
+        .query_one("SELECT to_json(now()) #>> '{}'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    // Seed one row so the reads have something to find. The insert asks
+    // nothing durable, so the refused emit does not touch it.
+    let seed: Program = from_yaml(&format!(
+        "request_id: rf-seed\nissued_at: \"{at}\"\ndurability: fire_and_forget\nstatements:\n  - insert: {{into: work, rows: [{{key: rf-key}}]}}\n"
+    ))
+    .unwrap();
+    assert_eq!(
+        fireweed_postgres::execute(&mut c, "t", &sp, &seed)
+            .await
+            .unwrap()
+            .status,
+        Status::Committed
+    );
+
+    // A stand-alone durable read whose flush record is refused fails instead
+    // of reporting a durable commit that never reached disk.
+    let read: Program = from_yaml(
+        "durability: durable\nstatements:\n  - select: {from: work, where: {eq: [key, rf-key]}, fields: [key], limit: 1}\n",
+    )
+    .unwrap();
+    match fireweed_postgres::execute(&mut c, "t", &sp, &read).await {
+        Err(fireweed_dsl::Error::Unavailable(m)) => {
+            assert!(m.contains("emit blocked"), "unexpected error: {m}");
+        }
+        Ok(resp) => panic!(
+            "the durable read reported {:?} while its flush record was refused",
+            resp.status
+        ),
+        Err(e) => panic!("the refused flush record surfaced as {e:?}"),
+    }
+
+    // In a batch the refusal stays with the durable program: the ordinary
+    // read beside it still runs and commits, and neither claims durable.
+    let ordinary: Program = from_yaml(
+        "statements:\n  - select: {from: work, where: {eq: [key, rf-key]}, fields: [key], limit: 1}\n",
+    )
+    .unwrap();
+    let progs = vec![read, ordinary];
+    let out = fireweed_postgres::execute_batch(&mut c, "t", &sp, &progs)
+        .await
+        .unwrap();
+    match out[0].as_ref() {
+        Err(fireweed_dsl::Error::Unavailable(m)) => {
+            assert!(m.contains("emit blocked"), "unexpected error: {m}");
+        }
+        other => panic!("the durable program did not fail alone: {other:?}"),
+    }
+    let rr = match &out[1] {
+        Ok(resp) => resp,
+        Err(e) => panic!("the ordinary read failed too: {e:?}"),
+    };
+    assert_eq!(rr.status, Status::Committed);
+    assert!(!rr.committed_at_least(fireweed_dsl::Durability::Durable));
+    assert_eq!(rr.results[0][0]["key"], "rf-key");
+
+    // The shadow dies with the test; a panicking run leaves it for the next
+    // one's drop-and-replant above.
+    admin
+        .simple_query("DROP SCHEMA IF EXISTS fw_shadow CASCADE")
+        .await
+        .unwrap();
+}
+
 /// A durable write must not inherit `synchronous_commit = off` from its role
 /// or the server (API-008 §Durability): the transaction raises it to `on`
 /// when it is off, so the commit itself waits for the WAL flush and reports

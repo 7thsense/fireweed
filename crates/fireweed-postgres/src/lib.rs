@@ -291,7 +291,26 @@ async fn execute_inner(
                 // `fire_and_forget` tail up to disk (design: §Durability). A
                 // replay writes no WAL at all, so it needs the record too.
                 if needs_flush_record(p, achieved, r.replayed) {
-                    tx.batch_execute(FLUSH_RECORD).await.map_err(db)?;
+                    // A record the server refuses (hot standby, EXECUTE
+                    // revoked) fails this program like any other statement
+                    // failure; it never commits a response claiming a durable
+                    // flush that never reached disk.
+                    match tx.batch_execute(FLUSH_RECORD).await {
+                        Ok(_) => {}
+                        Err(e) => match e.into() {
+                            Attempt::Retry {
+                                #[cfg(feature = "telemetry")]
+                                detail,
+                            } => {
+                                #[cfg(feature = "telemetry")]
+                                if let Some(detail) = detail {
+                                    detail.emit("execute", _attempt + 2);
+                                }
+                                continue;
+                            }
+                            Attempt::Failed(e) => return Err(e),
+                        },
+                    }
                 }
                 match tx.commit().await {
                     Ok(()) => return Ok(r),
@@ -410,22 +429,26 @@ async fn execute_batch_inner(
             let Ok(request) = &requests[i] else { continue };
             let p = &programs[i];
             let achieved = achieved_durability(p);
-            let r = program(&tx, tenant, space, Some(&sp), p, request, "", achieved).await;
+            let mut r = program(&tx, tenant, space, Some(&sp), p, request, "", achieved).await;
+            // As in `execute_inner`: the commit of a read-only `durable`
+            // program carries the WAL record that flushes an earlier
+            // `fire_and_forget` tail; a replay's transaction carries no WAL
+            // at all, so it needs the record too. Written while the savepoint
+            // is still open: a record the server refuses (hot standby, EXECUTE
+            // revoked) fails only this program — the rollback below clears the
+            // aborted transaction, the rest of the batch still commits, and no
+            // response claims a durable flush that never happened.
+            if matches!(&r, Ok(resp) if needs_flush_record(p, achieved, resp.replayed))
+                && let Err(e) = tx.batch_execute(FLUSH_RECORD).await
+            {
+                r = Err(e.into());
+            }
             let undo = if r.is_ok() {
                 "RELEASE SAVEPOINT open"
             } else {
                 "ROLLBACK TO SAVEPOINT open; RELEASE SAVEPOINT open"
             };
             tx.batch_execute(undo).await.map_err(db)?;
-            if let Ok(resp) = &r
-                && needs_flush_record(p, achieved, resp.replayed)
-            {
-                // As in `execute_inner`: the commit of a read-only `durable`
-                // program carries the WAL record that flushes an earlier
-                // `fire_and_forget` tail; a replay's transaction carries no
-                // WAL at all, so it needs the record too.
-                tx.batch_execute(FLUSH_RECORD).await.map_err(db)?;
-            }
             match r {
                 Ok(resp) => done.push((i, Ok(resp))),
                 Err(Attempt::Failed(e)) => done.push((i, Err(e))),
