@@ -260,9 +260,10 @@ fn durable_survives_loss_of_local_storage() {
     assert!(deltas > bases, "bases {bases}, deltas {deltas}");
 }
 
-/// An interrupted restore redoes itself: a directory left in the way of the
-/// restored log fails the open loudly, and once it is gone the next open
-/// restores everything from the log again.
+/// An interrupted restore redoes itself: while the marker stands, an open
+/// whose restore hits a directory in the way of a restored file fails loudly;
+/// and once the way is clear, the marker makes the next open redo the whole
+/// restore from the log even though a stale database file stands in its way.
 #[test]
 fn interrupted_restore_is_redone() {
     let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(scratch("store")));
@@ -286,15 +287,25 @@ fn interrupted_restore_is_redone() {
         let (_keep, s) = local(&dir, Some(shipping(&store, 2)));
         s.blocking_execute("t", "s", &p).unwrap();
     }
-    // Local files vanish; a directory stands where the log belongs.
-    std::fs::remove_file(dir.join("74/73/space.db")).unwrap();
+    // Another restore died mid-flight: its marker stands, the local log is
+    // gone, and a directory blocks the name of the wal. The open fails loudly
+    // instead of half-restoring; the retry reaches the restore the marker
+    // forces, and fails at the blocked name.
     std::fs::remove_file(dir.join("74/73/space.db-log")).unwrap();
-    std::fs::create_dir(dir.join("74/73/space.db-log")).unwrap();
+    std::fs::write(dir.join("74/73/space.db.restoring"), b"").unwrap();
+    // The wal left over from the last session stands in the way.
+    let _ = std::fs::remove_file(dir.join("74/73/space.db-wal"));
+    let _ = std::fs::remove_file(dir.join("74/73/space.db-shm"));
+    std::fs::create_dir(dir.join("74/73/space.db-wal")).unwrap();
     {
         let (_keep, s) = local(&dir, Some(shipping(&store, 2)));
         assert!(s.blocking_execute("t", "s", &p).is_err());
     }
-    std::fs::remove_dir(dir.join("74/73/space.db-log")).unwrap();
+    // The way is clear, but a stale database file stands where the restore
+    // belongs. Without the marker the open would keep it; with it, the next
+    // open restores everything from the log again.
+    std::fs::remove_dir(dir.join("74/73/space.db-wal")).unwrap();
+    std::fs::write(dir.join("74/73/space.db"), b"stale".repeat(1024)).unwrap();
     let (_keep, s) = local(&dir, Some(shipping(&store, 2)));
     assert_eq!(drain_keys(&s, "d"), expect);
 }
