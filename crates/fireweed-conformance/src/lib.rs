@@ -235,6 +235,7 @@ macro_rules! suite {
             replayed_claims_reread_their_items,
             unmet_expectations_can_report_instead_of_rejecting,
             guards_look_up_other_objects_in_the_space,
+            negation_includes_null_comparisons,
             counts_read_an_index,
             expired_requests_are_refused_not_rerun,
             timestamps_are_rfc3339,

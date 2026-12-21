@@ -391,7 +391,7 @@ impl<'a> Obj<'a> {
                     .collect::<Result<Vec<_>>>()?
                     .join(" OR ")
             ),
-            RPred::Not(p) => format!("(NOT {})", self.pred(q, p)?),
+            RPred::Not(p) => format!("({} IS NOT TRUE)", self.pred(q, p)?),
             RPred::Cmp(op, a, b) => {
                 let op = match op {
                     CmpOp::Eq => "=",

@@ -935,6 +935,69 @@ statements:
     assert_eq!(r.results[1], json!({"matched": 1, "met": false}));
 }
 
+/// Negation includes unknown comparisons, even in a correlated lookup.
+pub fn negation_includes_null_comparisons<E: Harness>(e: &E) {
+    let lookup =
+        "{exists: {in: work, match: {key: {field: email}}, where: {not: {eq: [step, 1]}}}}";
+    let cases = [
+        (
+            "eq",
+            "{not: {eq: [step, 1]}}".into(),
+            &["a", "c", "d", "e"][..],
+        ),
+        (
+            "in",
+            "{not: {in: [step, [1, 3]]}}".into(),
+            &["a", "c", "d", "e"][..],
+        ),
+        ("exists", lookup.to_owned(), &["a", "c"][..]),
+        (
+            "not-exists",
+            format!("{{not: {lookup}}}"),
+            &["b", "d", "e"][..],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, predicate, expected) in cases {
+        let (mut c, sp) = setup(e, name);
+        let filter = format!("{{and: [{{eq: [campaign, candidate]}}, {predicate}]}}");
+        let r = run(
+            &mut c,
+            &sp,
+            &format!(
+                "request_id: negation
+statements:
+  - insert:
+      into: work
+      rows:
+        - {{key: a, campaign: candidate, email: inner-null}}
+        - {{key: b, campaign: candidate, email: inner-one, step: 1}}
+        - {{key: c, campaign: candidate, email: inner-two, step: 2}}
+        - {{key: d, campaign: candidate, email: absent}}
+        - {{key: e, campaign: candidate, step: 2}}
+        - {{key: inner-null}}
+        - {{key: inner-one, step: 1}}
+        - {{key: inner-two, step: 2}}
+  - select: {{from: work, where: {filter}, fields: [key], limit: 10}}
+  - update: {{target: work, where: {filter}, set: {{score: 1}}, limit: 10}}
+  - select: {{from: work, where: {{and: [{{eq: [campaign, candidate]}}, {{eq: [score, 1]}}]}}, fields: [key], limit: 10}}
+  - claim: {{from: work, where: {filter}, limit: 10, lease: 1m, worker: w}}
+"
+            ),
+        );
+        for (verb, index) in [("select", 1), ("update", 3), ("claim", 4)] {
+            let mut actual = keys(&r, index);
+            actual.sort();
+            if actual != expected {
+                wrong.push(format!(
+                    "{name} in {verb}: got {actual:?}, expected {expected:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Counts need no equality term when one index holds every column they read,
 /// and they count every row: no cap. Expired leases count as pending.
 pub fn counts_read_an_index<E: Harness>(e: &E) {
