@@ -243,6 +243,7 @@ macro_rules! suite {
             values_round_trip_by_type,
             aggregates_and_percentiles,
             body_paths_and_patches,
+            body_timestamp_paths_are_exact,
             null_patches_keep_the_body,
             patches_apply_in_order,
             sweep_deletes_what_retention_expired,

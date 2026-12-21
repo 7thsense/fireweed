@@ -1296,6 +1296,77 @@ statements:
     assert_eq!(rows(&r, 5), vec![json!({"body": {"only": true}})]);
 }
 
+/// A timestamp stored in a body compares as the exact instant it spells:
+/// offsets, lower-case markers, sub-millisecond digits, and instants before
+/// the epoch all land on the same microsecond `time::parse` reads.
+pub fn body_timestamp_paths_are_exact<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "exactpaths");
+    // Each case: how `at` is stored, that instant in UTC, and one microsecond
+    // later than it.
+    let cases = [
+        (
+            "2030-01-01T00:00:05Z",
+            "2030-01-01T00:00:05Z",
+            "2030-01-01T00:00:05.000001Z",
+        ),
+        (
+            "2030-01-01T00:00:05.123456Z",
+            "2030-01-01T00:00:05.123456Z",
+            "2030-01-01T00:00:05.123457Z",
+        ),
+        (
+            "2030-01-01T00:00:05.999600Z",
+            "2030-01-01T00:00:05.999600Z",
+            "2030-01-01T00:00:05.999601Z",
+        ),
+        (
+            "2030-01-01T00:00:05.000249Z",
+            "2030-01-01T00:00:05.000249Z",
+            "2030-01-01T00:00:05.000250Z",
+        ),
+        (
+            "2030-01-01T00:00:05.5+02:00",
+            "2029-12-31T22:00:05.5Z",
+            "2029-12-31T22:00:05.500001Z",
+        ),
+        (
+            "2030-01-01t00:00:05z",
+            "2030-01-01T00:00:05Z",
+            "2030-01-01T00:00:05.000001Z",
+        ),
+        (
+            "1969-12-31T23:59:59.5Z",
+            "1969-12-31T23:59:59.5Z",
+            "1969-12-31T23:59:59.500001Z",
+        ),
+    ];
+    let mut wrong = vec![];
+    for (i, (stored, at, later)) in cases.into_iter().enumerate() {
+        let r = run(
+            &mut c,
+            &sp,
+            &format!(
+                "request_id: t{i}\nstatements:\n  \
+                  - insert: {{into: work, rows: [{{key: p{i}, body: {{at: \"{stored}\"}}}}]}}\n  \
+                  - select: {{from: work, where: {{and: [{{eq: [key, p{i}]}}, {{eq: [{{path: /at, type: timestamp}}, \"{at}\"]}}]}}, aggregate: {{n: count}}, limit: 1}}\n  \
+                  - select: {{from: work, where: {{and: [{{eq: [key, p{i}]}}, {{lt: [{{path: /at, type: timestamp}}, \"{at}\"]}}]}}, aggregate: {{n: count}}, limit: 1}}\n  \
+                  - select: {{from: work, where: {{and: [{{eq: [key, p{i}]}}, {{lt: [{{path: /at, type: timestamp}}, \"{later}\"]}}]}}, aggregate: {{n: count}}, limit: 1}}\n"
+            ),
+        );
+        let n = |k: usize| rows(&r, k).first().and_then(|x| x["n"].as_i64());
+        if n(1) != Some(1) {
+            wrong.push(format!("{stored}: eq {at} gave {:?}", n(1)));
+        }
+        if n(2) != Some(0) {
+            wrong.push(format!("{stored}: lt {at} gave {:?}", n(2)));
+        }
+        if n(3) != Some(1) {
+            wrong.push(format!("{stored}: lt {later} gave {:?}", n(3)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A patch whose value is null writes a JSON null at its path and keeps the
 /// rest of the body, whether the null is a literal, a param or a path that
 /// isn't there.

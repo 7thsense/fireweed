@@ -300,9 +300,19 @@ impl<'a> Obj<'a> {
                     FieldType::Int => format!("CAST({a}.body ->> {path} AS INTEGER)"),
                     FieldType::Float => format!("CAST({a}.body ->> {path} AS REAL)"),
                     FieldType::Bool => format!("({a}.body ->> {path})"),
-                    FieldType::Timestamp => format!(
-                        "CAST(round((julianday({a}.body ->> {path}) - 2440587.5) * 86400000000.0) AS INTEGER)"
-                    ),
+                    FieldType::Timestamp => {
+                        // The exact microsecond the text spells, as
+                        // `time::parse` reads it: whole seconds through
+                        // `unixepoch` (offset included), then the fraction,
+                        // rounded to microseconds. `v` is inlined at each use.
+                        let v = format!("upper({a}.body ->> {path})");
+                        format!(
+                            "(unixepoch(substr({v},1,19) || ltrim(substr({v},20), '.0123456789')) * 1000000 \
+                             + CASE WHEN substr({v},20,1) = '.' \
+                               THEN CAST(round(CAST('0' || substr({v},20,7) AS REAL) * 1000000.0) AS INTEGER) \
+                               ELSE 0 END)"
+                        )
+                    }
                     FieldType::TextSet => format!(
                         "(SELECT json_group_array(value) FROM (SELECT DISTINCT value FROM json_each({a}.body -> {path}) ORDER BY value))"
                     ),
