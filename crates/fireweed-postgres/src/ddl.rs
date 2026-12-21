@@ -80,7 +80,9 @@ DECLARE i int;
 BEGIN
   j := coalesce(j, '{}'::jsonb);
   FOR i IN 1 .. coalesce(array_length(p, 1), 0) - 1 LOOP
-    IF jsonb_typeof(j #> p[1:i]) IS DISTINCT FROM 'object' THEN
+    -- A parent that is already an object or an array is kept as it is, so a
+    -- path can reach through an array element without destroying the array.
+    IF coalesce(jsonb_typeof(j #> p[1:i]), '') NOT IN ('object', 'array') THEN
       j := jsonb_set(j, p[1:i], '{}'::jsonb, true);
     END IF;
   END LOOP;
@@ -91,6 +93,11 @@ CREATE OR REPLACE FUNCTION fireweed.json_append(j jsonb, p text[], v jsonb, keep
     ELSE jsonb_path_query_array(a, '$[$from to last]', jsonb_build_object('from', greatest(jsonb_array_length(a) - keep, 0))) END)
   FROM (SELECT CASE WHEN jsonb_typeof(j #> p) = 'array' THEN j #> p ELSE '[]'::jsonb END || jsonb_build_array(v) AS a) x
 $$;
+-- Marks the catalog whose `json_set` keeps array parents; bump when the
+-- functions above change, so an installed catalog is reinstalled on the next
+-- apply_schema.
+CREATE OR REPLACE FUNCTION fireweed.catalog_json_set_v2() RETURNS boolean LANGUAGE sql IMMUTABLE AS
+$$ SELECT true $$;
 "#;
 
 pub fn schema_name(space_id: i64) -> String {

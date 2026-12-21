@@ -144,13 +144,17 @@ pub async fn apply_schema(
         .map_err(db)?;
     // Skip re-executing catalog DDL once installed so apply_schema never queues
     // ACCESS EXCLUSIVE locks on fireweed.spaces behind concurrent execute() calls.
+    // The marker function carries the catalog's function bodies: when they
+    // change, a released build replaces the marker so the next apply_schema
+    // reinstalls them instead of skipping.
     let catalog_ready: bool = tx
         .query_one(
             "SELECT EXISTS (
                SELECT 1 FROM information_schema.columns
                WHERE table_schema = 'fireweed' AND table_name = 'spaces' AND column_name = 'horizon'
              ) AND to_regproc('fireweed.open_space(text,text,text,text,timestamptz)') IS NOT NULL
-               AND to_regproc('fireweed.json_append(jsonb,text[],jsonb,integer)') IS NOT NULL",
+               AND to_regproc('fireweed.json_append(jsonb,text[],jsonb,integer)') IS NOT NULL
+               AND to_regprocedure('fireweed.catalog_json_set_v2()') IS NOT NULL",
             &[],
         )
         .await
@@ -211,6 +215,9 @@ pub async fn apply_schema(
             let old: Schema = serde_json::from_str(r.get::<_, &str>(1))
                 .map_err(|e| Error::Unavailable(format!("stored schema: {e}")))?;
             if &old == schema {
+                // Commit rather than drop: this transaction may have
+                // reinstalled an outdated catalog, and dropping rolls it back.
+                tx.commit().await.map_err(db)?;
                 return Ok(Applied {
                     version: old.version,
                     changed: false,

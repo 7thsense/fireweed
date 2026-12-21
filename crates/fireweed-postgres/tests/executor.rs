@@ -313,6 +313,89 @@ fn schema_creates_tables_and_indexes() {
     );
 }
 
+/// An existing database keeps its installed catalog functions across releases,
+/// so a fix to `fireweed.json_set` must be noticed by `apply_schema` instead
+/// of skipped: the old body replaced an array parent with `{}` and could not
+/// set through an array element. With the marker function gone, the next
+/// `apply_schema` reinstalls the catalog, which fixes `json_set` in place.
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn catalog_upgrade_fixes_json_set() {
+    // The catalog is rolled back below, so run away from the shared one.
+    let pg = Pg::require();
+    let url = pg.url;
+    let admin = {
+        let (c, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+        tokio::spawn(conn);
+        c
+    };
+    let db = space("catalog-upgrade");
+    admin
+        .batch_execute(&format!("CREATE DATABASE \"{db}\""))
+        .await
+        .unwrap();
+    let mut config: tokio_postgres::Config = url.parse().unwrap();
+    let (mut c, conn) = config.dbname(&db).connect(NoTls).await.unwrap();
+    let conn = tokio::spawn(conn);
+    let sp = space("upgrade");
+    let s: Schema = from_yaml(SCHEMA).unwrap();
+    fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
+        .await
+        .unwrap();
+
+    // Roll the install back to before the fix: the old body, no marker.
+    c.batch_execute(
+        r#"DROP FUNCTION IF EXISTS fireweed.catalog_json_set_v2();
+CREATE OR REPLACE FUNCTION fireweed.json_set(j jsonb, p text[], v jsonb) RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE i int;
+BEGIN
+  j := coalesce(j, '{}'::jsonb);
+  FOR i IN 1 .. coalesce(array_length(p, 1), 0) - 1 LOOP
+    IF jsonb_typeof(j #> p[1:i]) IS DISTINCT FROM 'object' THEN
+      j := jsonb_set(j, p[1:i], '{}'::jsonb, true);
+    END IF;
+  END LOOP;
+  RETURN jsonb_set(j, p, v, true);
+END $$;
+"#,
+    )
+    .await
+    .unwrap();
+
+    // Applying the unchanged schema again must reinstall the catalog, not
+    // skip it as ready.
+    let applied = fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
+        .await
+        .unwrap();
+    assert!(!applied.changed, "{applied:?}");
+
+    let fixed: bool = c
+        .query_one(
+            "SELECT fireweed.json_set('{\"items\":[\"a\",\"b\"]}'::jsonb, ARRAY['items','0'], '\"g\"'::jsonb) = '{\"items\":[\"g\",\"b\"]}'::jsonb",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(fixed, "json_set must set through an array element");
+    let appended: bool = c
+        .query_one(
+            "SELECT fireweed.json_append('{\"items\":[[\"a\"],[\"b\"]]}'::jsonb, ARRAY['items','0'], '\"z\"'::jsonb, NULL) = '{\"items\":[[\"a\",\"z\"],[\"b\"]]}'::jsonb",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(appended, "json_append must append inside an array element");
+
+    drop(c);
+    conn.await.unwrap().unwrap();
+    admin
+        .batch_execute(&format!("DROP DATABASE \"{db}\""))
+        .await
+        .unwrap();
+}
+
 /// An insert that waits on a concurrent insert of the same key reports the
 /// winner's id, not null.
 #[tokio::test]
