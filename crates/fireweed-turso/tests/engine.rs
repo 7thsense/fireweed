@@ -1336,3 +1336,242 @@ fn runtime_events_cover_blocking_async_and_sweep_without_user_values() {
         }
     }
 }
+
+/// Mixing a `fire_and_forget` write with a `durable` unrecorded read in one
+/// batch must fsync the commit before reporting `tracked` (or `durable`).
+#[test]
+fn batch_fsync_covers_fire_and_forget_write_with_durable_read() {
+    let s = engine(&scratch("batch-fsync"), None);
+    create(&s);
+
+    let write_prog = |id: &str, key: &str, durability: &str| -> Program {
+        serde_json::from_value(json!({
+            "request_id": id,
+            "issued_at": T0,
+            "durability": durability,
+            "statements": [{"insert": {"into": "work", "rows": [{"key": key}]}}],
+        }))
+        .unwrap()
+    };
+    let read_prog = |key: &str, durability: Option<&str>| -> Program {
+        let mut v = json!({
+            "statements": [{"select": {"from": "work", "where": {"eq": ["key", key]}, "fields": ["key"], "limit": 5}}]
+        });
+        if let Some(d) = durability {
+            v["durability"] = json!(d);
+        }
+        serde_json::from_value(v).unwrap()
+    };
+
+    // Solo fire_and_forget write skips fsync.
+    let solo = s
+        .blocking_execute(
+            "t",
+            "s",
+            &write_prog("faf-solo", "k-solo", "fire_and_forget"),
+        )
+        .unwrap();
+    assert_eq!(solo.durability, Some(Durability::FireAndForget));
+    assert_eq!(s.last_sync("t", "s").unwrap(), Some(false));
+
+    // Mixed batch: fire_and_forget write + durable unrecorded read must fsync.
+    let out = s
+        .blocking_execute_batch(
+            "t",
+            "s",
+            &[
+                write_prog("faf-mix", "k-mix", "fire_and_forget"),
+                read_prog("k-mix", Some("durable")),
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        out[0].as_ref().unwrap().durability,
+        Some(Durability::FireAndForget)
+    );
+    let r1 = out[1].as_ref().unwrap();
+    assert_eq!(r1.durability, Some(Durability::Tracked));
+    assert_eq!(r1.results[0].as_array().unwrap().len(), 1);
+    assert_eq!(s.last_sync("t", "s").unwrap(), Some(true));
+
+    // fire_and_forget write + plain unrecorded read skips fsync.
+    let out = s
+        .blocking_execute_batch(
+            "t",
+            "s",
+            &[
+                write_prog("faf-plain", "k-plain", "fire_and_forget"),
+                read_prog("k-plain", None),
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        out[0].as_ref().unwrap().durability,
+        Some(Durability::FireAndForget)
+    );
+    assert_eq!(out[1].as_ref().unwrap().durability, None);
+    assert_eq!(s.last_sync("t", "s").unwrap(), Some(false));
+
+    // fire_and_forget write + tracked write must fsync.
+    let out = s
+        .blocking_execute_batch(
+            "t",
+            "s",
+            &[
+                write_prog("faf-tracked", "k-faf-tr", "fire_and_forget"),
+                write_prog("tr-mix", "k-tr", "tracked"),
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        out[0].as_ref().unwrap().durability,
+        Some(Durability::FireAndForget)
+    );
+    assert_eq!(
+        out[1].as_ref().unwrap().durability,
+        Some(Durability::Tracked)
+    );
+    assert_eq!(s.last_sync("t", "s").unwrap(), Some(true));
+
+    // Read-only durable batch skips fsync.
+    let out = s
+        .blocking_execute_batch("t", "s", &[read_prog("k-mix", Some("durable"))])
+        .unwrap();
+    assert_eq!(
+        out[0].as_ref().unwrap().durability,
+        Some(Durability::Tracked)
+    );
+    assert_eq!(s.last_sync("t", "s").unwrap(), Some(false));
+}
+
+/// A batch with multiple `durable` programs waits for shipping at most once
+/// and reuses the result; failed durable members trigger no wait.
+#[test]
+fn batch_waits_at_most_once_for_durable_programs() {
+    let gate = Arc::new(Gate {
+        inner: DirLogStore::new(scratch("batch-wait-store")),
+        hold: AtomicBool::new(false),
+    });
+    let store: Arc<dyn LogStore> = gate.clone();
+    let mut s = shipping(&store, 1);
+    s.durable_wait = Duration::from_millis(200);
+    let (a, sa) = local(&scratch("batch-wait"), Some(s));
+    create(&sa);
+    let sh = a.shipper(&key()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while sh.flush().is_err() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let write_prog = |id: &str, key: &str, durability: &str| -> Program {
+        serde_json::from_value(json!({
+            "request_id": id,
+            "issued_at": T0,
+            "durability": durability,
+            "statements": [{"insert": {"into": "work", "rows": [{"key": key}]}}],
+        }))
+        .unwrap()
+    };
+    let read_prog = |key: &str, durability: Option<&str>| -> Program {
+        let mut v = json!({
+            "statements": [{"select": {"from": "work", "where": {"eq": ["key", key]}, "fields": ["key"], "limit": 5}}]
+        });
+        if let Some(d) = durability {
+            v["durability"] = json!(d);
+        }
+        serde_json::from_value(v).unwrap()
+    };
+
+    // Hold shipping: 6 durable items in one batch must wait once (~200ms), not 6 times (>= 1200ms).
+    gate.hold.store(true, Ordering::SeqCst);
+    let batch = vec![
+        write_prog("dw-0", "dw-0", "durable"),
+        write_prog("dw-1", "dw-1", "durable"),
+        write_prog("dw-2", "dw-2", "durable"),
+        read_prog("dw-0", Some("durable")),
+        read_prog("dw-1", Some("durable")),
+        read_prog("dw-2", Some("durable")),
+        write_prog("tw-0", "tw-0", "tracked"),
+        write_prog("fw-0", "fw-0", "fire_and_forget"),
+        read_prog("dw-0", None),
+    ];
+    let t0 = std::time::Instant::now();
+    let out = sa.blocking_execute_batch("t", "s", &batch).unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(700),
+        "batch waited {elapsed:?} instead of waiting at most once"
+    );
+    for (i, item) in out.iter().enumerate().take(6) {
+        assert_eq!(
+            item.as_ref().unwrap().durability,
+            Some(Durability::Tracked),
+            "item {i}"
+        );
+    }
+    assert_eq!(
+        out[6].as_ref().unwrap().durability,
+        Some(Durability::Tracked)
+    );
+    assert_eq!(
+        out[7].as_ref().unwrap().durability,
+        Some(Durability::FireAndForget)
+    );
+    assert_eq!(out[8].as_ref().unwrap().durability, None);
+    assert_eq!(sa.last_sync("t", "s").unwrap(), Some(true));
+
+    // Only failing program asked for durable: no wait should happen.
+    let t0 = std::time::Instant::now();
+    let out = sa
+        .blocking_execute_batch(
+            "t",
+            "s",
+            &[
+                write_prog("", "bad", "durable"),
+                write_prog("tw-1", "tw-1", "tracked"),
+            ],
+        )
+        .unwrap();
+    let elapsed = t0.elapsed();
+    assert!(matches!(out[0], Err(Error::Invalid(_))));
+    assert_eq!(
+        out[1].as_ref().unwrap().durability,
+        Some(Durability::Tracked)
+    );
+    assert!(
+        elapsed < Duration::from_millis(150),
+        "batch waited {elapsed:?} with no succeeding durable program"
+    );
+
+    // Resume shipping: mixed batch reaches Durable with fsync enabled.
+    gate.hold.store(false, Ordering::SeqCst);
+    let sh = a.shipper(&key()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while sh.flush().is_err() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = sa
+        .blocking_execute_batch(
+            "t",
+            "s",
+            &[
+                write_prog("fw-1", "fw-1", "fire_and_forget"),
+                read_prog("fw-1", Some("durable")),
+                write_prog("dw-3", "dw-3", "durable"),
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        out[0].as_ref().unwrap().durability,
+        Some(Durability::FireAndForget)
+    );
+    assert_eq!(
+        out[1].as_ref().unwrap().durability,
+        Some(Durability::Durable)
+    );
+    assert_eq!(
+        out[2].as_ref().unwrap().durability,
+        Some(Durability::Durable)
+    );
+    assert_eq!(sa.last_sync("t", "s").unwrap(), Some(true));
+}
