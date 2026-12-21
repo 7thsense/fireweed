@@ -43,6 +43,8 @@ mod executor;
 mod lane;
 mod lower;
 #[cfg(test)]
+mod open_test;
+#[cfg(test)]
 mod panic_test;
 mod record;
 mod run;
@@ -243,10 +245,21 @@ struct Shared {
     cfg: Config,
     spaces: Mutex<HashMap<SpaceKey, Arc<Mutex<OpenSpace>>>>,
     /// With [`ship::Ownership::Granted`], the spaces granted and their
-    /// epochs. Lock order: `spaces`, then `grants`.
+    /// epochs. Taken without the engine-wide `spaces` lock held.
     grants: Mutex<HashMap<SpaceKey, u64>>,
     /// Each open space's thread (see [`lane`]).
     lanes: Mutex<HashMap<SpaceKey, Arc<lane::Lane>>>,
+    /// Each space's open guard: one caller opens a space at a time, while
+    /// the engine-wide `spaces` lock stays free for other spaces
+    /// ([`Session::space`]).
+    opening: Mutex<HashMap<SpaceKey, Arc<Mutex<()>>>>,
+    /// Releases recorded per space: an open that raced one stands down at
+    /// publish instead of bringing the space back.
+    revoked: Mutex<HashMap<SpaceKey, u64>>,
+    /// Test-only hook delaying a space's open, keyed by space, so tests can
+    /// hold an open mid-flight without sleeping for seconds.
+    #[cfg(test)]
+    open_hook: Mutex<HashMap<SpaceKey, Arc<dyn Fn() + Send + Sync>>>,
     uploader: OnceLock<ship::Uploader>,
     checkpointer: OnceLock<Checkpointer>,
     abandoned: AtomicBool,
@@ -285,6 +298,10 @@ impl TursoExecutor {
                 spaces: Mutex::new(HashMap::new()),
                 grants: Mutex::new(HashMap::new()),
                 lanes: Mutex::new(HashMap::new()),
+                opening: Mutex::new(HashMap::new()),
+                revoked: Mutex::new(HashMap::new()),
+                #[cfg(test)]
+                open_hook: Mutex::new(HashMap::new()),
                 uploader: OnceLock::new(),
                 checkpointer: OnceLock::new(),
                 abandoned: AtomicBool::new(false),
@@ -369,6 +386,9 @@ impl TursoExecutor {
     /// (for example, a later owner fenced it); it is closed regardless.
     pub fn release(&self, key: &SpaceKey) -> Result<()> {
         check::space_ids(&key.tenant, &key.space)?;
+        // An open racing this release stands down at publish instead of
+        // bringing the space back (see [`Session::space`]).
+        *lock(&self.shared.revoked).entry(key.clone()).or_insert(0) += 1;
         lock(&self.shared.grants).remove(key);
         lock(&self.shared.lanes).remove(key);
         let Some(h) = lock(&self.shared.spaces).remove(key) else {
@@ -490,8 +510,42 @@ impl Session {
         if self.shared.abandoned.load(Ordering::Acquire) {
             return Err(Error::Unavailable("the engine was abandoned".into()));
         }
-        let mut m = lock(&self.shared.spaces);
-        if let Some(s) = m.get(key) {
+        if let Some(s) = lock(&self.shared.spaces).get(key) {
+            return Ok(Some(s.clone()));
+        }
+        // One caller opens a given space at a time, on its own guard, so the
+        // engine-wide `spaces` lock is never held across the open -- which can
+        // run long over a big table's layout upgrade -- and other spaces keep
+        // being served. Callers that arrive while the space opens wait on its
+        // guard and then find it published, or try the open themselves if it
+        // failed.
+        let guard = {
+            let mut guards = lock(&self.shared.opening);
+            guards
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let r = self.open_under_guard(key, create, &guard);
+        {
+            let mut guards = lock(&self.shared.opening);
+            if guards.get(key).is_some_and(|g| Arc::ptr_eq(g, &guard)) {
+                guards.remove(key);
+            }
+        }
+        r
+    }
+
+    /// Opens `key` while holding its open guard, and publishes it unless a
+    /// release ran during the open.
+    fn open_under_guard(
+        &self,
+        key: &SpaceKey,
+        create: bool,
+        guard: &Arc<Mutex<()>>,
+    ) -> Result<Option<Arc<Mutex<OpenSpace>>>> {
+        let _guard = lock(guard);
+        if let Some(s) = lock(&self.shared.spaces).get(key) {
             return Ok(Some(s.clone()));
         }
         // The epoch to hold the space at; a space this engine wasn't granted
@@ -508,6 +562,9 @@ impl Session {
                 }
             }
         };
+        // A release that runs during the open wins: the grant generation at
+        // publish is compared against this one.
+        let revoked = lock(&self.shared.revoked).get(key).copied().unwrap_or(0);
         let dir = self.path(key);
         let db_path = dir.join("space.db");
         if !create && !db_path.exists() {
@@ -520,7 +577,18 @@ impl Session {
             }
         }
         let s = Arc::new(Mutex::new(self.open_space(key, &dir, &db_path, epoch)?));
-        m.insert(key.clone(), s.clone());
+        if lock(&self.shared.revoked).get(key).copied().unwrap_or(0) != revoked {
+            // The grant ended mid-open: close what was opened without
+            // publishing it, as a release of an already-open space does.
+            let mut sp = lock(&s);
+            if let Some(sh) = &sp.shipper {
+                sh.abandon();
+            }
+            sp.close_db();
+            sp.lock = None;
+            return Err(DataPlaneError::NotGranted.into());
+        }
+        lock(&self.shared.spaces).insert(key.clone(), s.clone());
         Ok(Some(s))
     }
 
@@ -531,6 +599,10 @@ impl Session {
         db_path: &Path,
         epoch: Option<u64>,
     ) -> Result<OpenSpace> {
+        #[cfg(test)]
+        if let Some(hook) = lock(&self.shared.open_hook).get(key).cloned() {
+            hook();
+        }
         std::fs::create_dir_all(dir).map_err(io)?;
         let lock_file = File::options()
             .create(true)
