@@ -1100,10 +1100,12 @@ impl Session {
     }
 
     /// Writes back time-driven state and deletes what retention has
-    /// expired, at most `batch` rows per object (API-008 §Time). Blocks the
-    /// calling thread.
+    /// expired, at most `batch.min(MAX_SWEEP_BATCH)` rows per object
+    /// (API-008 §Time); a larger batch reports the number done so callers can
+    /// sweep again. Blocks the calling thread.
     pub fn blocking_sweep(&self, tenant: &str, space: &str, batch: u32) -> Result<Swept> {
         check::space_ids(tenant, space)?;
+        let batch = batch.min(check::MAX_SWEEP_BATCH);
         let key = SpaceKey::new(tenant, space);
         let (out, _) =
             self.transaction(&key, false, true, true, false, move |db, now, counters| {

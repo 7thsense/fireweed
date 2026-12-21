@@ -743,7 +743,10 @@ Time-driven transitions are lazy predicates over stored timestamps
 - Expired table rows (`expires_at <= now`) are invisible to reads and yield
   their keys to inserts.
 - `sweep(tenant, space, batch)` materializes expired lease states and
-  deletes up to `batch` rows per object past retention/expiry/horizon.
+  deletes up to `batch` rows per object past retention/expiry/horizon, capped
+  at `MAX_SWEEP_BATCH` (10,000) rows per object per call; a larger batch does
+  at most that many and reports the number done, so callers sweep again to
+  finish.
   Correctness never depends on when `sweep` runs.
 
 ## Durability

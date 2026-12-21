@@ -799,7 +799,8 @@ async fn program(
 }
 
 /// Writes back time-driven state and deletes what retention has expired,
-/// at most `batch` rows per object (API-008 §Time). Rows other
+/// at most `batch.min(MAX_SWEEP_BATCH)` rows per object (API-008 §Time); a
+/// larger batch reports the number done so callers can sweep again. Rows other
 /// transactions hold are skipped.
 pub async fn sweep(c: &mut Client, tenant: &str, space: &str, batch: u32) -> Result<Swept> {
     sweep_with_clock(c, tenant, space, batch, None).await
@@ -813,6 +814,7 @@ async fn sweep_with_clock(
     clock: Option<&Clock>,
 ) -> Result<Swept> {
     check::space_ids(tenant, space)?;
+    let batch = batch.min(check::MAX_SWEEP_BATCH);
     let (id, schema) = load(c, tenant, space).await?.ok_or(Error::SpaceNotFound)?;
     let sp = Space {
         id,

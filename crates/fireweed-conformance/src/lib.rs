@@ -252,6 +252,7 @@ macro_rules! suite {
             null_patches_keep_the_body,
             patches_apply_in_order,
             sweep_deletes_what_retention_expired,
+            sweep_caps_a_batch_above_the_limit,
             priority_desc_and_eligible_at,
             fenced_renew_updates_only_under_a_live_lease,
             renew_patches_fenced_and_version_checked,
