@@ -624,12 +624,20 @@ async fn durable_read_leaves_no_unflushed_fire_and_forget_wal() {
     let pg = Pg::require();
     let url = pg.url.clone();
 
-    /// Restores `wal_writer_delay` when dropped, even on panic. The work runs
-    /// on a fresh thread: this test's runtime is still active during unwind.
-    struct RestoreWalWriterDelay(String);
+    /// Restores `wal_writer_delay` to its previous value when dropped, even
+    /// on panic. The work runs on a fresh thread: this test's runtime is still
+    /// active during unwind.
+    struct RestoreWalWriterDelay {
+        url: String,
+        prev: String,
+    }
     impl Drop for RestoreWalWriterDelay {
         fn drop(&mut self) {
-            let url = self.0.clone();
+            let url = self.url.clone();
+            let restore = format!(
+                "ALTER SYSTEM SET wal_writer_delay = '{}'",
+                self.prev.replace('\'', "''")
+            );
             let outcome = std::thread::spawn(move || -> std::result::Result<(), String> {
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -641,9 +649,7 @@ async fn durable_read_leaves_no_unflushed_fire_and_forget_wal() {
                         Err(e) => return Err(e.to_string()),
                     };
                     tokio::spawn(conn);
-                    c.execute("ALTER SYSTEM RESET wal_writer_delay", &[])
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    c.execute(&restore, &[]).await.map_err(|e| e.to_string())?;
                     c.execute("SELECT pg_reload_conf()", &[])
                         .await
                         .map(|_| ())
@@ -658,15 +664,26 @@ async fn durable_read_leaves_no_unflushed_fire_and_forget_wal() {
             }
         }
     }
+    let prev: String;
     {
         let (admin, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
         tokio::spawn(conn);
+        // Remember the server's current delay so the test restores it rather
+        // than resetting it to the default.
+        prev = admin
+            .query_one("SHOW wal_writer_delay", &[])
+            .await
+            .unwrap()
+            .get(0);
         admin
             .execute("ALTER SYSTEM SET wal_writer_delay = '10s'", &[])
             .await
             .expect("raise wal_writer_delay (needs a superuser connection)");
         admin.execute("SELECT pg_reload_conf()", &[]).await.unwrap();
-        let _restore = RestoreWalWriterDelay(url.clone());
+        let _restore = RestoreWalWriterDelay {
+            url: url.clone(),
+            prev: prev.clone(),
+        };
 
         let (mut c, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
         tokio::spawn(conn);
@@ -721,7 +738,7 @@ async fn durable_read_leaves_no_unflushed_fire_and_forget_wal() {
             "the durable batch left the insert unflushed: {flush_after2} < {insert_pos2}"
         );
     }
-    // The server setting is back to its default.
+    // The server setting is back to the value it had before the test ran.
     let (c, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
     tokio::spawn(conn);
     let delay: String = c
@@ -729,7 +746,7 @@ async fn durable_read_leaves_no_unflushed_fire_and_forget_wal() {
         .await
         .unwrap()
         .get(0);
-    assert_eq!(delay, "200ms");
+    assert_eq!(delay, prev);
 }
 
 /// Commits one `fire_and_forget` insert and waits for its WAL tail to be
