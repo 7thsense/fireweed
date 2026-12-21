@@ -2213,6 +2213,11 @@ pub fn lower_action(
     action: &Json,
     invocation: &Invocation<'_>,
 ) -> Result<ActionLowering> {
+    refuse_queue_policy(action, "/action")?;
+    let effects = action.get("effects").and_then(Json::as_array);
+    for (i, effect) in effects.into_iter().flatten().enumerate() {
+        refuse_queue_policy(effect, &format!("/action/effects/{i}"))?;
+    }
     let mut normalized = action.clone();
     if let Some(obj) = normalized.as_object_mut()
         && !obj.contains_key("id")
@@ -2242,6 +2247,36 @@ pub fn lower_action(
 }
 
 // ------------------------------------------------ fireweed.actions extension
+
+/// Refuses a `queue_policy` on an action, program or effect object, whether
+/// it is the object's `kind`, a `queue_policy` member or its
+/// `fireweed.actions` extension payload.
+///
+/// ADR-028 §3 names the policy's values but not what it applies to or what it
+/// overrides, so none of them is lowered. Dropping one would run the
+/// mutation under another `leased` or `step_by` rule than the caller asked
+/// for.
+fn refuse_queue_policy(value: &Json, path: &str) -> Result<()> {
+    let kind_is_policy = |v: &Json| v.get("kind").and_then(Json::as_str) == Some("queue_policy");
+    let at = if kind_is_policy(value) {
+        "/kind"
+    } else if value.get("queue_policy").is_some() {
+        "/queue_policy"
+    } else if value
+        .pointer("/extensions/fireweed.actions")
+        .is_some_and(kind_is_policy)
+    {
+        "/extensions/fireweed.actions"
+    } else {
+        return Ok(());
+    };
+    Err(problem(
+        "QUEUE_POLICY_UNSUPPORTED",
+        format!("{path}{at}"),
+        "queue_policy is not lowered: ADR-028 does not say which statements it applies to; \
+         set leased or step_by on an API-008 update or delete",
+    ))
+}
 
 /// One effect in a [`FireweedActionProgram`]: either a portable UMF
 /// [`ir::ActionEffect`] or a Fireweed `fireweed.actions` queue/lease effect.
@@ -2274,6 +2309,7 @@ impl FireweedEffect {
     /// `renew`, `pause`, and `resume` to Fireweed's typed DSL structs and all
     /// portable kinds to [`ir::ActionEffect`].
     pub fn from_json(value: &Json) -> Result<Self> {
+        refuse_queue_policy(value, "")?;
         let obj = value
             .as_object()
             .ok_or_else(|| problem("UMF_ACTION", "", "effect must be a JSON object"))?;
@@ -2376,6 +2412,7 @@ pub struct FireweedActionProgram {
 impl FireweedActionProgram {
     /// Parses a [`FireweedActionProgram`] from JSON.
     pub fn from_json(value: &Json) -> Result<Self> {
+        refuse_queue_policy(value, "")?;
         let obj = value
             .as_object()
             .ok_or_else(|| problem("UMF_ACTION", "", "program must be a JSON object"))?;

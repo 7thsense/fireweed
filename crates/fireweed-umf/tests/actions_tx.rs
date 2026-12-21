@@ -1457,3 +1457,115 @@ fn claim_effect_json_uses_queue_not_from() {
         "program JSON leaks \"from\": {text}"
     );
 }
+
+// ------------------------------------------------------------- queue_policy
+
+/// ADR-028 names `queue_policy` and its values but not what a policy applies
+/// to, so every spelling of it is refused instead of being dropped.
+fn refuses_queue_policy(backend: &mut dyn TxBackend) {
+    let records = json!({
+        "entries": {"key": ["id"], "fields": {"id": "text", "week": "text"}}
+    });
+    let schema = schema_from_records(
+        &records,
+        Some(&json!({"entries": ["week"]})),
+        86_400_000,
+        false,
+    )
+    .expect("schema from records");
+    let space = fresh_space("queue-policy");
+    backend.apply_schema(&space, &schema);
+
+    backend.set_now("2026-01-15T12:00:00Z");
+    let mut invoke = ir::InvokeRequest {
+        key: Some("seed".to_owned()),
+        issued_at: Some("2026-01-15T12:00:00Z".to_owned()),
+        inputs: BTreeMap::new(),
+        cursor: None,
+    };
+    let seed = FireweedActionProgram::from_json(&json!({"id": "seed", "effects": [
+        {"id": "i", "kind": "insert", "record": "entries",
+         "rows": [{"id": "e1", "week": "w-1"}], "on_conflict": "reject"}
+    ]}))
+    .expect("seed program");
+    let seed = lower_fireweed_action(&schema, &seed, &invoke).expect("lower seed");
+    backend.execute(&space, &seed.program).expect("seed rows");
+
+    let delete = json!({"id": "d", "kind": "delete", "record": "entries",
+                        "where": {"eq": ["week", "w-1"]}, "limit": 10});
+    let with = |base: &Json, name: &str, value: Json| {
+        let mut out = base.clone();
+        out[name] = value;
+        out
+    };
+
+    let mut policies = vec![json!({"kind": "queue_policy"})];
+    for leased in ["skip", "preserve", "break", "any"] {
+        policies.push(json!({"kind": "queue_policy", "leased": leased}));
+    }
+    for step_by in ["id", "key"] {
+        policies.push(json!({"kind": "queue_policy", "step_by": step_by}));
+    }
+
+    let inputs = serde_json::Map::new();
+    let invocation = fireweed_umf::actions::Invocation {
+        caller_key: "k-1",
+        issued_at: "2026-01-15T12:00:00Z",
+        inputs: &inputs,
+        cursor: None,
+        durability: None,
+    };
+
+    invoke.key = Some("accepted".to_owned());
+
+    for policy in policies {
+        let extensions = json!({"fireweed.actions": policy});
+        let program = json!({"id": "p", "effects": [delete]});
+        let programs = [
+            with(&program, "queue_policy", policy.clone()),
+            with(&program, "extensions", extensions.clone()),
+            json!({"id": "p", "effects": [with(&delete, "queue_policy", policy.clone())]}),
+            json!({"id": "p", "effects": [with(&delete, "extensions", extensions.clone())]}),
+            json!({"id": "p", "effects": [policy, delete]}),
+        ];
+        for value in programs {
+            match FireweedActionProgram::from_json(&value) {
+                Err(e) => assert_eq!(e.codes(), vec!["QUEUE_POLICY_UNSUPPORTED"], "{value}"),
+                Ok(accepted) => {
+                    let lowered = lower_fireweed_action(&schema, &accepted, &invoke)
+                        .expect("lower accepted program");
+                    backend.execute(&space, &lowered.program).expect("execute");
+                    panic!(
+                        "{value} was accepted and run; {} rows left of 1",
+                        count_table(backend, &space, "entries")
+                    );
+                }
+            }
+        }
+
+        let action = json!({"effects": [delete]});
+        for value in [
+            with(&action, "queue_policy", policy.clone()),
+            with(&action, "extensions", extensions.clone()),
+            json!({"effects": [with(&delete, "queue_policy", policy.clone())]}),
+            json!({"effects": [with(&delete, "extensions", extensions.clone())]}),
+            json!({"effects": [policy]}),
+        ] {
+            let err = fireweed_umf::actions::lower_action(&schema, &value, &invocation)
+                .expect_err("queue_policy is refused by lower_action");
+            assert_eq!(err.codes(), vec!["QUEUE_POLICY_UNSUPPORTED"], "{value}");
+        }
+    }
+    assert_eq!(count_table(backend, &space, "entries"), 1);
+}
+
+#[test]
+fn turso_refuses_queue_policy() {
+    refuses_queue_policy(&mut TursoBackend::open(false));
+}
+
+#[test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+fn postgres_refuses_queue_policy() {
+    refuses_queue_policy(&mut PgBackend::require());
+}

@@ -147,3 +147,8 @@ direct API-008 statements (`update` / `delete` `leased` and `step_by`). The
 package declares no `select` or percentile schema: the `percentiles` aggregate
 extension remains expressible only as a direct API-008 statement (`select`
 aggregates with `{percentile: [field, p]}`).
+
+`FireweedActionProgram::from_json`, `FireweedEffect::from_json` and
+`lower_action` refuse a `queue_policy` with `QUEUE_POLICY_UNSUPPORTED`, whether
+it is an effect `kind`, a `queue_policy` member or a `fireweed.actions`
+extension payload on the action, program or effect.
