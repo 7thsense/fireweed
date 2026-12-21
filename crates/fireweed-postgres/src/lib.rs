@@ -286,15 +286,7 @@ async fn execute_inner(
         let tx = c.transaction().await.map_err(db)?;
         match program(&tx, tenant, space, None, p, &request, &settings, achieved).await {
             Ok(r) => {
-                // A read-only `durable` program's commit flushes nothing on its
-                // own, so it ends with a WAL record that drags any earlier
-                // `fire_and_forget` tail up to disk (design: §Durability). A
-                // replay writes no WAL at all, so it needs the record too.
-                if needs_flush_record(p, achieved, r.replayed) {
-                    // A record the server refuses (hot standby, EXECUTE
-                    // revoked) fails this program like any other statement
-                    // failure; it never commits a response claiming a durable
-                    // flush that never reached disk.
+                if achieved == Some(Durability::Durable) {
                     match tx.batch_execute(FLUSH_RECORD).await {
                         Ok(_) => {}
                         Err(e) => match e.into() {
@@ -397,10 +389,12 @@ async fn execute_batch_inner(
         let any_durable = pending
             .iter()
             .any(|&i| achieved_durability(&programs[i]) == Some(Durability::Durable));
-        let any_write = pending.iter().any(|&i| program_writes(&programs[i]));
+        let any_async = pending
+            .iter()
+            .any(|&i| achieved_durability(&programs[i]) == Some(Durability::FireAndForget));
         let sync = if any_durable {
             SyncCommit::ForceOn
-        } else if any_write {
+        } else if any_async {
             SyncCommit::Off
         } else {
             SyncCommit::Leave
@@ -430,15 +424,10 @@ async fn execute_batch_inner(
             let p = &programs[i];
             let achieved = achieved_durability(p);
             let mut r = program(&tx, tenant, space, Some(&sp), p, request, "", achieved).await;
-            // As in `execute_inner`: the commit of a read-only `durable`
-            // program carries the WAL record that flushes an earlier
-            // `fire_and_forget` tail; a replay's transaction carries no WAL
-            // at all, so it needs the record too. Written while the savepoint
-            // is still open: a record the server refuses (hot standby, EXECUTE
-            // revoked) fails only this program — the rollback below clears the
-            // aborted transaction, the rest of the batch still commits, and no
-            // response claims a durable flush that never happened.
-            if matches!(&r, Ok(resp) if needs_flush_record(p, achieved, resp.replayed))
+            // Keep the record inside the savepoint so a failed emit rolls back
+            // only its program.
+            if r.is_ok()
+                && achieved == Some(Durability::Durable)
                 && let Err(e) = tx.batch_execute(FLUSH_RECORD).await
             {
                 r = Err(e.into());
@@ -486,31 +475,15 @@ async fn execute_batch_inner(
         .collect())
 }
 
-fn program_writes(p: &Program) -> bool {
-    p.request_id.is_some() || p.statements.iter().any(fireweed_dsl::Statement::writes)
-}
-
-/// The WAL record a read-only `durable` program ends its transaction with
-/// (docs/helix/02-design/postgres-executor.md §Durability): a read-only
-/// commit writes no WAL and flushes nothing, so without this record an
-/// earlier `fire_and_forget` commit could still be unflushed when the
-/// response reports `durable`. The message is transactional, so a rollback
-/// drops it along with the program's work.
-const FLUSH_RECORD: &str = "SELECT pg_logical_emit_message(true, 'fireweed', '')";
-
-/// Whether a program's transaction must end with [`FLUSH_RECORD`]: a program
-/// asking for `durable` whose transaction would otherwise carry no WAL. A
-/// read-only one writes nothing itself; a replay of any program re-runs no
-/// statements and rewrites no request record, so its commit flushes nothing
-/// either without the record.
-fn needs_flush_record(p: &Program, achieved: Option<Durability>, replayed: bool) -> bool {
-    achieved == Some(Durability::Durable) && (replayed || !program_writes(p))
-}
+// Each durable program emits a transactional WAL record so the commit flushes
+// any earlier fire-and-forget WAL, even when the program itself changed no rows.
+const FLUSH_RECORD: &str = "SELECT pg_catalog.pg_logical_emit_message(true, 'fireweed', '')";
 
 /// Achieved durability on PostgreSQL (API-008 §Durability, ADR-027 D73):
 /// unrecorded read-only programs report `None` unless they ask for `durable`.
+/// A mutating statement gets write durability even if it affects zero rows.
 fn achieved_durability(p: &Program) -> Option<Durability> {
-    if !program_writes(p) {
+    if p.request_id.is_none() && !p.statements.iter().any(fireweed_dsl::Statement::writes) {
         return match p.durability {
             Some(Durability::Durable) => Some(Durability::Durable),
             _ => None,
@@ -551,9 +524,9 @@ fn setup(sync: SyncCommit, clock: Option<&Clock>) -> Result<String> {
         // `remote_apply`. `set_config(..., true)` is this transaction's own
         // `SET LOCAL`.
         SyncCommit::ForceOn => s.push_str(concat!(
-            " SELECT set_config('synchronous_commit', CASE WHEN ",
-            "current_setting('synchronous_commit') = 'off' THEN 'on' ",
-            "ELSE current_setting('synchronous_commit') END, true);"
+            " SELECT pg_catalog.set_config('synchronous_commit', CASE WHEN ",
+            "pg_catalog.current_setting('synchronous_commit') = 'off' THEN 'on' ",
+            "ELSE pg_catalog.current_setting('synchronous_commit') END, true);"
         )),
         SyncCommit::Leave => {}
     }
