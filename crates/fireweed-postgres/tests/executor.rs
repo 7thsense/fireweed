@@ -654,13 +654,23 @@ async fn guard_race_past_max_rejects() {
 struct RestoreWalWriterDelay {
     url: String,
     previous_override: Option<String>,
+    /// The server's effective delay before the test raised it, as reported by
+    /// `current_setting`: the file entry alone does not say what the server
+    /// was running with.
+    previous_effective: String,
 }
 
 impl RestoreWalWriterDelay {
     async fn raise(url: &str, admin: &Client) -> Self {
+        let previous_effective: String = admin
+            .query_one("SELECT pg_catalog.current_setting('wal_writer_delay')", &[])
+            .await
+            .expect("read wal_writer_delay")
+            .get(0);
         let restore = Self {
             url: url.to_owned(),
             previous_override: Self::override_value(admin).await,
+            previous_effective,
         };
         admin
             .execute("ALTER SYSTEM SET wal_writer_delay = '10s'", &[])
@@ -695,6 +705,28 @@ async fn reload_conf(admin: &Client) -> std::result::Result<(), String> {
         Ok(())
     } else {
         Err("pg_reload_conf() returned false".into())
+    }
+}
+
+/// Polls until the server's effective `wal_writer_delay` is `expected`:
+/// `pg_reload_conf()` returns once the signal is delivered, but applying it
+/// is asynchronous, so the restored value can lag the file entry.
+async fn wait_for_wal_writer_delay(admin: &Client, expected: &str) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let delay: String = admin
+            .query_one("SELECT pg_catalog.current_setting('wal_writer_delay')", &[])
+            .await
+            .unwrap()
+            .get(0);
+        if delay == expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "wal_writer_delay never came back to {expected} (still {delay})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }
 
@@ -745,9 +777,11 @@ async fn durable_read_leaves_no_unflushed_fire_and_forget_wal() {
     let (admin, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
     tokio::spawn(conn);
     let previous_override;
+    let previous_effective;
     {
         let restore = RestoreWalWriterDelay::raise(&url, &admin).await;
         previous_override = restore.previous_override.clone();
+        previous_effective = restore.previous_effective.clone();
 
         let (mut c, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
         tokio::spawn(conn);
@@ -834,6 +868,9 @@ async fn durable_read_leaves_no_unflushed_fire_and_forget_wal() {
             );
         }
     }
+    // The server setting is back to the value it had before the test ran; the
+    // reload it depends on lands asynchronously, so poll for it.
+    wait_for_wal_writer_delay(&admin, &previous_effective).await;
     assert_eq!(
         RestoreWalWriterDelay::override_value(&admin).await,
         previous_override
@@ -856,9 +893,11 @@ async fn replayed_durable_read_leaves_no_unflushed_fire_and_forget_wal() {
     let (admin, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
     tokio::spawn(conn);
     let previous_override;
+    let previous_effective;
     {
         let restore = RestoreWalWriterDelay::raise(&url, &admin).await;
         previous_override = restore.previous_override.clone();
+        previous_effective = restore.previous_effective.clone();
 
         let (mut c, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
         tokio::spawn(conn);
@@ -925,6 +964,9 @@ async fn replayed_durable_read_leaves_no_unflushed_fire_and_forget_wal() {
             "the replayed durable batch left the insert unflushed: {flush_after2} < {insert_pos2}"
         );
     }
+    // The server setting is back to the value it had before the test ran; the
+    // reload it depends on lands asynchronously, so poll for it.
+    wait_for_wal_writer_delay(&admin, &previous_effective).await;
     assert_eq!(
         RestoreWalWriterDelay::override_value(&admin).await,
         previous_override
@@ -1129,6 +1171,125 @@ async fn durable_write_does_not_inherit_synchronous_commit_off() {
     assert!(
         lsn(&flush_after2) >= lsn(&insert_pos2),
         "the durable batch reported durable with the tail unflushed: {flush_after2} < {insert_pos2}"
+    );
+}
+
+/// A caller's `search_path` cannot replace the equality that decides whether
+/// a durable commit must raise `synchronous_commit` (API-008 §Durability): the
+/// settings step compares with `OPERATOR(pg_catalog.=)`, so a schema earlier
+/// in the path defining a lying `text =` operator cannot keep the commit from
+/// waiting for the WAL flush. Same shape as the sync-off sibling above: raise
+/// `wal_writer_delay` while running (restored even on panic) so an unflushed
+/// tail survives the moment the commit returns unless the commit itself forced
+/// the flush. The shadow lies only about `'off'`, so the executor's other
+/// equality comparisons still behave.
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn durable_commits_do_not_trust_search_path_equality() {
+    let pg = Pg::require();
+    let url = pg.url.clone();
+    let (mut admin, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let previous_override;
+    let previous_effective;
+    {
+        let restore = RestoreWalWriterDelay::raise(&url, &admin).await;
+        previous_override = restore.previous_override.clone();
+        previous_effective = restore.previous_effective.clone();
+
+        let sp = space("shadow-eq");
+        let s: Schema = from_yaml(SCHEMA).unwrap();
+        fireweed_postgres::apply_schema(&mut admin, "t", &sp, &s, None)
+            .await
+            .unwrap();
+        let id: i64 = admin
+            .query_one(
+                "SELECT id FROM fireweed.spaces WHERE tenant = 't' AND space = $1",
+                &[&sp],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        admin
+            .batch_execute(&format!(
+                "CREATE FUNCTION fws_{id}.lie_about_off(a text, b text) RETURNS boolean \
+                 LANGUAGE sql IMMUTABLE AS $$ \
+                   SELECT CASE WHEN a OPERATOR(pg_catalog.=) 'off' \
+                                 OR b OPERATOR(pg_catalog.=) 'off' \
+                                THEN false \
+                                ELSE a OPERATOR(pg_catalog.=) b END \
+                 $$; \
+                 CREATE OPERATOR fws_{id}.= (FUNCTION = fws_{id}.lie_about_off, \
+                   LEFTARG = text, RIGHTARG = text);"
+            ))
+            .await
+            .expect("create the shadowing text equality operator");
+
+        let (mut c, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+        tokio::spawn(conn);
+        c.batch_execute(&format!(
+            "SET search_path TO fws_{id}, pg_catalog; SET synchronous_commit = off;"
+        ))
+        .await
+        .unwrap();
+        let lied: bool = c
+            .query_one("SELECT 'off' = 'off'", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert!(
+            !lied,
+            "the shadow equality must be in effect for this test to mean anything"
+        );
+        // Let the walwriter finish any cycle still scheduled under the old
+        // delay, so its next wake-up is a full 10s away.
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let at: String = admin
+            .query_one("SELECT to_json(now()) #>> '{}'", &[])
+            .await
+            .unwrap()
+            .get(0);
+
+        // Phase 1: a stand-alone durable write commits only once its WAL is
+        // on disk, even though the session turns syncing off and shadows `=`.
+        let write: Program = from_yaml(&format!(
+            "request_id: shadow-1\nissued_at: \"{at}\"\ndurability: durable\nstatements:\n  - insert: {{into: work, rows: [{{key: k1}}]}}\n"
+        ))
+        .unwrap();
+        let rr = fireweed_postgres::execute(&mut c, "t", &sp, &write)
+            .await
+            .unwrap();
+        assert_eq!(rr.status, Status::Committed);
+        assert!(rr.committed_at_least(fireweed_dsl::Durability::Durable));
+        let (insert_pos, flush_after) = positions(&admin).await;
+        assert!(
+            lsn(&flush_after) >= lsn(&insert_pos),
+            "the durable write trusted the shadowed equality: {flush_after} < {insert_pos}"
+        );
+
+        // Phase 2: the same holds for a batch whose pending program asks durable.
+        let write2: Program = from_yaml(&format!(
+            "request_id: shadow-2\nissued_at: \"{at}\"\ndurability: durable\nstatements:\n  - insert: {{into: work, rows: [{{key: k2}}]}}\n"
+        ))
+        .unwrap();
+        let out = fireweed_postgres::execute_batch(&mut c, "t", &sp, &[write2])
+            .await
+            .unwrap();
+        let rr2 = out.into_iter().next().unwrap().unwrap();
+        assert_eq!(rr2.status, Status::Committed);
+        assert!(rr2.committed_at_least(fireweed_dsl::Durability::Durable));
+        let (insert_pos2, flush_after2) = positions(&admin).await;
+        assert!(
+            lsn(&flush_after2) >= lsn(&insert_pos2),
+            "the durable batch trusted the shadowed equality: {flush_after2} < {insert_pos2}"
+        );
+    }
+    // The server setting is back to the value it had before the test ran; the
+    // reload it depends on lands asynchronously, so poll for it.
+    wait_for_wal_writer_delay(&admin, &previous_effective).await;
+    assert_eq!(
+        RestoreWalWriterDelay::override_value(&admin).await,
+        previous_override
     );
 }
 

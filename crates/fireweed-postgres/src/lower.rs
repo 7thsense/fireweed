@@ -200,9 +200,10 @@ impl Obj {
 
     /// A new version for a written row. Versions come from one sequence
     /// per space, so they never repeat, even after a delete and a reinsert
-    /// with the same key (ADR-027 D61).
+    /// with the same key (ADR-027 D61). The call is schema-qualified so a
+    /// caller's `search_path` cannot replace it.
     pub fn next_version(&self) -> String {
-        format!("nextval('\"{}\".fw_versions')", self.schema_name)
+        format!("pg_catalog.nextval('\"{}\".fw_versions')", self.schema_name)
     }
 
     /// Rows that are live: a row of an expiring table past its expiry is

@@ -304,6 +304,9 @@ async fn execute_inner(
                         },
                     }
                 }
+                if matches!(sync, SyncCommit::ForceOn) {
+                    tx.batch_execute(FORCE_SYNC_ON).await.map_err(db)?;
+                }
                 match tx.commit().await {
                     Ok(()) => return Ok(r),
                     Err(e) if retryable(&e) => {
@@ -454,6 +457,9 @@ async fn execute_batch_inner(
                 }
             }
         }
+        if matches!(sync, SyncCommit::ForceOn) {
+            tx.batch_execute(FORCE_SYNC_ON).await.map_err(db)?;
+        }
         match tx.commit().await {
             Ok(()) => {
                 done.into_iter().for_each(|(i, r)| out[i] = Some(r));
@@ -478,6 +484,19 @@ async fn execute_batch_inner(
 // Each durable program emits a transactional WAL record so the commit flushes
 // any earlier fire-and-forget WAL, even when the program itself changed no rows.
 const FLUSH_RECORD: &str = "SELECT pg_catalog.pg_logical_emit_message(true, 'fireweed', '')";
+
+/// Raises an inherited `synchronous_commit = off` to `on` so a durable commit
+/// waits for the WAL flush (API-008 §Durability), keeping stronger values such
+/// as `remote_apply`. Run immediately before COMMIT, after every program
+/// statement, so nothing executed earlier can undo it; `set_config(..., true)`
+/// is this transaction's own `SET LOCAL`. The comparison is spelled
+/// `OPERATOR(pg_catalog.=)` because a caller's `search_path` may place a lying
+/// `text =` operator ahead of the catalog.
+const FORCE_SYNC_ON: &str = concat!(
+    "SELECT pg_catalog.set_config('synchronous_commit', CASE WHEN ",
+    "pg_catalog.current_setting('synchronous_commit') OPERATOR(pg_catalog.=) 'off' THEN 'on' ",
+    "ELSE pg_catalog.current_setting('synchronous_commit') END, true);"
+);
 
 /// Achieved durability on PostgreSQL (API-008 §Durability, ADR-027 D73):
 /// unrecorded read-only programs report `None` unless they ask for `durable`.
@@ -518,17 +537,9 @@ fn setup(sync: SyncCommit, clock: Option<&Clock>) -> Result<String> {
     );
     match sync {
         SyncCommit::Off => s.push_str(" SET LOCAL synchronous_commit = off;"),
-        // A durable commit must not inherit `synchronous_commit = off` from
-        // its role or the server and report durable before the WAL is flushed:
-        // raise an `off` to `on`, keeping stronger values such as
-        // `remote_apply`. `set_config(..., true)` is this transaction's own
-        // `SET LOCAL`.
-        SyncCommit::ForceOn => s.push_str(concat!(
-            " SELECT pg_catalog.set_config('synchronous_commit', CASE WHEN ",
-            "pg_catalog.current_setting('synchronous_commit') = 'off' THEN 'on' ",
-            "ELSE pg_catalog.current_setting('synchronous_commit') END, true);"
-        )),
-        SyncCommit::Leave => {}
+        // [`SyncCommit::ForceOn`] applies [`FORCE_SYNC_ON`] immediately before
+        // COMMIT instead, so nothing the program statements ran can undo it.
+        SyncCommit::ForceOn | SyncCommit::Leave => {}
     }
     clock_setting(s, clock)
 }
