@@ -8,6 +8,8 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 ## [Unreleased]
 
+- The `fireweed` command now refuses an input line longer than 16 MiB instead
+  of reading it whole; earlier requests are answered before the run fails.
 - Added default-off `telemetry` features to PostgreSQL and Turso executors and
   the `fireweed` facade, emitting anonymous runtime tracing events to a
   host-installed subscriber. PostgreSQL cancellation telemetry is locale-independent.

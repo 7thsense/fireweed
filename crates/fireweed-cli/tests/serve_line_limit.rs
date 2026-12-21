@@ -5,6 +5,7 @@
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::thread;
+use std::time::Duration;
 
 /// Mirrors `MAX_LINE_BYTES` in the binary; the limit is not exported.
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
@@ -36,17 +37,22 @@ fn serve_answers_earlier_lines_then_fails_on_an_oversized_one() {
     )
     .unwrap();
 
-    // Two independent schema requests — they answer in either order — then a
-    // line one byte past the limit, which must fail the run.
+    // Many cheap schema requests, then a line one byte past the limit, which
+    // must fail the run only after every earlier request is answered. Their
+    // responses overflow the stdout pipe, which is read late, so a run that
+    // did not drain its writer would lose some of them.
+    const REQUESTS: i64 = 3000;
     let mut input: Vec<u8> = Vec::new();
-    input.extend_from_slice(
-        br#"{"id": 1, "op": "apply_schema", "space": "one", "schema": {"version": 1}}"#,
-    );
-    input.push(b'\n');
-    input.extend_from_slice(
-        br#"{"id": 2, "op": "apply_schema", "space": "two", "schema": {"version": 1}}"#,
-    );
-    input.push(b'\n');
+    for id in 1..=REQUESTS {
+        let space = if id % 2 == 0 { "two" } else { "one" };
+        input.extend_from_slice(
+            format!(
+                r#"{{"id": {id}, "op": "apply_schema", "space": "{space}", "schema": {{"version": 1}}}}"#
+            )
+            .as_bytes(),
+        );
+        input.push(b'\n');
+    }
     input.extend_from_slice(&vec![b'q'; MAX_LINE_BYTES + 1]);
     input.push(b'\n');
 
@@ -69,6 +75,7 @@ fn serve_answers_earlier_lines_then_fails_on_an_oversized_one() {
         let _ = stdin.flush();
     });
     let out_reader = thread::spawn(move || {
+        thread::sleep(Duration::from_secs(3));
         let mut stdout = stdout;
         let mut s = String::new();
         stdout.read_to_string(&mut s).unwrap();
@@ -86,15 +93,17 @@ fn serve_answers_earlier_lines_then_fails_on_an_oversized_one() {
     let status = child.wait().unwrap();
 
     assert_eq!(status.code(), Some(1));
-    // The two earlier lines were answered; the oversized line was not.
+    // Every earlier line was answered; the oversized line was not.
     let responses: Vec<serde_json::Value> = out
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(responses.len(), 2);
+    assert_eq!(responses.len() as i64, REQUESTS);
+    let mut ids = std::collections::BTreeSet::new();
     for v in &responses {
         let id = v["id"].as_i64().unwrap();
-        assert!(matches!(id, 1 | 2), "unexpected response id {id}");
+        assert!((1..=REQUESTS).contains(&id), "unexpected response id {id}");
+        assert!(ids.insert(id), "response id {id} answered twice");
         assert!(v.get("ok").is_some(), "response {v} carries an error");
         assert!(v.get("error").is_none(), "response {v} carries an error");
     }
