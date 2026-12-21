@@ -2332,7 +2332,16 @@ impl FireweedEffect {
         match self {
             Self::Portable(e) => serde_json::to_value(e).expect("ActionEffect serializes"),
             Self::Claim(c) => {
-                with_kind("claim", serde_json::to_value(c).expect("Claim serializes"))
+                let mut val = serde_json::to_value(c).expect("Claim serializes");
+                // The `fireweed.actions` schema requires `queue` (with
+                // `additionalProperties: false`); `from` is fireweed-dsl's
+                // internal field name and must never reach the wire.
+                if let Some(obj) = val.as_object_mut()
+                    && let Some(from) = obj.remove("from")
+                {
+                    obj.insert("queue".to_owned(), from);
+                }
+                with_kind("claim", val)
             }
             Self::Settle(s) => with_kind(
                 "settle",
