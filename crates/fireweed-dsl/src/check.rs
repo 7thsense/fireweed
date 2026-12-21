@@ -1723,8 +1723,16 @@ pub fn resolve_select(s: &Schema, sel: &Select, params: &Params) -> Result<RSele
                     o.field
                 ));
             };
-            if col.ty == FieldType::TextSet {
-                return invalid(format!("order_by {} cannot sort a text_set field", o.field));
+            match col.ty {
+                // The backends disagree on any order over JSON values, so a
+                // whole field has no sort; same for a text set.
+                FieldType::Json => {
+                    return invalid(format!("order_by {} cannot sort a json field", o.field));
+                }
+                FieldType::TextSet => {
+                    return invalid(format!("order_by {} cannot sort a text_set field", o.field));
+                }
+                _ => {}
             }
             Ok((o.field.clone(), o.desc))
         })

@@ -1270,6 +1270,46 @@ fn selects_and_reads_are_checked() {
     accept(&read("by_campaign", 1, &format!("c: a, {since}")));
 }
 
+/// A whole json or text_set field has no order the backends share (API-008
+/// §select), so sorting by one is refused on a direct select and on a stored
+/// read checked at schema apply.
+#[test]
+fn sorting_whole_json_and_text_set_fields_is_refused() {
+    let want = "cannot sort";
+    let select = |rest: &str| format!("select: {{from: work, where: {{eq: [id, 1]}}, {rest}}}");
+    refused(
+        &[
+            (
+                &select("fields: [meta], order_by: [{field: meta}], limit: 1"),
+                want,
+            ),
+            (
+                &select("fields: [tags], order_by: [{field: tags}], limit: 1"),
+                want,
+            ),
+            (
+                &select(
+                    "aggregate: {n: count}, group_by: [meta], order_by: [{field: meta}], limit: 1",
+                ),
+                want,
+            ),
+        ],
+        resolve,
+    );
+    let bad_read = "{name: r, version: 1, select: {from: q, where: {eq: [id, 1]}, \
+                      fields: [meta], order_by: [{field: meta}], limit: 1}}";
+    refused(
+        &[(
+            &format!(
+                "{{version: 1, queues: {{q: {{fields: {{meta: {{type: json}}}}}}}}, \
+                     reads: [{bad_read}]}}"
+            ),
+            "read r: invalid: order_by meta cannot sort",
+        )],
+        |doc| check::schema(&from_yaml(doc)?),
+    );
+}
+
 /// A select needs an access term, or an aggregate one index can answer
 /// (API-008 §Index rule).
 #[test]

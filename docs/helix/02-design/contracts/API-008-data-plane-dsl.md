@@ -585,9 +585,10 @@ discrete percentile `{percentile: [field, p]}` (`0 <= p <= 1`).
 Each `order_by` entry must name a built-in or schema-declared field on the
 source queue or table. The field must appear in `fields` for a row query
 or in `group_by` for an aggregate query. Sorting by an aggregate result,
-a JSON path, or a `text_set` field returns `Error::Invalid`. Both backends
-place nulls last in ascending order (the default) and first in descending
-order (`desc: true`).
+by a whole `json` field or a path into one, or by a `text_set` field returns
+`Error::Invalid`: JSON values have no single order across the backends. Both
+backends place nulls last in ascending order (the default) and first in
+descending order (`desc: true`).
 
 Result: array of row objects.
 
