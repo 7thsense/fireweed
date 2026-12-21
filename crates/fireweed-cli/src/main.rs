@@ -40,7 +40,7 @@ use fireweed::Backend;
 use fireweed_dsl::{Program, Schema};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -134,6 +134,48 @@ async fn run(b: &Arc<Backend>, req: Request) -> R<Value> {
     })
 }
 
+/// The largest input line the command holds in memory, in bytes: 16 MiB.
+/// A line whose content passes this limit fails the run instead of being
+/// read whole.
+const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Reads one newline-delimited line from `r`, keeping at most
+/// [`MAX_LINE_BYTES`] of it in memory. Bytes past a line's newline stay in
+/// `pending` for the next call. Returns `Ok(None)` at end of input; a line
+/// whose content passes the limit fails with an error as soon as it is seen,
+/// without reading the rest of the stream.
+async fn read_line(
+    r: &mut impl AsyncRead,
+    pending: &mut Vec<u8>,
+) -> std::io::Result<Option<String>> {
+    let mut chunk = [0u8; 8192];
+    loop {
+        if let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+            let line = String::from_utf8_lossy(&pending[..pos]).into_owned();
+            pending.drain(..=pos);
+            return Ok(Some(line));
+        }
+        if pending.len() > MAX_LINE_BYTES {
+            pending.clear();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("input line exceeds the {MAX_LINE_BYTES} byte limit"),
+            ));
+        }
+        let n = r.read(&mut chunk).await?;
+        if n == 0 {
+            if pending.is_empty() {
+                return Ok(None);
+            }
+            // A final line without its newline.
+            let line = String::from_utf8_lossy(pending).into_owned();
+            pending.clear();
+            return Ok(Some(line));
+        }
+        pending.extend_from_slice(&chunk[..n]);
+    }
+}
+
 async fn serve(cfg: fireweed::Config) -> R<()> {
     let backend = Arc::new(fireweed::open(&cfg)?);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
@@ -147,8 +189,14 @@ async fn serve(cfg: fireweed::Config) -> R<()> {
         }
         std::io::Result::Ok(())
     });
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    while let Some(line) = lines.next_line().await? {
+    let mut stdin = tokio::io::stdin();
+    let mut pending: Vec<u8> = Vec::new();
+    loop {
+        let line = match read_line(&mut stdin, &mut pending).await {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(err) => return Err(format!("reading stdin: {err}").into()),
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -167,6 +215,44 @@ async fn serve(cfg: fireweed::Config) -> R<()> {
         .ok_or("a request still holds the backend")?
         .close()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A line of exactly [`MAX_LINE_BYTES`] is read whole.
+    #[tokio::test]
+    async fn reads_a_line_at_the_limit() {
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        let payload = vec![b'x'; MAX_LINE_BYTES];
+        tokio::spawn(async move {
+            writer.write_all(&payload).await.unwrap();
+            writer.write_all(b"\n").await.unwrap();
+        });
+        let mut pending = Vec::new();
+        let line = read_line(&mut reader, &mut pending).await.unwrap().unwrap();
+        assert_eq!(line.len(), MAX_LINE_BYTES);
+        assert!(line.bytes().all(|b| b == b'x'));
+        // The newline is consumed; nothing else waits in the buffer.
+        assert!(pending.is_empty());
+    }
+
+    /// A line one byte past the limit fails, rather than being read whole.
+    #[tokio::test]
+    async fn refuses_a_line_above_the_limit() {
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        let payload = vec![b'y'; MAX_LINE_BYTES + 1];
+        tokio::spawn(async move {
+            writer.write_all(&payload).await.unwrap();
+            writer.write_all(b"\nsecond line\n").await.unwrap();
+        });
+        let mut pending = Vec::new();
+        let err = read_line(&mut reader, &mut pending).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds"));
+        assert!(err.to_string().contains(&(MAX_LINE_BYTES.to_string())));
+    }
 }
 
 #[tokio::main]
