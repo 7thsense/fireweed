@@ -13,13 +13,19 @@ use tokio_postgres::{Client, NoTls};
 
 struct Pg {
     url: String,
+    /// Session settings run on every fresh connection before use; empty
+    /// unless a test pins a setting the emitted SQL must not depend on.
+    session: Vec<String>,
 }
 
 impl Pg {
     fn require() -> Pg {
         let url = std::env::var("FIREWEED_PG_TEST_URL")
             .expect("FIREWEED_PG_TEST_URL must be set to run ignored PostgreSQL tests");
-        Pg { url }
+        Pg {
+            url,
+            session: vec![],
+        }
     }
 }
 
@@ -101,6 +107,9 @@ impl Harness for Pg {
                 .await
                 .expect("connect");
             tokio::spawn(conn);
+            for stmt in &self.session {
+                c.batch_execute(stmt).await.expect("session setting");
+            }
             c
         });
         PgConn {
@@ -214,6 +223,23 @@ suite!(
     #[ignore = "requires FIREWEED_PG_TEST_URL"]
     Some(Pg::require())
 );
+
+/// The body timestamp regex is embedded in a string literal, so its meaning
+/// must not shift with the session's `standard_conforming_strings`: with the
+/// setting off, PostgreSQL eats backslashes in literals, so a pattern written
+/// as `\.` would silently accept any character there. These cases run on a
+/// connection pinned to the non-conforming setting and must hold either way.
+#[test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+fn timestamp_grammar_holds_with_standard_conforming_strings_off() {
+    let pg = Pg {
+        url: std::env::var("FIREWEED_PG_TEST_URL")
+            .expect("FIREWEED_PG_TEST_URL must be set to run ignored PostgreSQL tests"),
+        session: vec!["SET standard_conforming_strings = off".into()],
+    };
+    fireweed_conformance::cases::body_timestamp_paths_follow_literal_grammar(&pg);
+    fireweed_conformance::cases::invalid_body_timestamps_cannot_match_claims(&pg);
+}
 
 #[test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]

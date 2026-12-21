@@ -137,7 +137,7 @@ fn body_timestamp(alias: &str, path: &str) -> String {
     format!(
         r#"(WITH parts AS (
              SELECT regexp_match(({alias}.body #>> {path}) COLLATE "C",
-               '^([0-9]{{4}})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])[Tt ]([01][0-9]|2[0-3]):([0-5][0-9]):([0-5][0-9]|60)(?:\.([0-9]+))?(?:[Zz]|([+-])([01][0-9]|2[0-3]):([0-5][0-9]))$') AS p
+               '^([0-9]{{4}})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])[Tt ]([01][0-9]|2[0-3]):([0-5][0-9]):([0-5][0-9]|60)(?:[.]([0-9]+))?(?:[Zz]|([+-])([01][0-9]|2[0-3]):([0-5][0-9]))$') AS p
              WHERE jsonb_typeof({alias}.body #> {path}) = 'string'
          ), calendar AS (
              SELECT p, make_date(coalesce(nullif(p[1]::int, 0), -1), p[2]::int, 1)
