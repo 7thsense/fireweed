@@ -832,6 +832,24 @@ pub(crate) fn log_exists(cfg: &Shipping, key: &SpaceKey) -> DpResult<bool> {
         .is_empty())
 }
 
+/// Writes a whole file and syncs it, so its name is only as good as its
+/// bytes.
+fn write_synced(path: &Path, bytes: &[u8]) -> DpResult<()> {
+    use std::io::Write;
+    let mut f = std::fs::File::create(path).map_err(io_err)?;
+    f.write_all(bytes).map_err(io_err)?;
+    f.sync_all().map_err(io_err)?;
+    Ok(())
+}
+
+/// Syncs a directory the way [`DirLogStore::put`] does: best-effort, since
+/// not every platform lets a directory be opened.
+fn sync_dir(path: &Path) {
+    if let Ok(d) = std::fs::File::open(path) {
+        let _ = d.sync_all();
+    }
+}
+
 impl SpaceShipper {
     /// Takes over the space at `epoch`: restores the local files from the
     /// log when a lower epoch wrote it last, then writes a takeover record
@@ -847,6 +865,10 @@ impl SpaceShipper {
         let log_prefix = log_prefix(cfg, key);
         let img_prefix = format!("{}img/", space_prefix(cfg, key));
         let log_path = PathBuf::from(format!("{}-log", db_path.display()));
+        // Stands beside the database while a restore is underway, so an
+        // interrupted one cannot leave files behind that the next open
+        // would mistake for complete.
+        let marker = PathBuf::from(format!("{}.restoring", db_path.display()));
         let fetch_image = |o: &Obj| -> DpResult<Vec<u8>> {
             let k = image_key(&img_prefix, o.epoch, o.generation, o.start);
             cfg.store
@@ -882,7 +904,8 @@ impl SpaceShipper {
             if newest_epoch > epoch {
                 return Err(DataPlaneError::InstanceSuperseded);
             }
-            let restore = !keys.is_empty() && (!db_path.exists() || newest_epoch < epoch);
+            let restore =
+                !keys.is_empty() && (!db_path.exists() || marker.exists() || newest_epoch < epoch);
             let mut st = ShipState {
                 next_seq,
                 ..Default::default()
@@ -930,14 +953,25 @@ impl SpaceShipper {
                         _ => {}
                     }
                 }
+                // The marker goes up before anything is removed and comes
+                // down only after both files are whole and synced, so an
+                // open interrupted anywhere in between redoes the restore.
+                let parent = db_path.parent().expect("the database path has a parent");
+                std::fs::File::create(&marker)
+                    .and_then(|f| f.sync_all())
+                    .map_err(io_err)?;
+                sync_dir(parent);
                 for ext in ["", "-log", "-wal", "-shm"] {
                     let _ = std::fs::remove_file(format!("{}{ext}", db_path.display()));
                 }
                 remove_staged(db_path);
-                std::fs::write(db_path, &image).map_err(io_err)?;
+                write_synced(db_path, &image)?;
                 if !log.is_empty() {
-                    std::fs::write(&log_path, &log).map_err(io_err)?;
+                    write_synced(&log_path, &log)?;
                 }
+                sync_dir(parent);
+                let _ = std::fs::remove_file(&marker);
+                sync_dir(parent);
                 st.generation = generation;
                 st.read_off = log.len() as u64;
                 st.page_size = page_size(&image);

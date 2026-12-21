@@ -260,6 +260,45 @@ fn durable_survives_loss_of_local_storage() {
     assert!(deltas > bases, "bases {bases}, deltas {deltas}");
 }
 
+/// An interrupted restore redoes itself: a directory left in the way of the
+/// restored log fails the open loudly, and once it is gone the next open
+/// restores everything from the log again.
+#[test]
+fn interrupted_restore_is_redone() {
+    let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(scratch("store")));
+    let mut expect = BTreeSet::new();
+    {
+        let a = engine(&scratch("a"), Some(shipping(&store, 1)));
+        create(&a);
+        for n in 0..5 {
+            let ks = keys(&format!("k{n:02}-"), 50);
+            enqueue(&a, &format!("e{n}"), ks.clone(), Some(Durability::Durable)).unwrap();
+            expect.extend(ks);
+        }
+    }
+    // The space opens locally at the next epoch, then goes away.
+    let dir = scratch("b");
+    let p: Program = from_yaml(
+        "request_id: r0\nissued_at: \"2030-01-01T00:00:00Z\"\nstatements:\n  - select: {from: work, where: {eq: [key, k00-00000]}, fields: [id], limit: 1}\n",
+    )
+    .unwrap();
+    {
+        let (_keep, s) = local(&dir, Some(shipping(&store, 2)));
+        s.blocking_execute("t", "s", &p).unwrap();
+    }
+    // Local files vanish; a directory stands where the log belongs.
+    std::fs::remove_file(dir.join("74/73/space.db")).unwrap();
+    std::fs::remove_file(dir.join("74/73/space.db-log")).unwrap();
+    std::fs::create_dir(dir.join("74/73/space.db-log")).unwrap();
+    {
+        let (_keep, s) = local(&dir, Some(shipping(&store, 2)));
+        assert!(s.blocking_execute("t", "s", &p).is_err());
+    }
+    std::fs::remove_dir(dir.join("74/73/space.db-log")).unwrap();
+    let (_keep, s) = local(&dir, Some(shipping(&store, 2)));
+    assert_eq!(drain_keys(&s, "d"), expect);
+}
+
 /// A clean handover (close, then open at the next epoch elsewhere) keeps
 /// every commit, including tracked ones.
 #[test]
