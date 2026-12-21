@@ -850,12 +850,12 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
     d.sync_all()
 }
 
-/// Where a restore's tail can be made to fail in tests: each point sabotages
-/// the environment so that the real step right after it fails for real.
-/// Production builds carry no hook.
+/// Restore operations that can fail on demand in tests.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RestoreFault {
+    /// The directory sync after creating the marker.
+    MarkerSync,
     /// The directory sync after both restored files are written.
     DirSyncAfterWrite,
     /// Removing the `.restoring` marker.
@@ -870,30 +870,25 @@ std::thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Sabotages the steps around `point` when it is the armed fault, then
-/// disarms; the next open runs clean.
 #[cfg(test)]
-fn restore_fault_at(point: RestoreFault, dir: &Path, marker: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let hit = RESTORE_FAULT.with(|f| f.get() == Some(point));
-    if !hit {
-        return;
-    }
-    RESTORE_FAULT.with(|f| f.set(None));
-    match point {
-        RestoreFault::DirSyncAfterWrite | RestoreFault::FinalSync => {
-            // Write-execute only: a directory that cannot be opened fails
-            // its sync outright.
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+fn take_restore_fault(point: RestoreFault) -> bool {
+    RESTORE_FAULT.with(|fault| {
+        if fault.get() == Some(point) {
+            fault.set(None);
+            return true;
         }
-        RestoreFault::MarkerUnlink => {
-            // A marker that cannot be unlinked: a non-empty directory in its
-            // place.
-            std::fs::remove_file(marker).unwrap();
-            std::fs::create_dir(marker).unwrap();
-            std::fs::write(marker.join("blocker"), b"x").unwrap();
-        }
+        false
+    })
+}
+
+#[cfg(test)]
+fn fail_restore_sync(point: RestoreFault) -> std::io::Result<()> {
+    if take_restore_fault(point) {
+        return Err(std::io::Error::other(format!(
+            "injected restore directory sync failure at {point:?}"
+        )));
     }
+    Ok(())
 }
 
 impl SpaceShipper {
@@ -952,6 +947,7 @@ impl SpaceShipper {
             }
             let restore =
                 !keys.is_empty() && (!db_path.exists() || marker.exists() || newest_epoch < epoch);
+            let parent = db_path.parent().expect("the database path has a parent");
             let mut st = ShipState {
                 next_seq,
                 ..Default::default()
@@ -1000,14 +996,14 @@ impl SpaceShipper {
                     }
                 }
                 // The marker goes up before anything is removed and comes
-                // down only after both files are whole and synced, so an
-                // open interrupted anywhere in between redoes the restore.
-                // Every step below fails closed: none may publish state that
-                // a power loss could leave half-written.
-                let parent = db_path.parent().expect("the database path has a parent");
+                // down only after both files and their directory entries
+                // are synced. While the marker stands, the next open redoes
+                // the restore.
                 std::fs::File::create(&marker)
                     .and_then(|f| f.sync_all())
                     .map_err(io_err)?;
+                #[cfg(test)]
+                fail_restore_sync(RestoreFault::MarkerSync).map_err(io_err)?;
                 sync_dir(parent).map_err(io_err)?;
                 for ext in ["", "-log", "-wal", "-shm"] {
                     match std::fs::remove_file(format!("{}{ext}", db_path.display())) {
@@ -1025,17 +1021,18 @@ impl SpaceShipper {
                     write_synced(&log_path, &log)?;
                 }
                 #[cfg(test)]
-                restore_fault_at(RestoreFault::DirSyncAfterWrite, parent, &marker);
+                fail_restore_sync(RestoreFault::DirSyncAfterWrite).map_err(io_err)?;
                 sync_dir(parent).map_err(io_err)?;
                 #[cfg(test)]
-                restore_fault_at(RestoreFault::MarkerUnlink, parent, &marker);
+                if take_restore_fault(RestoreFault::MarkerUnlink) {
+                    // A directory in the marker's place makes the unlink fail.
+                    std::fs::remove_file(&marker).unwrap();
+                    std::fs::create_dir(&marker).unwrap();
+                }
                 // If the marker cannot come down the open fails: the engine
                 // would take local writes that the next same-epoch restore
                 // discards.
                 std::fs::remove_file(&marker).map_err(io_err)?;
-                #[cfg(test)]
-                restore_fault_at(RestoreFault::FinalSync, parent, &marker);
-                sync_dir(parent).map_err(io_err)?;
                 st.generation = generation;
                 st.read_off = log.len() as u64;
                 st.page_size = page_size(&image);
@@ -1053,6 +1050,14 @@ impl SpaceShipper {
                     .map_or(0, |g| g + 1);
                 true
             };
+            // A same-epoch retry may see restored files and no marker
+            // after a failed final sync. Sync the directory before
+            // publishing in either case so the marker removal is durable.
+            if !keys.is_empty() {
+                #[cfg(test)]
+                fail_restore_sync(RestoreFault::FinalSync).map_err(io_err)?;
+                sync_dir(parent).map_err(io_err)?;
+            }
             let takeover = Obj {
                 kind: Kind::Takeover,
                 epoch,
@@ -1804,7 +1809,6 @@ mod telemetry_tests {
 #[cfg(test)]
 mod restore_tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn scratch(tag: &str) -> PathBuf {
@@ -1914,14 +1918,7 @@ mod restore_tests {
         let log = dir.join("space.db-log");
         std::fs::write(&db, b"old database").unwrap();
         std::fs::write(&log, b"old log").unwrap();
-        // Write-execute only: the marker can be raised, but the directory
-        // cannot be opened to sync it. Under root, permissions do not bind
-        // and there is nothing to test.
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
-        if std::fs::File::open(&dir).is_ok() {
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-            return;
-        }
+        RESTORE_FAULT.with(|f| f.set(Some(RestoreFault::MarkerSync)));
         let err = match SpaceShipper::open(&cfg, 2, &key, &db, &uploader()) {
             Ok(_) => panic!("open succeeded with an unsyncable directory"),
             Err(e) => e,
@@ -1932,7 +1929,6 @@ mod restore_tests {
         assert_eq!(std::fs::read(&log).unwrap(), b"old log");
         // ...and the marker stands, so the next open redoes the restore.
         assert!(dir.join("space.db.restoring").exists());
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         let opened = SpaceShipper::open(&cfg, 2, &key, &db, &uploader()).unwrap();
         assert!(!opened.needs_base);
         assert_eq!(std::fs::read(&db).unwrap(), image());
@@ -1973,9 +1969,8 @@ mod restore_tests {
                 _ => assert!(marker.exists(), "{fault:?}"),
             }
             // Undo the sabotage and redo the restore.
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
             if marker.is_dir() {
-                std::fs::remove_dir_all(&marker).unwrap();
+                std::fs::remove_dir(&marker).unwrap();
             }
             let opened = SpaceShipper::open(&cfg, 2, &key, &db, &uploader()).unwrap();
             assert!(!opened.needs_base, "{fault:?}");
@@ -1987,5 +1982,37 @@ mod restore_tests {
             );
             assert!(!marker.exists(), "{fault:?}");
         }
+    }
+
+    #[test]
+    fn same_epoch_retry_requires_durable_restore() {
+        let dir = scratch("same-epoch-sync");
+        let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(dir.join("store")));
+        let (cfg, lp) = seed(&store, b"frames-bytes");
+        let key = SpaceKey::new(KEY.0, KEY.1);
+        let db = dir.join("space.db");
+        let marker = dir.join("space.db.restoring");
+
+        // First open restores the missing database. The retry sees both
+        // files and no marker at the same epoch, but must still sync before
+        // publishing. Neither open may publish while the sync fails.
+        for attempt in ["restore", "retry"] {
+            RESTORE_FAULT.with(|f| f.set(Some(RestoreFault::FinalSync)));
+            let err = match SpaceShipper::open(&cfg, 1, &key, &db, &uploader()) {
+                Ok(_) => panic!("{attempt} published without a directory sync"),
+                Err(e) => e,
+            };
+            assert!(matches!(err, DataPlaneError::Unavailable(_)), "{err:?}");
+            assert_eq!(store.list(&lp).unwrap().len(), 2);
+            assert!(!marker.exists());
+        }
+
+        SpaceShipper::open(&cfg, 1, &key, &db, &uploader()).unwrap();
+        assert_eq!(store.list(&lp).unwrap().len(), 3);
+        assert_eq!(std::fs::read(&db).unwrap(), image());
+        assert_eq!(
+            std::fs::read(dir.join("space.db-log")).unwrap(),
+            b"frames-bytes"
+        );
     }
 }
