@@ -611,5 +611,182 @@ async fn guard_race_past_max_rejects() {
     assert_eq!((committed, rejected), (1, 1), "r1={r1:?} r2={r2:?}");
 }
 
+/// On PostgreSQL a read-only program asking for `durable` must not report
+/// `durable` while an earlier `fire_and_forget` commit is unflushed
+/// (docs/helix/02-design/postgres-executor.md §Durability): the read ends with
+/// a transactional logical message, so its commit carries a WAL record that
+/// flushes everything before it. The test raises `wal_writer_delay` while it
+/// runs (restored even on panic) so an unflushed tail stays unflushed, then
+/// compares `pg_current_wal_flush_lsn()` with the insert position.
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn durable_read_leaves_no_unflushed_fire_and_forget_wal() {
+    let pg = Pg::require();
+    let url = pg.url.clone();
+
+    /// Restores `wal_writer_delay` when dropped, even on panic. The work runs
+    /// on a fresh thread: this test's runtime is still active during unwind.
+    struct RestoreWalWriterDelay(String);
+    impl Drop for RestoreWalWriterDelay {
+        fn drop(&mut self) {
+            let url = self.0.clone();
+            let outcome = std::thread::spawn(move || -> std::result::Result<(), String> {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                rt.block_on(async {
+                    let (c, conn) = match tokio_postgres::connect(&url, NoTls).await {
+                        Ok(x) => x,
+                        Err(e) => return Err(e.to_string()),
+                    };
+                    tokio::spawn(conn);
+                    c.execute("ALTER SYSTEM RESET wal_writer_delay", &[])
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    c.execute("SELECT pg_reload_conf()", &[])
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                })
+            })
+            .join();
+            match outcome {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => eprintln!("failed to restore wal_writer_delay: {e}"),
+                Err(e) => eprintln!("restore-wal_writer_delay thread failed: {e:?}"),
+            }
+        }
+    }
+    {
+        let (admin, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+        tokio::spawn(conn);
+        admin
+            .execute("ALTER SYSTEM SET wal_writer_delay = '10s'", &[])
+            .await
+            .expect("raise wal_writer_delay (needs a superuser connection)");
+        admin.execute("SELECT pg_reload_conf()", &[]).await.unwrap();
+        let _restore = RestoreWalWriterDelay(url.clone());
+
+        let (mut c, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+        tokio::spawn(conn);
+        let sp = space("wal-flush");
+        let s: Schema = from_yaml(SCHEMA).unwrap();
+        fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
+            .await
+            .unwrap();
+        // Let the walwriter finish any cycle still scheduled under the old
+        // delay, so its next wake-up is a full 10s away.
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let at: String = c
+            .query_one("SELECT to_json(now()) #>> '{}'", &[])
+            .await
+            .unwrap()
+            .get(0);
+
+        // Phase 1: a stand-alone read-only `durable` program reports
+        // `durable` only once an earlier `fire_and_forget` insert is on disk.
+        let (insert_pos, _flush_before, key) =
+            unflushed_fire_and_forget(&mut c, "t", &sp, &at, "w", "k").await;
+        let read: Program = from_yaml(&format!(
+            "durability: durable\nstatements:\n  - select: {{from: work, where: {{eq: [key, {key}]}}, fields: [key], limit: 1}}\n"
+        ))
+        .unwrap();
+        let rr = fireweed_postgres::execute(&mut c, "t", &sp, &read)
+            .await
+            .unwrap();
+        assert!(rr.committed_at_least(fireweed_dsl::Durability::Durable));
+        assert_eq!(rr.results[0][0]["key"], key.as_str());
+        let (_, flush_after) = positions(&c).await;
+        assert!(
+            lsn(&flush_after) >= lsn(&insert_pos),
+            "the durable read left the insert unflushed: {flush_after} < {insert_pos}"
+        );
+
+        // Phase 2: the same guarantee holds inside a batch of read-only programs.
+        let (insert_pos2, _, key2) =
+            unflushed_fire_and_forget(&mut c, "t", &sp, &at, "b", "kb").await;
+        let read2: Program = from_yaml(&format!(
+            "durability: durable\nstatements:\n  - select: {{from: work, where: {{eq: [key, {key2}]}}, fields: [key], limit: 1}}\n"
+        ))
+        .unwrap();
+        let out = fireweed_postgres::execute_batch(&mut c, "t", &sp, &[read2])
+            .await
+            .unwrap();
+        let rr2 = out.into_iter().next().unwrap().unwrap();
+        assert!(rr2.committed_at_least(fireweed_dsl::Durability::Durable));
+        let (_, flush_after2) = positions(&c).await;
+        assert!(
+            lsn(&flush_after2) >= lsn(&insert_pos2),
+            "the durable batch left the insert unflushed: {flush_after2} < {insert_pos2}"
+        );
+    }
+    // The server setting is back to its default.
+    let (c, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let delay: String = c
+        .query_one("SHOW wal_writer_delay", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(delay, "200ms");
+}
+
+/// Commits one `fire_and_forget` insert and waits for its WAL tail to be
+/// observably unflushed, returning `(insert position, flush position, key)`.
+/// A concurrent commit elsewhere can flush the tail first (the suite shares
+/// the server), so each attempt uses a fresh request id and key and retries.
+async fn unflushed_fire_and_forget(
+    c: &mut tokio_postgres::Client,
+    tenant: &str,
+    space: &str,
+    at: &str,
+    tag: &str,
+    key_prefix: &str,
+) -> (String, String, String) {
+    for attempt in 1..=8 {
+        let key = format!("{key_prefix}-{attempt}");
+        let p: Program = from_yaml(&format!(
+            "request_id: {tag}-write-{attempt}\nissued_at: \"{at}\"\ndurability: fire_and_forget\nstatements:\n  - insert: {{into: work, rows: [{{key: {key}}}]}}\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            fireweed_postgres::execute(c, tenant, space, &p)
+                .await
+                .unwrap()
+                .status,
+            Status::Committed
+        );
+        let (insert_pos, flush_before) = positions(c).await;
+        if lsn(&flush_before) < lsn(&insert_pos) {
+            return (insert_pos, flush_before, key);
+        }
+        // Something else flushed our tail (a concurrent test's synchronous
+        // commit, or a checkpoint); try again with a fresh insert.
+        eprintln!("attempt {attempt}: the tail already flushed ({flush_before}); retrying");
+    }
+    panic!(
+        "no unflushed fire_and_forget tail could be observed; the server flushes too eagerly for this test"
+    );
+}
+
+/// `(pg_current_wal_insert_lsn(), pg_current_wal_flush_lsn())`, as text.
+async fn positions(c: &tokio_postgres::Client) -> (String, String) {
+    let r = c
+        .query_one(
+            "SELECT pg_current_wal_insert_lsn()::text, pg_current_wal_flush_lsn()::text",
+            &[],
+        )
+        .await
+        .unwrap();
+    (r.get(0), r.get(1))
+}
+
+/// An LSN ("0/1A2B3C4") as a comparable integer.
+fn lsn(s: &str) -> u64 {
+    let (h, l) = s.split_once('/').unwrap();
+    (u64::from_str_radix(h, 16).unwrap() << 32) | u64::from_str_radix(l, 16).unwrap()
+}
+
 #[cfg(feature = "telemetry")]
 mod telemetry;
