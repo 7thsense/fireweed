@@ -10,10 +10,12 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 - `fireweed-postgres`: `fireweed.json_set` keeps array parents, so patch paths
   can set and append through array elements instead of replacing the array with
-  `{}`. `apply_schema` reads the catalog revision from the installed
-  `fireweed.json_set` body rather than a separate marker function, so a database
-  left with an older catalog by an earlier build is upgraded on its next
-  `apply_schema`.
+  `{}`. An array index past the end appends at the next index, like
+  `jsonb_set` with `create_missing`; indices below zero, non-integers, and
+  further past the end are refused. `apply_schema` reads the catalog revision
+  from the installed `fireweed.json_set` body rather than a separate marker
+  function, so a database left with an older catalog by an earlier build is
+  upgraded on its next `apply_schema`.
 - Added default-off `telemetry` features to PostgreSQL and Turso executors and
   the `fireweed` facade, emitting anonymous runtime tracing events to a
   host-installed subscriber. PostgreSQL cancellation telemetry is locale-independent.

@@ -444,6 +444,128 @@ async fn second_apply_on_an_up_to_date_database_reinstalls_nothing() {
     conn.await.unwrap().unwrap();
 }
 
+/// An array index one past the end appends at the next index, like
+/// `jsonb_set` with `create_missing`; every other unstoreable index refuses
+/// instead of dropping the value or nesting it inside a placeholder.
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn json_set_array_indices_beyond_the_end_are_refused_or_appended() {
+    let pg = Pg::require();
+    let (mut c, conn) = tokio_postgres::connect(&pg.url, NoTls).await.unwrap();
+    let conn = tokio::spawn(conn);
+    let s: Schema = from_yaml(SCHEMA).unwrap();
+    fireweed_postgres::apply_schema(&mut c, "t", &space("json-indices"), &s, None)
+        .await
+        .unwrap();
+
+    // JSONB text output puts spaces after commas and colons; compare shape.
+    async fn set(c: &tokio_postgres::Client, j: &str, p: Vec<&str>, v: &str) -> String {
+        c.query_one(
+            r#"SELECT regexp_replace(fireweed.json_set($1::text::jsonb, $2::text[], $3::text::jsonb)::text, '\s', '', 'g')"#,
+            &[&j, &p, &v],
+        )
+        .await
+        .unwrap()
+        .get(0)
+    }
+    async fn append(c: &tokio_postgres::Client, j: &str, p: Vec<&str>, v: &str) -> String {
+        c.query_one(
+            r#"SELECT regexp_replace(fireweed.json_append($1::text::jsonb, $2::text[], $3::text::jsonb, NULL)::text, '\s', '', 'g')"#,
+            &[&j, &p, &v],
+        )
+        .await
+        .unwrap()
+        .get(0)
+    }
+    async fn expect_set_err(c: &tokio_postgres::Client, j: &str, p: Vec<&str>, v: &str, msg: &str) {
+        let e = c
+            .query_one(
+                "SELECT fireweed.json_set($1::text::jsonb, $2::text[], $3::text::jsonb)",
+                &[&j, &p, &v],
+            )
+            .await
+            .expect_err("an unstoreable index must raise");
+        let d = e.as_db_error().expect("a server error");
+        assert_eq!(d.code().code(), "22023", "{}", d.message());
+        assert!(d.message().contains(msg), "{}", d.message());
+    }
+    async fn expect_append_err(
+        c: &tokio_postgres::Client,
+        j: &str,
+        p: Vec<&str>,
+        v: &str,
+        msg: &str,
+    ) {
+        let e = c
+            .query_one(
+                "SELECT fireweed.json_append($1::text::jsonb, $2::text[], $3::text::jsonb, NULL)",
+                &[&j, &p, &v],
+            )
+            .await
+            .expect_err("an unstoreable index must raise");
+        let d = e.as_db_error().expect("a server error");
+        assert_eq!(d.code().code(), "22023", "{}", d.message());
+        assert!(d.message().contains(msg), "{}", d.message());
+    }
+
+    let items = r#"{"items":["a","b"]}"#;
+    // Indices run from 0 and replace in range.
+    assert_eq!(
+        set(&c, items, vec!["items", "0"], r#""g""#).await,
+        r#"{"items":["g","b"]}"#
+    );
+    assert_eq!(
+        set(&c, items, vec!["items", "1"], r#""g""#).await,
+        r#"{"items":["a","g"]}"#
+    );
+    // One past the end appends at the next index, like jsonb_set(create_missing).
+    assert_eq!(
+        set(&c, items, vec!["items", "2"], r#""g""#).await,
+        r#"{"items":["a","b","g"]}"#
+    );
+    assert_eq!(
+        set(&c, r#"{"items":[]}"#, vec!["items", "0"], r#""g""#).await,
+        r#"{"items":["g"]}"#
+    );
+    // Anything further out refuses instead of landing somewhere surprising.
+    expect_set_err(&c, items, vec!["items", "3"], r#""g""#, "past the end").await;
+    expect_set_err(&c, items, vec!["items", "9"], r#""g""#, "past the end").await;
+    // Zero-below, non-integer, and malformed indices refuse too.
+    for seg in ["-1", "x", "01", ""] {
+        expect_set_err(
+            &c,
+            items,
+            vec!["items", seg],
+            r#""g""#,
+            "not an array index",
+        )
+        .await;
+    }
+    // An intermediate at the length appends an object holding the value, the
+    // same slot jsonb_set(create_missing) would append; past it, the path
+    // refuses instead of appending a placeholder and losing the value below.
+    assert_eq!(
+        set(&c, items, vec!["items", "2", "x"], r#""g""#).await,
+        r#"{"items":["a","b",{"x":"g"}]}"#
+    );
+    expect_set_err(&c, items, vec!["items", "3", "x"], r#""g""#, "past the end").await;
+    // Scalar parents are still replaced with objects (conformance semantics).
+    assert_eq!(
+        set(&c, r#"{"v":5}"#, vec!["v", "w"], "1").await,
+        r#"{"v":{"w":1}}"#
+    );
+    // json_append still appends onto the array a path addresses...
+    assert_eq!(
+        append(&c, r#"{"tags":["x"]}"#, vec!["tags"], r#""y""#).await,
+        r#"{"tags":["x","y"]}"#
+    );
+    // ...and refuses a path past an array's end instead of nesting the value.
+    expect_append_err(&c, items, vec!["items", "3"], r#""g""#, "past the end").await;
+
+    drop(c);
+    conn.await.unwrap().unwrap();
+}
+
 /// An insert that waits on a concurrent insert of the same key reports the
 /// winner's id, not null.
 #[tokio::test]
