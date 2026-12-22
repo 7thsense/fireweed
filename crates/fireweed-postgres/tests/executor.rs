@@ -2318,6 +2318,223 @@ async fn upgrade_revision_serves_a_pre_counter_space_under_a_restricted_role() {
         .unwrap();
 }
 
+/// A space whose counter row is not visible (a pre-counter snapshot with no
+/// seed): a page refuses, instead of reading row zero blindly, and a write
+/// that would bump an absent counter fails and rolls back, leaving its rows
+/// out. A fresh database refuses an unknown role like any other.
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn an_unseeded_counter_refuses_pages_and_rolls_back_writes() {
+    let pg = Pg::require();
+    let url = pg.url.clone();
+    let (mut c, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let s: Schema = from_yaml(
+        "version: 1\nqueues:\n  jobs:\n    max_attempts: 2\n    fields:\n      rank: {type: int, index: true}\n",
+    )
+    .unwrap();
+    let sp = space("unseeded");
+    fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
+        .await
+        .unwrap();
+    let at: String = c
+        .query_one("SELECT to_json(now()) #>> '{}'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let id: i64 = c
+        .query_one(
+            "SELECT id FROM fireweed.spaces WHERE tenant = 't' AND space = $1",
+            &[&sp],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    run_doc(&mut c, &sp, format!(
+        "request_id: seed\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: jobs, rows: [{{key: a, rank: 1}}]}}\n"
+    ))
+    .await;
+    c.batch_execute(&format!("DELETE FROM fws_{id}.fw_revision"))
+        .await
+        .unwrap();
+    let page: Program = from_yaml(
+        "statements:\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 10}\n",
+    )
+    .unwrap();
+    let r = fireweed_postgres::execute(&mut c, "t", &sp, &page).await;
+    assert!(
+        matches!(&r, Err(fireweed_dsl::Error::Unavailable(m)) if m.contains("upgrade_revision")),
+        "{r:?}"
+    );
+    // The bump finds no row to move: the write errors and rolls back.
+    let write: Program = from_yaml(&format!(
+        "request_id: w1\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: jobs, rows: [{{key: b, rank: 2}}]}}\n"
+    ))
+    .unwrap();
+    let w = fireweed_postgres::execute(&mut c, "t", &sp, &write).await;
+    assert!(
+        matches!(&w, Err(fireweed_dsl::Error::Unavailable(m)) if m.contains("updated 0 rows")),
+        "{w:?}"
+    );
+    let n: i64 = c
+        .query_one(&format!("SELECT count(*) FROM fws_{id}.q_jobs"), &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(n, 1, "the rejected write left no row");
+    let n: i64 = c
+        .query_one(&format!("SELECT count(*) FROM fws_{id}.fw_requests"), &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(n, 1, "and no request record");
+    // The migration seeds it again.
+    fireweed_postgres::upgrade_revision(&mut c, &[])
+        .await
+        .unwrap();
+    let r = fireweed_postgres::execute(&mut c, "t", &sp, &page)
+        .await
+        .unwrap();
+    assert_eq!(r.results[0]["revision"].as_i64(), Some(0));
+
+    // A fresh database has no catalog; an unknown role is still refused.
+    let db = format!("fw_fresh_{}", id);
+    c.batch_execute(&format!("DROP DATABASE IF EXISTS {db}"))
+        .await
+        .unwrap();
+    c.batch_execute(&format!("CREATE DATABASE {db}"))
+        .await
+        .unwrap();
+    let mut cfg: tokio_postgres::Config = url.parse().unwrap();
+    cfg.dbname(&db);
+    let (mut fresh, conn) = cfg.connect(NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let nobody = fireweed_postgres::upgrade_revision(&mut fresh, &["fw_no_such_role"]).await;
+    assert!(
+        matches!(nobody, Err(fireweed_dsl::Error::Invalid(_))),
+        "{nobody:?}"
+    );
+    let none = fireweed_postgres::upgrade_revision(&mut fresh, &[])
+        .await
+        .unwrap();
+    assert_eq!(none, Default::default());
+    drop(fresh);
+    c.batch_execute(&format!("DROP DATABASE {db}"))
+        .await
+        .unwrap();
+}
+
+/// A write that commits between a page's revision read and its row read does
+/// not tear the page: the page holds the rows and the revision of one
+/// snapshot, and the next page shows the larger revision. The second
+/// connection holds the table lock, so the row read waits after the revision
+/// was read, and commits its update and its bump while the page waits.
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn a_write_committed_mid_page_leaves_the_page_in_one_snapshot() {
+    let pg = Pg::require();
+    let url = pg.url.clone();
+    let (mut a, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let (mut b, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let s: Schema = from_yaml(
+        "version: 1\nqueues:\n  jobs:\n    max_attempts: 2\n    fields:\n      rank: {type: int, index: true}\n",
+    )
+    .unwrap();
+    let sp = space("mid-page");
+    fireweed_postgres::apply_schema(&mut a, "t", &sp, &s, None)
+        .await
+        .unwrap();
+    let at: String = a
+        .query_one("SELECT to_json(now()) #>> '{}'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let id: i64 = a
+        .query_one(
+            "SELECT id FROM fireweed.spaces WHERE tenant = 't' AND space = $1",
+            &[&sp],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    run_doc(&mut a, &sp, format!(
+        "request_id: seed\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: jobs, rows: [{{key: a, rank: 1}}, {{key: b, rank: 2}}]}}\n"
+    ))
+    .await;
+    let page: Program = from_yaml(
+        "statements:\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 10}\n",
+    )
+    .unwrap();
+    let before = fireweed_postgres::execute(&mut a, "t", &sp, &page)
+        .await
+        .unwrap();
+    let rev0 = before.results[0]["revision"].as_i64().unwrap();
+    // B locks the rows' table, so the page's row read waits.
+    let tx = b.transaction().await.unwrap();
+    tx.batch_execute(&format!(
+        "LOCK TABLE fws_{id}.q_jobs IN ACCESS EXCLUSIVE MODE"
+    ))
+    .await
+    .unwrap();
+    let p2 = page.clone();
+    let sp2 = sp.clone();
+    let reader = tokio::spawn(async move {
+        let r = fireweed_postgres::execute(&mut a, "t", &sp2, &p2).await;
+        (a, r)
+    });
+    // Wait until the page is blocked on the lock, past its revision read.
+    let (obs, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let mut blocked = false;
+    for _ in 0..200 {
+        let n: i64 = obs
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%q_jobs%'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        if n > 0 {
+            blocked = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(blocked, "the page never waited on the row read");
+    tx.batch_execute(&format!(
+        "UPDATE fws_{id}.q_jobs SET \"f_rank\" = \"f_rank\" + 10 WHERE \"f_rank\" = 1; \
+         UPDATE fws_{id}.fw_revision SET n = n + 1"
+    ))
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let (mut a, mid) = reader.await.unwrap();
+    let mid = mid.expect("a page that waited is not torn or refused");
+    let ranks = |r: &Response| -> Vec<i64> {
+        r.results[0]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["rank"].as_i64().unwrap())
+            .collect()
+    };
+    // Either the page retried and saw the write whole, or it saw none of it.
+    let rev = mid.results[0]["revision"].as_i64().unwrap();
+    match rev {
+        r if r == rev0 => assert_eq!(ranks(&mid), [1, 2], "old revision, old rows"),
+        r if r == rev0 + 1 => assert_eq!(ranks(&mid), [2, 11], "new revision, new rows"),
+        r => panic!("revision {r} from {rev0}"),
+    }
+    let after = fireweed_postgres::execute(&mut a, "t", &sp, &page)
+        .await
+        .unwrap();
+    assert_eq!(after.results[0]["revision"].as_i64(), Some(rev0 + 1));
+    assert_eq!(ranks(&after), [2, 11]);
+}
+
 /// The updates the order triggers logged since the last call, in order.
 async fn log_order(c: &Client, log: &str) -> Vec<String> {
     let rows = c

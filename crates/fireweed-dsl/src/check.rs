@@ -1570,12 +1570,19 @@ fn raw_eq_bound(c: &Ctx<'_>, p: &Pred, out: &mut BTreeSet<String>) {
                 },
                 _ => return,
             };
-            let other_is_value = match b {
-                Value::Null => false,
-                Value::Object(m) => !m.contains_key("field") && !m.contains_key("path"),
-                _ => true,
+            // Read the other side as the checker would: only an operand that
+            // resolves to a non-null value binds the column. A null, wrapped
+            // (`{value: null}`) or from a parameter, binds nothing, and
+            // neither does one that fails to resolve.
+            let Ok(col) = c.column(name) else { return };
+            let other_is_value = match c.operand(b, col.ty) {
+                Ok(o) => !matches!(
+                    o,
+                    Operand::Column(_) | Operand::Path(..) | Operand::Literal(Value::Null, _)
+                ),
+                Err(_) => false,
             };
-            if let (true, Ok(col)) = (other_is_value, c.column(name)) {
+            if other_is_value {
                 out.insert(if col.system {
                     col.name
                 } else {

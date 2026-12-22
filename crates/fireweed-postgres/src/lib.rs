@@ -312,6 +312,21 @@ pub async fn upgrade_revision(c: &mut Client, runtime_roles: &[&str]) -> Result<
     tx.batch_execute("SELECT pg_advisory_xact_lock(7342651001)")
         .await
         .map_err(db)?;
+    // Roles first: a database with no catalog yet refuses an unknown role
+    // like any other.
+    for r in runtime_roles {
+        let known: bool = tx
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = $1)",
+                &[r],
+            )
+            .await
+            .map_err(db)?
+            .get(0);
+        if !known {
+            return Err(Error::Invalid(format!("no role {r:?}")));
+        }
+    }
     let ids = match tx
         .query("SELECT id FROM fireweed.spaces ORDER BY id", &[])
         .await
@@ -326,19 +341,6 @@ pub async fn upgrade_revision(c: &mut Client, runtime_roles: &[&str]) -> Result<
         }
         Err(e) => return Err(db(e)),
     };
-    for r in runtime_roles {
-        let known: bool = tx
-            .query_one(
-                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = $1)",
-                &[r],
-            )
-            .await
-            .map_err(db)?
-            .get(0);
-        if !known {
-            return Err(Error::Invalid(format!("no role {r:?}")));
-        }
-    }
     let grantees = runtime_roles
         .iter()
         .map(|r| format!("\"{}\"", r.replace('"', "\"\"")))
@@ -437,7 +439,7 @@ async fn execute_inner(
                 if ran.after.wrote
                     && let Err(a) = run::bump_revision(&tx, &ran.schema).await
                 {
-                    settle_attempt(a.into(), "execute", _attempt + 2)?;
+                    settle_attempt(a, "execute", _attempt + 2)?;
                     continue;
                 }
                 let r = ran.resp;
@@ -634,7 +636,7 @@ async fn execute_batch_inner(
         if state.wrote
             && let Err(a) = run::bump_revision(&tx, &sp.schema_name).await
         {
-            settle_attempt(a.into(), "execute_batch", _attempt + 2)?;
+            settle_attempt(a, "execute_batch", _attempt + 2)?;
             continue;
         }
         if matches!(sync, SyncCommit::ForceOn) {
@@ -1050,7 +1052,12 @@ async fn sweep_with_clock(
     )?;
     let tx = c.transaction().await.map_err(db)?;
     tx.batch_execute(&settings).await.map_err(db)?;
-    let out = run::sweep(&tx, &sp, batch as i64).await.map_err(db)?;
+    let out = run::sweep(&tx, &sp, batch as i64)
+        .await
+        .map_err(|a| match a {
+            Attempt::Failed(e) => e,
+            _ => Error::Unavailable("the sweep must be retried".into()),
+        })?;
     tx.commit().await.map_err(db)?;
     #[cfg(feature = "telemetry")]
     telemetry::sweep(&out);

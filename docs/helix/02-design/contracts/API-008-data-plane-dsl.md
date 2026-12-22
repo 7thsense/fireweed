@@ -723,6 +723,30 @@ offset; a `page` with an `offset` is refused by the parser.
   "something it reads changed". Because the counter is one row per space,
   writing transactions of a space serialize on it for the length of their
   commit.
+  **The revision signals more than the ordered result changing.** It moves
+  for a committed write statement of any kind: an update of a field that no
+  order reads, a write to another object of the space, and an update that
+  matches no row (both engines move it, the same way, as a statement that
+  runs a write). It is a space-wide change signal by contract, not a
+  per-query one. A consumer that binds a cursor to it, such as a 409
+  `audience_changed` on a changed revision, will fire on any write in the
+  space; to tell "my audience changed" from "the space changed" it must
+  compare the rows or a digest, not the revision.
+  **Faults outside the checker.** A page whose wire form is malformed in type
+  (`limit: 'bad'`, a scalar `after`) fails at deserialization, before any
+  order is judged, and is outside the order-first rule.
+  **A seek statement.** The position `(a, b) > (x, y)` is emitted as disjoint
+  ranges read in order, `a = x AND b > y` then `a > x` (`<` descending), each
+  a prefix-equality range with one bound that the index seeks, instead of a
+  tuple comparison, which Turso evaluates as a filter from the start of the
+  index. A descending order is the same index read backward on both engines;
+  no reverse index is stored. Turso's seek orders by the plain direction
+  within each range (a range holds no nulls in its first column, or the
+  column cannot be null), since `NULLS LAST` is not the index's order there
+  and the planner would sort the range.
+  **Turso's counter rows** are written in name order (`revision` before
+  `version`) in the transaction's one commit, with one writer per space, so
+  the physical order is invisible to any reader and has no effect.
   A PostgreSQL role that runs programs needs `SELECT` and `UPDATE` on the
   space's `fw_revision` table, like its other space tables, and no more.
   **Upgrading a PostgreSQL deployment.** A space made before the counter has
@@ -734,7 +758,16 @@ offset; a `page` with an `offset` is refused by the parser.
   space or changes a pre-counter one. For every space it creates the counter
   if it is missing and seeds it at 0, and grants `SELECT` and `UPDATE` on it
   (not `INSERT`) to each runtime role; it changes no schema version, and a
-  repeat leaves a counter and its grants as they are. A Turso space needs
+  repeat leaves a counter and its grants as they are.
+  It validates the role names first, so a database with no catalog yet still
+  refuses an unknown role. **Drain writers that predate the counter before
+  new cursors are served.** A snapshot taken before the upgrade, or a writer
+  of the old build, cannot see the seed: a `page` that finds no counter row
+  refuses (`Error::Unavailable`, naming `upgrade_revision`) instead of
+  reading a row that is not there, and a write whose bump updates other than
+  exactly one row fails and rolls back, leaving its rows and request record
+  out. The old build's writers move no revision, so a cursor taken while
+  one runs could be stale without a changed revision. A Turso space needs
   nothing: opened after an upgrade, a space without the counter reads 0 and
   starts it on its first committed write.
   **What a consumer still has to build.** The revision is a space-wide

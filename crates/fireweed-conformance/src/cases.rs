@@ -4818,6 +4818,54 @@ pub fn page_revision_changes_when_a_write_commits_between_pages<E: Harness>(e: &
     assert!(r2 > r1);
 }
 
+/// The revision is space-wide and conservative (API-008 §Seek paging): a
+/// committed program that runs a write statement moves it by one, whether or
+/// not the statement matched a row, whether the field it sets is any order's,
+/// and whichever object it writes. Both engines do the same: an update that
+/// matches no row moves it exactly as one that matches does. A consumer that
+/// reads it as "the paged result changed" sees more changes than there are.
+pub fn the_revision_moves_with_any_committed_write_statement<E: Harness>(e: &E) {
+    let (mut c, sp) = page_setup(e, "page-any-write");
+    run(
+        &mut c,
+        &sp,
+        "request_id: any-seed\nstatements:\n  - insert: {into: jobs, rows: [{key: a, rank: 1}, {key: b, rank: 2}]}\n  - insert: {into: members, rows: [{email: x, tier: 1}]}\n",
+    );
+    let (_, mut last) = revision_of(&mut c, &sp);
+    for (n, (what, st)) in [
+        (
+            "an update that matches no row (where)",
+            "update: {target: jobs, where: {eq: [rank, 99]}, set: {note: z}}",
+        ),
+        (
+            "an update that matches no row (keys)",
+            "update: {target: members, keys: [{email: nobody}], set: {tier: 2}}",
+        ),
+        (
+            "an update of a field no order reads",
+            "update: {target: jobs, where: {eq: [rank, 1]}, set: {note: z}}",
+        ),
+        (
+            "a write to another object",
+            "update: {target: members, keys: [{email: x}], set: {tier: 2}}",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        run(
+            &mut c,
+            &sp,
+            &format!("request_id: any-{n}\nstatements:\n  - {st}\n"),
+        );
+        let (_, now) = revision_of(&mut c, &sp);
+        assert_eq!(now, last + 1, "{what}");
+        last = now;
+    }
+    // A read moves nothing.
+    assert_eq!(revision_of(&mut c, &sp).1, last);
+}
+
 /// Retention and lease-expiry sweeps change queue rows a page reads, so they
 /// move the revision. An expiring table's sweep cannot reach a page: such a
 /// table is refused by `page` (see the unservable cases).
@@ -5325,4 +5373,17 @@ pub fn page_order_is_judged_before_every_other_fault<E: Harness>(e: &E) {
         "from: members, where: {and: [{eq: [domain, x]}, {eq: [nosuch, 1]}]}, fields: [id, name], order_by: [{field: name}], limit: 5",
     );
     assert!(matches!(r, Err(Error::UnservableOrder(_))), "{r:?}");
+    // A null equality binds no index prefix, however it is written, so a
+    // where that fails later does not change the order's verdict: the order
+    // by `name` is judged as it is with no equality, and the where's own
+    // fault is reported.
+    for null in ["{value: null}", "null"] {
+        let r = page(
+            &mut c,
+            &format!(
+                "from: members, where: {{and: [{{eq: [domain, {null}]}}, {{eq: [nosuch, 1]}}]}}, fields: [id, name], order_by: [{{field: name}}], limit: 5"
+            ),
+        );
+        assert!(matches!(r, Err(Error::Invalid(_))), "null {null}: {r:?}");
+    }
 }

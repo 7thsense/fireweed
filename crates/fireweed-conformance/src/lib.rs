@@ -278,6 +278,7 @@ macro_rules! suite {
             page_unservable_orders_are_refused_before_other_errors,
             page_revision_changes_when_a_write_commits_between_pages,
             sweeps_of_paged_queue_rows_move_the_revision,
+            the_revision_moves_with_any_committed_write_statement,
             two_connection_paging_detects_commits_and_removals_not_rollbacks,
             page_in_a_writing_program_reports_the_pending_revision,
             a_batch_moves_the_revision_once_and_last,

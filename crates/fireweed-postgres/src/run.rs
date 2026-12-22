@@ -726,15 +726,22 @@ async fn select(tx: &Transaction<'_>, sp: &Space, s: &RSelect) -> R {
 /// commit, and writers take its lock in commit order. A page reads it with
 /// its rows in one snapshot, so a page that reads revision N holds exactly
 /// what committed up to N, and any later commit shows as a larger revision.
-pub async fn bump_revision(
+///
+/// The counter row must exist and be visible: a bump that updates no row, or
+/// more than one, fails the transaction (it rolls back) instead of writing
+/// without moving the revision. A space made before the counter whose seed a
+/// writer cannot see is such a case; see [`upgrade_revision`](crate::upgrade_revision).
+pub(crate) async fn bump_revision(
     tx: &Transaction<'_>,
     schema_name: &str,
-) -> std::result::Result<(), tokio_postgres::Error> {
-    let q = Q {
-        sql: format!("UPDATE \"{schema_name}\".fw_revision SET n = n + 1"),
-        ..Default::default()
-    };
-    rows(tx, &q).await?;
+) -> std::result::Result<(), Attempt> {
+    let sql = format!("UPDATE \"{schema_name}\".fw_revision SET n = n + 1");
+    let n = tx.execute(sql.as_str(), &[]).await.map_err(Attempt::from)?;
+    if n != 1 {
+        return Err(Attempt::Failed(fireweed_dsl::Error::Unavailable(format!(
+            "the space revision counter updated {n} rows, not 1: run upgrade_revision"
+        ))));
+    }
     Ok(())
 }
 
@@ -749,7 +756,16 @@ async fn seek_select(tx: &Transaction<'_>, sp: &Space, ob: &Obj, s: &RSelect, k:
         sql: format!("SELECT n FROM \"{}\".fw_revision", sp.schema_name),
         ..Default::default()
     };
-    let revision: i64 = query(tx, &rq).await?[0].get(0);
+    let revision: i64 = match query(tx, &rq).await?.first() {
+        Some(r) => r.get(0),
+        None => {
+            return Err(Attempt::Failed(fireweed_dsl::Error::Unavailable(
+                "the space has no visible revision counter: run upgrade_revision, and drain \
+                 writers that predate the counter before serving pages"
+                    .into(),
+            )));
+        }
+    };
     let cols: Vec<(String, String)> = fields.iter().map(|c| (c.name.clone(), ob.col(c))).collect();
     let key: Vec<String> = k.cols.iter().map(|c| ob.col(c)).collect();
     let (dir, cmp) = if k.desc {
@@ -1192,7 +1208,7 @@ pub async fn sweep(
     tx: &Transaction<'_>,
     sp: &Space,
     batch: i64,
-) -> std::result::Result<Swept, tokio_postgres::Error> {
+) -> std::result::Result<Swept, Attempt> {
     let mut out = Swept::default();
     // (counts as expired leases, pick CTE, write SQL using `s`, retention bound as $2 if any)
     let mut work: Vec<(bool, String, String, Option<i64>)> = vec![];
