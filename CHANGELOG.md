@@ -10,7 +10,8 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 - Capped `sweep` batch at `MAX_SWEEP_BATCH` (10,000) rows per object per call on
   both executors; a larger batch does at most that many and reports the number
-  done, so callers sweep again to finish. See API-008 §Time.
+  done, so callers sweep again to finish: loop until `sweep` returns zero and do
+  not stop when the number deleted is below `batch`. See API-008 §Time.
 
 - Added default-off `telemetry` features to PostgreSQL and Turso executors and
   the `fireweed` facade, emitting anonymous runtime tracing events to a
