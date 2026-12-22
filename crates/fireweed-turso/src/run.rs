@@ -1105,13 +1105,32 @@ impl Run<'_> {
                 format!(" INDEXED BY \"{}\"", crate::ddl::field_index(&ob.table, f))
             }
         };
-        let (dir, cmp) = if k.desc {
-            ("DESC NULLS FIRST", "<")
-        } else {
-            ("ASC NULLS LAST", ">")
-        };
+        // Every range is of one kind: no nulls (a null segment holds only
+        // nulls in its first column, or the column cannot be null), so the
+        // order needs no `NULLS` clause. `NULLS LAST` is not the index's own
+        // order in Turso, which sorts the whole range before it takes the
+        // first rows; the plain direction is the index order.
+        let (dir, cmp) = if k.desc { ("DESC", "<") } else { ("ASC", ">") };
         let mut out = vec![];
-        for seg in k.segments() {
+        // The tuple comparison `(a, b) > (x, y)` is not a range the planner
+        // can bound: it reads the index from its start and filters. Split it
+        // into the disjoint ranges `a = x AND b > y`, then `a > x`, each a
+        // prefix-equality range with one bound, read in order.
+        // (nulls, (position length, bounded column), position)
+        type Range<'a> = (Option<bool>, Option<(usize, usize)>, Option<&'a Vec<Value>>);
+        let mut ranges: Vec<Range<'_>> = vec![];
+        let segments = k.segments();
+        for seg in &segments {
+            match &seg.after {
+                Some(after) => {
+                    for j in (0..after.len()).rev() {
+                        ranges.push((seg.nulls, Some((after.len(), j)), Some(after)));
+                    }
+                }
+                None => ranges.push((seg.nulls, None, None)),
+            }
+        }
+        for (nulls, step, after) in ranges {
             let want = s.limit as usize - out.len();
             if want == 0 {
                 break;
@@ -1122,22 +1141,18 @@ impl Run<'_> {
                 cond.push(ob.pred(&mut q, p)?);
             }
             let key: Vec<String> = k.cols.iter().map(|c| ob.col(&mut q, c)).collect();
-            match seg.nulls {
+            match nulls {
                 Some(true) => cond.push(format!("{} IS NULL", key[0])),
                 Some(false) => cond.push(format!("{} IS NOT NULL", key[0])),
                 None => {}
             }
-            if let Some(after) = &seg.after {
-                let skip = k.cols.len() - after.len();
-                let mut lits = vec![];
-                for (c, v) in k.cols[skip..].iter().zip(after) {
-                    lits.push(q.literal(v, c.ty)?);
+            if let (Some((n, j)), Some(after)) = (step, after) {
+                let skip = k.cols.len() - n;
+                for (i, (c, v)) in k.cols[skip..].iter().zip(after).take(j + 1).enumerate() {
+                    let lit = q.literal(v, c.ty)?;
+                    let op = if i == j { cmp } else { "=" };
+                    cond.push(format!("{} {op} {lit}", key[skip + i]));
                 }
-                cond.push(format!(
-                    "({}) {cmp} ({})",
-                    key[skip..].join(", "),
-                    lits.join(", ")
-                ));
             }
             let cols: Vec<(String, String, FieldType)> = fields
                 .iter()
