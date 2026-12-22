@@ -416,6 +416,35 @@ statements:
     result_rust: "StatementResult::Rows(Vec<BTreeMap<String, Value>>)"
     rejections: []
 
+  - name: page
+    categories: [read]
+    writes: false
+    signature: "page: {from, where?, fields, order_by, after?, limit}"
+    summary: Keyset page of rows after a key tuple in a total order (order_by, then id); page cost does not grow with depth. No offset.
+    example_slug: indexed-count
+    example_title: Count by state and field
+    tags: [query, page, seek, order_by, index]
+    yaml: |
+      - page:
+          from: sends
+          fields: [id, step]
+          order_by: [{field: step}]
+          after: [2, 41]
+          limit: 100
+    fields:
+      - {name: from, type: name, req: required, desc: Target queue or table name.}
+      - {name: where, type: pred, req: optional, desc: Bound by the index rule; equalities on leading index columns fix the index prefix.}
+      - {name: fields, type: "list<name>", req: required, desc: Columns to return; must include every order key column.}
+      - {name: order_by, type: "list<{field, desc?}>", req: required, desc: One direction for every field; the row id is appended as the unique tiebreak.}
+      - {name: after, type: "list<value>", req: optional, desc: Key tuple of the last row of the previous page; omit for the first page.}
+      - {name: limit, type: int, req: "1..10000", desc: Maximum rows returned (required).}
+    rules:
+      - An order no stored index serves as an ordered seek is refused with unservable_order, never scanned or sorted.
+      - The revision is the space version counter read before the rows in the same transaction; compare it across pages.
+    result_wire: "{rows: [{col: val, ...}], revision: N}"
+    result_rust: "StatementResult::Page { rows, revision }"
+    rejections: []
+
   - name: read
     categories: [read]
     writes: false
@@ -513,6 +542,7 @@ rejections:
 
 errors:
   - {code: invalid, retryable: "No", classifier: "—", meaning: "Schema or program validation failed (grammar, type, index rule, limit, or issued_at >5m ahead)."}
+  - {code: unservable_order, retryable: "No", classifier: "—", meaning: "A page order no stored index serves as an ordered seek."}
   - {code: space_not_found, retryable: "No", classifier: "—", meaning: "Target space has no applied schema."}
   - {code: schema_conflict, retryable: "No", classifier: "—", meaning: "apply_schema expected version did not match stored version."}
   - {code: request_id_conflict, retryable: "No", classifier: "—", meaning: "request_id already exists with a different program fingerprint."}

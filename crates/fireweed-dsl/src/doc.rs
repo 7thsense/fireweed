@@ -229,6 +229,7 @@ pub enum Statement {
     Delete(Delete),
     Assert(Assert),
     Select(Select),
+    Page(Page),
     Read(ReadCall),
     Pause(QueueRef),
     Resume(QueueRef),
@@ -239,7 +240,7 @@ impl Statement {
     pub fn writes(&self) -> bool {
         !matches!(
             self,
-            Statement::Select(_) | Statement::Read(_) | Statement::Assert(_)
+            Statement::Select(_) | Statement::Page(_) | Statement::Read(_) | Statement::Assert(_)
         )
     }
 
@@ -248,7 +249,10 @@ impl Statement {
     /// `set` nor `body`.
     pub fn allows_no_request_id(&self) -> bool {
         match self {
-            Statement::Select(_) | Statement::Read(_) | Statement::Assert(_) => true,
+            Statement::Select(_)
+            | Statement::Page(_)
+            | Statement::Read(_)
+            | Statement::Assert(_) => true,
             Statement::Claim(_) | Statement::Settle(_) => true,
             Statement::Renew(r) => r.set.is_empty() && r.body.is_empty(),
             _ => false,
@@ -510,6 +514,24 @@ pub struct Select {
     pub limit: u32,
 }
 
+/// A page of rows in a total order, after a position (API-008 §`page`). It
+/// is a `select` of fields with an `order_by`, plus `after`: the key tuple of
+/// the last row of the previous page, one value per `order_by` field and then
+/// the row `id` unless the order is already unique. Without `after`, it
+/// returns the first page.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Page {
+    pub from: String,
+    #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
+    pub filter: Option<Pred>,
+    pub fields: Vec<String>,
+    pub order_by: Vec<OrderBy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<Vec<Value>>,
+    pub limit: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReadCall {
@@ -715,6 +737,11 @@ pub enum StatementResult {
     LeaseItems(Vec<LeaseItemResult>),
     Affected(AffectedResult),
     Rows(Vec<BTreeMap<String, Value>>),
+    /// A seek page: its rows and the space revision read with them.
+    Page {
+        rows: Vec<BTreeMap<String, Value>>,
+        revision: i64,
+    },
     Empty,
 }
 
@@ -852,6 +879,19 @@ impl Response {
                 let aff: AffectedResult =
                     serde_json::from_value(raw.clone()).map_err(|e| bad(e.to_string()))?;
                 Ok(StatementResult::Affected(aff))
+            }
+            Statement::Page(_) => {
+                #[derive(Deserialize)]
+                struct Page {
+                    rows: Vec<BTreeMap<String, Value>>,
+                    revision: i64,
+                }
+                let page: Page =
+                    serde_json::from_value(raw.clone()).map_err(|e| bad(e.to_string()))?;
+                Ok(StatementResult::Page {
+                    rows: page.rows,
+                    revision: page.revision,
+                })
             }
             Statement::Select(_) | Statement::Read(_) => {
                 let rows: Vec<BTreeMap<String, Value>> =

@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use fireweed_dsl::check::{
     Agg, Column, Expr, Keys, Kind, Obj as DslObj, Operand, Output, QueueObj, RClaim, RInsertQueue,
-    RInsertTable, RLeaseItem, RPatch, RPred, RSelect, RStatement, RUpdate, Resolved, Selection,
-    TableObj,
+    RInsertTable, RLeaseItem, RPatch, RPred, RSeek, RSelect, RStatement, RUpdate, Resolved,
+    SeekIndex, Selection, TableObj,
 };
 use fireweed_dsl::exec::{StatementOutcome as Outcome, unmet, with_met};
 use fireweed_dsl::{
@@ -60,6 +60,21 @@ impl Counters {
         self.last.insert(name.into(), cur + n);
         self.dirty.insert(name.into());
         Ok(cur + 1)
+    }
+
+    /// The last value taken, without taking one.
+    pub fn current(&mut self, db: &mut Db, name: &str) -> Result<i64> {
+        if let Some(v) = self.last.get(name) {
+            return Ok(*v);
+        }
+        Ok(db
+            .query_opt(
+                "SELECT last FROM fw_counters WHERE name = ?1",
+                &[Val::T(name.into())],
+            )?
+            .map(|r| r[0].int())
+            .transpose()?
+            .unwrap_or(0))
     }
 
     pub fn flush(&mut self, db: &mut Db) -> Result<()> {
@@ -283,6 +298,9 @@ impl Run<'_> {
                 let take_rows = &matched[..matched.len().min(d.limit as usize)];
                 let take: Vec<i64> = take_rows.iter().map(|(id, _)| *id).collect();
                 self.delete_rows(&Obj::new(&d.obj, "o"), &take)?;
+                if !take.is_empty() {
+                    self.version()?;
+                }
                 let mut out = with_met(json!({"matched": total.min(d.limit as i64)}), &d.expect);
                 if d.on_limit == OnLimit::Step {
                     out["last"] = json!(take.last());
@@ -996,6 +1014,9 @@ impl Run<'_> {
 
     fn select(&mut self, s: &RSelect) -> Result<Outcome> {
         let ob = Obj::new(&s.obj, "o");
+        if let Some(k) = &s.seek {
+            return self.seek_select(&ob, s, k);
+        }
         let mut q = Q::new(self.now);
         let mut cond = vec![ob.live(&mut q)];
         if let Some(p) = &s.filter {
@@ -1064,6 +1085,78 @@ impl Run<'_> {
             .map(|r| row_json(&cols, r))
             .collect::<Result<Vec<_>>>()?;
         Ok(Outcome::Done(Value::Array(out)))
+    }
+
+    /// A seek page: the space revision, then the rows after the position,
+    /// one ordered index range per segment. The revision is read first.
+    fn seek_select(&mut self, ob: &Obj<'_>, s: &RSelect, k: &RSeek) -> Result<Outcome> {
+        let Output::Fields(fields) = &s.output else {
+            unreachable!("checked")
+        };
+        let revision = self.counters.current(self.db, "version")?;
+        let hint = match &k.index {
+            SeekIndex::Id => String::new(),
+            SeekIndex::Key => format!(" INDEXED BY \"{}_key\"", ob.table),
+            SeekIndex::Field(f) => {
+                format!(" INDEXED BY \"{}\"", crate::ddl::field_index(&ob.table, f))
+            }
+        };
+        let (dir, cmp) = if k.desc {
+            ("DESC NULLS FIRST", "<")
+        } else {
+            ("ASC NULLS LAST", ">")
+        };
+        let mut out = vec![];
+        for seg in k.segments() {
+            let want = s.limit as usize - out.len();
+            if want == 0 {
+                break;
+            }
+            let mut q = Q::new(self.now);
+            let mut cond = vec![ob.live(&mut q)];
+            if let Some(p) = &s.filter {
+                cond.push(ob.pred(&mut q, p)?);
+            }
+            let key: Vec<String> = k.cols.iter().map(|c| ob.col(&mut q, c)).collect();
+            match seg.nulls {
+                Some(true) => cond.push(format!("{} IS NULL", key[0])),
+                Some(false) => cond.push(format!("{} IS NOT NULL", key[0])),
+                None => {}
+            }
+            if let Some(after) = &seg.after {
+                let skip = k.cols.len() - after.len();
+                let mut lits = vec![];
+                for (c, v) in k.cols[skip..].iter().zip(after) {
+                    lits.push(q.literal(v, c.ty)?);
+                }
+                cond.push(format!(
+                    "({}) {cmp} ({})",
+                    key[skip..].join(", "),
+                    lits.join(", ")
+                ));
+            }
+            let cols: Vec<(String, String, FieldType)> = fields
+                .iter()
+                .map(|c| (c.name.clone(), ob.col(&mut q, c), c.ty))
+                .collect();
+            let order = key
+                .iter()
+                .map(|c| format!("{c} {dir}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let n = q.int(want as i64);
+            let exprs: Vec<&str> = cols.iter().map(|(_, e, _)| e.as_str()).collect();
+            q.sql = format!(
+                "SELECT {} FROM \"{}\" AS o{hint} WHERE {} ORDER BY {order} LIMIT {n}",
+                exprs.join(", "),
+                ob.table,
+                cond.join(" AND ")
+            );
+            for r in self.query(&q)? {
+                out.push(row_json(&cols, &r)?);
+            }
+        }
+        Ok(Outcome::Done(json!({"rows": out, "revision": revision})))
     }
 
     /// `percentile_disc`: the first value, in order, whose position reaches

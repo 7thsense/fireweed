@@ -25,6 +25,10 @@ pub use executor::{BoxFuture, Executor, Swept};
 pub enum Error {
     /// The document doesn't parse, or the program doesn't check against the schema.
     Invalid(String),
+    /// A `select` with `seek` whose order no stored index serves as an
+    /// ordered seek. It is refused rather than read by scanning or sorting
+    /// (API-008 §Seek paging).
+    UnservableOrder(String),
     SpaceNotFound,
     /// `apply_schema` with an expected version that isn't the stored one.
     SchemaConflict {
@@ -53,6 +57,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Invalid(m) => write!(f, "invalid: {m}"),
+            Error::UnservableOrder(m) => write!(f, "unservable order: {m}"),
             Error::SpaceNotFound => write!(f, "space not found"),
             Error::SchemaConflict { current } => {
                 write!(f, "schema conflict (current version {current:?})")
@@ -127,6 +132,7 @@ mod tests {
         assert!(Error::Contention.is_retryable());
         for e in [
             Error::Invalid("x".into()),
+            Error::UnservableOrder("x".into()),
             Error::SpaceNotFound,
             Error::SchemaConflict { current: None },
             Error::RequestIdConflict,

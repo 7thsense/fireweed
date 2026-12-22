@@ -265,7 +265,7 @@ indexed in `in`. Lookups test existence only; there are no joins
 
 ### Index rule
 
-Every `where` in `select`, `update`, `delete`, `assert` and `claim` must
+Every `where` in `select`, `page`, `update`, `delete`, `assert` and `claim` must
 contain, directly or inside a top-level `and`, an **access term**: an `eq`,
 `in` or `contains` comparing an indexed column with a value (literal,
 parameter or `now`). Indexed columns are:
@@ -275,6 +275,7 @@ parameter or `now`). Indexed columns are:
 
 Exceptions and rules:
 - Selections by `ids` or `keys` need no `where`.
+- A `page` with no `where` needs no access term: it reads one index range.
 - A `claim` with no `where`, or a `where` composed solely of `not exists`
   exclusions, uses the claim index directly and needs no separate access
   term.
@@ -592,6 +593,57 @@ descending order (`desc: true`).
 
 Result: array of row objects.
 
+### `page` (seek paging)
+
+```yaml
+page:
+  from: <queue or table>
+  where: <pred>                               # optional
+  fields: [id, rank]                          # must include every order key column
+  order_by: [{field: rank, desc: false}]
+  after: [3, 812]                             # optional: the key tuple to continue after
+  limit: 100                                  # required, max 10000
+```
+
+Returns the next `limit` rows strictly after a position in a total order,
+at a cost that does not depend on how many rows come before it. There is no
+offset; a `page` with an `offset` is refused by the parser.
+
+- **Total order.** The order is the `order_by` fields, then the row `id`
+  as the unique, immutable tiebreak, in the same direction. When the
+  `order_by` fields are already a table's whole unique key, no `id` is added.
+  `id` may be named in `order_by` only as the last field. Nulls follow the
+  `select` rule: last ascending, first descending.
+- **Position.** `after` is the key tuple of the last row of the previous
+  page: one value per order column (the `order_by` fields, then `id` if it
+  was added), each a literal or a param. Every key column must be in
+  `fields`, so the caller reads the next `after` from the last row. Only a
+  declared field in the first position can be null in `after`; other key
+  columns are never null. Without `after` the page is the first.
+- **Served by an index, or refused.** The order must be exactly the
+  columns of one ordered index, read in one direction (every `order_by`
+  field ascending, or every one descending), starting after any leading
+  index columns that the `where` equates to a value: `id`; a table's key
+  fields; or an `index: true` field followed by `id`. When no index serves
+  the order, the statement is refused with `Error::UnservableOrder`
+  (wire code `unservable_order`), never read by scanning or sorting. Tables
+  with `expire_after_write` have no such index. A `where` is still bound by
+  the index rule; a `page` with no `where` reads one index range. Terms of
+  the `where` other than the equalities that fix the index prefix are
+  residual filters on that range, so rows they exclude are read and skipped.
+- **Result.** An object `{rows: [...], revision: N}`. `revision` is the
+  space's version counter at the start of the statement, read in the same
+  transaction before the rows. Every write that adds, changes or removes
+  rows (`insert`, `update`, `delete`, `claim`, `settle`, `renew`) advances
+  it, so a caller keeps the revision of the first page and rejects the
+  paging when a later page reports a different one. A write that lands
+  after the revision was read moves the next page's revision, so a changed
+  space is never reported as unchanged. Queue claims and settles move it
+  too, so a space whose queues are active moves it constantly.
+
+`StatementResult::Page { rows, revision }` decodes the result in Rust. A
+`page` is not valid in a declared `read`.
+
 ### `read`
 
 ```yaml
@@ -690,6 +742,7 @@ committed (§Transactions and request ids):
 | Error | Retryable? | Meaning |
 |-------|------------|---------|
 | `invalid` | No | Schema/program validation failure (carries reason). |
+| `unservable_order` | No | A `page` whose order no stored index serves as an ordered seek (§`page`). |
 | `space_not_found` | No | Space does not exist. |
 | `schema_conflict` | No | `expected` version did not match current schema version. |
 | `request_id_conflict` | No | Same `request_id` reused with a different program/fingerprint. |
@@ -901,6 +954,7 @@ durability remain on `Response`.
 | `settle`, `renew` | `LeaseItems(Vec<LeaseItemResult>)` — `id`, `LeaseStatus` (`Applied` — wire `ok` — or `Stale`), and the new `version` of an item `renew` applied to |
 | `update`, `delete`, `assert` | `Affected { matched, met, more, last, last_key }` |
 | `select`, `read` | `Rows(Vec<BTreeMap<String, Value>>)` |
+| `page` | `Page { rows, revision }` |
 | `pause`, `resume` | `Empty` (wire `{}`) |
 
 ## Worked example: at-most-once dispatch (Snorri)

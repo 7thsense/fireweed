@@ -436,7 +436,76 @@ pub struct RSelect {
     pub output: Output,
     /// Output name, descending.
     pub order_by: Vec<(String, bool)>,
+    pub seek: Option<RSeek>,
     pub limit: u32,
+}
+
+/// The index an ordered seek reads.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SeekIndex {
+    /// The row id.
+    Id,
+    /// A table's unique key.
+    Key,
+    /// An `index: true` field, with the row id.
+    Field(String),
+}
+
+/// A checked `seek`: the total order, the index that serves it, and the
+/// position to continue after (API-008 §Seek paging).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RSeek {
+    /// The order's columns, ending in the unique tiebreak.
+    pub cols: Vec<Column>,
+    pub desc: bool,
+    /// One value per column; none for the first page.
+    pub after: Option<Vec<Value>>,
+    /// The first column is a declared field that may be null.
+    pub nullable_first: bool,
+    pub index: SeekIndex,
+}
+
+/// One ordered range of a seek page. A page reads its segments in order
+/// until it has `limit` rows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeekSegment {
+    /// `Some(true)`: only rows where the first column is null; `Some(false)`:
+    /// only rows where it is not; `None`: the column is not nullable.
+    pub nulls: Option<bool>,
+    /// The tuple the rows must follow: all columns, or in a null segment
+    /// only the last (the tiebreak).
+    pub after: Option<Vec<Value>>,
+}
+
+impl RSeek {
+    /// The ranges to read, in order. Nulls sort last in ascending order and
+    /// first in descending order, so a nullable first column splits the
+    /// order into a null range and a non-null range, each an index seek.
+    pub fn segments(&self) -> Vec<SeekSegment> {
+        if !self.nullable_first {
+            return vec![SeekSegment {
+                nulls: None,
+                after: self.after.clone(),
+            }];
+        }
+        let null = |after: Option<&Vec<Value>>| SeekSegment {
+            nulls: Some(true),
+            after: after.map(|a| vec![a[a.len() - 1].clone()]),
+        };
+        let non_null = |after: Option<&Vec<Value>>| SeekSegment {
+            nulls: Some(false),
+            after: after.cloned(),
+        };
+        let at_null = self.after.as_ref().is_some_and(|a| a[0].is_null());
+        match (self.desc, &self.after, at_null) {
+            (false, None, _) => vec![non_null(None), null(None)],
+            (false, Some(a), false) => vec![non_null(Some(a)), null(None)],
+            (false, Some(a), true) => vec![null(Some(a))],
+            (true, None, _) => vec![null(None), non_null(None)],
+            (true, Some(a), true) => vec![null(Some(a)), non_null(None)],
+            (true, Some(a), false) => vec![non_null(Some(a))],
+        }
+    }
 }
 
 /// A queue row to insert. Values are literals.
@@ -1247,6 +1316,185 @@ impl Ctx<'_> {
     }
 }
 
+impl Ctx<'_> {
+    /// The ordered indexes a seek can read: the columns of each, whether it
+    /// is unique, and how a backend names it. Expiring tables have none:
+    /// every read also tests `expires_at`.
+    fn seek_indexes(&self) -> Vec<(Vec<String>, bool, SeekIndex)> {
+        let mut out = vec![(vec!["id".to_string()], true, SeekIndex::Id)];
+        let (declared_skip, key) = match &self.obj {
+            Obj::Queue(_) => (None, None),
+            Obj::Table(TableObj { decl: t, .. }) => {
+                if t.expire_after_write.is_some() {
+                    return vec![];
+                }
+                let key = (!t.key.is_empty())
+                    .then(|| t.key.iter().map(|k| format!("f_{k}")).collect::<Vec<_>>());
+                (t.key.first(), key)
+            }
+        };
+        if let Some(k) = key {
+            out.push((k, true, SeekIndex::Key));
+        }
+        for (f, d) in self.declared() {
+            if d.index && d.ty != FieldType::TextSet && Some(f) != declared_skip {
+                out.push((
+                    vec![format!("f_{f}"), "id".into()],
+                    true,
+                    SeekIndex::Field(f.clone()),
+                ));
+            }
+        }
+        out
+    }
+
+    /// Checks a `seek`: one total order whose columns an index serves from
+    /// its first unbound column, in one direction.
+    fn seek(
+        &self,
+        after: &Option<Vec<Value>>,
+        output: &Output,
+        order_by: &[(String, bool)],
+        filter: Option<&RPred>,
+    ) -> Result<RSeek> {
+        let Output::Fields(fields) = output else {
+            return invalid("page takes fields, not aggregate");
+        };
+        let Some((_, desc)) = order_by.first() else {
+            return invalid("seek needs order_by");
+        };
+        let desc = *desc;
+        if order_by.iter().any(|(_, d)| *d != desc) {
+            return Err(Error::UnservableOrder(
+                "a seek order runs in one direction: every order_by field ascending or every one descending"
+                    .into(),
+            ));
+        }
+        let mut cols = order_by
+            .iter()
+            .map(|(n, _)| self.column(n))
+            .collect::<Result<Vec<_>>>()?;
+        let physical = |c: &Column| {
+            if c.system {
+                c.name.clone()
+            } else {
+                format!("f_{}", c.name)
+            }
+        };
+        let tie = Column {
+            name: "id".into(),
+            system: true,
+            ty: FieldType::Int,
+        };
+        let names = |cols: &[Column]| cols.iter().map(&physical).collect::<Vec<_>>();
+        let indexes = self.seek_indexes();
+        let ends_unique = |cols: &[Column]| {
+            let p = names(cols);
+            indexes.iter().any(|(ix, unique, _)| *unique && ix == &p)
+        };
+        if !ends_unique(&cols) {
+            if self.declared().contains_key("id") {
+                return invalid("seek orders by the row id as a tiebreak: rename the field id");
+            }
+            if cols.iter().any(|c| c.system && c.name == "id") {
+                return Err(Error::UnservableOrder(
+                    "id must be the last order_by field".into(),
+                ));
+            }
+            cols.push(tie);
+        }
+        for c in &cols {
+            if !fields
+                .iter()
+                .any(|f| f.name == c.name && f.system == c.system)
+            {
+                return invalid(format!(
+                    "seek returns the key of each row: {} must be in fields",
+                    c.name
+                ));
+            }
+        }
+        let mut bound = BTreeSet::new();
+        if let Some(p) = filter {
+            eq_bound(p, &mut bound);
+        }
+        let want = names(&cols);
+        let served = indexes
+            .into_iter()
+            .filter(|(ix, _, _)| {
+                ix.len() >= want.len()
+                    && ix[ix.len() - want.len()..] == want[..]
+                    && ix[..ix.len() - want.len()]
+                        .iter()
+                        .all(|b| bound.contains(b))
+            })
+            .max_by_key(|(ix, _, _)| ix.len());
+        let Some((_, _, index)) = served else {
+            return Err(Error::UnservableOrder(format!(
+                "no index serves order_by {} as an ordered seek (API-008 §Seek paging)",
+                order_by
+                    .iter()
+                    .map(|(n, _)| n.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        };
+        let nullable_first = !cols[0].system && !matches!(index, SeekIndex::Key);
+        let after = after
+            .as_ref()
+            .map(|a| {
+                if a.len() != cols.len() {
+                    return invalid(format!(
+                        "seek after has {} values; the order has {}",
+                        a.len(),
+                        cols.len()
+                    ));
+                }
+                a.iter()
+                    .zip(&cols)
+                    .enumerate()
+                    .map(|(i, (v, c))| match self.operand(v, c.ty)? {
+                        Operand::Literal(Value::Null, _) if i > 0 || !nullable_first => {
+                            invalid(format!("seek after: {} is never null", c.name))
+                        }
+                        Operand::Literal(v, _) => Ok(v),
+                        _ => invalid("seek after values are literals or params"),
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+        Ok(RSeek {
+            cols,
+            desc,
+            after,
+            nullable_first,
+            index,
+        })
+    }
+}
+
+/// Columns, by stored name, that the top-level conjunction of `p` equates to
+/// a non-null value.
+fn eq_bound(p: &RPred, out: &mut BTreeSet<String>) {
+    let value = |o: &Operand| {
+        !matches!(
+            o,
+            Operand::Column(_) | Operand::Path(..) | Operand::Literal(Value::Null, _)
+        )
+    };
+    match p {
+        RPred::And(ps) => ps.iter().for_each(|p| eq_bound(p, out)),
+        RPred::Cmp(CmpOp::Eq, Operand::Column(c), b) if value(b) => {
+            out.insert(if c.system {
+                c.name.clone()
+            } else {
+                format!("f_{}", c.name)
+            });
+        }
+        _ => {}
+    }
+}
+
 /// Adds the columns `p` reads to `out`. False if it reads something no index
 /// can hold: a body path or another object.
 fn pred_columns<'p>(p: &'p RPred, out: &mut Vec<&'p Column>) -> bool {
@@ -1612,6 +1860,7 @@ fn statement(s: &Schema, st: &Statement, params: &Params) -> Result<RStatement> 
             })
         }
         Statement::Select(sel) => RStatement::Select(resolve_select(s, sel, params)?),
+        Statement::Page(p) => RStatement::Select(resolve_page(s, p, params)?),
         Statement::Read(r) => {
             let decl = s
                 .reads
@@ -1676,6 +1925,29 @@ fn queue_row(c: &Ctx<'_>, r: &BTreeMap<String, Value>) -> Result<QueueRow> {
 
 /// Resolves a `select` (also used for declared reads).
 pub fn resolve_select(s: &Schema, sel: &Select, params: &Params) -> Result<RSelect> {
+    resolve_select_after(s, sel, None, params)
+}
+
+/// Resolves a `page`: a select of fields read as an ordered seek.
+fn resolve_page(s: &Schema, p: &Page, params: &Params) -> Result<RSelect> {
+    let sel = Select {
+        from: p.from.clone(),
+        filter: p.filter.clone(),
+        fields: p.fields.clone(),
+        aggregate: BTreeMap::new(),
+        group_by: vec![],
+        order_by: p.order_by.clone(),
+        limit: p.limit,
+    };
+    resolve_select_after(s, &sel, Some(&p.after), params)
+}
+
+fn resolve_select_after(
+    s: &Schema,
+    sel: &Select,
+    after: Option<&Option<Vec<Value>>>,
+    params: &Params,
+) -> Result<RSelect> {
     let c = ctx(s, &sel.from, params)?;
     let filter = sel.filter.as_ref().map(|p| c.pred(p)).transpose()?;
     let output = match (sel.fields.is_empty(), sel.aggregate.is_empty()) {
@@ -1713,7 +1985,7 @@ pub fn resolve_select(s: &Schema, sel: &Select, params: &Params) -> Result<RSele
         Output::Fields(cols) => cols,
         Output::Aggregate { group_by, .. } => group_by,
     };
-    let order_by = sel
+    let order_by: Vec<(String, bool)> = sel
         .order_by
         .iter()
         .map(|o| {
@@ -1737,10 +2009,14 @@ pub fn resolve_select(s: &Schema, sel: &Select, params: &Params) -> Result<RSele
             Ok((o.field.clone(), o.desc))
         })
         .collect::<Result<_>>()?;
+    let seek = after
+        .map(|after| c.seek(after, &output, &order_by, filter.as_ref()))
+        .transpose()?;
     // An access term bounds the rows read. Without one, an aggregate may
-    // still run if a single index holds every column it reads.
+    // still run if a single index holds every column it reads. A seek with
+    // no `where` reads one index range.
     let access = filter.as_ref().is_some_and(|p| c.has_access(p));
-    if !access {
+    if !access && !(seek.is_some() && filter.is_none()) {
         let mut cols = vec![];
         let readable = filter.as_ref().is_none_or(|p| pred_columns(p, &mut cols));
         let covered = match &output {
@@ -1767,6 +2043,7 @@ pub fn resolve_select(s: &Schema, sel: &Select, params: &Params) -> Result<RSele
         filter,
         output,
         order_by,
+        seek,
         limit: limit(Some(sel.limit), 1, MAX_SELECT)?,
     })
 }

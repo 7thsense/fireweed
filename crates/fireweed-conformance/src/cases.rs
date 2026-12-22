@@ -4228,3 +4228,356 @@ pub fn empty_ids_are_refused<E: Harness>(e: &E) {
     let r = c.execute(TENANT, &sp, &read).unwrap();
     assert_eq!(r.status, Status::Committed);
 }
+
+const PAGE_SCHEMA: &str = r#"
+version: 1
+queues:
+  jobs:
+    max_attempts: 2
+    fields:
+      rank: {type: int, index: true}
+      note: {type: text}
+tables:
+  members:
+    key: [email]
+    fields:
+      email: {type: text}
+      tier: {type: int, index: true}
+"#;
+
+fn page_setup<E: Harness>(e: &E, tag: &str) -> (E::Conn, String) {
+    let mut c = e.connect();
+    let sp = space(tag);
+    let s: Schema = from_yaml(PAGE_SCHEMA).unwrap();
+    c.apply_schema(TENANT, &sp, &s, None).unwrap();
+    (c, sp)
+}
+
+fn page_of(r: &Response, i: usize) -> (Vec<Value>, i64) {
+    let page = &r.results[i];
+    (
+        page["rows"].as_array().cloned().unwrap(),
+        page["revision"].as_i64().unwrap(),
+    )
+}
+
+fn walk<C: Conn>(
+    c: &mut C,
+    sp: &str,
+    head: &str,
+    key_of: impl Fn(&Value) -> Vec<Value>,
+    size: usize,
+) -> (Vec<Value>, Vec<i64>) {
+    let mut all = vec![];
+    let mut revisions = vec![];
+    let mut after: Option<Vec<Value>> = None;
+    loop {
+        let after_yaml = after
+            .as_ref()
+            .map(|a| format!(", after: {}", Value::Array(a.clone())))
+            .unwrap_or_default();
+        let r = run(
+            c,
+            sp,
+            &format!("statements:\n  - page: {{{head}{after_yaml}, limit: {size}}}\n"),
+        );
+        let (rows, revision) = page_of(&r, 0);
+        revisions.push(revision);
+        if let Some(last) = rows.last() {
+            after = Some(key_of(last));
+        }
+        let done = rows.len() < size;
+        all.extend(rows);
+        if done {
+            return (all, revisions);
+        }
+    }
+}
+
+pub fn page_seeks_after_a_key_in_a_total_order<E: Harness>(e: &E) {
+    let (mut c, sp) = page_setup(e, "page-order");
+    let ranks: Vec<Option<i64>> = (0..47)
+        .map(|i| {
+            if i % 7 == 3 {
+                None
+            } else {
+                Some((i % 5) as i64)
+            }
+        })
+        .collect();
+    let rows: Vec<String> = ranks
+        .iter()
+        .enumerate()
+        .map(|(i, r)| match r {
+            Some(r) => format!("{{key: j{i}, rank: {r}, note: n{i}}}"),
+            None => format!("{{key: j{i}, note: n{i}}}"),
+        })
+        .collect();
+    run(
+        &mut c,
+        &sp,
+        &format!(
+            "request_id: page-order-seed\nstatements:\n  - insert: {{into: jobs, rows: [{}]}}\n",
+            rows.join(", ")
+        ),
+    );
+    let mut expected: Vec<(Option<i64>, i64)> = ranks
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (*r, i as i64 + 1))
+        .collect();
+    let rank_key = |r: &Option<i64>| (r.is_none(), r.unwrap_or(0));
+    expected.sort_by_key(|(r, id)| (rank_key(r), *id));
+    let key_of = |row: &Value| vec![row["rank"].clone(), row["id"].clone()];
+
+    let head = "from: jobs, fields: [id, rank], order_by: [{field: rank}]";
+    for size in [1, 4, 47, 50] {
+        let (got, _) = walk(&mut c, &sp, head, key_of, size);
+        let got: Vec<(Option<i64>, i64)> = got
+            .iter()
+            .map(|r| (r["rank"].as_i64(), r["id"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(got, expected, "ascending, page size {size}");
+    }
+
+    let head = "from: jobs, fields: [id, rank], order_by: [{field: rank, desc: true}]";
+    let mut reversed = expected.clone();
+    reversed.reverse();
+    for size in [1, 5, 46] {
+        let (got, _) = walk(&mut c, &sp, head, key_of, size);
+        let got: Vec<(Option<i64>, i64)> = got
+            .iter()
+            .map(|r| (r["rank"].as_i64(), r["id"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(got, reversed, "descending, page size {size}");
+    }
+
+    let head =
+        "from: jobs, where: {eq: [rank, 2]}, fields: [id], order_by: [{field: id, desc: true}]";
+    let (got, _) = walk(&mut c, &sp, head, |r| vec![r["id"].clone()], 3);
+    let want: Vec<i64> = expected
+        .iter()
+        .filter(|(r, _)| *r == Some(2))
+        .map(|(_, id)| *id)
+        .rev()
+        .collect();
+    assert_eq!(
+        got.iter()
+            .map(|r| r["id"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        want
+    );
+
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: page-members
+statements:
+  - insert:
+      into: members
+      rows: [{email: d, tier: 1}, {email: b, tier: 2}, {email: a, tier: 2}, {email: c, tier: 1}]
+"#,
+    );
+    assert_eq!(r.status, Status::Committed);
+    let (got, _) = walk(
+        &mut c,
+        &sp,
+        "from: members, fields: [email], order_by: [{field: email}]",
+        |r| vec![r["email"].clone()],
+        3,
+    );
+    let emails: Vec<&str> = got.iter().map(|r| r["email"].as_str().unwrap()).collect();
+    assert_eq!(emails, ["a", "b", "c", "d"]);
+    let (got, _) = walk(
+        &mut c,
+        &sp,
+        "from: members, fields: [id, tier], order_by: [{field: tier, desc: true}]",
+        |r| vec![r["tier"].clone(), r["id"].clone()],
+        3,
+    );
+    let tiers: Vec<(i64, i64)> = got
+        .iter()
+        .map(|r| (r["tier"].as_i64().unwrap(), r["id"].as_i64().unwrap()))
+        .collect();
+    assert_eq!(tiers, [(2, 3), (2, 2), (1, 4), (1, 1)]);
+}
+
+pub fn page_reports_the_space_revision_of_its_read<E: Harness>(e: &E) {
+    let (mut c, sp) = page_setup(e, "page-revision");
+    let head = "page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 10}";
+    let read = |c: &mut E::Conn| page_of(&run(c, &sp, &format!("statements:\n  - {head}\n")), 0);
+    run(
+        &mut c,
+        &sp,
+        "request_id: rev-seed\nstatements:\n  - insert: {into: jobs, rows: [{key: a, rank: 1}, {key: b, rank: 2}]}\n",
+    );
+    let (rows, r1) = read(&mut c);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(read(&mut c).1, r1, "a read does not move the revision");
+    run(
+        &mut c,
+        &sp,
+        "request_id: rev-more\nstatements:\n  - insert: {into: jobs, rows: [{key: c, rank: 3}]}\n",
+    );
+    let (_, r2) = read(&mut c);
+    assert!(r2 > r1, "an insert moves it: {r1} then {r2}");
+    run(
+        &mut c,
+        &sp,
+        "request_id: rev-edit\nstatements:\n  - update: {target: jobs, where: {eq: [rank, 3]}, set: {rank: 0}}\n",
+    );
+    let (_, r3) = read(&mut c);
+    assert!(r3 > r2, "an update moves it: {r2} then {r3}");
+    run(
+        &mut c,
+        &sp,
+        "request_id: rev-drop\nstatements:\n  - delete: {target: jobs, where: {eq: [rank, 0]}}\n",
+    );
+    let (rows, r4) = read(&mut c);
+    assert_eq!(rows.len(), 2);
+    assert!(r4 > r3, "a delete moves it: {r3} then {r4}");
+    let after = run(
+        &mut c,
+        &sp,
+        "statements:\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], after: [1, 1], limit: 10}\n",
+    );
+    assert_eq!(page_of(&after, 0).1, r4);
+}
+
+pub fn page_refuses_orders_no_index_serves<E: Harness>(e: &E) {
+    let (mut c, sp) = page_setup(e, "page-refuse");
+    for (what, page) in [
+        (
+            "unindexed field",
+            "from: jobs, fields: [id, note], order_by: [{field: note}], limit: 5",
+        ),
+        (
+            "two fields",
+            "from: jobs, fields: [id, rank, note], order_by: [{field: rank}, {field: note}], limit: 5",
+        ),
+        (
+            "mixed directions",
+            "from: jobs, fields: [id, rank], order_by: [{field: rank}, {field: id, desc: true}], limit: 5",
+        ),
+        (
+            "system column without an index",
+            "from: jobs, fields: [id, priority], order_by: [{field: priority}], limit: 5",
+        ),
+        (
+            "id before another field",
+            "from: jobs, fields: [id, rank], order_by: [{field: id}, {field: rank}], limit: 5",
+        ),
+    ] {
+        let r = try_run(&mut c, &sp, &format!("statements:\n  - page: {{{page}}}\n"));
+        assert!(matches!(r, Err(Error::UnservableOrder(_))), "{what}: {r:?}");
+    }
+    for (what, page) in [
+        (
+            "key missing from fields",
+            "from: jobs, fields: [rank], order_by: [{field: rank}], limit: 5",
+        ),
+        (
+            "filter without an access term",
+            "from: jobs, where: {eq: [note, x]}, fields: [id, rank], order_by: [{field: rank}], limit: 5",
+        ),
+        (
+            "no order",
+            "from: jobs, fields: [id], order_by: [], limit: 5",
+        ),
+        (
+            "wrong length after",
+            "from: jobs, fields: [id, rank], order_by: [{field: rank}], after: [1], limit: 5",
+        ),
+        (
+            "null id in after",
+            "from: jobs, fields: [id, rank], order_by: [{field: rank}], after: [1, null], limit: 5",
+        ),
+    ] {
+        let r = try_run(&mut c, &sp, &format!("statements:\n  - page: {{{page}}}\n"));
+        assert!(matches!(r, Err(Error::Invalid(_))), "{what}: {r:?}");
+    }
+}
+
+pub fn page_takes_no_offset<E: Harness>(_: &E) {
+    let doc = "statements:\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], offset: 5, limit: 5}\n";
+    assert!(matches!(from_yaml::<Program>(doc), Err(Error::Invalid(_))));
+    let doc = "statements:\n  - select: {from: jobs, fields: [id, rank], where: {eq: [rank, 1]}, offset: 5, limit: 5}\n";
+    assert!(matches!(from_yaml::<Program>(doc), Err(Error::Invalid(_))));
+}
+
+pub fn page_cost_does_not_grow_with_depth<E: Harness>(e: &E) {
+    use std::time::Instant;
+    let total: usize = std::env::var("FIREWEED_PAGE_ROWS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100_000);
+    let size = 100;
+    let (mut c, sp) = setup(e, "page-depth");
+    for (n, start) in (0..total).step_by(1000).enumerate() {
+        let batch: Vec<String> = (start..(start + 1000).min(total))
+            .map(|i| format!("{{entity: \"e{i:08}\"}}"))
+            .collect();
+        run(
+            &mut c,
+            &sp,
+            &format!(
+                "request_id: depth-seed-{n}\nstatements:\n  - insert: {{into: work, rows: [{}]}}\n",
+                batch.join(", ")
+            ),
+        );
+    }
+    c.analyze(TENANT, &sp);
+    let head = "from: work, fields: [id, entity], order_by: [{field: entity}]";
+    let depth_key = |c: &mut E::Conn, depth: usize| -> Option<Vec<Value>> {
+        if depth == 0 {
+            return None;
+        }
+        let r = run(
+            c,
+            &sp,
+            &format!(
+                "statements:\n  - select: {{from: work, where: {{eq: [entity, \"e{:08}\"]}}, fields: [id, entity], limit: 1}}\n",
+                depth - 1
+            ),
+        );
+        let row = &rows(&r, 0)[0];
+        Some(vec![row["entity"].clone(), row["id"].clone()])
+    };
+    let timed = |c: &mut E::Conn, depth: usize| -> (f64, usize) {
+        let after = depth_key(c, depth);
+        let after_yaml = after
+            .map(|a| format!(", after: {}", Value::Array(a)))
+            .unwrap_or_default();
+        let doc = format!("statements:\n  - page: {{{head}{after_yaml}, limit: {size}}}\n");
+        let mut samples = vec![];
+        let mut got = 0;
+        for _ in 0..15 {
+            let p = program(c, &sp, &doc);
+            let t = Instant::now();
+            let r = c.execute(TENANT, &sp, &p).unwrap();
+            samples.push(t.elapsed().as_secs_f64() * 1000.0);
+            let (page, _) = page_of(&r, 0);
+            got = page.len();
+            assert_eq!(
+                page.first().unwrap()["entity"].as_str().unwrap(),
+                format!("e{depth:08}")
+            );
+        }
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        (samples[samples.len() / 2], got)
+    };
+    let mut results = vec![];
+    for depth in [0, total / 2, total - size] {
+        let (ms, got) = timed(&mut c, depth);
+        assert_eq!(got, size);
+        results.push((depth, ms));
+    }
+    eprintln!("page cost over {total} rows, page size {size}: {results:?} (median ms of 15)");
+    let (shallow, deep) = (results[0].1, results[2].1);
+    assert!(
+        deep < shallow * 5.0 + 5.0,
+        "a page at depth {} took {deep} ms against {shallow} ms at depth 0",
+        results[2].0
+    );
+}

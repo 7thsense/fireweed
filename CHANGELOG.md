@@ -8,6 +8,12 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 ## [Unreleased]
 
+- `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`: added the `page` statement, a
+  keyset page of rows after a key tuple in a total order (the `order_by` fields, then the row
+  `id`), with a cost that does not grow with depth. A page returns `{rows, revision}`, the space
+  version counter read in the same transaction. An order no stored index serves as an ordered
+  seek is refused with `Error::UnservableOrder`. There is no offset. `delete` now advances the
+  space version counter, so deletes move the revision.
 - `fireweed-postgres`: `fireweed.json_set` keeps array parents, so patch paths
   can set and append through array elements instead of replacing the array with
   `{}`. An array index past the end appends at the next index, like

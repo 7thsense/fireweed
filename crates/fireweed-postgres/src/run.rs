@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use fireweed_dsl::check::{
     Agg, Column, Expr, Keys, Kind, Obj as DslObj, Operand, Output, QueueObj, RClaim, RInsertQueue,
-    RInsertTable, RLeaseItem, RPatch, RSelect, RStatement, RUpdate, Selection, TableObj,
+    RInsertTable, RLeaseItem, RPatch, RSeek, RSelect, RStatement, RUpdate, Selection, TableObj,
 };
 use fireweed_dsl::exec::{StatementOutcome as Outcome, unmet, with_met};
 use fireweed_dsl::{
@@ -155,6 +155,13 @@ pub async fn statement(tx: &Transaction<'_>, sp: &Space, st: &RStatement) -> R {
             }
             if let Some(unmet) = unmet(expect, total) {
                 return Ok(unmet);
+            }
+            if total > 0 {
+                let v = Q {
+                    sql: format!("SELECT {}", ob.next_version()),
+                    ..Default::default()
+                };
+                query(tx, &v).await?;
             }
             let mut out = with_met(json!({"matched": total.min(limit as i64)}), expect);
             if on_limit == OnLimit::Step {
@@ -638,6 +645,9 @@ fn item_json(queue: &QueueObj, ob: &Obj) -> String {
 /// timeout bounds it.
 async fn select(tx: &Transaction<'_>, sp: &Space, s: &RSelect) -> R {
     let ob = obj(sp, &s.obj);
+    if let Some(k) = &s.seek {
+        return seek_select(tx, sp, &ob, s, k).await;
+    }
     let mut q = Q::default();
     let mut cond = vec![ob.live()];
     if let Some(p) = &s.filter {
@@ -716,6 +726,76 @@ async fn select(tx: &Transaction<'_>, sp: &Space, s: &RSelect) -> R {
         .map(|r| parse(r.get(0)))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Outcome::Done(Value::Array(out)))
+}
+
+/// A seek page: the space revision, then the rows after the position, one
+/// ordered index range per segment. The revision is read first, so any
+/// write that lands after it moves the revision the next page reads.
+async fn seek_select(tx: &Transaction<'_>, sp: &Space, ob: &Obj, s: &RSelect, k: &RSeek) -> R {
+    let Output::Fields(fields) = &s.output else {
+        unreachable!("checked")
+    };
+    let rq = Q {
+        sql: format!(
+            "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM \"{}\".fw_versions",
+            sp.schema_name
+        ),
+        ..Default::default()
+    };
+    let revision: i64 = query(tx, &rq).await?[0].get(0);
+    let cols: Vec<(String, String)> = fields.iter().map(|c| (c.name.clone(), ob.col(c))).collect();
+    let key: Vec<String> = k.cols.iter().map(|c| ob.col(c)).collect();
+    let (dir, cmp) = if k.desc {
+        ("DESC NULLS FIRST", "<")
+    } else {
+        ("ASC NULLS LAST", ">")
+    };
+    let order = key
+        .iter()
+        .map(|c| format!("{c} {dir}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut out = vec![];
+    for seg in k.segments() {
+        let want = s.limit as usize - out.len();
+        if want == 0 {
+            break;
+        }
+        let mut q = Q::default();
+        let mut cond = vec![ob.live()];
+        if let Some(p) = &s.filter {
+            cond.push(ob.pred(&mut q, p));
+        }
+        match seg.nulls {
+            Some(true) => cond.push(format!("{} IS NULL", key[0])),
+            Some(false) => cond.push(format!("{} IS NOT NULL", key[0])),
+            None => {}
+        }
+        if let Some(after) = &seg.after {
+            let skip = k.cols.len() - after.len();
+            let lits: Vec<String> = k.cols[skip..]
+                .iter()
+                .zip(after)
+                .map(|(c, v)| q.literal(v, c.ty))
+                .collect();
+            cond.push(format!(
+                "({}) {cmp} ({})",
+                key[skip..].join(", "),
+                lits.join(", ")
+            ));
+        }
+        let n = q.bind_i64(want as i64);
+        q.sql = format!(
+            "SELECT {}::text FROM {} o WHERE {} ORDER BY {order} LIMIT {n}",
+            ob.json_of(&cols),
+            ob.table,
+            cond.join(" AND ")
+        );
+        for r in query(tx, &q).await? {
+            out.push(parse(r.get(0))?);
+        }
+    }
+    Ok(Outcome::Done(json!({"rows": out, "revision": revision})))
 }
 
 /// How a field travels through `jsonb_to_recordset`.
