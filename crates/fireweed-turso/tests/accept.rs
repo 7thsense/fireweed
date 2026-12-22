@@ -69,3 +69,22 @@ fn accept() {
     };
     fireweed_conformance::accept::run(&e);
 }
+
+/// Depth independence at 1,000,000 rows, ascending and descending, in every
+/// order and under a leading equality: `FIREWEED_ACCEPT_ROWS` sets another
+/// size. Slow, so it is ignored by default.
+#[test]
+#[ignore = "1,000,000 rows: run with --ignored --release"]
+fn page_cost_is_independent_of_depth_at_one_million_rows() {
+    let dir = std::env::var("FIREWEED_ACCEPT_DIR")
+        .unwrap_or_else(|_| "/var/tmp/fw-accept-turso-depth".into());
+    let _ = std::fs::remove_dir_all(&dir);
+    let probe = Arc::new(ScanProbe::default());
+    let mut cfg = Config::new(dir);
+    cfg.probe = Some(probe.clone());
+    let e = Exec {
+        engine: TursoExecutor::open(cfg).expect("open"),
+        probe,
+    };
+    fireweed_conformance::accept::depth_independence(&e);
+}

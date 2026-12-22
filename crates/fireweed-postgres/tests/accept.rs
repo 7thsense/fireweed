@@ -257,3 +257,12 @@ fn accept() {
     let pg = Pg::require();
     fireweed_conformance::accept::run(&pg);
 }
+
+/// Depth independence at 1,000,000 rows, ascending and descending, in every
+/// order and under a leading equality. Slow, so it is ignored by default.
+#[test]
+#[ignore = "1,000,000 rows: set FIREWEED_PG_TEST_URL, run with --ignored --release"]
+fn page_cost_is_independent_of_depth_at_one_million_rows() {
+    let pg = Pg::require();
+    fireweed_conformance::accept::depth_independence(&pg);
+}

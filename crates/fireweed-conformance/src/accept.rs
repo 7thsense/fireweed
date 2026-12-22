@@ -137,6 +137,16 @@ impl Order {
             Order::Val => VAL_HEAD,
         }
     }
+    /// The head of a page that walks the order downward.
+    fn head_desc(self) -> &'static str {
+        match self {
+            Order::Key => {
+                "from: items, fields: [id, account, seq], order_by: [{field: account, desc: true}, {field: seq, desc: true}]"
+            }
+            Order::Id => "from: items, fields: [id], order_by: [{field: id, desc: true}]",
+            Order::Val => "from: items, fields: [id, val], order_by: [{field: val, desc: true}]",
+        }
+    }
     /// The position after a returned row.
     fn after(self, r: &Value) -> Vec<Value> {
         match self {
@@ -319,7 +329,11 @@ fn a2<C: Conn>(c: &mut C, sp: &str) -> bool {
     let factor = mx / mn;
     let reads_factor = (rd.len() == 3)
         .then(|| *rd.iter().max().unwrap() as f64 / (*rd.iter().min().unwrap()).max(1) as f64);
-    ok &= factor <= 5.0 && reads_factor.is_none_or(|f| f <= 2.0);
+    // A page costs about its size at any depth. A depth-to-depth ratio of
+    // reads is no measure when a rowid range (the `id` order) reads no index
+    // entries past the seek, so bound the reads themselves.
+    let bounded = rd.iter().all(|r| *r <= 3 * SIZE as i64);
+    ok &= factor <= 5.0 && bounded;
     say(format!(
         "A2 {} order=[{}] time_factor_max_over_min={factor:.2} index_reads_per_depth={rd:?} reads_factor={reads_factor:?}; per-page reads should be ~page size ({SIZE}) if the page is a range seek, not the table size ({total})",
         if ok { "PASS" } else { "FAIL" },
@@ -637,6 +651,95 @@ fn a6<C: Conn>(c: &mut C, sp: &str) -> bool {
         if clean { "PASS" } else { "FAIL" }
     ));
     ok
+}
+
+/// Depth independence at the full size: for each order, upward and downward,
+/// and for a leading-equality prefix, a page at depth 0, in the middle and at
+/// the end returns the rows that follow the position and reads about a
+/// page's worth of index entries and takes a time that does not grow with the
+/// depth. Not asserted for engines that report no read counts beyond the
+/// rows and the time. Run through each backend's `#[ignore]` test
+/// `page_cost_is_independent_of_depth_at_one_million_rows`.
+pub fn depth_independence<E: Harness>(e: &E) {
+    let mut c = e.connect();
+    let sp = space("accept-depth");
+    let s: Schema = from_yaml(SCHEMA).unwrap();
+    c.apply_schema(TENANT, &sp, &s, None).unwrap();
+    seed(&mut c, &sp);
+    let total = rows_total();
+    let mut failures = vec![];
+    let mut check = |what: String, costs: Vec<Cost>, ok_rows: bool| {
+        let ms: Vec<f64> = costs.iter().map(|c| c.ms).collect();
+        let (mx, mn) = (
+            ms.iter().cloned().fold(0.0, f64::max),
+            ms.iter().cloned().fold(f64::MAX, f64::min),
+        );
+        let reads: Vec<i64> = costs.iter().filter_map(|c| c.reads).collect();
+        say(format!(
+            "DEPTH {what}: median_ms={ms:.3?} index_reads={reads:?} rows_ok={ok_rows}"
+        ));
+        if !ok_rows {
+            failures.push(format!("{what}: wrong rows"));
+        }
+        if let Some(r) = reads.iter().find(|r| **r > 3 * SIZE as i64) {
+            failures.push(format!("{what}: a page read {r} index entries"));
+        }
+        if mx > 5.0 * mn.max(1.0) {
+            failures.push(format!("{what}: time {ms:?} grows with depth"));
+        }
+    };
+    for order in [Order::Key, Order::Id, Order::Val] {
+        for desc in [false, true] {
+            let mut exp = order.expected(total);
+            if desc {
+                exp.reverse();
+            }
+            let head = if desc {
+                order.head_desc()
+            } else {
+                order.head()
+            };
+            let mut costs = vec![];
+            let mut ok = true;
+            for depth in [0, total / 2, total - SIZE] {
+                let after = (depth > 0).then(|| exp[depth - 1].0.clone());
+                let (cost, rows) = measure(&mut c, &sp, &page_doc(head, &after, SIZE), 9);
+                let want: Vec<i64> = exp[depth..(depth + SIZE).min(total)]
+                    .iter()
+                    .map(|x| x.1)
+                    .collect();
+                let got: Vec<i64> = rows.iter().map(|r| r["id"].as_i64().unwrap()).collect();
+                ok &= got == want;
+                costs.push(cost);
+            }
+            check(format!("order={} desc={desc}", order.name()), costs, ok);
+        }
+    }
+    // A leading equality: one account's rows, ascending and descending.
+    let n = per_account();
+    for desc in [false, true] {
+        let dir = if desc { ", desc: true" } else { "" };
+        let head = format!(
+            "from: items, where: {{eq: [account, a0050]}}, fields: [account, seq], order_by: [{{field: seq{dir}}}]"
+        );
+        let mut costs = vec![];
+        let mut ok = true;
+        for start in [0, n / 2, n - SIZE.min(n)] {
+            let after = (start > 0).then(|| {
+                let last = if desc { n - start } else { start - 1 };
+                vec![json!(last as i64)]
+            });
+            let (cost, rows) = measure(&mut c, &sp, &page_doc(&head, &after, SIZE), 9);
+            let first = if desc { n - 1 - start } else { start };
+            ok &= rows
+                .first()
+                .is_some_and(|r| r["seq"].as_i64() == Some(first as i64))
+                && rows.len() == SIZE.min(n - start);
+            costs.push(cost);
+        }
+        check(format!("eq-account prefix desc={desc}"), costs, ok);
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 pub fn run<E: Harness>(e: &E) {
