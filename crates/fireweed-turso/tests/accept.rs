@@ -1,0 +1,71 @@
+//! Scratch 1M-row acceptance for `page` on Turso. See
+//! `fireweed_conformance::accept`. Run: `FIREWEED_ACCEPT=a1 cargo test
+//! --release -p fireweed-turso --test accept -- --ignored --nocapture`.
+
+use std::sync::Arc;
+
+use fireweed_conformance::{Conn, Harness, runtime};
+use fireweed_turso::{Config, ScanProbe, Session, TursoExecutor};
+
+struct Exec {
+    engine: TursoExecutor,
+    probe: Arc<ScanProbe>,
+}
+
+struct TConn {
+    rt: tokio::runtime::Runtime,
+    s: Session,
+    probe: Arc<ScanProbe>,
+}
+
+impl Harness for Exec {
+    type Conn = TConn;
+    fn connect(&self) -> TConn {
+        TConn {
+            rt: runtime(),
+            s: self.engine.session(),
+            probe: self.probe.clone(),
+        }
+    }
+    fn expected_durable(&self) -> fireweed_dsl::Durability {
+        fireweed_dsl::Durability::Tracked
+    }
+}
+
+impl Conn for TConn {
+    type Executor = Session;
+    fn executor(&self) -> (&tokio::runtime::Runtime, &Session) {
+        (&self.rt, &self.s)
+    }
+    fn now(&mut self) -> String {
+        self.s.now_text()
+    }
+    fn set_now(&mut self, at: Option<&str>) {
+        self.s.set_now(at).expect("a timestamp");
+    }
+    fn stored_response(&mut self, t: &str, sp: &str, rid: &str) -> Option<String> {
+        self.s.stored_response(t, sp, rid).expect("read the record")
+    }
+    fn table_scans(&mut self, _t: &str, _sp: &str) -> i64 {
+        self.probe.scans() as i64
+    }
+    fn index_reads(&mut self, _t: &str, _sp: &str) -> Option<i64> {
+        Some(self.probe.index_reads() as i64)
+    }
+}
+
+#[test]
+#[ignore = "scratch acceptance: set FIREWEED_ACCEPT"]
+fn accept() {
+    let dir =
+        std::env::var("FIREWEED_ACCEPT_DIR").unwrap_or_else(|_| "/var/tmp/fw-accept-turso".into());
+    let _ = std::fs::remove_dir_all(&dir);
+    let probe = Arc::new(ScanProbe::default());
+    let mut cfg = Config::new(dir);
+    cfg.probe = Some(probe.clone());
+    let e = Exec {
+        engine: TursoExecutor::open(cfg).expect("open"),
+        probe,
+    };
+    fireweed_conformance::accept::run(&e);
+}
