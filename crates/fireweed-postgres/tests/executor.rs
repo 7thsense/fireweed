@@ -2471,6 +2471,11 @@ async fn a_write_committed_mid_page_leaves_the_page_in_one_snapshot() {
         .await
         .unwrap();
     let rev0 = before.results[0]["revision"].as_i64().unwrap();
+    let page_pid: i32 = a
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
     // B locks the rows' table, so the page's row read waits.
     let tx = b.transaction().await.unwrap();
     tx.batch_execute(&format!(
@@ -2484,15 +2489,19 @@ async fn a_write_committed_mid_page_leaves_the_page_in_one_snapshot() {
         let r = fireweed_postgres::execute(&mut a, "t", &sp2, &p2).await;
         (a, r)
     });
-    // Wait until the page is blocked on the lock, past its revision read.
+    // Wait until the page's own connection waits on the q_jobs relation lock, past
+    // its revision read.
     let (obs, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
     tokio::spawn(conn);
     let mut blocked = false;
     for _ in 0..200 {
         let n: i64 = obs
             .query_one(
-                "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%q_jobs%'",
-                &[],
+                &format!(
+                    "SELECT count(*) FROM pg_locks WHERE pid = $1 AND NOT granted \
+                     AND locktype = 'relation' AND relation = 'fws_{id}.q_jobs'::regclass"
+                ),
+                &[&page_pid],
             )
             .await
             .unwrap()

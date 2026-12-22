@@ -34,5 +34,5 @@ probe = []
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
-fireweed-conformance = { path = "../fireweed-conformance" }
+fireweed-conformance = { path = "../fireweed-conformance", features = ["accept"] }
 fireweed-turso = { path = ".", features = ["probe"] }

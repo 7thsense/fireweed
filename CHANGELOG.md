@@ -28,15 +28,19 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
   Writers of the old build must be drained before new cursors are served: they move no
   revision. A page on a space with no visible counter row, and a write whose bump does not
   update exactly one row, now fail (the write rolls back) instead of reading or skipping it;
+  a committed write statement moves the revision by one even when it matches no row (an
+  update with no match, an update of a field no order reads) on both engines;
   `upgrade_revision` validates role names before it looks for a catalog.
-- `fireweed-turso`: a `page` seek is a real index range. The position `(a, b) > (x, y)` is
+- `fireweed-turso`: a `page` seek is a real index range (PostgreSQL keeps its tuple
+  comparison, which it seeks as a range). The position `(a, b) > (x, y)` is
   read as `a = x AND b > y`, then `a > x`, not a tuple filter from the start of the index, and
   the order has no `NULLS` clause where Turso would sort the range; a page reads about its
   size in index entries at any depth, in key, id and `index: true` orders, ascending or
   descending.
-- `fireweed-dsl`: a `where` that fails to resolve no longer counts a null (including
-  `{value: null}` or a null parameter) as an equality that fixes an index prefix when a
-  page's order is judged.
+- `fireweed-dsl`: when a page's order is judged against a `where` that fails to resolve,
+  each top-level conjunct `eq [column, operand]` binds the column only if its operand
+  resolves to a non-null value; a null (including `{value: null}` or a null parameter) or
+  unresolvable operand binds nothing, and another conjunct's fault does not unbind a valid one.
   Still to come, outside this crate: Snorri's ordered table API and propagation of the
   revision; Cayce's binding of query, position and the audience/stops pair to a cursor, with a
   stale cursor mapped to a 409 `audience_changed`.

@@ -5365,18 +5365,20 @@ pub fn page_order_is_judged_before_every_other_fault<E: Harness>(e: &E) {
             "{what}, servable: {r:?}"
         );
     }
-    // The where's equality still decides the order's index when the where
-    // fails later: `domain` leads the stored index on members, so ordering
-    // by `name` under it has no index, however wrong the rest of the where.
+    // The rule is per top-level conjunct: an equality of a column to an
+    // operand that resolves to a non-null value binds it, even when another
+    // conjunct fails. `domain` leads the stored index on members, so ordering
+    // by `name` under `domain = x` has no index, however wrong the rest of
+    // the where.
     let r = page(
         &mut c,
         "from: members, where: {and: [{eq: [domain, x]}, {eq: [nosuch, 1]}]}, fields: [id, name], order_by: [{field: name}], limit: 5",
     );
     assert!(matches!(r, Err(Error::UnservableOrder(_))), "{r:?}");
-    // A null equality binds no index prefix, however it is written, so a
-    // where that fails later does not change the order's verdict: the order
-    // by `name` is judged as it is with no equality, and the where's own
-    // fault is reported.
+    // A conjunct whose operand is null (bare or `{value: null}`) or does not
+    // resolve binds nothing. Here `domain` is left unbound by its own
+    // conjunct, so the order by `name` is judged as with no equality and the
+    // where's own fault is reported.
     for null in ["{value: null}", "null"] {
         let r = page(
             &mut c,

@@ -1553,10 +1553,13 @@ fn eq_bound(p: &RPred, out: &mut BTreeSet<String>) {
     }
 }
 
-/// Like [`eq_bound`], over a `where` that does not resolve: the stored
-/// columns its top-level conjunction equates to something that is neither a
-/// column, a path nor null. A best reading, used only to judge a page's order
-/// before the `where`'s own fault is reported.
+/// Like [`eq_bound`], over a `where` that does not resolve. The rule is per
+/// top-level conjunct: a conjunct `eq [column, operand]` binds the column when
+/// the column resolves and the operand resolves to a non-null value (neither a
+/// column, a path nor null). A conjunct whose operand is null (bare, wrapped
+/// as `{value: null}` or from a parameter) or fails to resolve binds nothing.
+/// Another conjunct's fault does not unbind a valid one. A best reading, used
+/// only to judge a page's order before the `where`'s own fault is reported.
 fn raw_eq_bound(c: &Ctx<'_>, p: &Pred, out: &mut BTreeSet<String>) {
     match p {
         Pred::And(ps) => ps.iter().for_each(|p| raw_eq_bound(c, p, out)),
@@ -1570,10 +1573,8 @@ fn raw_eq_bound(c: &Ctx<'_>, p: &Pred, out: &mut BTreeSet<String>) {
                 },
                 _ => return,
             };
-            // Read the other side as the checker would: only an operand that
-            // resolves to a non-null value binds the column. A null, wrapped
-            // (`{value: null}`) or from a parameter, binds nothing, and
-            // neither does one that fails to resolve.
+            // Read this conjunct's other side as the checker would: only an
+            // operand that resolves to a non-null value binds the column.
             let Ok(col) = c.column(name) else { return };
             let other_is_value = match c.operand(b, col.ty) {
                 Ok(o) => !matches!(

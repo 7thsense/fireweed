@@ -649,8 +649,12 @@ offset; a `page` with an `offset` is refused by the parser.
   `unservable_order` even when its `fields` are empty, omit a key column or
   name a field that does not exist, its order field is a `json` or
   `text_set` field, a declared field shadows `id`, its `limit` or `after` is
-  malformed, or its `where` does not resolve (the `where` counts only for the
-  columns it equates). Once an index serves the order, those faults are
+  malformed, or its `where` does not resolve. A `where` that does not
+  resolve counts only for the columns it equates, read per top-level
+  conjunct: `eq [column, operand]` binds the column when the operand
+  resolves to a non-null value, and a conjunct whose operand is null (bare,
+  `{value: null}` or a null parameter) or does not resolve binds nothing;
+  another conjunct's fault does not unbind a valid one. Once an index serves the order, those faults are
   `Error::Invalid`. Tables with `expire_after_write` have no such index,
   so they cannot be paged, and a table expiry sweep cannot change a page.
 - **No membership that turns on the clock.** The revision moves only with
@@ -735,11 +739,12 @@ offset; a `page` with an `offset` is refused by the parser.
   **Faults outside the checker.** A page whose wire form is malformed in type
   (`limit: 'bad'`, a scalar `after`) fails at deserialization, before any
   order is judged, and is outside the order-first rule.
-  **A seek statement.** The position `(a, b) > (x, y)` is emitted as disjoint
-  ranges read in order, `a = x AND b > y` then `a > x` (`<` descending), each
-  a prefix-equality range with one bound that the index seeks, instead of a
-  tuple comparison, which Turso evaluates as a filter from the start of the
-  index. A descending order is the same index read backward on both engines;
+  **A seek statement.** On Turso the position `(a, b) > (x, y)` is emitted as
+  disjoint ranges read in order, `a = x AND b > y` then `a > x` (`<`
+  descending), each a prefix-equality range with one bound that the index
+  seeks, because Turso evaluates a tuple comparison as a filter from the
+  start of the index. PostgreSQL keeps the tuple comparison, which its
+  planner seeks as an index range. A descending order is the same index read backward on both engines;
   no reverse index is stored. Turso's seek orders by the plain direction
   within each range (a range holds no nulls in its first column, or the
   column cannot be null), since `NULLS LAST` is not the index's order there
