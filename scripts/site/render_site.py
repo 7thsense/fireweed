@@ -28,6 +28,7 @@ EX_SRC = SITE / "examples/src"
 NAV = [
     ("index.html", "Home", "home"),
     ("why.html", "Why", "why"),
+    ("architecture.html", "Architecture", "architecture"),
     ("concepts.html", "Concepts", "concepts"),
     ("get-started.html", "Get started", "get-started"),
     ("examples/index.html", "Examples", "examples"),
@@ -38,13 +39,29 @@ NAV = [
 
 DOC_PATHS = {
     "api008": "docs/helix/02-design/contracts/API-008-data-plane-dsl.md",
+    "api009": "docs/helix/02-design/contracts/API-009-umf-space-documents.md",
+    "api010": "docs/helix/02-design/contracts/API-010-umf-actions-qualification.md",
     "adr027": "docs/helix/02-design/adr/ADR-027-data-plane-interface-is-the-implementation-boundary.md",
+    "adr028": "docs/helix/02-design/adr/ADR-028-umf-native-actions-dsl.md",
+    "arch": "docs/helix/02-design/architecture.md",
+    "arch_model": "docs/helix/02-design/architecture-model.toml",
+    "data_design": "docs/helix/02-design/data-design.md",
+    "pg_exec": "docs/helix/02-design/postgres-executor.md",
+    "spike002": "docs/helix/02-design/spikes/SPIKE-002-postgres-space-layout.md",
+    "consumer_mappings": "docs/helix/02-design/consumer-mappings.md",
     "cases": "crates/fireweed-conformance/src/cases.rs",
     "security": "SECURITY.md",
     "support": "SUPPORT.md",
     "contributing": "CONTRIBUTING.md",
     "license_mit": "LICENSE-MIT",
     "license_apache": "LICENSE-APACHE",
+}
+
+SYNCED_FILES = {
+    "assets/diagrams/fireweed-overview.svg": ROOT / "docs/helix/02-design/diagrams/fireweed-overview.svg",
+    "assets/diagrams/fireweed-internals.svg": ROOT / "docs/helix/02-design/diagrams/fireweed-internals.svg",
+    "api/schemas/fireweed-space-0.1.0.package.json": ROOT / "crates/fireweed-umf/schemas/fireweed-space-0.1.0.package.json",
+    "api/schemas/fireweed-actions-0.1.0.package.json": ROOT / "crates/fireweed-umf/schemas/fireweed-actions-0.1.0.package.json",
 }
 
 
@@ -212,6 +229,7 @@ def page_home(meta: dict, examples: list[dict]) -> str:
           </p>
           <div class="hero-actions">
             <a class="btn" href="get-started.html">Get started</a>
+            <a class="btn secondary" href="architecture.html">Architecture</a>
             <a class="btn secondary" href="examples/index.html">Browse examples</a>
             <a class="btn secondary" href="performance.html">Performance</a>
             <a class="btn secondary" href="api/index.html">DSL reference</a>
@@ -388,6 +406,356 @@ def page_why(meta: dict) -> str:
         body=body,
         meta=meta,
         description="What Fireweed holds for its consumers, and what stays outside it.",
+    )
+
+
+def page_architecture(meta: dict) -> str:
+    body = f"""
+        <div class="page-intro">
+          <h2>Architecture &amp; physical data design</h2>
+          <p>
+            Fireweed separates consumer workflow logic from storage behind a
+            zero-I/O typed DSL (<code>fireweed-dsl</code>), a config-driven host
+            facade (<code>fireweed</code>), a UMF schema and action bridge
+            (<code>fireweed-umf</code>), and two conformance-qualified SQL
+            executors: PostgreSQL 18 and local NVMe Turso MVCC with S3 log
+            shipping. Canonical sources:
+            <a href="{gh(meta, "arch")}">architecture.md</a>,
+            <a href="{gh(meta, "arch_model")}">architecture-model.toml</a>, and
+            <a href="{gh(meta, "data_design")}">data-design.md</a>.
+          </p>
+        </div>
+
+        <nav class="api-jump" aria-label="Architecture sections">
+          <a href="#architecture">System &amp; Boundary</a>
+          <a href="#executors">Dual Executors</a>
+          <a href="#data-design">Physical Data Design</a>
+          <a href="#durability-horizons">Durability &amp; Horizons</a>
+          <a href="api/index.html#api-008">DSL &amp; UMF Contracts →</a>
+        </nav>
+
+        <section class="api-section" id="architecture">
+          <h2>System &amp; consumer boundary architecture</h2>
+          <div class="prose">
+            <p>
+              Application crates (Snorri and Cayce) depend solely on
+              <code>fireweed-dsl</code> and execute programs over an
+              <code>Arc&lt;dyn Executor&gt;</code>. They never issue raw SQL,
+              open database drivers, or hold tenant-wide counters inside a
+              Fireweed space.
+            </p>
+          </div>
+          <div class="grid-3">
+            <article class="card card-body">
+              <h3><code>fireweed</code> host facade</h3>
+              <p>
+                Parses one YAML/JSON <code>Config</code> (<code>backend: postgres | turso</code>)
+                via <code>fireweed::open</code> or
+                <code>fireweed::open_with_clock</code> (injectable
+                <code>fireweed::Clock</code>). Configures PostgreSQL TLS
+                (<code>PostgresTlsConfig</code> / <code>PostgresTlsMode</code>:
+                <code>disable</code>, <code>require</code>, <code>verify</code>
+                with <code>rustls</code> and optional PEM <code>ca_cert</code>),
+                forwards the opt-in <code>telemetry</code> feature, and exposes
+                per-space ownership grants via
+                <code>Backend::acquire</code>, <code>Backend::release</code>,
+                and <code>Backend::close</code>.
+              </p>
+            </article>
+            <article class="card card-body">
+              <h3><code>fireweed-dsl</code> boundary</h3>
+              <p>
+                Zero-I/O, <code>#![forbid(unsafe_code)]</code> crate with no
+                database drivers or async runtime. Defines <code>Schema</code>,
+                <code>Program</code>, 11 statements, typed
+                <code>StatementResult</code>, the static index/type/limit
+                checker (<code>check::resolve</code>), canonical SHA-256 request
+                fingerprinting, and the five-method <code>Executor</code> trait.
+              </p>
+            </article>
+            <article class="card card-body">
+              <h3><code>fireweed-umf</code> bridge</h3>
+              <p>
+                Registers <code>fireweed.space</code> (<code>0.1.0</code>,
+                <a href="api/index.html#api-009">API-009</a>) and
+                <code>fireweed.actions</code> (<code>0.1.0</code>,
+                <a href="api/index.html#api-010">API-010</a>) on UMF 0.10.18.
+                Compiles canonical <code>umf.tables</code> space schemas and
+                lowers all seven portable <code>umf.actions.*</code> profiles
+                plus <code>FireweedActionProgram</code> directly via typed Rust
+                IR with zero UTF-16 value trees on the hot path.
+              </p>
+            </article>
+          </div>
+          <div class="callout">
+            <p>
+              <strong>Excluded external planes (ADR-027):</strong> Control Plane
+              PostgreSQL (tenants, suppression masters, Turso placement epochs),
+              Dragonfly (tenant-wide send caps and rate windows), and Niflheim
+              (entity resolution, profiles, large payloads, and full historical
+              exhaust) remain strictly outside Fireweed.
+            </p>
+          </div>
+
+          <div class="arch-diagram-card" data-tabgroup>
+            <div class="arch-diagram-head">
+              <h3>Architecture views (<code>umf.visual</code> 1.5.0)</h3>
+              <div class="arch-diagram-links">
+                <a href="assets/diagrams/fireweed-overview.svg">Open overview SVG</a>
+                <a href="assets/diagrams/fireweed-internals.svg">Open internals SVG</a>
+                <a href="{gh(meta, "arch_model")}">Model TOML</a>
+              </div>
+            </div>
+            <div class="api-tabs" role="tablist" aria-label="Architecture diagrams">
+              <button class="api-tab" type="button" role="tab" aria-selected="true" aria-controls="diag-overview">System &amp; Consumer Boundary</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="diag-internals">Queue, Lease Fencing &amp; UMF Internals</button>
+            </div>
+            <div class="api-panel" id="diag-overview" role="tabpanel">
+              <div class="arch-diagram-frame">
+                <img src="assets/diagrams/fireweed-overview.svg" alt="Fireweed System and Consumer Boundary Architecture diagram showing Snorri, Cayce, UMF/CLI, DSL and facade boundary, PostgreSQL 18 and Turso plus S3 executors, and excluded external planes" loading="lazy" />
+              </div>
+              <p class="arch-diagram-caption">
+                System context generated from <code>docs/helix/02-design/architecture-model.toml</code>:
+                consumers call Fireweed exclusively through typed DSL programs or UMF actions over
+                <code>Arc&lt;dyn Executor&gt;</code>, never raw SQL or tenant-wide counters.
+              </p>
+            </div>
+            <div class="api-panel" id="diag-internals" role="tabpanel">
+              <div class="arch-diagram-frame">
+                <img src="assets/diagrams/fireweed-internals.svg" alt="Fireweed Durable Queue, Lease Fencing and UMF Action Internals diagram showing UMF lowering, static checker, open_space replay gate, partial indexes, SKIP LOCKED claimer, token fencer, settle, Turso S3 shipper, sweep and opt-in telemetry" loading="lazy" />
+              </div>
+              <p class="arch-diagram-caption">
+                Single-transaction execution path: UMF lowering and static checking feed
+                <code>open_space</code> replay and savepoint guards, index-bounded SQL,
+                token/version-fenced leases, bounded sweeps, S3 conditional-put shipping, and
+                opt-in <code>fireweed::runtime</code> telemetry.
+              </p>
+            </div>
+          </div>
+        </section>
+
+        <section class="api-section" id="executors">
+          <h2>Dual executors: <code>PgExecutor</code> vs <code>TursoExecutor</code></h2>
+          <div class="prose">
+            <p>
+              Both executors implement <code>fireweed_dsl::Executor</code> and
+              pass the shared conformance suite
+              (<code>crates/fireweed-conformance</code>) and all seven UMF
+              <code>actions-tx</code> fixtures. Choose an executor at host
+              startup based on operational footprint; see
+              <a href="{gh(meta, "pg_exec")}">postgres-executor.md</a> and
+              <a href="api/rust.html">Rust crates</a>.
+            </p>
+          </div>
+          <table class="data">
+            <thead>
+              <tr>
+                <th>Dimension</th>
+                <th><code>PgExecutor</code> (PostgreSQL 18)</th>
+                <th><code>TursoExecutor</code> (Turso MVCC + S3)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Concurrency &amp; isolation</td>
+                <td>Connection pool; <code>READ COMMITTED</code>; <code>FOR UPDATE SKIP LOCKED</code> claims, <code>FOR UPDATE</code> mutations, <code>FOR SHARE</code> guards; retries SQLSTATE <code>40001</code>/<code>40P01</code> up to 5 times before <code>Error::Contention</code>.</td>
+                <td>One local MVCC database and single-writer file lock per space (<code>Serializable</code> within a space, <code>Predicate</code> phantom protection); distinct spaces run in parallel.</td>
+              </tr>
+              <tr>
+                <td>Authoritative clock</td>
+                <td><code>fireweed.now()</code> defaults to transaction start time; <code>open_with_clock</code> samples once per attempt and applies <code>SET LOCAL fireweed.now</code>.</td>
+                <td>Nondecreasing per-space microsecond clock floor by default; <code>open_with_clock</code> samples the injected <code>Clock</code> once per transaction with no floor.</td>
+              </tr>
+              <tr>
+                <td>In-process state</td>
+                <td>Zero cached rows, schemas, or prepared statements between calls; unprepared text-bound SQL.</td>
+                <td>Open file locks, shipping state, and a per-space schema cache (<code>OpenSpace.schema</code>) verified against <code>fw_space.version</code> and cleared on schema apply or close.</td>
+              </tr>
+              <tr>
+                <td>Scan &amp; timeout guards</td>
+                <td><code>SET LOCAL enable_seqscan = off</code>, <code>statement_timeout = 5s</code> on execute/batch/sweep/apply, and <code>lock_timeout = 4s</code> on <code>apply_schema</code>.</td>
+                <td>Index-backed SQL verified by test <code>ScanProbe</code>; 5 s statement timeout per space lane.</td>
+              </tr>
+              <tr>
+                <td>Durability &amp; log shipping</td>
+                <td>Replicated PostgreSQL commit (<code>tracked</code> and <code>durable</code> both commit normally and report <code>durable</code>); <code>fire_and_forget</code> sets <code>synchronous_commit = off</code>; <code>durable</code> reads flush WAL via <code>pg_logical_emit_message</code>.</td>
+                <td>Local NVMe fsync for <code>tracked</code>; optional S3 conditional-put log shipping (<code>&lt;prefix&gt;/&lt;tenant hex&gt;/&lt;space hex&gt;/log/&lt;seq&gt;</code> with <code>If-None-Match: *</code> and checkpoint images under <code>img/</code>) for <code>durable</code>.</td>
+              </tr>
+              <tr>
+                <td>Checkpoints, backpressure &amp; fencing</td>
+                <td>Standard PostgreSQL WAL and autovacuum; queue tables use <code>fillfactor = 80</code> for HOT lease-omitted renews.</td>
+                <td>Auto-checkpoints disabled (<code>-1</code>); background <code>Passive</code> checkpoints every <code>4 MiB</code> (<code>PASSIVE_CHECKPOINT_BYTES</code>); shipped <code>BaseRef</code>/<code>DeltaRef</code> image generation at <code>16 MiB</code> (<code>checkpoint_bytes</code>); non-shipping post-reply <code>Truncate</code> at <code>32 MiB</code> (<code>LOCAL_TRUNCATE_BYTES</code>); <code>64 MiB</code> <code>max_unshipped_bytes</code> backpressure (<code>RetryLater</code>); higher-epoch S3 conflict fences writer permanently with <code>NotOwner</code>.</td>
+              </tr>
+              <tr>
+                <td>Runtime telemetry</td>
+                <td>Default-off <code>telemetry</code> feature emits anonymous <code>fireweed::runtime</code> events (<code>execute_finished</code>, <code>execute_batch_finished</code>, <code>contention_retry</code>, <code>statement_canceled</code>, <code>sweep_finished</code>).</td>
+                <td>Default-off <code>telemetry</code> feature emits anonymous <code>fireweed::runtime</code> events (<code>execute_finished</code>, <code>execute_batch_finished</code>, <code>sweep_finished</code>, <code>shipping_backlog</code>, <code>checkpoint_finished</code>, <code>ownership_fenced</code>).</td>
+              </tr>
+            </tbody>
+          </table>
+        </section>
+
+        <section class="api-section" id="data-design">
+          <h2>Physical data design &amp; operational envelope</h2>
+          <div class="prose">
+            <p>
+              Each Fireweed space owns at most one Snorri workflow or one Cayce
+              campaign (all its runs live in that space, indexed by a
+              <code>run</code> field). Logical API-008 schemas compile to
+              equivalent physical structures on both backends
+              (<a href="{gh(meta, "data_design")}">data-design.md</a>).
+            </p>
+          </div>
+          <div class="grid-2">
+            <article class="card card-body">
+              <h3>PostgreSQL 18: Layout A (<code>fws_&lt;id&gt;</code>)</h3>
+              <p>
+                Shared catalog <code>fireweed.spaces</code> maps
+                <code>(tenant, space)</code> to schema <code>fws_&lt;id&gt;</code>,
+                stored <code>schema_doc</code>, and monotonic
+                <code>horizon</code>. Each space schema holds <code>q_&lt;name&gt;</code>
+                (<code>fillfactor = 80</code>), <code>t_&lt;name&gt;</code>,
+                <code>fw_requests</code>, <code>fw_queue_state</code>,
+                <code>fw_sequences</code>, and sequence <code>fw_versions</code>
+                (~43 relations per workflow space in SPIKE-002's Snorri/Cayce schema).
+              </p>
+              <p>
+                Queues get a unique <code>key</code> index, partial claim index
+                <code>(due_at, priority [DESC], id) WHERE state IN ('pending', 'leased')</code>,
+                partial <code>finished_at</code> retention index,
+                <code>(state, due_at, attempts)</code> sweep index, scalar
+                <code>(f_&lt;field&gt;, id)</code> btrees, and GIN indexes on
+                <code>text_set</code>. Text uses <code>COLLATE "C"</code> to
+                match UMF <code>umf.tables</code> DDL parity.
+              </p>
+            </article>
+            <article class="card card-body">
+              <h3>Turso MVCC: per-space database</h3>
+              <p>
+                Each space has its own SQLite/Turso MVCC database holding
+                <code>fw_space</code>, <code>fw_requests</code>,
+                <code>fw_queue_state</code>, <code>fw_sequences</code>, and
+                <code>fw_counters</code> (IDs and statement-level versions),
+                alongside <code>q_&lt;name&gt;</code> and <code>t_&lt;name&gt;</code>.
+                Timestamps are 64-bit Unix microseconds (<code>INTEGER</code>).
+              </p>
+              <p>
+                Queues use the partial <code>q_&lt;name&gt;_due</code> claim
+                index on <code>(due_at, priority [DESC], id) WHERE state IN ('pending', 'leased')</code>
+                and partial <code>q_&lt;name&gt;_done</code> on non-null
+                <code>finished_at</code> (no active <code>claim_at</code> column;
+                <code>layout_upgrade</code> migrates legacy spaces). Indexed
+                <code>text_set</code> fields use companion <code>(value, id)</code>
+                side tables named <code>x_q_&lt;name&gt;_&lt;field&gt;</code> and
+                <code>x_t_&lt;name&gt;_&lt;field&gt;</code>.
+              </p>
+            </article>
+          </div>
+
+          <div class="prose">
+            <h3>PostgreSQL catalog scaling envelope (<code>SPIKE-002</code> &amp; ADR-027 Q31)</h3>
+            <p>
+              <a href="{gh(meta, "spike002")}">SPIKE-002</a> measured PostgreSQL
+              18.7 comparing implemented Layout A (schema-per-space) against
+              Layout B (shared tables leading with <code>space_id</code>) at
+              1,024 and 4,096 spaces, plus <code>LIST</code> partitioning vs
+              stepped <code>DELETE</code> for run retirement:
+            </p>
+          </div>
+          <table class="data">
+            <thead>
+              <tr>
+                <th>Measured scenario (PG 18.7)</th>
+                <th>Catalog &amp; memory</th>
+                <th>Operational impact</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Layout A at 1,024 spaces (~43 relations/space)</td>
+                <td><code>44,453</code> <code>pg_class</code> rows (<code>207 MiB</code> catalog); backend RSS <code>179–522 MiB</code></td>
+                <td><code>13,437</code> autovacuum + <code>24,113</code> autoanalyze jobs; <code>26</code> ten-second stall windows with commit latency <code>&gt;5 s</code>.</td>
+              </tr>
+              <tr>
+                <td>Layout A at 4,096 spaces</td>
+                <td><code>176,549</code> <code>pg_class</code> rows (<code>757 MiB</code> catalog); backend RSS <code>686 MiB</code> unprepared / <code>1,721 MiB</code> prepared</td>
+                <td>Severe catalog pressure; Layout B (<code>2–3 MiB</code> backend RSS) beat Layout A on every steady-state metric at 1,024+ spaces.</td>
+              </tr>
+              <tr>
+                <td><code>LIST</code> partitioning by <code>run</code> vs unpartitioned stepped <code>DELETE</code></td>
+                <td>80–500 partitions vs single table</td>
+                <td>80 partitions cut claim rate <code>3.5×</code> (<code>1,000 → 286–289 batches/s</code>; <code>24/s</code> at 500); unpartitioned stepped <code>DELETE</code> retired <code>15k–50k</code>-row runs in <code>0.36–1.3 s</code> without degrading claim p99.</td>
+              </tr>
+            </tbody>
+          </table>
+          <div class="callout warn">
+            <p>
+              <strong>Operational guidance (ADR-027 Q31 remains open):</strong>
+              Counts below 1,024 spaces were not directly measured in SPIKE-002;
+              its few-hundred-space range for Layout A is an extrapolation
+              requiring space-affinity connection pooling and raised
+              autovacuum/analyze thresholds for small tables. Clusters exceeding
+              a few hundred active spaces should route to Turso + S3 or await an
+              adopted Layout B decision.
+            </p>
+          </div>
+        </section>
+
+        <section class="api-section" id="durability-horizons">
+          <h2>Durability, request-ID horizons &amp; stepped run retirement</h2>
+          <div class="prose">
+            <p>
+              Fireweed guarantees exact replay and bounded maintenance without
+              unbounded request-log growth or full-table cleanup stalls.
+            </p>
+          </div>
+          <table class="data">
+            <thead>
+              <tr>
+                <th>Mechanism</th>
+                <th>Invariant &amp; implementation</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>fw_requests</code> SHA-256 receipt &amp; skew guard</td>
+                <td>Recorded programs carry <code>request_id</code> and RFC 3339 <code>issued_at</code>. The checker computes a canonical SHA-256 fingerprint; resending the same <code>request_id</code> with a different program fails with <code>RequestIdConflict</code>. <code>issued_at</code> more than <code>+5 m</code> (<code>300,000 ms</code>) ahead of the authoritative clock fails with <code>Invalid</code>.</td>
+              </tr>
+              <tr>
+                <td>Monotonic <code>horizon</code> &amp; rejection replay</td>
+                <td>Rejections roll back writes to <code>SAVEPOINT program</code> while persisting the rejection receipt in <code>fw_requests</code>. <code>sweep</code> advances <code>horizon = greatest(horizon, now - request_retention)</code> monotonically before pruning old receipts, so any request with <code>issued_at &lt; horizon</code> fails with <code>RequestExpired</code> even after receipt deletion or clock rewind.</td>
+              </tr>
+              <tr>
+                <td>D72 unrecorded hot-path writes</td>
+                <td>Read-only programs and programs whose every write is a <code>claim</code>, standalone <code>settle</code>, or lease-only <code>renew</code> (without <code>set</code> or <code>body</code>) may omit <code>request_id</code>, avoiding <code>fw_requests</code> write amplification on high-rate worker loops.</td>
+              </tr>
+              <tr>
+                <td>Durability tiers &amp; replay recheck</td>
+                <td><code>fire_and_forget &lt; tracked &lt; durable</code> (default <code>durable</code> for writes; unrecorded reads wait for nothing unless naming <code>durable</code>). Resending an identical recorded program whose response was lost or returned <code>tracked</code> applies nothing and waits until the log as of replay is durable.</td>
+              </tr>
+              <tr>
+                <td>Stepped run retirement (ADR-027 Q42 open)</td>
+                <td><code>sweep</code> removes only finished queue items past <code>retention</code> and table rows past <code>expire_after_write</code>. Non-expiring tables keyed by <code>[run, …]</code> (such as admission chunks or per-run re-entry state) remain until the caller retires them with bounded stepped <code>delete</code> (<code>on_limit: step</code>, <code>step_by: key</code> returning <code>last_key</code>, or <code>step_by: id</code> with <code>leased: skip</code> on queues). Dedicated <code>retire(tenant, space, run, batch)</code> remains an unadopted draft under ADR-027 Q42.</td>
+              </tr>
+            </tbody>
+          </table>
+          <div class="prose">
+            <p>
+              See <a href="performance.html">Performance</a> for measured NVMe
+              vs S3 throughput across durability tiers, and
+              <a href="api/index.html#claim-renew-settle">DSL reference</a> for
+              the full statement and UMF action contracts.
+            </p>
+          </div>
+        </section>
+"""
+    return layout(
+        page="architecture.html",
+        active="architecture",
+        title="Architecture & Data Design — Fireweed",
+        body=body,
+        meta=meta,
+        description="Fireweed host facade, dual PostgreSQL 18 and Turso+S3 executors, umf.visual architecture diagrams, physical data design, SPIKE-002 scaling envelope, and durability horizons.",
     )
 
 
@@ -677,11 +1045,11 @@ def page_support(meta: dict) -> str:
         <table class="data">
           <thead><tr><th>Component</th><th>Status</th><th>Notes</th></tr></thead>
           <tbody>
-            <tr><td><code>fireweed</code></td><td><span class="badge ok">on crates.io</span></td><td>Host facade: opens <code>PgExecutor</code> or <code>TursoExecutor</code> from one YAML config (<code>Config</code>, <code>Backend</code>, <code>open</code>).</td></tr>
-            <tr><td><code>fireweed-dsl</code></td><td><span class="badge ok">on crates.io</span></td><td>The language: schema and program types, YAML and JSON reading, the checker, typed results (<code>StatementResult</code>), and the <code>Executor</code> trait. No I/O.</td></tr>
-            <tr><td><code>fireweed-postgres</code></td><td><span class="badge ok">on crates.io</span></td><td>The executor for PostgreSQL 18: DDL from a schema, one SQL statement per DSL statement, amortized batch execution. <code>PgExecutor</code> runs over a pool of connections.</td></tr>
-            <tr><td><code>fireweed-turso</code></td><td><span class="badge ok">on crates.io</span></td><td>The executor for Turso MVCC: one database per space on local NVMe, one writer per space, 5 s statement timeout, and log shipping to S3 with feature <code>s3</code>. <code>TursoExecutor</code>.</td></tr>
-            <tr><td><code>fireweed-umf</code></td><td><span class="badge ok">on crates.io</span></td><td>Space schemas as UMF core 0.10 documents with the <code>fireweed.space</code> extension (API-009), plus qualified UMF transactional actions lowered to API-008 programs (<code>fireweed_umf::actions</code>, ADR-028, API-010).</td></tr>
+            <tr><td><code>fireweed</code></td><td><span class="badge ok">on crates.io</span></td><td>Host facade: opens <code>PgExecutor</code> (with optional <code>rustls</code> <code>PostgresTlsConfig</code>) or <code>TursoExecutor</code> from one YAML config (<code>Config</code>, <code>Backend</code>, <code>open</code>, <code>open_with_clock</code>, <code>Clock</code>, <code>acquire</code>/<code>release</code>/<code>close</code>, opt-in <code>telemetry</code>).</td></tr>
+            <tr><td><code>fireweed-dsl</code></td><td><span class="badge ok">on crates.io</span></td><td>The language: schema and program types, YAML and JSON reading, the checker, typed results (<code>StatementResult</code>), and the <code>Executor</code> trait. Zero I/O, <code>#![forbid(unsafe_code)]</code>.</td></tr>
+            <tr><td><code>fireweed-postgres</code></td><td><span class="badge ok">on crates.io</span></td><td>The executor for PostgreSQL 18: DDL from a schema, one SQL statement per DSL statement, amortized batch execution, opt-in <code>telemetry</code>. <code>PgExecutor</code> runs over a pool of connections.</td></tr>
+            <tr><td><code>fireweed-turso</code></td><td><span class="badge ok">on crates.io</span></td><td>The executor for Turso MVCC: one database per space on local NVMe, one writer per space, 5 s statement timeout, log shipping to S3 with feature <code>s3</code>, opt-in <code>telemetry</code>. <code>TursoExecutor</code>.</td></tr>
+            <tr><td><code>fireweed-umf</code></td><td><span class="badge ok">on crates.io</span></td><td>Space schemas as UMF core 0.10 documents with <code>fireweed.space</code> (<a href="api/index.html#api-009">API-009</a>), plus qualified UMF transactional actions and <code>FireweedActionProgram</code> (<a href="api/index.html#api-010">API-010</a>, ADR-028).</td></tr>
           </tbody>
         </table>
         <div class="prose">
@@ -1081,8 +1449,64 @@ def render_statement_card(st: dict) -> str:
 """
 
 
+def render_schema_defs_table(pkg: dict) -> str:
+    defs = pkg.get("schema", {}).get("$defs", {})
+    rows = []
+    for name, spec in defs.items():
+        req = ", ".join(f"<code>{html.escape(k)}</code>" for k in spec.get("required", [])) or "—"
+        props = list(spec.get("properties", {}).keys())
+        if props:
+            shape = ", ".join(f"<code>{html.escape(p)}</code>" for p in props)
+        elif "oneOf" in spec:
+            shape = "oneOf (" + ", ".join(
+                html.escape(str(o.get("type", o.get("$ref", "variant"))))
+                for o in spec["oneOf"]
+            ) + ")"
+        elif "pattern" in spec:
+            shape = f"<code>{html.escape(spec['pattern'])}</code>"
+        else:
+            shape = f"<code>{html.escape(str(spec.get('type', 'object')))}</code>"
+        notes = []
+        if "anyOf" in spec:
+            opts = [",".join(a.get("required", [])) for a in spec["anyOf"]]
+            notes.append("at least one of: " + " | ".join(opts))
+        if "properties" in spec and "limit" in spec["properties"]:
+            lim = spec["properties"]["limit"]
+            if "minimum" in lim and "maximum" in lim:
+                notes.append(f"limit: {lim['minimum']}..={lim['maximum']}")
+        if "properties" in spec and "items" in spec["properties"]:
+            it = spec["properties"]["items"]
+            if "minItems" in it and "maxItems" in it:
+                notes.append(f"items: {it['minItems']}..={it['maxItems']}")
+        if "properties" in spec and "outcome" in spec["properties"]:
+            notes.append("outcomes: " + " | ".join(spec["properties"]["outcome"].get("enum", [])))
+        if "properties" in spec and "durability" in spec["properties"]:
+            notes.append("durability: " + " | ".join(spec["properties"]["durability"].get("enum", [])))
+        if "properties" in spec and "leased" in spec["properties"]:
+            notes.append("leased: " + " | ".join(spec["properties"]["leased"].get("enum", [])))
+        if "properties" in spec and "step_by" in spec["properties"]:
+            notes.append("step_by: " + " | ".join(spec["properties"]["step_by"].get("enum", [])))
+        note_text = "; ".join(notes) if notes else str(spec.get("description", "—"))
+        rows.append(
+            f"<tr><td><code>{html.escape(name)}</code></td>"
+            f"<td>{req}</td><td>{shape}</td><td>{html.escape(note_text)}</td></tr>"
+        )
+    return (
+        '<table class="data"><thead><tr>'
+        "<th><code>$defs</code> entry</th><th>Required</th><th>Properties / pattern</th><th>Constraints</th>"
+        f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
+    )
+
+
 def page_api_index(meta: dict, contract: dict) -> str:
     api008 = gh(meta, "api008")
+    api009 = gh(meta, "api009")
+    api010 = gh(meta, "api010")
+    adr028 = gh(meta, "adr028")
+    space_raw = SYNCED_FILES["api/schemas/fireweed-space-0.1.0.package.json"].read_text(encoding="utf-8")
+    actions_raw = SYNCED_FILES["api/schemas/fireweed-actions-0.1.0.package.json"].read_text(encoding="utf-8")
+    space_pkg = json.loads(space_raw)
+    actions_pkg = json.loads(actions_raw)
 
     type_rows = "".join(
         f"<tr><td><code>{html.escape(t['name'])}</code></td>"
@@ -1158,16 +1582,36 @@ def page_api_index(meta: dict, contract: dict) -> str:
         f"<td>{html.escape(e['boundary'])}</td></tr>"
         for e in contract["telemetry"]["events"]
     )
+    umf_profile_rows = "".join(
+        f"<tr><td><code>{html.escape(p['profile'])}</code></td>"
+        f"<td><code>{html.escape(p['contract'])}</code></td>"
+        f"<td>{inline(p['mechanism'])}</td></tr>"
+        for p in contract["umf_profiles"]
+    )
+    umf_cap_rows = "".join(
+        f"<tr><td><code>{html.escape(c['capability'])}</code></td>"
+        f"<td>{inline(c['postgres'])}</td>"
+        f"<td>{inline(c['turso'])}</td></tr>"
+        for c in contract["umf_capabilities"]
+    )
+    umf_fn_rows = "".join(
+        f"<tr><td><code>{html.escape(f['fn'])}</code></td>"
+        f"<td>{inline(f['desc'])}</td></tr>"
+        for f in contract["umf_functions"]
+    )
 
     body = f"""
-        <div class="page-intro">
-          <h2>Interactive DSL contract</h2>
+        <div class="page-intro" id="api-008">
+          <h2>Interactive DSL &amp; UMF contracts</h2>
           <p>
             Backend-agnostic reference for Fireweed schemas, programs, statements,
-            durability tiers and limits. The normative specification is
-            <a href="{api008}">API-008 ({html.escape(contract['version'])})</a>;
-            for the Rust <code>Executor</code> trait and typed results, see
-            <a href="rust.html">Rust crates</a>.
+            lease fencing, merge rules, durability tiers, runtime telemetry, and
+            UMF contracts (<a href="{api008}">API-008 {html.escape(contract['version'])}</a>,
+            <a href="{api009}">API-009</a>, <a href="{api010}">API-010</a>,
+            <a href="{adr028}">ADR-028</a>). For the Rust <code>Executor</code>
+            trait, host facade, and <code>fireweed-umf</code> APIs, see
+            <a href="rust.html">Rust crates</a>; for physical layouts and scaling
+            envelopes, see <a href="../architecture.html">Architecture</a>.
           </p>
         </div>
 
@@ -1176,18 +1620,71 @@ def page_api_index(meta: dict, contract: dict) -> str:
         </div>
 
         <nav class="api-jump" aria-label="Contract sections">
-          <a href="#lifecycle">Lifecycle</a>
+          <a href="#api-008">API-008</a>
+          <a href="#claim-renew-settle">Claim / Renew / Settle</a>
           <a href="#statements">Statements ({len(contract['statements'])})</a>
-          <a href="#durability">NVMe &amp; S3 Durability</a>
+          <a href="#merge-rules">Merge Rules</a>
+          <a href="#durability">Durability</a>
           <a href="#expressions">Expressions</a>
           <a href="#schema">Schema &amp; Types</a>
-          <a href="#program">Program Envelope</a>
-          <a href="#errors">Rejections &amp; Errors</a>
+          <a href="#program">Program</a>
+          <a href="#errors">Errors</a>
+          <a href="#telemetry">Telemetry</a>
           <a href="#limits">Limits</a>
+          <a href="#api-009">API-009</a>
+          <a href="#api-010">API-010</a>
+          <a href="#umf-actions">UMF Schemas</a>
         </nav>
 
-        <section class="api-section" id="lifecycle">
-          <h2>Queue item lifecycle</h2>{render_lifecycle_svg()}
+        <section class="api-section" id="claim-renew-settle">
+          <h2>Lease &amp; dispatch contract (<code>claim</code>, <code>renew</code>, <code>settle</code>)</h2>
+          <div class="prose">
+            <p>
+              Queue items are leased with token and version fencing rather than
+              wall-clock ordering. Every <code>claim</code> returns a fresh
+              random <code>token</code> and bumped <code>version</code>; only
+              <code>claim</code>, <code>renew</code>, and <code>settle</code>
+              modify lease columns.
+            </p>
+          </div>
+          <div id="lifecycle">{render_lifecycle_svg()}</div>
+          <div class="grid-3">
+            <article class="card card-body">
+              <h3><code>claim</code> (<code>SKIP LOCKED</code>)</h3>
+              <p>
+                Leases up to <code>1,000</code> due items in
+                <code>(due_at, priority, id)</code> order from the partial claim
+                index, skipping locked rows without waiting and paused queues
+                via <code>fw_queue_state</code>. Supports <code>eligible_at</code>
+                and pure <code>not exists</code> suppression/dedupe exclusions.
+                May omit <code>request_id</code> at <code>tracked</code>.
+              </p>
+            </article>
+            <article class="card card-body">
+              <h3>Unified <code>renew</code> (D71)</h3>
+              <p>
+                Fences up to <code>1,000</code> items by <code>(id, token)</code>
+                and optional <code>version</code>, with per-item
+                <code>params</code>. Omitting <code>lease</code> preserves
+                <code>due_at</code> and avoids claim-index rewrites (PG HOT
+                update via <code>fillfactor = 80</code>). Returns each applied
+                item's new <code>version</code>. Requires <code>request_id</code>
+                when setting fields or patching <code>body</code>.
+              </p>
+            </article>
+            <article class="card card-body">
+              <h3><code>settle</code> &amp; at-most-once</h3>
+              <p>
+                Ends up to <code>1,000</code> leases as <code>complete</code>,
+                <code>fail</code>, <code>retry</code> (charges attempt; fails at
+                <code>max_attempts</code>), or <code>release</code> (refunds
+                attempt with optional <code>after</code>). Before side effects,
+                confirm all three: item is <code>Applied</code>,
+                <code>committed_at_least(Durability::Durable)</code> is true,
+                and the lease is still active (or set <code>require_all: true</code>).
+              </p>
+            </article>
+          </div>
         </section>
 
         <section class="api-section" id="statements" data-stmt-explorer>
@@ -1207,6 +1704,46 @@ def page_api_index(meta: dict, contract: dict) -> str:
           <div class="stmt-list">{stmt_cards}
           </div>
           <p class="api-empty" data-stmt-empty hidden>No statements match that filter.</p>
+        </section>
+
+        <section class="api-section" id="merge-rules">
+          <h2>Monotonic merge rules &amp; conflict convergence</h2>
+          <div class="prose">
+            <p>
+              Keyed table fields may declare monotonic merge rules so replicated
+              or out-of-order state (such as Cayce D54 suppression mirrors) never
+              regresses. Both executors register <code>CAP_MERGE_RULES</code>
+              (<code>"merge_rules"</code>) for <code>umf.actions.merge/1</code>
+              (<code>CONTRACT-917</code>).
+            </p>
+          </div>
+          <table class="data">
+            <thead>
+              <tr><th>Construct</th><th>Applies to</th><th>Semantics</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>merge: add_only</code></td>
+                <td>Table <code>text_set</code> fields</td>
+                <td>Existing elements cannot be removed; conflicting merges compute set union in code-point order.</td>
+              </tr>
+              <tr>
+                <td><code>merge: non_decreasing</code></td>
+                <td>Table <code>int</code>, <code>float</code>, <code>timestamp</code> fields</td>
+                <td>Values may stay equal or increase; conflicting merges compute <code>greatest(existing, incoming)</code>.</td>
+              </tr>
+              <tr>
+                <td><code>insert ... on_conflict: merge</code></td>
+                <td>Keyed tables (up to 1,000 rows/stmt)</td>
+                <td>Merges conflicting live rows monotonically (<code>add_only</code> union, <code>non_decreasing</code> max, plain fields updated only when monotonic rules hold) without raising <code>merge_violation</code>.</td>
+              </tr>
+              <tr>
+                <td><code>update</code> / <code>on_conflict: update</code></td>
+                <td>Keyed tables</td>
+                <td>Enforces declared merge rules strictly, rejecting the transaction with <code>merge_violation</code> unless <code>override_merge: true</code> is explicitly set (for example, lifting a suppression).</td>
+              </tr>
+            </tbody>
+          </table>
         </section>
 
         <section class="api-section" id="durability">
@@ -1363,14 +1900,136 @@ def page_api_index(meta: dict, contract: dict) -> str:
             <tbody>{lim_rows}</tbody>
           </table>
         </section>
+
+        <section class="api-section" id="api-009">
+          <h2>API-009: UMF space documents (<code>fireweed.space</code>)</h2>
+          <div class="prose">
+            <p>
+              <a href="{api009}">API-009</a> represents a Fireweed space schema
+              as a canonical UMF core 0.10.0 document pairing
+              <code>umf.tables</code> (profile <code>postgresql18/0.1</code>)
+              with the Fireweed-owned <code>fireweed.space</code>
+              (<code>0.1.0</code>) host extension. Both
+              <code>fireweed-postgres</code> and UMF's DDL compiler emit
+              identical columns (<code>COLLATE "C"</code>), partial predicates,
+              and <code>fillfactor = 80</code> storage parameters.
+            </p>
+          </div>
+          <table class="data">
+            <thead><tr><th><code>fireweed_umf</code> item</th><th>Contract role</th></tr></thead>
+            <tbody>
+              <tr><td><code>resources()</code></td><td>Registers both <code>fireweed.space</code> (<code>0.1.0</code>) and <code>fireweed.actions</code> (<code>0.1.0</code>) on UMF 0.10.18 release resources (JSON-LD/RDF adapters disabled).</td></tr>
+              <tr><td><code>export(schema, names)</code></td><td>Exports an API-008 <code>Schema</code> to its canonical UMF document; keyed tables declaring user field <code>id</code> map internal row identity to <code>&lt;object&gt;.fw_id</code> (SQL <code>id</code>) and user <code>id</code> to SQL <code>f_id</code>.</td></tr>
+              <tr><td><code>load(resources, text)</code></td><td>Validates with <code>Semantics</code>, runs <code>fireweed_dsl::check::schema</code>, and refuses non-canonical physical overrides with <code>FIREWEED_NOT_CANONICAL</code>.</td></tr>
+              <tr><td><code>derive(document)</code></td><td>Derives an API-008 <code>Schema</code> from a UMF document without full canonicality checks.</td></tr>
+              <tr><td><code>deployment(resources, loaded, config)</code></td><td>Emits UMF's PostgreSQL 18 deployment bundle with <code>independentExtensions: [fireweed.space 0.1.0]</code>, domain checks, and batch-role RLS.</td></tr>
+            </tbody>
+          </table>
+        </section>
+
+        <section class="api-section" id="api-010">
+          <h2>API-010: UMF transactional actions qualification (<code>umf.actions.*</code>)</h2>
+          <div class="prose">
+            <p>
+              Under <a href="{adr028}">ADR-028</a> and
+              <a href="{api010}">API-010</a>, <code>fireweed_umf::actions</code>
+              deserializes UMF core action payloads directly into typed Rust IR
+              (<code>umf_codegen::actions::ir</code>) with zero UTF-16
+              <code>Value</code> traversal on the hot path, lowering all seven
+              portable profiles plus <code>FireweedActionProgram</code> into one
+              API-008 transaction.
+            </p>
+          </div>
+          <table class="data">
+            <thead><tr><th>Portable UMF profile</th><th>Contract</th><th>API-008 / executor mechanism</th></tr></thead>
+            <tbody>{umf_profile_rows}</tbody>
+          </table>
+          <div class="prose"><h3>Executor capability profiles &amp; admission</h3></div>
+          <table class="data">
+            <thead><tr><th>Capability</th><th><code>pg_capabilities</code> (PostgreSQL 18)</th><th><code>turso_capabilities</code> (Turso MVCC)</th></tr></thead>
+            <tbody>{umf_cap_rows}</tbody>
+          </table>
+          <div class="prose"><h3>Public <code>fireweed_umf::actions</code> bridge</h3></div>
+          <table class="data">
+            <thead><tr><th>Function</th><th>Role</th></tr></thead>
+            <tbody>{umf_fn_rows}</tbody>
+          </table>
+          <div class="callout warn">
+            <p>
+              <strong>Limit &amp; projection boundaries:</strong>
+              <code>lower_action</code> refuses non-integer or out-of-range
+              <code>limit</code> values outside <code>0..=u32::MAX</code>;
+              where-addressed <code>umf.actions.sets/1</code> <code>set</code> /
+              <code>delete</code> effects cap <code>limit</code> at
+              <code>1..=1000</code> (stricter than API-008's direct
+              <code>MAX_UPDATE = 10_000</code>). In
+              <code>fireweed.actions</code> (<code>0.1.0</code>),
+              <code>queue_policy</code> (<code>leased</code>,
+              <code>step_by</code>) is declared in the package schema but not
+              yet wired into <code>lower_fireweed_action</code>, and exact
+              <code>percentiles</code> aggregates remain a direct API-008
+              <code>select</code> feature.
+            </p>
+          </div>
+        </section>
+
+        <section class="api-section" id="umf-actions">
+          <h2>Machine-readable UMF JSON Schemas (<code>fireweed.actions</code> &amp; <code>fireweed.space</code>)</h2>
+          <div class="prose">
+            <p>
+              Fireweed is a headless Rust library and JSON-lines CLI with no
+              HTTP/OpenAPI server surface on <code>main</code>. Its
+              machine-readable wire and extension contracts are API-008
+              YAML/JSON and the two JSON Schema 2020-12 UMF extension packages
+              rendered live from <code>crates/fireweed-umf/schemas/</code>
+              below.
+            </p>
+          </div>
+          <div class="stmt-card" data-tabgroup>
+            <div class="api-tabs" role="tablist" aria-label="UMF JSON Schema viewer">
+              <button class="api-tab" type="button" role="tab" aria-selected="true" aria-controls="schema-actions-defs"><code>fireweed.actions</code> (0.1.0) definitions</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="schema-actions-raw"><code>fireweed.actions</code> JSON Schema</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="schema-space-defs"><code>fireweed.space</code> (0.1.0) definitions</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="schema-space-raw"><code>fireweed.space</code> JSON Schema</button>
+            </div>
+            <div class="api-panel" id="schema-actions-defs" role="tabpanel">
+              <div class="schema-viewer-meta">
+                <span><code>$id: {html.escape(actions_pkg['schema']['$id'])}</code> · UMF core <code>{html.escape(actions_pkg['coreVersion'])}</code></span>
+                <a href="schemas/fireweed-actions-0.1.0.package.json">Download package JSON →</a>
+              </div>
+              {render_schema_defs_table(actions_pkg)}
+            </div>
+            <div class="api-panel schema-raw" id="schema-actions-raw" role="tabpanel">
+              <div class="schema-viewer-meta">
+                <span>Source: <code>crates/fireweed-umf/schemas/fireweed-actions-0.1.0.package.json</code></span>
+                <a href="schemas/fireweed-actions-0.1.0.package.json">Raw JSON →</a>
+              </div>
+              {code_block("fireweed-actions-0.1.0.package.json", actions_raw, "json")}
+            </div>
+            <div class="api-panel" id="schema-space-defs" role="tabpanel">
+              <div class="schema-viewer-meta">
+                <span><code>$id: {html.escape(space_pkg['schema']['$id'])}</code> · UMF core <code>{html.escape(space_pkg['coreVersion'])}</code></span>
+                <a href="schemas/fireweed-space-0.1.0.package.json">Download package JSON →</a>
+              </div>
+              {render_schema_defs_table(space_pkg)}
+            </div>
+            <div class="api-panel schema-raw" id="schema-space-raw" role="tabpanel">
+              <div class="schema-viewer-meta">
+                <span>Source: <code>crates/fireweed-umf/schemas/fireweed-space-0.1.0.package.json</code></span>
+                <a href="schemas/fireweed-space-0.1.0.package.json">Raw JSON →</a>
+              </div>
+              {code_block("fireweed-space-0.1.0.package.json", space_raw, "json")}
+            </div>
+          </div>
+        </section>
 """
     return layout(
         page="api/index.html",
         active="api",
-        title="DSL reference — Fireweed",
+        title="DSL & UMF reference — Fireweed",
         body=body,
         meta=meta,
-        description="Interactive Fireweed API-008 DSL contract: schemas, programs, statements, durability tiers, rejections and limits.",
+        description="Interactive Fireweed API-008 DSL contract, claim/renew/settle fencing, monotonic merge rules, API-009 UMF space schemas, API-010 UMF actions, and JSON Schema viewer.",
     )
 
 
@@ -1380,29 +2039,36 @@ def page_api_rust(meta: dict) -> str:
           <h2>Rust crates</h2>
           <p>
             <code>fireweed-dsl</code> reads and checks documents and defines the
-            <code>Executor</code> trait. <code>fireweed-postgres</code> and
-            <code>fireweed-turso</code> run them. Generate the full docs with
-            <code>cargo doc -p fireweed-dsl -p fireweed-postgres -p fireweed-turso --no-deps --open</code>.
+            <code>Executor</code> trait; <code>fireweed</code> opens either
+            executor from YAML config; <code>fireweed-postgres</code> and
+            <code>fireweed-turso</code> execute programs; and
+            <code>fireweed-umf</code> bridges UMF space schemas and actions.
+            Generate the full docs with
+            <code>cargo doc --workspace --no-deps --open</code>.
           </p>
         </div>
         <div class="prose">
-          <h2>The <code>Executor</code> trait</h2>
+          <h2>The <code>Executor</code> trait &amp; host facade</h2>
           <p>
             Every executor implements <code>fireweed_dsl::Executor</code>, so
             application code holds an <code>Arc&lt;dyn Executor&gt;</code> and
             names no executor. Each method returns a boxed <code>Send</code>
             future of <code>fireweed_dsl::Result</code>, and calls may run
-            concurrently. Neither executor holds rows or schemas between calls:
-            each reads the space's schema, checks the program against it, and
-            runs it.
+            concurrently. <code>PgExecutor</code> keeps no cached rows or
+            schemas between calls; <code>TursoExecutor</code> holds per-space
+            file locks, shipping state, and a version-checked schema cache
+            (<code>OpenSpace.schema</code>) verified against
+            <code>fw_space.version</code> before reuse and cleared on schema
+            apply or close.
           </p>
         </div>
         <table class="data">
-          <thead><tr><th>Executor</th><th>Start it with</th></tr></thead>
+          <thead><tr><th>Crate / entry point</th><th>Start it with</th></tr></thead>
           <tbody>
-            <tr><td><code>fireweed</code> (config facade)</td><td><code>fireweed::open(&amp;Config::from_yaml(text)?)</code>: selects PostgreSQL 18 or Turso (+ optional S3 log) from one YAML document, returning a <code>Backend</code> whose <code>executor()</code> is an <code>Arc&lt;dyn Executor&gt;</code>.</td></tr>
-            <tr><td><code>fireweed_postgres::PgExecutor</code></td><td><code>PgExecutor::new(config)</code> without TLS, or <code>with_connector</code> for TLS. Calls share a pool of connections.</td></tr>
-            <tr><td><code>fireweed_turso::TursoExecutor</code></td><td><code>TursoExecutor::open(Config::new(dir))</code>: one database per space under <code>dir</code>. Set <code>Config::shipping</code> to ship each space's log to S3 (<code>S3LogStore</code>, feature <code>s3</code>). Each call runs on Tokio's blocking pool; <code>session()</code> gives a <code>Session</code> whose <code>blocking_*</code> methods run on the calling thread.</td></tr>
+            <tr><td><code>fireweed</code> (host facade)</td><td><code>fireweed::open(&amp;Config::from_yaml(text)?)</code> or <code>fireweed::open_with_clock(&amp;config, clock)</code> (<code>fireweed::Clock</code>): selects PostgreSQL 18 (with optional <code>PostgresTlsConfig</code> / <code>PostgresTlsMode</code>: <code>disable | require | verify</code> and PEM <code>ca_cert</code>) or Turso (+ optional S3 log via feature <code>s3</code>), returning a <code>Backend</code> with <code>executor()</code>, <code>acquire(tenant, space, epoch)</code>, <code>release(tenant, space)</code>, and <code>close()</code>.</td></tr>
+            <tr><td><code>fireweed_postgres::PgExecutor</code></td><td><code>PgExecutor::new(config)</code> without TLS, or <code>with_connector</code> for TLS, plus <code>max_idle(n)</code> and <code>with_clock(clock)</code>. Calls share a pool of connections.</td></tr>
+            <tr><td><code>fireweed_turso::TursoExecutor</code></td><td><code>TursoExecutor::open(Config::new(dir))</code> plus <code>with_clock(clock)</code>: one database per space under <code>dir</code>. Set <code>Config::shipping</code> to ship each space's log to S3 (<code>S3LogStore</code>, feature <code>s3</code>) or a directory (<code>DirLogStore</code>). Each call runs on Tokio's blocking pool; <code>session()</code> gives a <code>Session</code> whose <code>blocking_*</code> methods run on the calling thread.</td></tr>
+            <tr><td><code>fireweed_umf</code> (UMF bridge)</td><td><code>resources()</code>, <code>export</code>, <code>load</code>, <code>derive</code>, <code>deployment</code>, <code>Semantics</code> (<a href="index.html#api-009">API-009</a>), and <code>fireweed_umf::actions</code> (<code>pg_capabilities</code>, <code>turso_capabilities</code>, <code>CAP_MERGE_RULES</code>, <code>OUTBOX_TABLE</code>, <code>check_admission</code>, <code>schema_from_record_decls</code>, <code>lower_action_doc</code>, <code>lower_action</code>, <code>lower_fireweed_action</code>, <code>FireweedActionProgram</code>, <code>FireweedEffect</code>, <code>decode_action_response</code> — <a href="index.html#api-010">API-010</a>).</td></tr>
           </tbody>
         </table>
         <table class="data">
@@ -1425,11 +2091,10 @@ def page_api_rust(meta: dict) -> str:
         <div class="prose" id="telemetry">
           <h2>Runtime telemetry</h2>
           <p>Enable the default-off <code>telemetry</code> feature on the facade or
-            directly on an executor. Choose the dependency version appropriate for
-            your project. The host installs a process-wide subscriber so events from
-            Turso worker threads are captured; Fireweed installs none.</p>
+            directly on an executor. The host installs a process-wide subscriber so
+            events from Turso worker threads are captured; Fireweed installs none.</p>
           <pre><code>[dependencies]
-fireweed = {{ version = "YOUR_VERSION", features = ["telemetry"] }}
+fireweed = {{ version = "0.44", features = ["telemetry"] }}
 tracing-subscriber = "0.3"</code></pre>
           <pre><code>// At host startup, before opening an executor:
 tracing_subscriber::fmt().init();</code></pre>
@@ -1445,11 +2110,13 @@ tracing_subscriber::fmt().init();</code></pre>
           <thead><tr><th>Item</th><th>What it is</th></tr></thead>
           <tbody>
             <tr><td><code>from_yaml&lt;T&gt;(&amp;str)</code></td><td>Reads a YAML or JSON document into a <code>Schema</code> or <code>Program</code>.</td></tr>
-            <tr><td><code>Schema</code>, <code>Program</code>, <code>Statement</code></td><td>The documents, with serde names matching the YAML keys.</td></tr>
+            <tr><td><code>Schema</code>, <code>Program</code>, <code>Statement</code></td><td>The documents, with serde names matching the YAML keys (including <code>OnConflict::Merge</code>, <code>StepOrder::Key</code>, <code>Update.patches</code>, and keyed-table user <code>id</code>).</td></tr>
             <tr><td><code>Response</code></td><td><code>request_id</code>, <code>status</code> (<code>Committed</code> or <code>Rejected</code>), <code>rejected</code>, <code>results: Vec&lt;Value&gt;</code> (wire format preserved), <code>durability</code>, <code>replayed</code>, <code>statement_result(&amp;Program, usize) -&gt; Result&lt;StatementResult&gt;</code>, and <code>committed_at_least(Durability)</code> (false for a read that asked for no level).</td></tr>
+            <tr><td><code>StatementResult</code></td><td>Typed decoded variants: <code>Insert</code>, <code>Claim</code>, <code>LeaseItems</code>, <code>Affected &#123; matched, met, more, last, last_key &#125;</code>, <code>Rows</code>, and <code>Empty</code>.</td></tr>
             <tr><td><code>Applied</code></td><td><code>version</code> and whether the schema <code>changed</code>.</td></tr>
             <tr><td><code>Error</code></td><td><code>Invalid</code>, <code>SpaceNotFound</code>, <code>SchemaConflict</code>, <code>RequestIdConflict</code>, <code>RequestExpired</code>, <code>Contention</code>, <code>NotOwner</code>, <code>RetryLater</code>, <code>Unavailable</code>. Non-exhaustive. <code>is_retryable()</code> says whether sending the same program again may succeed; <code>is_rate_limited()</code>, <code>is_busy()</code> and <code>is_superseded()</code> classify the rest the same way on every executor.</td></tr>
             <tr><td><code>check::resolve(&amp;Schema, &amp;Program)</code></td><td>Checks a program against a schema without a database.</td></tr>
+            <tr><td><code>time::Clock</code></td><td>Shared RFC 3339 timestamp callback (<code>Arc&lt;dyn Fn() -&gt; String + Send + Sync&gt;</code>) accepted by <code>fireweed::open_with_clock</code> and executor <code>with_clock</code> builders.</td></tr>
           </tbody>
         </table>
         <div class="prose">
@@ -1466,7 +2133,7 @@ tracing_subscriber::fmt().init();</code></pre>
         title="Rust crates — Fireweed",
         body=body,
         meta=meta,
-        description="The Executor trait every executor implements, the two executors, and the DSL crate's types.",
+        description="The Executor trait, fireweed host facade, fireweed-umf bridge, runtime telemetry, and fireweed-dsl types.",
     )
 
 
@@ -1518,10 +2185,12 @@ python3 scripts/perf/dsl_patterns.py --items 5000 --batch 100"""
 
         <div class="callout">
           <p>
-            <strong>Measurement basis ({html.escape(perf["measured_on"])}, v{html.escape(perf["version"])}):</strong>
+            <strong>Measurement basis ({html.escape(perf["measured_on"])}, measured on v{html.escape(perf["version"])}; current workspace release v0.44.0):</strong>
             {html.escape(perf["host"])} · {html.escape(perf["payload_spec"])}.
             Every figure below is produced by committed scripts in
-            <code>scripts/perf/</code>.
+            <code>scripts/perf/</code>. For PostgreSQL 18 multi-space catalog
+            scaling measurements (<code>SPIKE-002</code>), see
+            <a href="architecture.html#data-design">Architecture &amp; data design</a>.
           </p>
         </div>
 
@@ -1638,6 +2307,7 @@ def render_all() -> dict[str, str]:
     pages = {
         "index.html": page_home(meta, manifest["examples"]),
         "why.html": page_why(meta),
+        "architecture.html": page_architecture(meta),
         "concepts.html": page_concepts(meta),
         "get-started.html": page_get_started(meta, manifest),
         "performance.html": page_performance(meta, perf),
@@ -1652,7 +2322,16 @@ def render_all() -> dict[str, str]:
     return pages
 
 
+def sync_files() -> dict[str, bytes]:
+    return {rel: src.read_bytes() for rel, src in SYNCED_FILES.items()}
+
+
 def main() -> int:
+    for rel, raw in sync_files().items():
+        path = SITE / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+        print(f"synced {path.relative_to(ROOT)}")
     for page, content in render_all().items():
         path = SITE / page
         path.parent.mkdir(parents=True, exist_ok=True)

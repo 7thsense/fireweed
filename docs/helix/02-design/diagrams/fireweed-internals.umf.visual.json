@@ -166,8 +166,8 @@
               "value": "tx/2, sets/1, emit/1, insert/1, read/1, patch/1, merge/1"
             },
             {
-              "label": "PR #74 Gap Note",
-              "value": "API-010 doc table updated; CAP_MERGE_RULES & lower_fireweed_action still missing from API-010 prose"
+              "label": "API-010 & PR #74/#76 Parity",
+              "value": "CAP_MERGE_RULES, lower_fireweed_action, u32 limit guard, and claim queue JSON field aligned"
             }
           ],
           "artifacts": [
@@ -377,7 +377,7 @@
           "role": "own",
           "provider": "rust",
           "status": "built",
-          "statusLabel": "v0.43.0 Step-Key & Patch",
+          "statusLabel": "v0.44.0 Step-Key & Patch",
           "beside": [
             "skip-locked-claimer"
           ],
@@ -604,17 +604,17 @@
         },
         {
           "id": "audit-response-telemetry",
-          "label": "Response & Telemetry Seam",
-          "detail": "StatementResult + tracing hook gap",
+          "label": "Response & Runtime Telemetry",
+          "detail": "StatementResult + opt-in telemetry",
           "group": "tier-sweep-telemetry",
           "role": "own",
           "provider": "rust",
-          "status": "decided",
-          "statusLabel": "Typed Decode Built • Tracing Gap",
+          "status": "built",
+          "statusLabel": "Typed Decode + Opt-In Telemetry",
           "beside": [
             "retention-sweeper"
           ],
-          "summary": "Emits `Response` (`status`, `rejected`, `results`, `Option<Durability>`, `replayed`), decodes typed `StatementResult` and `ActionOutcome` (`emitted_message_ids`, `steps`), and surfaces `is_retryable` / `is_rate_limited` / `is_superseded`. **Identified architectural gap:** zero `tracing` spans or `metrics` hooks exist today for S3 lag, 40001 contention retries, or horizon sweeps.",
+          "summary": "Emits `Response` (`status`, `rejected`, `results`, `Option<Durability>`, `replayed`), decodes typed `StatementResult` and `ActionOutcome` (`emitted_message_ids`, `steps`), and surfaces `is_retryable` / `is_rate_limited` / `is_superseded`. Default-off `telemetry` feature emits 8 anonymous `fireweed::runtime` tracing events across PostgreSQL and Turso.",
           "parts": [
             {
               "id": "resp-typed",
@@ -622,30 +622,40 @@
               "detail": "committed_at_least() + step last_key cursors"
             },
             {
-              "id": "resp-telemetry-gap",
-              "label": "Proposed Telemetry Seam",
-              "detail": "tracing spans + unshipped_bytes / retry gauges",
-              "status": "decided"
+              "id": "resp-telemetry",
+              "label": "Opt-In Runtime Telemetry",
+              "detail": "fireweed::runtime events (8 events, default-off)",
+              "status": "built"
             }
           ],
           "attributes": [
             {
-              "label": "Observability Gap",
-              "value": "Zero tracing/metrics dependencies across all 7 workspace crates"
+              "label": "Runtime Telemetry (PR #75)",
+              "value": "Feature `telemetry` on fireweed / fireweed-postgres / fireweed-turso (anonymous fireweed::runtime target)"
             },
             {
-              "label": "CLI Timing Only",
-              "value": "Only fireweed-cli reports per-line wall microseconds (us)"
+              "label": "CLI Timing",
+              "value": "fireweed-cli reports per-line wall microseconds (us)"
             }
           ],
           "artifacts": [
             "crates/fireweed-dsl/src/doc.rs",
-            "crates/fireweed-umf/src/actions.rs"
+            "crates/fireweed-umf/src/actions.rs",
+            "crates/fireweed-postgres/src/telemetry.rs",
+            "crates/fireweed-turso/src/telemetry.rs"
           ],
           "evidence": [
             {
               "path": "crates/fireweed-dsl/src/doc.rs",
               "contains": "pub fn committed_at_least(&self, minimum: Durability) -> bool"
+            },
+            {
+              "path": "crates/fireweed-postgres/src/telemetry.rs",
+              "contains": "fireweed::runtime"
+            },
+            {
+              "path": "crates/fireweed-turso/src/telemetry.rs",
+              "contains": "fireweed::runtime"
             }
           ]
         }

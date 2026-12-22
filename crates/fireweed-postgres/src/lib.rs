@@ -28,7 +28,7 @@ use fireweed_dsl::{Applied, Durability, Error, Program, Response, Result, Schema
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Client, Row, Transaction};
 
-use ddl::CATALOG;
+use ddl::catalog;
 pub use executor::PgExecutor;
 use lower::Q;
 
@@ -144,20 +144,35 @@ pub async fn apply_schema(
         .map_err(db)?;
     // Skip re-executing catalog DDL once installed so apply_schema never queues
     // ACCESS EXCLUSIVE locks on fireweed.spaces behind concurrent execute() calls.
+    // Readiness is read from the installed catalog itself: signatures resolve
+    // through to_regprocedure (to_regproc takes no argument list and misses every
+    // signature form), and fireweed.json_set must carry this build's revision tag
+    // in its prosrc, matched with the tag's trailing colon so revision 1 does not
+    // match a catalog installed by a revision-10 build. An older build reinstalling
+    // its own bodies drops the tag with them, so the next apply_schema here notices
+    // the stale catalog instead of skipping the upgrade.
     let catalog_ready: bool = tx
         .query_one(
-            "SELECT EXISTS (
-               SELECT 1 FROM information_schema.columns
-               WHERE table_schema = 'fireweed' AND table_name = 'spaces' AND column_name = 'horizon'
-             ) AND to_regproc('fireweed.open_space(text,text,text,text,timestamptz)') IS NOT NULL
-               AND to_regproc('fireweed.json_append(jsonb,text[],jsonb,integer)') IS NOT NULL",
+            &format!(
+                "SELECT EXISTS (
+                   SELECT 1 FROM information_schema.columns
+                   WHERE table_schema = 'fireweed' AND table_name = 'spaces' AND column_name = 'horizon'
+                 ) AND to_regprocedure('fireweed.open_space(text,text,text,text,timestamptz)') IS NOT NULL
+                   AND to_regprocedure('fireweed.json_append(jsonb,text[],jsonb,integer)') IS NOT NULL
+                   AND EXISTS (
+                     SELECT 1 FROM pg_catalog.pg_proc
+                      WHERE oid = to_regprocedure('fireweed.json_set(jsonb,text[],jsonb)')
+                        AND strpos(prosrc, '{}:' ) > 0
+                   )",
+                ddl::CATALOG_REVISION
+            ),
             &[],
         )
         .await
         .map_err(db)?
         .get(0);
     if !catalog_ready {
-        tx.batch_execute(CATALOG).await.map_err(db)?;
+        tx.batch_execute(&catalog()).await.map_err(db)?;
     }
     // ALTER TABLE waits for an exclusive lock, and claims would queue behind
     // that wait: bound both lock wait and statement duration (API-008 §Limits).
@@ -211,6 +226,9 @@ pub async fn apply_schema(
             let old: Schema = serde_json::from_str(r.get::<_, &str>(1))
                 .map_err(|e| Error::Unavailable(format!("stored schema: {e}")))?;
             if &old == schema {
+                // Commit rather than drop: this transaction may have
+                // reinstalled an outdated catalog, and dropping rolls it back.
+                tx.commit().await.map_err(db)?;
                 return Ok(Applied {
                     version: old.version,
                     changed: false,

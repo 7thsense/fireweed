@@ -22,18 +22,22 @@ xdg-open docs/site/index.html   # or open / start as appropriate
 | `DESIGN.md` | Voice and design system |
 | `index.html` | Home |
 | `why.html` | What Fireweed holds, and what stays outside it |
+| `architecture.html` | System architecture, dual executors, `umf.visual` diagrams, physical data design, durability horizons |
 | `concepts.html` | Shapes, leases, index rule, time, transactions |
 | `get-started.html` | Clone, test, run a program from Rust |
+| `performance.html` | Measured release-mode throughput and latency across NVMe, S3, and PostgreSQL |
 | `examples/` | Example index and one page per example |
 | `examples/src/` | The example documents: `schema.yaml`, one folder of programs per example, and `embed.rs` |
-| `api/index.html` | DSL reference summary |
-| `api/rust.html` | Executor functions and DSL types |
+| `api/index.html` | Interactive DSL reference (`API-008`), lease/merge contracts, `API-009`, `API-010`, and UMF JSON Schema viewer |
+| `api/rust.html` | Host facade, `Executor` trait, `fireweed-umf`, telemetry, and DSL types |
+| `api/schemas/` | Synced UMF extension JSON Schema packages (`fireweed.space`, `fireweed.actions`) |
 | `support.html` | Status, test coverage, not in v1 |
 | `contribute.html` | Issues-only policy |
 | `_meta/site-meta.json` | Name, descriptor, status, repository |
 | `_meta/example-manifest.yaml` | Examples: titles, documents, notes |
-| `_meta/api-contract.yaml` | Structured API-008 contract rendered into the interactive `api/index.html` reference |
-| `assets/` | Shared CSS and JS |
+| `_meta/api-contract.yaml` | Structured API-008/009/010 contract rendered into `api/index.html` |
+| `_meta/perf-results.yaml` | Measured release-mode benchmark tables rendered into `performance.html` |
+| `assets/` | Shared CSS, JS, and synced `umf.visual` architecture SVG diagrams (`assets/diagrams/`) |
 
 ## Regenerate and check
 
