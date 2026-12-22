@@ -34,6 +34,19 @@ pub fn valid_name(n: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
 }
 
+/// Space and tenant ids are any non-empty UTF-8 string (API-008 §Names).
+/// Executors key storage on the pair, so an empty id is refused before it
+/// can alias another space.
+pub fn space_ids(tenant: &str, space: &str) -> Result<()> {
+    if tenant.is_empty() {
+        return Err(Error::Invalid("the tenant id is empty".into()));
+    }
+    if space.is_empty() {
+        return Err(Error::Invalid("the space id is empty".into()));
+    }
+    Ok(())
+}
+
 /// A queue's system columns.
 pub const QUEUE_COLUMNS: &[(&str, FieldType)] = &[
     ("id", FieldType::Int),
@@ -1696,23 +1709,32 @@ pub fn resolve_select(s: &Schema, sel: &Select, params: &Params) -> Result<RSele
         }
         _ => return invalid("select has fields or aggregate"),
     };
-    let names: Vec<String> = match &output {
-        Output::Fields(cols) => cols.iter().map(|c| c.name.clone()).collect(),
-        Output::Aggregate { aggs, group_by } => group_by
-            .iter()
-            .map(|c| c.name.clone())
-            .chain(aggs.iter().map(|(n, _)| n.clone()))
-            .collect(),
+    let output_columns = match &output {
+        Output::Fields(cols) => cols,
+        Output::Aggregate { group_by, .. } => group_by,
     };
     let order_by = sel
         .order_by
         .iter()
         .map(|o| {
-            if names.contains(&o.field) {
-                Ok((o.field.clone(), o.desc))
-            } else {
-                invalid(format!("order_by {} is not in the output", o.field))
+            let Some(col) = output_columns.iter().find(|col| col.name == o.field) else {
+                return invalid(format!(
+                    "order_by {} is not in the output as a field",
+                    o.field
+                ));
+            };
+            match col.ty {
+                // The backends disagree on any order over JSON values, so a
+                // whole field has no sort; same for a text set.
+                FieldType::Json => {
+                    return invalid(format!("order_by {} cannot sort a json field", o.field));
+                }
+                FieldType::TextSet => {
+                    return invalid(format!("order_by {} cannot sort a text_set field", o.field));
+                }
+                _ => {}
             }
+            Ok((o.field.clone(), o.desc))
         })
         .collect::<Result<_>>()?;
     // An access term bounds the rows read. Without one, an aggregate may

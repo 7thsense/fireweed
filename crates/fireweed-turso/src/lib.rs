@@ -347,6 +347,7 @@ impl TursoExecutor {
     /// shipping there is no log and no epoch: this only opens the space.
     /// Blocks on object storage; call it from a blocking thread.
     pub fn acquire(&self, key: &SpaceKey, epoch: u64) -> Result<bool> {
+        check::space_ids(&key.tenant, &key.space)?;
         if self.shared.cfg.shipping.is_some() {
             let held = lock(&self.shared.spaces).get(key).cloned();
             let held_at = held.and_then(|s| lock(&s).shipper.as_ref().map(|sh| sh.epoch()));
@@ -367,6 +368,7 @@ impl TursoExecutor {
     /// spaces keep serving. Fails if the space's log could not be shipped
     /// (for example, a later owner fenced it); it is closed regardless.
     pub fn release(&self, key: &SpaceKey) -> Result<()> {
+        check::space_ids(&key.tenant, &key.space)?;
         lock(&self.shared.grants).remove(key);
         lock(&self.shared.lanes).remove(key);
         let Some(h) = lock(&self.shared.spaces).remove(key) else {
@@ -889,6 +891,7 @@ impl Session {
         schema: &Schema,
         expected: Option<i64>,
     ) -> Result<Applied> {
+        check::space_ids(tenant, space)?;
         check::schema(schema)?;
         let key = SpaceKey::new(tenant, space);
         let doc = serde_json::to_string(schema).expect("schemas serialize");
@@ -959,6 +962,7 @@ impl Session {
     /// [`Executor::get_schema`](fireweed_dsl::Executor::get_schema), on the
     /// calling thread.
     pub fn blocking_get_schema(&self, tenant: &str, space: &str) -> Result<Option<Schema>> {
+        check::space_ids(tenant, space)?;
         let key = SpaceKey::new(tenant, space);
         let Some(h) = self.space(&key, false)? else {
             return Ok(None);
@@ -979,6 +983,7 @@ impl Session {
     /// thread: runs a program as one transaction (API-008 §Transactions).
     pub fn blocking_execute(&self, tenant: &str, space: &str, p: &Program) -> Result<Response> {
         with_completion!(start_execute, execute; {
+            check::space_ids(tenant, space)?;
             let request = check::request(p)?;
             let write = p.request_id.is_some() || p.statements.iter().any(|s| s.writes());
             let asked = asked_durability(p);
@@ -1013,6 +1018,7 @@ impl Session {
         programs: &[Program],
     ) -> Result<Vec<Result<Response>>> {
         with_completion!(start_batch, batch, programs.len(); {
+            check::space_ids(tenant, space)?;
             if programs.len() > check::MAX_BATCH {
                 return Err(Error::Invalid(format!(
                     "a batch has at most {} programs",
@@ -1097,6 +1103,7 @@ impl Session {
     /// expired, at most `batch` rows per object (API-008 §Time). Blocks the
     /// calling thread.
     pub fn blocking_sweep(&self, tenant: &str, space: &str, batch: u32) -> Result<Swept> {
+        check::space_ids(tenant, space)?;
         let key = SpaceKey::new(tenant, space);
         let (out, _) =
             self.transaction(&key, false, true, true, false, move |db, now, counters| {
@@ -1122,6 +1129,7 @@ impl Session {
         space: &str,
         request_id: &str,
     ) -> Result<Option<String>> {
+        check::space_ids(tenant, space)?;
         let key = SpaceKey::new(tenant, space);
         let Some(h) = self.space(&key, false)? else {
             return Ok(None);
@@ -1139,6 +1147,7 @@ impl Session {
     /// crate's tests).
     #[cfg(feature = "probe")]
     pub fn last_sync(&self, tenant: &str, space: &str) -> Result<Option<bool>> {
+        check::space_ids(tenant, space)?;
         let key = SpaceKey::new(tenant, space);
         let Some(h) = self.space(&key, false)? else {
             return Ok(None);

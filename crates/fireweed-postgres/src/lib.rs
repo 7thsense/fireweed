@@ -28,7 +28,7 @@ use fireweed_dsl::{Applied, Durability, Error, Program, Response, Result, Schema
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Client, Row, Transaction};
 
-use ddl::CATALOG;
+use ddl::catalog;
 pub use executor::PgExecutor;
 use lower::Q;
 
@@ -121,6 +121,7 @@ async fn load(c: &Client, tenant: &str, space: &str) -> Result<Option<(i64, Sche
 
 /// The stored schema of a space, if it exists.
 pub async fn get_schema(c: &Client, tenant: &str, space: &str) -> Result<Option<Schema>> {
+    check::space_ids(tenant, space)?;
     Ok(load(c, tenant, space).await?.map(|(_, s)| s))
 }
 
@@ -134,6 +135,7 @@ pub async fn apply_schema(
     schema: &Schema,
     expected: Option<i64>,
 ) -> Result<Applied> {
+    check::space_ids(tenant, space)?;
     check::schema(schema)?;
     let tx = c.transaction().await.map_err(db)?;
     // One catalog change at a time, across every process.
@@ -142,20 +144,35 @@ pub async fn apply_schema(
         .map_err(db)?;
     // Skip re-executing catalog DDL once installed so apply_schema never queues
     // ACCESS EXCLUSIVE locks on fireweed.spaces behind concurrent execute() calls.
+    // Readiness is read from the installed catalog itself: signatures resolve
+    // through to_regprocedure (to_regproc takes no argument list and misses every
+    // signature form), and fireweed.json_set must carry this build's revision tag
+    // in its prosrc, matched with the tag's trailing colon so revision 1 does not
+    // match a catalog installed by a revision-10 build. An older build reinstalling
+    // its own bodies drops the tag with them, so the next apply_schema here notices
+    // the stale catalog instead of skipping the upgrade.
     let catalog_ready: bool = tx
         .query_one(
-            "SELECT EXISTS (
-               SELECT 1 FROM information_schema.columns
-               WHERE table_schema = 'fireweed' AND table_name = 'spaces' AND column_name = 'horizon'
-             ) AND to_regproc('fireweed.open_space(text,text,text,text,timestamptz)') IS NOT NULL
-               AND to_regproc('fireweed.json_append(jsonb,text[],jsonb,integer)') IS NOT NULL",
+            &format!(
+                "SELECT EXISTS (
+                   SELECT 1 FROM information_schema.columns
+                   WHERE table_schema = 'fireweed' AND table_name = 'spaces' AND column_name = 'horizon'
+                 ) AND to_regprocedure('fireweed.open_space(text,text,text,text,timestamptz)') IS NOT NULL
+                   AND to_regprocedure('fireweed.json_append(jsonb,text[],jsonb,integer)') IS NOT NULL
+                   AND EXISTS (
+                     SELECT 1 FROM pg_catalog.pg_proc
+                      WHERE oid = to_regprocedure('fireweed.json_set(jsonb,text[],jsonb)')
+                        AND strpos(prosrc, '{}:' ) > 0
+                   )",
+                ddl::CATALOG_REVISION
+            ),
             &[],
         )
         .await
         .map_err(db)?
         .get(0);
     if !catalog_ready {
-        tx.batch_execute(CATALOG).await.map_err(db)?;
+        tx.batch_execute(&catalog()).await.map_err(db)?;
     }
     // ALTER TABLE waits for an exclusive lock, and claims would queue behind
     // that wait: bound both lock wait and statement duration (API-008 §Limits).
@@ -209,6 +226,9 @@ pub async fn apply_schema(
             let old: Schema = serde_json::from_str(r.get::<_, &str>(1))
                 .map_err(|e| Error::Unavailable(format!("stored schema: {e}")))?;
             if &old == schema {
+                // Commit rather than drop: this transaction may have
+                // reinstalled an outdated catalog, and dropping rolls it back.
+                tx.commit().await.map_err(db)?;
                 return Ok(Applied {
                     version: old.version,
                     changed: false,
@@ -269,22 +289,52 @@ async fn execute_inner(
     p: &Program,
     clock: Option<&Clock>,
 ) -> Result<Response> {
+    check::space_ids(tenant, space)?;
     let request = check::request(p)?;
     let achieved = achieved_durability(p);
-    let sync_off = achieved == Some(Durability::FireAndForget);
+    let sync = match achieved {
+        Some(Durability::FireAndForget) => SyncCommit::Off,
+        // Durable, and `Tracked`, which `achieved_durability` never returns
+        // on this executor.
+        Some(_) => SyncCommit::ForceOn,
+        None => SyncCommit::Leave,
+    };
     for _attempt in 0..RETRIES {
-        let settings = setup(sync_off, clock)?;
+        let settings = setup(sync, clock)?;
         let tx = c.transaction().await.map_err(db)?;
         match program(&tx, tenant, space, None, p, &request, &settings, achieved).await {
-            Ok(r) => match tx.commit().await {
-                Ok(()) => return Ok(r),
-                Err(e) if retryable(&e) => {
-                    #[cfg(feature = "telemetry")]
-                    commit_retry(&e, "execute", _attempt + 2);
-                    continue;
+            Ok(r) => {
+                if achieved == Some(Durability::Durable) {
+                    match tx.batch_execute(FLUSH_RECORD).await {
+                        Ok(_) => {}
+                        Err(e) => match e.into() {
+                            Attempt::Retry {
+                                #[cfg(feature = "telemetry")]
+                                detail,
+                            } => {
+                                #[cfg(feature = "telemetry")]
+                                if let Some(detail) = detail {
+                                    detail.emit("execute", _attempt + 2);
+                                }
+                                continue;
+                            }
+                            Attempt::Failed(e) => return Err(e),
+                        },
+                    }
                 }
-                Err(e) => return Err(db(e)),
-            },
+                if matches!(sync, SyncCommit::ForceOn) {
+                    tx.batch_execute(FORCE_SYNC_ON).await.map_err(db)?;
+                }
+                match tx.commit().await {
+                    Ok(()) => return Ok(r),
+                    Err(e) if retryable(&e) => {
+                        #[cfg(feature = "telemetry")]
+                        commit_retry(&e, "execute", _attempt + 2);
+                        continue;
+                    }
+                    Err(e) => return Err(db(e)),
+                }
+            }
             Err(Attempt::Retry {
                 #[cfg(feature = "telemetry")]
                 detail,
@@ -338,6 +388,7 @@ async fn execute_batch_inner(
     programs: &[Program],
     clock: Option<&Clock>,
 ) -> Result<Vec<Result<Response>>> {
+    check::space_ids(tenant, space)?;
     if programs.len() > check::MAX_BATCH {
         return Err(Error::Invalid(format!(
             "a batch has at most {} programs",
@@ -359,9 +410,17 @@ async fn execute_batch_inner(
         let any_durable = pending
             .iter()
             .any(|&i| achieved_durability(&programs[i]) == Some(Durability::Durable));
-        let any_write = pending.iter().any(|&i| program_writes(&programs[i]));
-        let sync_off = any_write && !any_durable;
-        let settings = setup(sync_off, clock)?;
+        let any_async = pending
+            .iter()
+            .any(|&i| achieved_durability(&programs[i]) == Some(Durability::FireAndForget));
+        let sync = if any_durable {
+            SyncCommit::ForceOn
+        } else if any_async {
+            SyncCommit::Off
+        } else {
+            SyncCommit::Leave
+        };
+        let settings = setup(sync, clock)?;
         let tx = c.transaction().await.map_err(db)?;
         let sp = match load_in_tx(&tx, tenant, space, &settings).await {
             Ok(Some(sp)) => sp,
@@ -385,7 +444,15 @@ async fn execute_batch_inner(
             let Ok(request) = &requests[i] else { continue };
             let p = &programs[i];
             let achieved = achieved_durability(p);
-            let r = program(&tx, tenant, space, Some(&sp), p, request, "", achieved).await;
+            let mut r = program(&tx, tenant, space, Some(&sp), p, request, "", achieved).await;
+            // Keep the record inside the savepoint so a failed emit rolls back
+            // only its program.
+            if r.is_ok()
+                && achieved == Some(Durability::Durable)
+                && let Err(e) = tx.batch_execute(FLUSH_RECORD).await
+            {
+                r = Err(e.into());
+            }
             let undo = if r.is_ok() {
                 "RELEASE SAVEPOINT open"
             } else {
@@ -408,6 +475,9 @@ async fn execute_batch_inner(
                 }
             }
         }
+        if matches!(sync, SyncCommit::ForceOn) {
+            tx.batch_execute(FORCE_SYNC_ON).await.map_err(db)?;
+        }
         match tx.commit().await {
             Ok(()) => {
                 done.into_iter().for_each(|(i, r)| out[i] = Some(r));
@@ -429,14 +499,28 @@ async fn execute_batch_inner(
         .collect())
 }
 
-fn program_writes(p: &Program) -> bool {
-    p.request_id.is_some() || p.statements.iter().any(fireweed_dsl::Statement::writes)
-}
+// Each durable program emits a transactional WAL record so the commit flushes
+// any earlier fire-and-forget WAL, even when the program itself changed no rows.
+const FLUSH_RECORD: &str = "SELECT pg_catalog.pg_logical_emit_message(true, 'fireweed', '')";
+
+/// Raises an inherited `synchronous_commit = off` to `on` so a durable commit
+/// waits for the WAL flush (API-008 §Durability), keeping stronger values such
+/// as `remote_apply`. Run immediately before COMMIT, after every program
+/// statement, so nothing executed earlier can undo it; `set_config(..., true)`
+/// is this transaction's own `SET LOCAL`. The comparison is spelled
+/// `OPERATOR(pg_catalog.=)` because a caller's `search_path` may place a lying
+/// `text =` operator ahead of the catalog.
+const FORCE_SYNC_ON: &str = concat!(
+    "SELECT pg_catalog.set_config('synchronous_commit', CASE WHEN ",
+    "pg_catalog.current_setting('synchronous_commit') OPERATOR(pg_catalog.=) 'off' THEN 'on' ",
+    "ELSE pg_catalog.current_setting('synchronous_commit') END, true);"
+);
 
 /// Achieved durability on PostgreSQL (API-008 §Durability, ADR-027 D73):
 /// unrecorded read-only programs report `None` unless they ask for `durable`.
+/// A mutating statement gets write durability even if it affects zero rows.
 fn achieved_durability(p: &Program) -> Option<Durability> {
-    if !program_writes(p) {
+    if p.request_id.is_none() && !p.statements.iter().any(fireweed_dsl::Statement::writes) {
         return match p.durability {
             Some(Durability::Durable) => Some(Durability::Durable),
             _ => None,
@@ -448,17 +532,32 @@ fn achieved_durability(p: &Program) -> Option<Durability> {
     }
 }
 
+/// What a transaction requires of `synchronous_commit` when it commits
+/// (API-008 §Durability): [`SyncCommit::Off`] for fire-and-forget tails,
+/// [`SyncCommit::ForceOn`] when durability is promised and the role or server
+/// might have turned syncing off, and [`SyncCommit::Leave`] when nothing
+/// promises durability and the session default stands.
+#[derive(Clone, Copy)]
+enum SyncCommit {
+    Off,
+    ForceOn,
+    Leave,
+}
+
 /// A transaction's settings. The timeouts come first, so even a wait on a
 /// duplicate request's record is bounded. The checker admits only
 /// statements with an index path (API-008 §Index rule), so the planner is
 /// told to take it rather than read a whole table it judges small.
-fn setup(sync_off: bool, clock: Option<&Clock>) -> Result<String> {
+fn setup(sync: SyncCommit, clock: Option<&Clock>) -> Result<String> {
     let mut s = String::from(
         "SET LOCAL TimeZone = 'UTC'; SET LOCAL statement_timeout = '5s'; \
          SET LOCAL enable_seqscan = off;",
     );
-    if sync_off {
-        s.push_str(" SET LOCAL synchronous_commit = off;");
+    match sync {
+        SyncCommit::Off => s.push_str(" SET LOCAL synchronous_commit = off;"),
+        // [`SyncCommit::ForceOn`] applies [`FORCE_SYNC_ON`] immediately before
+        // COMMIT instead, so nothing the program statements ran can undo it.
+        SyncCommit::ForceOn | SyncCommit::Leave => {}
     }
     clock_setting(s, clock)
 }
@@ -731,6 +830,7 @@ async fn sweep_with_clock(
     batch: u32,
     clock: Option<&Clock>,
 ) -> Result<Swept> {
+    check::space_ids(tenant, space)?;
     let (id, schema) = load(c, tenant, space).await?.ok_or(Error::SpaceNotFound)?;
     let sp = Space {
         id,

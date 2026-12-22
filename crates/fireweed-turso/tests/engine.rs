@@ -260,6 +260,56 @@ fn durable_survives_loss_of_local_storage() {
     assert!(deltas > bases, "bases {bases}, deltas {deltas}");
 }
 
+/// An interrupted restore redoes itself: while the marker stands, an open
+/// whose restore hits a directory in the way of a restored file fails loudly;
+/// and once the way is clear, the marker makes the next open redo the whole
+/// restore from the log even though a stale database file stands in its way.
+#[test]
+fn interrupted_restore_is_redone() {
+    let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(scratch("store")));
+    let mut expect = BTreeSet::new();
+    {
+        let a = engine(&scratch("a"), Some(shipping(&store, 1)));
+        create(&a);
+        for n in 0..5 {
+            let ks = keys(&format!("k{n:02}-"), 50);
+            enqueue(&a, &format!("e{n}"), ks.clone(), Some(Durability::Durable)).unwrap();
+            expect.extend(ks);
+        }
+    }
+    // The space opens locally at the next epoch, then goes away.
+    let dir = scratch("b");
+    let p: Program = from_yaml(
+        "request_id: r0\nissued_at: \"2030-01-01T00:00:00Z\"\nstatements:\n  - select: {from: work, where: {eq: [key, k00-00000]}, fields: [id], limit: 1}\n",
+    )
+    .unwrap();
+    {
+        let (_keep, s) = local(&dir, Some(shipping(&store, 2)));
+        s.blocking_execute("t", "s", &p).unwrap();
+    }
+    // Another restore died mid-flight: its marker stands, the local log is
+    // gone, and a directory blocks the name of the wal. The open fails loudly
+    // instead of half-restoring; the retry reaches the restore the marker
+    // forces, and fails at the blocked name.
+    std::fs::remove_file(dir.join("74/73/space.db-log")).unwrap();
+    std::fs::write(dir.join("74/73/space.db.restoring"), b"").unwrap();
+    // The wal left over from the last session stands in the way.
+    let _ = std::fs::remove_file(dir.join("74/73/space.db-wal"));
+    let _ = std::fs::remove_file(dir.join("74/73/space.db-shm"));
+    std::fs::create_dir(dir.join("74/73/space.db-wal")).unwrap();
+    {
+        let (_keep, s) = local(&dir, Some(shipping(&store, 2)));
+        assert!(s.blocking_execute("t", "s", &p).is_err());
+    }
+    // The way is clear, but a stale database file stands where the restore
+    // belongs. Without the marker the open would keep it; with it, the next
+    // open restores everything from the log again.
+    std::fs::remove_dir(dir.join("74/73/space.db-wal")).unwrap();
+    std::fs::write(dir.join("74/73/space.db"), b"stale".repeat(1024)).unwrap();
+    let (_keep, s) = local(&dir, Some(shipping(&store, 2)));
+    assert_eq!(drain_keys(&s, "d"), expect);
+}
+
 /// A clean handover (close, then open at the next epoch elsewhere) keeps
 /// every commit, including tracked ones.
 #[test]
@@ -1574,4 +1624,76 @@ fn batch_waits_at_most_once_for_durable_programs() {
         Some(Durability::Durable)
     );
     assert_eq!(sa.last_sync("t", "s").unwrap(), Some(true));
+}
+
+/// API-008 §Names: an empty tenant or space id is refused with a typed
+/// `Error::Invalid` by every entry point. The hex of "" is empty and
+/// `PathBuf::join` skips it, so ("", x) and (x, "") would otherwise alias one
+/// directory; refusing the ids up front keeps each space its own files.
+#[test]
+fn empty_ids_are_refused_by_every_entry_point() {
+    let dir = scratch("empty-ids");
+    let (l, s) = local(&dir, None);
+    let read: Program = from_yaml(
+        "statements:\n  - select: {from: work, where: {eq: [key, k]}, fields: [id], limit: 1}\n",
+    )
+    .unwrap();
+    let schema: Schema = from_yaml(
+        "version: 1\nrequest_retention: 10m\nqueues:\n  work: {max_attempts: unlimited}\n",
+    )
+    .unwrap();
+
+    for (tenant, space) in [("", "acme"), ("acme", ""), ("", "")] {
+        assert!(
+            matches!(
+                s.blocking_execute(tenant, space, &read),
+                Err(Error::Invalid(_))
+            ),
+            "execute {tenant:?}/{space:?}"
+        );
+        assert!(matches!(
+            s.blocking_get_schema(tenant, space),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            s.blocking_apply_schema(tenant, space, &schema, None),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            s.blocking_execute_batch(tenant, space, std::slice::from_ref(&read)),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            s.blocking_sweep(tenant, space, 1),
+            Err(Error::Invalid(_))
+        ));
+    }
+    // No refusal opened or created a space.
+    assert!(l.open_spaces().is_empty(), "{:?}", l.open_spaces());
+
+    // The engine still serves a well-formed pair afterwards.
+    create(&s);
+    assert_eq!(l.open_spaces(), vec![SpaceKey::new("t", "s")]);
+}
+
+/// API-008 §Names: `acquire` and `release` refuse an empty tenant or space
+/// id with `Error::Invalid` too, so no grant or lane is ever recorded under
+/// a key whose "" half would alias another space's storage.
+#[test]
+fn acquire_and_release_refuse_empty_ids() {
+    let dir = scratch("acquire-release-empty");
+    let (l, _s) = local(&dir, None);
+    for (tenant, space) in [("", "acme"), ("acme", ""), ("", "")] {
+        let key = SpaceKey::new(tenant, space);
+        assert!(
+            matches!(l.acquire(&key, 1), Err(Error::Invalid(_))),
+            "acquire {tenant:?}/{space:?}"
+        );
+        assert!(
+            matches!(l.release(&key), Err(Error::Invalid(_))),
+            "release {tenant:?}/{space:?}"
+        );
+    }
+    // No refusal granted or opened a space.
+    assert!(l.open_spaces().is_empty(), "{:?}", l.open_spaces());
 }

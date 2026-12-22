@@ -17,6 +17,68 @@ fn keys(r: &Response, i: usize) -> Vec<String> {
         .collect()
 }
 
+pub fn order_by_rejects_non_columns_and_text_sets<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "sort-invalid");
+    for select in [
+        "fields: [awaits], order_by: [{field: awaits}]",
+        "aggregate: {n: count}, group_by: [awaits], order_by: [{field: awaits}]",
+        "aggregate: {step: count}, order_by: [{field: step}]",
+        "fields: [body], order_by: [{field: body.rank}]",
+    ] {
+        let result = try_run(
+            &mut c,
+            &sp,
+            &format!(
+                "statements:\n  - select: {{from: work, where: {{eq: [campaign, x]}}, {select}, limit: 10}}\n"
+            ),
+        );
+        assert!(
+            matches!(result, Err(Error::Invalid(_))),
+            "{select}: {result:?}"
+        );
+    }
+}
+
+pub fn order_by_places_nulls_consistently<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "sort-nulls");
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: sort-nulls
+statements:
+  - insert:
+      into: work
+      rows:
+        - {key: missing, campaign: x}
+        - {key: high, campaign: x, step: 10}
+        - {key: low, campaign: x, step: 2}
+  - select: {from: work, where: {eq: [campaign, x]}, fields: [key, step], order_by: [{field: step}], limit: 10}
+  - select: {from: work, where: {eq: [campaign, x]}, fields: [key, step], order_by: [{field: step, desc: true}], limit: 10}
+  - select: {from: work, where: {eq: [campaign, x]}, aggregate: {n: count}, group_by: [step], order_by: [{field: step}], limit: 10}
+  - select: {from: work, where: {eq: [campaign, x]}, aggregate: {n: count}, group_by: [step], order_by: [{field: step, desc: true}], limit: 10}
+"#,
+    );
+    assert_eq!(keys(&r, 1), ["low", "high", "missing"]);
+    assert_eq!(keys(&r, 2), ["missing", "high", "low"]);
+    assert_eq!(
+        rows(&r, 3),
+        [
+            json!({"step": 2, "n": 1}),
+            json!({"step": 10, "n": 1}),
+            json!({"step": null, "n": 1})
+        ]
+    );
+    assert_eq!(
+        rows(&r, 4),
+        [
+            json!({"step": null, "n": 1}),
+            json!({"step": 10, "n": 1}),
+            json!({"step": 2, "n": 1})
+        ]
+    );
+}
+
 fn fill<C: Conn>(c: &mut C, sp: &str, tag: &str, items: impl Iterator<Item = String>) {
     let items: Vec<String> = items.collect();
     for (b, chunk) in items.chunks(1000).enumerate() {
@@ -935,6 +997,69 @@ statements:
     assert_eq!(r.results[1], json!({"matched": 1, "met": false}));
 }
 
+/// Negation includes unknown comparisons, even in a correlated lookup.
+pub fn negation_includes_null_comparisons<E: Harness>(e: &E) {
+    let lookup =
+        "{exists: {in: work, match: {key: {field: email}}, where: {not: {eq: [step, 1]}}}}";
+    let cases = [
+        (
+            "eq",
+            "{not: {eq: [step, 1]}}".into(),
+            &["a", "c", "d", "e"][..],
+        ),
+        (
+            "in",
+            "{not: {in: [step, [1, 3]]}}".into(),
+            &["a", "c", "d", "e"][..],
+        ),
+        ("exists", lookup.to_owned(), &["a", "c"][..]),
+        (
+            "not-exists",
+            format!("{{not: {lookup}}}"),
+            &["b", "d", "e"][..],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, predicate, expected) in cases {
+        let (mut c, sp) = setup(e, name);
+        let filter = format!("{{and: [{{eq: [campaign, candidate]}}, {predicate}]}}");
+        let r = run(
+            &mut c,
+            &sp,
+            &format!(
+                "request_id: negation
+statements:
+  - insert:
+      into: work
+      rows:
+        - {{key: a, campaign: candidate, email: inner-null}}
+        - {{key: b, campaign: candidate, email: inner-one, step: 1}}
+        - {{key: c, campaign: candidate, email: inner-two, step: 2}}
+        - {{key: d, campaign: candidate, email: absent}}
+        - {{key: e, campaign: candidate, step: 2}}
+        - {{key: inner-null}}
+        - {{key: inner-one, step: 1}}
+        - {{key: inner-two, step: 2}}
+  - select: {{from: work, where: {filter}, fields: [key], limit: 10}}
+  - update: {{target: work, where: {filter}, set: {{score: 1}}, limit: 10}}
+  - select: {{from: work, where: {{and: [{{eq: [campaign, candidate]}}, {{eq: [score, 1]}}]}}, fields: [key], limit: 10}}
+  - claim: {{from: work, where: {filter}, limit: 10, lease: 1m, worker: w}}
+"
+            ),
+        );
+        for (verb, index) in [("select", 1), ("update", 3), ("claim", 4)] {
+            let mut actual = keys(&r, index);
+            actual.sort();
+            if actual != expected {
+                wrong.push(format!(
+                    "{name} in {verb}: got {actual:?}, expected {expected:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Counts need no equality term when one index holds every column they read,
 /// and they count every row: no cap. Expired leases count as pending.
 pub fn counts_read_an_index<E: Harness>(e: &E) {
@@ -1294,6 +1419,220 @@ statements:
     );
     assert_eq!(rows(&r, 3), vec![json!({"n": 1})]);
     assert_eq!(rows(&r, 5), vec![json!({"body": {"only": true}})]);
+}
+
+/// A timestamp stored in a body compares as the exact instant it spells:
+/// offsets, lower-case markers, sub-millisecond digits, and instants before
+/// the epoch all land on the same microsecond `time::parse` reads.
+pub fn body_timestamp_paths_are_exact<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "exactpaths");
+    // Each case: how `at` is stored, that instant in UTC, and one microsecond
+    // later than it.
+    let cases = [
+        (
+            "2030-01-01T00:00:05Z",
+            "2030-01-01T00:00:05Z",
+            "2030-01-01T00:00:05.000001Z",
+        ),
+        (
+            "2030-01-01T00:00:05.123456Z",
+            "2030-01-01T00:00:05.123456Z",
+            "2030-01-01T00:00:05.123457Z",
+        ),
+        (
+            "2030-01-01T00:00:05.999600Z",
+            "2030-01-01T00:00:05.999600Z",
+            "2030-01-01T00:00:05.999601Z",
+        ),
+        (
+            "2030-01-01T00:00:05.000249Z",
+            "2030-01-01T00:00:05.000249Z",
+            "2030-01-01T00:00:05.000250Z",
+        ),
+        (
+            "2030-01-01T00:00:05.5+02:00",
+            "2029-12-31T22:00:05.5Z",
+            "2029-12-31T22:00:05.500001Z",
+        ),
+        (
+            "2030-01-01t00:00:05z",
+            "2030-01-01T00:00:05Z",
+            "2030-01-01T00:00:05.000001Z",
+        ),
+        (
+            "1969-12-31T23:59:59.5Z",
+            "1969-12-31T23:59:59.5Z",
+            "1969-12-31T23:59:59.500001Z",
+        ),
+        (
+            "2030-01-01T00:00:05-15:00",
+            "2030-01-01T15:00:05Z",
+            "2030-01-01T15:00:05.000001Z",
+        ),
+        (
+            "2016-12-31T23:59:60Z",
+            "2017-01-01T00:00:00Z",
+            "2017-01-01T00:00:00.000001Z",
+        ),
+        (
+            "2030-01-01T00:00:05.1234569Z",
+            "2030-01-01T00:00:05.123456Z",
+            "2030-01-01T00:00:05.123457Z",
+        ),
+        (
+            "1969-12-31T23:59:59.9999999Z",
+            "1969-12-31T23:59:59.999999Z",
+            "1970-01-01T00:00:00Z",
+        ),
+    ];
+    let mut wrong = vec![];
+    for (i, (stored, at, later)) in cases.into_iter().enumerate() {
+        let r = run(
+            &mut c,
+            &sp,
+            &format!(
+                "request_id: t{i}\nstatements:\n  \
+                  - insert: {{into: work, rows: [{{key: p{i}, body: {{at: \"{stored}\"}}}}]}}\n  \
+                  - select: {{from: work, where: {{and: [{{eq: [key, p{i}]}}, {{eq: [{{path: /at, type: timestamp}}, \"{at}\"]}}]}}, aggregate: {{n: count}}, limit: 1}}\n  \
+                  - select: {{from: work, where: {{and: [{{eq: [key, p{i}]}}, {{lt: [{{path: /at, type: timestamp}}, \"{at}\"]}}]}}, aggregate: {{n: count}}, limit: 1}}\n  \
+                  - select: {{from: work, where: {{and: [{{eq: [key, p{i}]}}, {{lt: [{{path: /at, type: timestamp}}, \"{later}\"]}}]}}, aggregate: {{n: count}}, limit: 1}}\n"
+            ),
+        );
+        let n = |k: usize| rows(&r, k).first().and_then(|x| x["n"].as_i64());
+        if n(1) != Some(1) {
+            wrong.push(format!("{stored}: eq {at} gave {:?}", n(1)));
+        }
+        if n(2) != Some(0) {
+            wrong.push(format!("{stored}: lt {at} gave {:?}", n(2)));
+        }
+        if n(3) != Some(1) {
+            wrong.push(format!("{stored}: lt {later} gave {:?}", n(3)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Body timestamps use the same grammar and instant as timestamp literals.
+pub fn body_timestamp_paths_follow_literal_grammar<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "timestampgrammar");
+    let shapes = [
+        "2030-01-01T00:00:00Z",
+        "2030-01-01t00:00:00z",
+        "2030-01-01 00:00:00-00:00",
+        "2030-01-01T00:00:00-16:00",
+        "2030-01-01T00:00:00+23:59",
+        "2016-12-31T23:59:60.123456Z",
+        "2030-01-01T00:00:60.123456789-01:30",
+        "2000-02-29T23:59:59.9999999Z",
+        "0000-12-31T23:59:59-00:01",
+        "9999-12-31T23:59:59.999999Z",
+        "tomorrow",
+        "now",
+        "infinity",
+        "epoch",
+        "2030-01-01",
+        "2030-01-01T00:00:00",
+        "2030-01-01T00:00:00 UTC",
+        "2030-01-01T00:00:00+0100",
+        "2030-01-01T00:00:00+24:00",
+        "2030-01-01T00:00:00+00:60",
+        "2030-01-01T00:00:00.Z",
+        "2030-01-01T00:00:00,5Z",
+        "2030-01-01T24:00:00Z",
+        "2030-01-01T00:60:00Z",
+        "2030-01-01T00:00:61Z",
+        "2030-13-01T00:00:00Z",
+        "2030-01-00T00:00:00Z",
+        "2100-02-29T00:00:00Z",
+        "2030-02-30T00:00:00Z",
+        "0000-12-31T23:59:59Z",
+        "0001-01-01T00:00:00+00:01",
+        "9999-12-31T23:59:59-00:01",
+        " 2030-01-01T00:00:00Z",
+        "2030-01-01T00:00:00Z\n",
+        "٢٠٣٠-01-01T00:00:00Z",
+    ];
+    let mut doc = String::from(
+        "request_id: grammar\nstatements:\n  - insert:\n      into: work\n      rows:\n",
+    );
+    let cutoff = fireweed_dsl::time::parse("2031-01-01T00:00:00Z").unwrap();
+    let mut claimable = BTreeSet::new();
+    let mut exact = Vec::new();
+    for (i, shape) in shapes.iter().enumerate() {
+        doc.push_str(&format!(
+            "        - {{key: t{i}, campaign: grammar, body: {{at: {}}}}}\n",
+            json!(shape)
+        ));
+        if let Some(at) = fireweed_dsl::time::parse(shape) {
+            exact.push((i, shape, fireweed_dsl::time::format(at)));
+            if at < cutoff {
+                claimable.insert(format!("t{i}"));
+            }
+        }
+    }
+    for (i, _, at) in &exact {
+        doc.push_str(&format!(
+            "  - select: {{from: work, where: {{and: [{{eq: [key, t{i}]}}, {{eq: [{{path: /at, type: timestamp}}, \"{at}\"]}}]}}, fields: [key], limit: 1}}\n"
+        ));
+    }
+    doc.push_str(
+        "  - select: {from: work, where: {and: [{eq: [campaign, grammar]}, {not_null: {path: /at, type: timestamp}}]}, fields: [key], limit: 50}\n",
+    );
+    doc.push_str(
+        "  - claim: {from: work, limit: 50, lease: 1m, worker: w, where: {and: [{eq: [campaign, grammar]}, {lt: [{path: /at, type: timestamp}, \"2031-01-01T00:00:00Z\"]}]}}\n",
+    );
+    let r = run(&mut c, &sp, &doc);
+    for (n, (i, shape, _)) in exact.iter().enumerate() {
+        assert_eq!(keys(&r, n + 1), [format!("t{i}")], "{shape:?}");
+    }
+    assert_eq!(
+        keys(&r, exact.len() + 1)
+            .into_iter()
+            .collect::<BTreeSet<_>>(),
+        exact.iter().map(|(i, _, _)| format!("t{i}")).collect()
+    );
+    assert_eq!(
+        keys(&r, exact.len() + 2)
+            .into_iter()
+            .collect::<BTreeSet<_>>(),
+        claimable
+    );
+}
+
+/// An invalid body timestamp must never let a claim lease the row.
+pub fn invalid_body_timestamps_cannot_match_claims<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "invalidpaths");
+    let mut matched = vec![];
+    for (i, stored) in [r#""2030-01-01T00:00:00.Z""#, "true", "42"]
+        .into_iter()
+        .enumerate()
+    {
+        run(
+            &mut c,
+            &sp,
+            &format!(
+                "request_id: insert{i}\nstatements:\n  \
+                  - insert: {{into: work, rows: [{{key: bad{i}, body: {{at: {stored}}}}}]}}\n"
+            ),
+        );
+        let r = run(
+            &mut c,
+            &sp,
+            &format!(
+                "request_id: claim{i}\nstatements:\n  \
+                  - claim: {{from: work, limit: 1, lease: 1m, worker: w, \
+                    where: {{and: [{{eq: [key, bad{i}]}}, \
+                    {{lt: [{{path: /at, type: timestamp}}, \"2031-01-01T00:00:00Z\"]}}]}}}}\n"
+            ),
+        );
+        if r.results[0] != json!([]) {
+            matched.push(stored);
+        }
+    }
+    assert!(
+        matched.is_empty(),
+        "claimed rows with timestamps {matched:?}"
+    );
 }
 
 /// A patch whose value is null writes a JSON null at its path and keeps the
@@ -3841,4 +4180,51 @@ statements:
     assert_eq!(r.results[0]["matched"], json!(0));
     assert_eq!(r.results[1]["matched"], json!(0));
     assert_eq!(rows(&r, 3), vec![json!({"step": 1})]);
+}
+
+/// Space and tenant ids are any non-empty UTF-8 string (API-008 §Names):
+/// every executor entry point refuses an empty one with `Error::Invalid`,
+/// before it touches storage, so an empty id can never alias a real space.
+pub fn empty_ids_are_refused<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "empty-ids");
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+    let read: Program = from_yaml(
+        "statements:\n  - select: {from: work, where: {eq: [key, k]}, fields: [id], limit: 1}\n",
+    )
+    .unwrap();
+    let schema: Schema = from_yaml(SCHEMA).unwrap();
+
+    for (tenant, space) in [("", sp.as_str()), (TENANT, ""), ("", "")] {
+        let err = c.execute(tenant, space, &read).unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "execute {tenant:?}/{space:?}: {err}"
+        );
+        let err = c.get_schema(tenant, space).unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "get_schema {tenant:?}/{space:?}: {err}"
+        );
+        let err = c.apply_schema(tenant, space, &schema, None).unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "apply_schema {tenant:?}/{space:?}: {err}"
+        );
+        let err = c
+            .execute_batch(tenant, space, std::slice::from_ref(&read))
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "batch {tenant:?}/{space:?}: {err}"
+        );
+        let err = c.sweep(tenant, space, 1).unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "sweep {tenant:?}/{space:?}: {err}"
+        );
+    }
+
+    // A well-formed pair still runs.
+    let r = c.execute(TENANT, &sp, &read).unwrap();
+    assert_eq!(r.status, Status::Committed);
 }

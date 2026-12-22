@@ -157,6 +157,51 @@ pub fn json_path(p: &[String]) -> String {
     s
 }
 
+/// Lowers an RFC 3339 body timestamp to the same integer microseconds as a
+/// DSL literal. Use unixepoch for the UTC calendar conversion and apply the
+/// offset and leap second explicitly.
+fn body_timestamp(alias: &str, path: &str) -> String {
+    let value = format!("upper({alias}.body ->> {path})");
+    let tail = format!("substr({value},20)");
+    let fraction = format!("substr({tail},1,1) = '.'");
+    let zone = format!(
+        "(CASE WHEN {fraction} THEN ltrim(substr({tail},2), '0123456789') ELSE {tail} END)"
+    );
+    let hour = format!("CAST(substr({zone},2,2) AS INTEGER)");
+    let minute = format!("CAST(substr({zone},5,2) AS INTEGER)");
+    let second = format!("substr({value},18,2)");
+    // Removing the zone gives exactly the digits spelled by the fraction.
+    // Right-pad to six digits and truncate before converting to an integer.
+    let digits = format!("substr({tail},2,length({tail}) - length({zone}) - 1)");
+    let day = format!("substr({value},1,10)");
+    let secs = format!(
+        "(unixepoch(substr({value},1,17) || \
+                     CASE WHEN {second} = '60' THEN '59' ELSE {second} END || 'Z') \
+          + ({second} = '60') \
+          + CASE substr({zone},1,1) \
+              WHEN '-' THEN {hour} * 3600 + {minute} * 60 \
+              WHEN '+' THEN -({hour} * 3600 + {minute} * 60) \
+              ELSE 0 END)"
+    );
+    // Force calendar normalization to reject dates such as February 30.
+    // Check the year bounds on the UTC instant after applying the offset.
+    format!(
+        "(CASE WHEN json_type({alias}.body, {path}) = 'text' \
+           AND instr({value}, char(0)) = 0 \
+           AND substr({value},1,19) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][T ][0-2][0-9]:[0-5][0-9]:[0-6][0-9]' \
+           AND substr({value},12,2) <= '23' AND {second} <= '60' \
+           AND date({day}, '+0 days') = {day} \
+           AND (NOT ({fraction}) OR substr({tail},2,1) GLOB '[0-9]') \
+           AND ({zone} = 'Z' OR ({zone} GLOB '[+-][0-9][0-9]:[0-9][0-9]' \
+                                AND {hour} <= 23 AND {minute} <= 59)) \
+           AND {secs} BETWEEN unixepoch('0001-01-01') AND unixepoch('9999-12-31T23:59:59Z') \
+         THEN {secs} * 1000000 \
+              + CASE WHEN {fraction} THEN CAST(substr({digits} || '000000',1,6) AS INTEGER) \
+                     ELSE 0 END \
+         END)"
+    )
+}
+
 /// The object being lowered. A statement's own object is aliased `o`, or
 /// by its table name in an `UPDATE`; a lookup into another object of the
 /// space gets the alias `<alias>_x`.
@@ -300,9 +345,7 @@ impl<'a> Obj<'a> {
                     FieldType::Int => format!("CAST({a}.body ->> {path} AS INTEGER)"),
                     FieldType::Float => format!("CAST({a}.body ->> {path} AS REAL)"),
                     FieldType::Bool => format!("({a}.body ->> {path})"),
-                    FieldType::Timestamp => format!(
-                        "CAST(round((julianday({a}.body ->> {path}) - 2440587.5) * 86400000000.0) AS INTEGER)"
-                    ),
+                    FieldType::Timestamp => body_timestamp(a, &path),
                     FieldType::TextSet => format!(
                         "(SELECT json_group_array(value) FROM (SELECT DISTINCT value FROM json_each({a}.body -> {path}) ORDER BY value))"
                     ),
@@ -348,7 +391,7 @@ impl<'a> Obj<'a> {
                     .collect::<Result<Vec<_>>>()?
                     .join(" OR ")
             ),
-            RPred::Not(p) => format!("(NOT {})", self.pred(q, p)?),
+            RPred::Not(p) => format!("({} IS NOT TRUE)", self.pred(q, p)?),
             RPred::Cmp(op, a, b) => {
                 let op = match op {
                     CmpOp::Eq => "=",

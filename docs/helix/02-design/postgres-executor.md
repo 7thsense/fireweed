@@ -114,15 +114,16 @@ apply set a 5 s statement timeout. Schema apply also sets a 4 s lock timeout.
   `fireweed::open_with_clock`, the executor sets `fireweed.now` locally for
   each program, batch, or sweep transaction. Transaction end clears the
   override before the executor reuses the connection.
-- **Durability.** PostgreSQL is assumed fully replicated (ADR-027 D14):
-  `durable` and `tracked` use a normal commit (both reported as `durable`);
-  `fire_and_forget` sets `SET LOCAL synchronous_commit = off`.
-- **`durable` reads.** A read-only commit flushes nothing, so it may have
-  read a `fire_and_forget` commit that isn't on disk yet. A read-only program
-  that names `durable` therefore ends with
-  `pg_logical_emit_message(true, 'fireweed', '')`: the transaction then has a
-  WAL record, and its commit flushes everything before it. Other reads skip
-  this.
+- **Durability.** PostgreSQL is assumed fully replicated (ADR-027 D14).
+  A transaction reporting `durable` raises `synchronous_commit` from `off`
+  to `on` and preserves settings that already wait for a flush. Each program
+  reporting `durable` emits a transactional WAL record with
+  `pg_catalog.pg_logical_emit_message(true, 'fireweed', '')`. The commit
+  flushes earlier WAL even for a read, replay, or claim that matches no rows.
+  If the server refuses to emit the record, the program fails. In a batch
+  its savepoint limits the rollback to that program.
+  When the batch has no durable programs, `fire_and_forget` sets
+  `SET LOCAL synchronous_commit = off`.
 
 ## Statement SQL lowering
 
