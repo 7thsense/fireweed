@@ -459,6 +459,53 @@ async fn postgres_tls() {
     }
 }
 
+/// API-008 §Names: `Backend::acquire` and `release` refuse an empty tenant
+/// or space id on every backend with the refusal the executors give, so
+/// both paths answer identically. On the PostgreSQL path this refusal is
+/// all that stands between an empty id and `Ok(())`; removing it fails
+/// these tests.
+#[cfg(any(feature = "turso", feature = "postgres"))]
+fn assert_empty_ids_refused(backend: &fireweed::Backend) {
+    for (tenant, space) in [("", "acme"), ("acme", ""), ("", "")] {
+        let name = if tenant.is_empty() { "tenant" } else { "space" };
+        let expected = format!("invalid: the {name} id is empty");
+        let e = backend
+            .acquire(tenant, space, 1)
+            .expect_err("empty id refused");
+        assert_eq!(e.to_string(), expected, "acquire {tenant:?}/{space:?}");
+        let e = backend
+            .release(tenant, space)
+            .expect_err("empty id refused");
+        assert_eq!(e.to_string(), expected, "release {tenant:?}/{space:?}");
+    }
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_refuses_empty_ids_at_the_backend() {
+    // The URL never connects: PostgreSQL opens on first use, and the
+    // refusal comes before any connection could be taken.
+    let c = Config::from_yaml("backend: postgres\nurl: postgres://h/db\n").unwrap();
+    let backend = open(&c).unwrap();
+    assert_empty_ids_refused(&backend);
+    backend.close().unwrap();
+}
+
+#[cfg(feature = "turso")]
+#[test]
+fn turso_refuses_empty_ids_at_the_backend() {
+    let dir = tmp("empty-ids");
+    let c = Config::from_yaml(&format!(
+        "backend: turso\ndir: {}\n",
+        dir.join("db").display()
+    ))
+    .unwrap();
+    let backend = open(&c).unwrap();
+    assert_empty_ids_refused(&backend);
+    backend.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(feature = "s3")]
 #[tokio::test(flavor = "multi_thread")]
 async fn turso_ships_to_s3() {

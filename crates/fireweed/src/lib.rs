@@ -227,8 +227,11 @@ impl Backend {
     /// the log and taking it over. A space that doesn't exist yet is
     /// created at this epoch by its first `apply_schema`. Only a Turso
     /// executor whose log ships has grants; PostgreSQL has nothing to do.
-    /// Blocks on object storage; call it from a blocking thread.
+    /// Every backend refuses an empty `tenant` or `space` id (API-008
+    /// §Names) before any backend work. Blocks on object storage; call it
+    /// from a blocking thread.
     pub fn acquire(&self, tenant: &str, space: &str, epoch: u64) -> Result<(), Error> {
+        fireweed_dsl::check::space_ids(tenant, space).map_err(err)?;
         #[cfg(feature = "turso")]
         if let Some(t) = &self.turso {
             let key = fireweed_turso::SpaceKey::new(tenant, space);
@@ -241,8 +244,11 @@ impl Backend {
     /// Ends this engine's grant of `tenant`/`space`: ships what it
     /// committed, then closes the space so later requests fail with
     /// `NotOwner`. Other spaces keep serving. PostgreSQL has nothing to do.
-    /// Blocks on object storage; call it from a blocking thread.
+    /// Every backend refuses an empty `tenant` or `space` id (API-008
+    /// §Names) before any backend work. Blocks on object storage; call it
+    /// from a blocking thread.
     pub fn release(&self, tenant: &str, space: &str) -> Result<(), Error> {
+        fireweed_dsl::check::space_ids(tenant, space).map_err(err)?;
         #[cfg(feature = "turso")]
         if let Some(t) = &self.turso {
             let key = fireweed_turso::SpaceKey::new(tenant, space);
