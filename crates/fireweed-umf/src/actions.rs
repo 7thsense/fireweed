@@ -1565,13 +1565,28 @@ impl<'a> LowerCtx<'a> {
         ))
     }
 
-    fn lower_portable_effect(&mut self, idx: usize, eff: &ir::ActionEffect) -> Result<()> {
+    fn lower_portable_effect(
+        &mut self,
+        idx: usize,
+        eff: &ir::ActionEffect,
+        leased: Option<EffectLeased>,
+    ) -> Result<()> {
         let epath = format!("/action/effects/{idx}");
         let eff_id = if eff.id().is_empty() {
             format!("effect-{idx}")
         } else {
             eff.id().to_owned()
         };
+
+        if leased.is_some()
+            && !matches!(eff, ir::ActionEffect::Set(_) | ir::ActionEffect::Delete(_))
+        {
+            return Err(problem(
+                "QUEUE_POLICY_INVALID",
+                format!("{epath}/extensions/fireweed.actions"),
+                "a leased policy applies to set and delete effects only",
+            ));
+        }
 
         match eff {
             ir::ActionEffect::Insert(e) => {
@@ -1722,6 +1737,7 @@ impl<'a> LowerCtx<'a> {
                     (None, Some(p))
                 };
                 let expect = e.expect.as_ref().map(lower_action_expect);
+                let leased = update_leased(leased, table_opt.is_some(), &epath)?;
                 self.statements.push(Statement::Update(Update {
                     target: e.record.clone(),
                     filter,
@@ -1730,7 +1746,7 @@ impl<'a> LowerCtx<'a> {
                     set,
                     body: Vec::new(),
                     patches: BTreeMap::new(),
-                    leased: LeasedPolicy::Skip,
+                    leased,
                     limit: e.limit,
                     on_limit,
                     step_by,
@@ -1817,12 +1833,13 @@ impl<'a> LowerCtx<'a> {
                     (None, Some(p))
                 };
                 let expect = e.expect.as_ref().map(lower_action_expect);
+                let leased = delete_leased(leased, table_opt.is_some(), &epath)?;
                 self.statements.push(Statement::Delete(Delete {
                     target: e.record.clone(),
                     filter,
                     ids: None,
                     keys,
-                    leased: DeleteLeasedPolicy::Any,
+                    leased,
                     limit: e.limit,
                     on_limit,
                     step_by,
@@ -2120,6 +2137,14 @@ impl<'a> LowerCtx<'a> {
     }
 }
 
+/// Per-invocation options of [`lower_action_doc_inner`].
+#[derive(Clone, Copy)]
+struct LowerOptions<'a> {
+    durability: Option<Durability>,
+    /// The typed leased policy of each effect, by index; empty for none.
+    leased: &'a [Option<EffectLeased>],
+}
+
 fn lower_action_doc_inner(
     schema: &Schema,
     action: &ir::ActionDoc,
@@ -2127,8 +2152,9 @@ fn lower_action_doc_inner(
     issued_at: Option<&str>,
     inputs: &BTreeMap<String, Json>,
     cursor: CursorArg<'_>,
-    durability: Option<Durability>,
+    options: LowerOptions<'_>,
 ) -> Result<ActionLowering> {
+    let LowerOptions { durability, leased } = options;
     if let Some(ts) = issued_at {
         parse_issued_at_ms(ts, "/issued_at")?;
     } else if caller_key.is_some() {
@@ -2160,7 +2186,7 @@ fn lower_action_doc_inner(
     };
 
     for (idx, eff) in action.effects.iter().enumerate() {
-        ctx.lower_portable_effect(idx, eff)?;
+        ctx.lower_portable_effect(idx, eff, leased.get(idx).copied().flatten())?;
     }
 
     let program = Program {
@@ -2202,7 +2228,10 @@ pub fn lower_action_doc(
         invoke.issued_at.as_deref(),
         &invoke.inputs,
         cursor,
-        None,
+        LowerOptions {
+            durability: None,
+            leased: &[],
+        },
     )
 }
 
@@ -2215,8 +2244,9 @@ pub fn lower_action(
 ) -> Result<ActionLowering> {
     refuse_queue_policy(action, "/action")?;
     let effects = action.get("effects").and_then(Json::as_array);
+    let mut leased = Vec::new();
     for (i, effect) in effects.into_iter().flatten().enumerate() {
-        refuse_queue_policy(effect, &format!("/action/effects/{i}"))?;
+        leased.push(effect_leased(effect, &format!("/action/effects/{i}"))?);
     }
     let mut normalized = action.clone();
     if let Some(obj) = normalized.as_object_mut()
@@ -2242,7 +2272,10 @@ pub fn lower_action(
         Some(invocation.issued_at),
         &inputs,
         cursor,
-        invocation.durability,
+        LowerOptions {
+            durability: invocation.durability,
+            leased: &leased,
+        },
     )
 }
 
@@ -2278,11 +2311,198 @@ fn refuse_queue_policy(value: &Json, path: &str) -> Result<()> {
     ))
 }
 
+/// The `leased` policy of one `set` or `delete` effect, read from the typed
+/// `extensions."fireweed.actions"` payload
+/// `{"kind": "queue_policy", "leased": ...}` on that effect (ADR-028 §3).
+///
+/// `set` accepts `skip`, `preserve` and `break`; `delete` accepts `skip` and
+/// `any`, as API-008 does for `update` and `delete`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffectLeased {
+    Skip,
+    Preserve,
+    Break,
+    Any,
+}
+
+impl EffectLeased {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Skip => "skip",
+            Self::Preserve => "preserve",
+            Self::Break => "break",
+            Self::Any => "any",
+        }
+    }
+}
+
+/// Reads the typed leased policy of one effect, and refuses every other
+/// spelling of a policy so that none is dropped:
+///
+/// - `QUEUE_POLICY_UNSUPPORTED`: a `queue_policy` effect or member, or a
+///   policy with `step_by` or with no `leased`.
+/// - `QUEUE_POLICY_INVALID`: a bare `leased` member, `extensions.queue_policy`,
+///   a `fireweed.actions` payload without `kind: queue_policy`, an unknown
+///   payload member or extension key, a non-string or unknown `leased`, a
+///   value the effect kind does not accept, or a policy on another kind.
+fn effect_leased(effect: &Json, path: &str) -> Result<Option<EffectLeased>> {
+    let unsupported = |at: &str| {
+        problem(
+            "QUEUE_POLICY_UNSUPPORTED",
+            format!("{path}{at}"),
+            "queue_policy is not lowered here: set leased on a set or delete effect through \
+             extensions.\"fireweed.actions\"; step_by is not supported yet",
+        )
+    };
+    let invalid =
+        |at: &str, message: &str| problem("QUEUE_POLICY_INVALID", format!("{path}{at}"), message);
+    let kind = effect.get("kind").and_then(Json::as_str);
+    if kind == Some("queue_policy") {
+        return Err(unsupported("/kind"));
+    }
+    if effect.get("queue_policy").is_some() {
+        return Err(unsupported("/queue_policy"));
+    }
+    if effect.get("leased").is_some() {
+        return Err(invalid(
+            "/leased",
+            "leased is accepted only as extensions.\"fireweed.actions\" \
+             {\"kind\": \"queue_policy\", \"leased\": ...}",
+        ));
+    }
+    let Some(extensions) = effect.get("extensions").and_then(Json::as_object) else {
+        return Ok(None);
+    };
+    for key in extensions.keys() {
+        if matches!(key.as_str(), "queue_policy" | "leased")
+            || (key != "fireweed.actions" && key.starts_with("fireweed.act"))
+        {
+            return Err(invalid(
+                &format!("/extensions/{key}"),
+                "a queue policy is accepted only as extensions.\"fireweed.actions\"",
+            ));
+        }
+    }
+    let Some(payload) = extensions.get("fireweed.actions") else {
+        return Ok(None);
+    };
+    let at = "/extensions/fireweed.actions";
+    let Some(payload) = payload
+        .as_object()
+        .filter(|p| p.get("kind").and_then(Json::as_str) == Some("queue_policy"))
+    else {
+        return Err(invalid(
+            at,
+            "an effect's fireweed.actions payload must be an object with kind queue_policy",
+        ));
+    };
+    if let Some(key) = payload
+        .keys()
+        .find(|k| !matches!(k.as_str(), "kind" | "leased" | "step_by"))
+    {
+        return Err(invalid(
+            &format!("{at}/{key}"),
+            "unknown queue_policy member; expected leased",
+        ));
+    }
+    if payload.contains_key("step_by") {
+        return Err(unsupported(&format!("{at}/step_by")));
+    }
+    let Some(value) = payload.get("leased") else {
+        return Err(unsupported(at));
+    };
+    let accepted: &[(&str, EffectLeased)] = match kind {
+        Some("set") => &[
+            ("skip", EffectLeased::Skip),
+            ("preserve", EffectLeased::Preserve),
+            ("break", EffectLeased::Break),
+        ],
+        Some("delete") => &[("skip", EffectLeased::Skip), ("any", EffectLeased::Any)],
+        _ => {
+            return Err(invalid(
+                at,
+                "a leased policy applies to set and delete effects only",
+            ));
+        }
+    };
+    value
+        .as_str()
+        .and_then(|v| accepted.iter().find(|(name, _)| *name == v))
+        .map(|(_, leased)| Some(*leased))
+        .ok_or_else(|| {
+            let names: Vec<&str> = accepted.iter().map(|(n, _)| *n).collect();
+            problem(
+                "QUEUE_POLICY_INVALID",
+                format!("{path}{at}/leased"),
+                format!(
+                    "leased on a {} effect must be one of {names:?}",
+                    kind.unwrap_or_default()
+                ),
+            )
+        })
+}
+
+/// Maps an effect's leased policy to a `set` statement's; API-008's default
+/// is `skip`.
+fn update_leased(leased: Option<EffectLeased>, on_table: bool, path: &str) -> Result<LeasedPolicy> {
+    if leased.is_some() && on_table {
+        return Err(leased_on_table(path));
+    }
+    match leased {
+        None | Some(EffectLeased::Skip) => Ok(LeasedPolicy::Skip),
+        Some(EffectLeased::Preserve) => Ok(LeasedPolicy::Preserve),
+        Some(EffectLeased::Break) => Ok(LeasedPolicy::Break),
+        Some(EffectLeased::Any) => Err(problem(
+            "QUEUE_POLICY_INVALID",
+            format!("{path}/extensions/fireweed.actions/leased"),
+            "leased any is not accepted on a set effect",
+        )),
+    }
+}
+
+/// Maps an effect's leased policy to a `delete` statement's. API-008's
+/// default is `any`, but a portable delete that targets a queue must say so.
+fn delete_leased(
+    leased: Option<EffectLeased>,
+    on_table: bool,
+    path: &str,
+) -> Result<DeleteLeasedPolicy> {
+    if leased.is_some() && on_table {
+        return Err(leased_on_table(path));
+    }
+    match leased {
+        None if !on_table => Err(problem(
+            "QUEUE_POLICY_REQUIRED",
+            format!("{path}/extensions/fireweed.actions"),
+            "a delete that targets a queue must state its leased policy (skip or any) in \
+             extensions.\"fireweed.actions\"",
+        )),
+        None | Some(EffectLeased::Any) => Ok(DeleteLeasedPolicy::Any),
+        Some(EffectLeased::Skip) => Ok(DeleteLeasedPolicy::Skip),
+        Some(EffectLeased::Preserve | EffectLeased::Break) => Err(problem(
+            "QUEUE_POLICY_INVALID",
+            format!("{path}/extensions/fireweed.actions/leased"),
+            "leased on a delete effect must be skip or any",
+        )),
+    }
+}
+
+fn leased_on_table(path: &str) -> Error {
+    problem(
+        "QUEUE_POLICY_INVALID",
+        format!("{path}/extensions/fireweed.actions/leased"),
+        "leased applies to queues only; this effect targets a table",
+    )
+}
+
 /// One effect in a [`FireweedActionProgram`]: either a portable UMF
 /// [`ir::ActionEffect`] or a Fireweed `fireweed.actions` queue/lease effect.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FireweedEffect {
     Portable(ir::ActionEffect),
+    /// A portable `set` or `delete` carrying the typed `leased` policy of the
+    /// `fireweed.actions` extension on that effect.
+    PortableLeased(ir::ActionEffect, EffectLeased),
     Claim(Claim),
     Settle(Settle),
     Renew(Renew),
@@ -2295,8 +2515,10 @@ impl FireweedEffect {
     /// queue statements that carry no explicit `id`).
     pub fn id(&self, index: usize) -> String {
         match self {
-            Self::Portable(e) if !e.id().is_empty() => e.id().to_owned(),
-            Self::Portable(_) => format!("effect-{index}"),
+            Self::Portable(e) | Self::PortableLeased(e, _) if !e.id().is_empty() => {
+                e.id().to_owned()
+            }
+            Self::Portable(_) | Self::PortableLeased(..) => format!("effect-{index}"),
             Self::Claim(c) => format!("claim-{}-{index}", c.from),
             Self::Settle(s) => format!("settle-{}-{index}", s.queue),
             Self::Renew(r) => format!("renew-{}-{index}", r.queue),
@@ -2309,7 +2531,7 @@ impl FireweedEffect {
     /// `renew`, `pause`, and `resume` to Fireweed's typed DSL structs and all
     /// portable kinds to [`ir::ActionEffect`].
     pub fn from_json(value: &Json) -> Result<Self> {
-        refuse_queue_policy(value, "")?;
+        let leased = effect_leased(value, "")?;
         let obj = value
             .as_object()
             .ok_or_else(|| problem("UMF_ACTION", "", "effect must be a JSON object"))?;
@@ -2352,7 +2574,10 @@ impl FireweedEffect {
             _ => {
                 let eff: ir::ActionEffect = serde_json::from_value(value.clone())
                     .map_err(|e| problem("UMF_ACTION", "", e.to_string()))?;
-                Ok(Self::Portable(eff))
+                Ok(match leased {
+                    Some(leased) => Self::PortableLeased(eff, leased),
+                    None => Self::Portable(eff),
+                })
             }
         }
     }
@@ -2367,6 +2592,19 @@ impl FireweedEffect {
         };
         match self {
             Self::Portable(e) => serde_json::to_value(e).expect("ActionEffect serializes"),
+            Self::PortableLeased(e, leased) => {
+                let mut val = serde_json::to_value(e).expect("ActionEffect serializes");
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "extensions".to_owned(),
+                        json!({"fireweed.actions": {
+                            "kind": "queue_policy",
+                            "leased": leased.as_str(),
+                        }}),
+                    );
+                }
+                val
+            }
             Self::Claim(c) => {
                 let mut val = serde_json::to_value(c).expect("Claim serializes");
                 // The `fireweed.actions` schema requires `queue` (with
@@ -2573,7 +2811,10 @@ pub fn lower_fireweed_action(
         let epath = format!("/effects/{idx}");
         match eff {
             FireweedEffect::Portable(portable) => {
-                ctx.lower_portable_effect(idx, portable)?;
+                ctx.lower_portable_effect(idx, portable, None)?;
+            }
+            FireweedEffect::PortableLeased(portable, leased) => {
+                ctx.lower_portable_effect(idx, portable, Some(*leased))?;
             }
             FireweedEffect::Claim(c) => {
                 let filter = c
