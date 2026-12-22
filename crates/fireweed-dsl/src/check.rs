@@ -1388,14 +1388,27 @@ impl Ctx<'_> {
         };
         let names = |cols: &[Column]| cols.iter().map(&physical).collect::<Vec<_>>();
         let indexes = self.seek_indexes();
+        let mut bound = BTreeSet::new();
+        if let Some(p) = filter {
+            eq_bound(p, &mut bound);
+        }
+        // An index serves an order when the order is its tail and the
+        // columns before the tail are all equated by the filter.
+        let tail_of = |ix: &[String], want: &[String]| {
+            ix.len() >= want.len()
+                && ix[ix.len() - want.len()..] == *want
+                && ix[..ix.len() - want.len()]
+                    .iter()
+                    .all(|b| bound.contains(b))
+        };
         let ends_unique = |cols: &[Column]| {
             let p = names(cols);
-            indexes.iter().any(|(ix, unique, _)| *unique && ix == &p)
+            indexes
+                .iter()
+                .any(|(ix, unique, _)| *unique && tail_of(ix, &p))
         };
-        if !ends_unique(&cols) {
-            if self.declared().contains_key("id") {
-                return invalid("seek orders by the row id as a tiebreak: rename the field id");
-            }
+        let tied = !ends_unique(&cols);
+        if tied {
             if cols.iter().any(|c| c.system && c.name == "id") {
                 return Err(Error::UnservableOrder(
                     "id must be the last order_by field".into(),
@@ -1403,7 +1416,49 @@ impl Ctx<'_> {
             }
             cols.push(tie);
         }
+        let want = names(&cols);
+        // A filter equality on a column that leads a stored index must be
+        // held by the index that serves the order, or the read would walk
+        // that index and discard rows.
+        let leading: BTreeSet<String> = self
+            .btree_indexes()
+            .into_iter()
+            .filter_map(|ix| ix.into_iter().next())
+            .filter(|c| bound.contains(c))
+            .collect();
+        let served = indexes
+            .into_iter()
+            .filter(|(ix, _, _)| tail_of(ix, &want) && leading.iter().all(|c| ix.contains(c)))
+            .max_by_key(|(ix, _, _)| ix.len());
+        let Some((_, _, index)) = served else {
+            return Err(Error::UnservableOrder(format!(
+                "no index serves order_by {}{} as an ordered seek (API-008 §Seek paging)",
+                order_by
+                    .iter()
+                    .map(|(n, _)| n.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                if leading.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " under where {}",
+                        leading.iter().cloned().collect::<Vec<_>>().join(", ")
+                    )
+                }
+            )));
+        };
+        // The order is servable; what remains is the shape of the request.
+        if tied && self.declared().contains_key("id") {
+            return invalid("seek orders by the row id as a tiebreak: rename the field id");
+        }
         for c in &cols {
+            if matches!(c.ty, FieldType::Json | FieldType::TextSet) {
+                return invalid(format!(
+                    "order_by {} cannot sort a {:?} field",
+                    c.name, c.ty
+                ));
+            }
             if !fields
                 .iter()
                 .any(|f| f.name == c.name && f.system == c.system)
@@ -1414,31 +1469,6 @@ impl Ctx<'_> {
                 ));
             }
         }
-        let mut bound = BTreeSet::new();
-        if let Some(p) = filter {
-            eq_bound(p, &mut bound);
-        }
-        let want = names(&cols);
-        let served = indexes
-            .into_iter()
-            .filter(|(ix, _, _)| {
-                ix.len() >= want.len()
-                    && ix[ix.len() - want.len()..] == want[..]
-                    && ix[..ix.len() - want.len()]
-                        .iter()
-                        .all(|b| bound.contains(b))
-            })
-            .max_by_key(|(ix, _, _)| ix.len());
-        let Some((_, _, index)) = served else {
-            return Err(Error::UnservableOrder(format!(
-                "no index serves order_by {} as an ordered seek (API-008 §Seek paging)",
-                order_by
-                    .iter()
-                    .map(|(n, _)| n.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
-        };
         let nullable_first = !cols[0].system && !matches!(index, SeekIndex::Key);
         let after = after
             .as_ref()
@@ -1989,6 +2019,13 @@ fn resolve_select_after(
         .order_by
         .iter()
         .map(|o| {
+            // A page's order is judged by its seek check, which comes first
+            // for the order's own faults: an order no index serves is
+            // `unservable_order` before projection and type errors apply.
+            if after.is_some() {
+                c.column(&o.field)?;
+                return Ok((o.field.clone(), o.desc));
+            }
             let Some(col) = output_columns.iter().find(|col| col.name == o.field) else {
                 return invalid(format!(
                     "order_by {} is not in the output as a field",

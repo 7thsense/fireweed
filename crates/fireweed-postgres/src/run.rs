@@ -156,13 +156,6 @@ pub async fn statement(tx: &Transaction<'_>, sp: &Space, st: &RStatement) -> R {
             if let Some(unmet) = unmet(expect, total) {
                 return Ok(unmet);
             }
-            if total > 0 {
-                let v = Q {
-                    sql: format!("SELECT {}", ob.next_version()),
-                    ..Default::default()
-                };
-                query(tx, &v).await?;
-            }
             let mut out = with_met(json!({"matched": total.min(limit as i64)}), expect);
             if on_limit == OnLimit::Step {
                 out["last"] = json!(last);
@@ -728,18 +721,32 @@ async fn select(tx: &Transaction<'_>, sp: &Space, s: &RSelect) -> R {
     Ok(Outcome::Done(Value::Array(out)))
 }
 
+/// Moves the space revision. A writing transaction calls it once, last: the
+/// counter is a row, so its new value is visible only with the writer's
+/// commit, and writers take its lock in commit order. A page reads it with
+/// its rows in one snapshot, so a page that reads revision N holds exactly
+/// what committed up to N, and any later commit shows as a larger revision.
+pub async fn bump_revision(
+    tx: &Transaction<'_>,
+    sp: &Space,
+) -> std::result::Result<(), tokio_postgres::Error> {
+    let q = Q {
+        sql: format!("UPDATE \"{}\".fw_revision SET n = n + 1", sp.schema_name),
+        ..Default::default()
+    };
+    rows(tx, &q).await?;
+    Ok(())
+}
+
 /// A seek page: the space revision, then the rows after the position, one
-/// ordered index range per segment. The revision is read first, so any
-/// write that lands after it moves the revision the next page reads.
+/// ordered index range per segment, all in the page's one snapshot (the
+/// transaction runs at REPEATABLE READ).
 async fn seek_select(tx: &Transaction<'_>, sp: &Space, ob: &Obj, s: &RSelect, k: &RSeek) -> R {
     let Output::Fields(fields) = &s.output else {
         unreachable!("checked")
     };
     let rq = Q {
-        sql: format!(
-            "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM \"{}\".fw_versions",
-            sp.schema_name
-        ),
+        sql: format!("SELECT n FROM \"{}\".fw_revision", sp.schema_name),
         ..Default::default()
     };
     let revision: i64 = query(tx, &rq).await?[0].get(0);
@@ -1189,6 +1196,9 @@ pub async fn sweep(
     let mut out = Swept::default();
     // (counts as expired leases, pick CTE, write SQL using `s`, retention bound as $2 if any)
     let mut work: Vec<(bool, String, String, Option<i64>)> = vec![];
+    // How many of the first `work` entries change queue rows, which a page
+    // can read. Expiring tables never page, and request records are not rows.
+    let mut queue_work = 0;
     let pick = |t: &str, cond: &str, id: &str| {
         format!("SELECT {id} FROM {t} o WHERE {cond} LIMIT $1::text::bigint FOR UPDATE SKIP LOCKED")
     };
@@ -1224,6 +1234,7 @@ pub async fn sweep(
             format!("DELETE FROM {t} o USING s WHERE o.id = s.id AND {done}"),
             Some(decl.retention.0),
         ));
+        queue_work = work.len();
     }
     for (name, decl) in &sp.schema.tables {
         if decl.expire_after_write.is_none() {
@@ -1261,7 +1272,8 @@ pub async fn sweep(
         format!("DELETE FROM {r} o USING s WHERE o.request_id = s.request_id AND {old}"),
         None,
     ));
-    for (leases, sel, sql, bound) in work {
+    let mut moved = false;
+    for (i, (leases, sel, sql, bound)) in work.into_iter().enumerate() {
         let mut params = vec![Some(batch.to_string())];
         params.extend(bound.map(|b| Some(b.to_string())));
         let q = Q {
@@ -1276,6 +1288,12 @@ pub async fn sweep(
         } else {
             out.deleted += n;
         }
+        // Table entries follow the queues in `work`, so the queue ones
+        // are the first `queue_work`.
+        moved |= n > 0 && i < queue_work;
+    }
+    if moved {
+        bump_revision(tx, sp).await?;
     }
     Ok(out)
 }

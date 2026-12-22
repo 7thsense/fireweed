@@ -4581,3 +4581,411 @@ pub fn page_cost_does_not_grow_with_depth<E: Harness>(e: &E) {
         results[2].0
     );
 }
+
+const AUDIENCE_SCHEMA: &str = r#"
+version: 1
+queues:
+  jobs:
+    max_attempts: 2
+    fields:
+      rank: {type: int, index: true}
+tables:
+  members:
+    key: [tenant, email]
+    fields:
+      tenant: {type: text}
+      email: {type: text}
+      domain: {type: text, index: true}
+      name: {type: text, index: true}
+      note: {type: text}
+      meta: {type: json}
+      tags: {type: text_set}
+  contacts:
+    key: [domain, subject_key]
+    fields:
+      domain: {type: text}
+      subject_key: {type: text}
+  roster:
+    key: [domain, name]
+    fields:
+      domain: {type: text}
+      name: {type: text}
+  mailbox:
+    key: [domain, email]
+    fields:
+      domain: {type: text}
+      email: {type: text}
+  sessions:
+    key: [owner]
+    expire_after_write: 1h
+    fields:
+      owner: {type: text}
+  shadow:
+    key: [email]
+    fields:
+      email: {type: text}
+      id: {type: text}
+"#;
+
+fn audience_setup<E: Harness>(e: &E, tag: &str) -> (E::Conn, String) {
+    let mut c = e.connect();
+    let sp = space(tag);
+    let s: Schema = from_yaml(AUDIENCE_SCHEMA).unwrap();
+    c.apply_schema(TENANT, &sp, &s, None).unwrap();
+    (c, sp)
+}
+
+/// A page whose order is the tail of a unique key, after an equality on the
+/// key's leading fields, is read as a seek on that key: `tenant = a` then
+/// `email`, and `domain = x` then `subject_key`, `name` or `email`. The id
+/// need not be projected, since the key already makes the order total.
+pub fn page_seeks_a_unique_key_prefix_and_an_equality_prefix<E: Harness>(e: &E) {
+    let (mut c, sp) = audience_setup(e, "page-prefix");
+    // (table, leading field, order field)
+    let shapes = [
+        ("members", "tenant", "email"),
+        ("contacts", "domain", "subject_key"),
+        ("roster", "domain", "name"),
+        ("mailbox", "domain", "email"),
+    ];
+    for (n, (table, lead, field)) in shapes.into_iter().enumerate() {
+        // A scrambled run under the prefix we read, and a run under another
+        // that the read must never return.
+        let order = [5, 2, 8, 0, 7, 3, 9, 1, 6, 4];
+        let mut rows: Vec<String> = order
+            .iter()
+            .map(|i| format!("{{{lead}: pref, {field}: v{i:02}}}"))
+            .collect();
+        rows.extend((0..4).map(|i| format!("{{{lead}: other, {field}: v{i:02}}}")));
+        run(
+            &mut c,
+            &sp,
+            &format!(
+                "request_id: prefix-seed-{n}\nstatements:\n  - insert: {{into: {table}, rows: [{}]}}\n",
+                rows.join(", ")
+            ),
+        );
+        let want: Vec<String> = (0..10).map(|i| format!("v{i:02}")).collect();
+        let values = |rows: &[Value]| -> Vec<String> {
+            rows.iter()
+                .map(|r| r[field].as_str().unwrap().to_owned())
+                .collect()
+        };
+        for fields in [format!("[{field}]"), format!("[id, {field}]")] {
+            let head = format!(
+                "from: {table}, where: {{eq: [{lead}, pref]}}, fields: {fields}, order_by: [{{field: {field}}}]"
+            );
+            for size in [1, 3, 10, 11] {
+                let (got, _) = walk(&mut c, &sp, &head, |r| vec![r[field].clone()], size);
+                assert_eq!(
+                    values(&got),
+                    want,
+                    "{table} {fields} ascending, size {size}"
+                );
+            }
+            let head = format!(
+                "from: {table}, where: {{eq: [{lead}, pref]}}, fields: {fields}, order_by: [{{field: {field}, desc: true}}]"
+            );
+            let (got, _) = walk(&mut c, &sp, &head, |r| vec![r[field].clone()], 4);
+            let mut down = want.clone();
+            down.reverse();
+            assert_eq!(values(&got), down, "{table} {fields} descending");
+        }
+        // The whole key, named in full, is read the same way.
+        let head = format!(
+            "from: {table}, where: {{eq: [{lead}, pref]}}, fields: [{lead}, {field}], order_by: [{{field: {lead}}}, {{field: {field}}}]"
+        );
+        let (got, _) = walk(
+            &mut c,
+            &sp,
+            &head,
+            |r| vec![r[lead].clone(), r[field].clone()],
+            3,
+        );
+        assert_eq!(values(&got), want, "{table} full key");
+    }
+}
+
+/// An order without a stored index is `unservable_order`, whatever else is
+/// also wrong with the request: the projection, the sort type, a field that
+/// shadows the row id. Orders that do have an index still reach their own
+/// errors, and a filter or order pairing no index holds is refused.
+pub fn page_unservable_orders_are_refused_before_other_errors<E: Harness>(e: &E) {
+    let (mut c, sp) = audience_setup(e, "page-unservable");
+    let try_page = |c: &mut E::Conn, page: &str| {
+        try_run(c, &sp, &format!("statements:\n  - page: {{{page}}}\n"))
+    };
+    for (what, page) in [
+        (
+            "unindexed order, key not projected",
+            "from: members, fields: [email], order_by: [{field: note}], limit: 5",
+        ),
+        (
+            "unindexed json field",
+            "from: members, fields: [id], order_by: [{field: meta}], limit: 5",
+        ),
+        (
+            "text_set field",
+            "from: members, fields: [id], order_by: [{field: tags}], limit: 5",
+        ),
+        (
+            "field shadowing the row id",
+            "from: shadow, fields: [email], order_by: [{field: id}], limit: 5",
+        ),
+        (
+            "order field absent from the fields",
+            "from: members, fields: [email], order_by: [{field: name, desc: true}, {field: note}], limit: 5",
+        ),
+        (
+            "equality prefix the order's index does not hold",
+            "from: members, where: {eq: [domain, x]}, fields: [id, name], order_by: [{field: name}], limit: 5",
+        ),
+        (
+            "key prefix equality with an id order",
+            "from: members, where: {eq: [tenant, a]}, fields: [id], order_by: [{field: id}], limit: 5",
+        ),
+        (
+            "prefix equality, order past the key's next field",
+            "from: contacts, where: {eq: [domain, x]}, fields: [id, domain], order_by: [{field: domain}, {field: id}], limit: 5",
+        ),
+        (
+            "expiring table",
+            "from: sessions, fields: [id], order_by: [{field: id}], limit: 5",
+        ),
+    ] {
+        let r = try_page(&mut c, page);
+        assert!(matches!(r, Err(Error::UnservableOrder(_))), "{what}: {r:?}");
+    }
+    // An order with an index keeps its own errors.
+    for (what, page) in [
+        (
+            "key not projected",
+            "from: members, fields: [name], order_by: [{field: name}], limit: 5",
+        ),
+        (
+            "filter with no access term",
+            "from: members, where: {eq: [note, x]}, fields: [id, name], order_by: [{field: name}], limit: 5",
+        ),
+    ] {
+        let r = try_page(&mut c, page);
+        assert!(matches!(r, Err(Error::Invalid(_))), "{what}: {r:?}");
+    }
+    // These have an index and run.
+    for page in [
+        "from: members, where: {eq: [domain, x]}, fields: [id, domain], order_by: [{field: domain}], limit: 5",
+        "from: members, where: {eq: [tenant, a]}, fields: [email], order_by: [{field: email}], limit: 5",
+        "from: members, where: {eq: [domain, x]}, fields: [id], order_by: [{field: id}], limit: 5",
+    ] {
+        let r = try_page(&mut c, page);
+        assert!(r.is_ok(), "{page}: {r:?}");
+    }
+}
+
+/// A revision read for a page changes when a write commits after it, so a
+/// consumer holding page one's revision can tell page two read a changed
+/// space.
+pub fn page_revision_changes_when_a_write_commits_between_pages<E: Harness>(e: &E) {
+    let (mut c, sp) = audience_setup(e, "page-between");
+    run(
+        &mut c,
+        &sp,
+        "request_id: between-seed\nstatements:\n  - insert: {into: jobs, rows: [{key: a, rank: 1}, {key: b, rank: 2}, {key: c, rank: 3}]}\n",
+    );
+    let first = run(
+        &mut c,
+        &sp,
+        "statements:\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 2}\n",
+    );
+    let (rows, r1) = page_of(&first, 0);
+    assert_eq!(rows.len(), 2);
+    run(
+        &mut c,
+        &sp,
+        "request_id: between-write\nstatements:\n  - insert: {into: jobs, rows: [{key: d, rank: 9}]}\n",
+    );
+    let last = rows.last().unwrap();
+    let second = run(
+        &mut c,
+        &sp,
+        &format!(
+            "statements:\n  - page: {{from: jobs, fields: [id, rank], order_by: [{{field: rank}}], after: [{}, {}], limit: 2}}\n",
+            last["rank"], last["id"]
+        ),
+    );
+    let (rest, r2) = page_of(&second, 0);
+    assert_eq!(rest.len(), 2);
+    assert_ne!(r1, r2, "a write committed between the pages");
+    assert!(r2 > r1);
+}
+
+/// Retention and lease-expiry sweeps change queue rows a page reads, so they
+/// move the revision. An expiring table's sweep cannot reach a page: such a
+/// table is refused by `page` (see the unservable cases).
+pub fn sweeps_of_paged_queue_rows_move_the_revision<E: Harness>(e: &E) {
+    let (mut c, sp) = audience_setup(e, "page-sweep");
+    let revision = |c: &mut E::Conn| {
+        page_of(
+            &run(
+                c,
+                &sp,
+                "statements:\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 10}\n",
+            ),
+            0,
+        )
+    };
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: sweep-seed
+statements:
+  - insert: {into: jobs, rows: [{key: a, rank: 1}, {key: b, rank: 2}]}
+  - claim: {from: jobs, limit: 2, lease: 30s, worker: w}
+"#,
+    );
+    let items = rows(&r, 1);
+    let (_, r0) = revision(&mut c);
+    // A lease that ran out is written back by the sweep.
+    c.set_now(Some("2030-01-01T00:01:00Z"));
+    let swept = c.sweep(TENANT, &sp, 100).unwrap();
+    assert_eq!(swept.expired_leases, 2, "{swept:?}");
+    let (_, r1) = revision(&mut c);
+    assert!(r1 > r0, "lease expiry moves it: {r0} then {r1}");
+    c.set_now(Some("2030-01-01T00:02:00Z"));
+    let r = run(
+        &mut c,
+        &sp,
+        "request_id: sweep-claim\nstatements:\n  - claim: {from: jobs, limit: 2, lease: 30s, worker: w}\n",
+    );
+    let refs: Vec<String> = rows(&r, 0)
+        .iter()
+        .map(|i| {
+            format!(
+                "{{id: {}, token: \"{}\"}}",
+                i["id"],
+                i["token"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(refs.len(), items.len());
+    run(
+        &mut c,
+        &sp,
+        &format!(
+            "request_id: sweep-done\nstatements:\n  - settle: {{queue: jobs, outcome: complete, items: [{}]}}\n",
+            refs.join(", ")
+        ),
+    );
+    let (rows_before, r2) = revision(&mut c);
+    assert_eq!(rows_before.len(), 2);
+    // Past retention, the sweep deletes the finished items.
+    c.set_now(Some("2030-01-20T00:00:00Z"));
+    let swept = c.sweep(TENANT, &sp, 100).unwrap();
+    assert!(swept.deleted >= 2, "{swept:?}");
+    let (gone, r3) = revision(&mut c);
+    assert!(gone.is_empty());
+    assert!(r3 > r2, "retention removal moves it: {r2} then {r3}");
+    c.set_now(None);
+}
+
+/// Two connections page one space. A reader takes page one; a second
+/// connection's writes then land or roll back; the reader asks for the next
+/// page. (a) A commit shows as a changed revision on that next page, and its
+/// row is read. (b) A rolled-back write loses no rows and leaves the revision
+/// as it was. (c) A retention removal changes it, so paging over a removal is
+/// detected. The PostgreSQL arm adds a write still open while page one is read.
+pub fn two_connection_paging_detects_commits_and_removals_not_rollbacks<E: Harness>(e: &E) {
+    let (mut reader, sp) = audience_setup(e, "page-two-conn");
+    let mut writer = e.connect();
+    let page = |c: &mut E::Conn, after: Option<(Value, Value)>| {
+        let after = after
+            .map(|(r, i)| format!(", after: [{r}, {i}]"))
+            .unwrap_or_default();
+        page_of(
+            &run(
+                c,
+                &sp,
+                &format!(
+                    "statements:\n  - page: {{from: jobs, fields: [id, rank], order_by: [{{field: rank}}]{after}, limit: 2}}\n"
+                ),
+            ),
+            0,
+        )
+    };
+    run(
+        &mut writer,
+        &sp,
+        "request_id: tc-seed\nstatements:\n  - insert: {into: jobs, rows: [{key: a, rank: 1}, {key: b, rank: 2}, {key: c, rank: 3}, {key: d, rank: 4}]}\n",
+    );
+    let (one, r1) = page(&mut reader, None);
+    assert_eq!(one.len(), 2);
+    let last = one.last().unwrap();
+    let next = Some((last["rank"].clone(), last["id"].clone()));
+
+    // (b) a write that rolls back: a key conflict rejects the program.
+    let rej = run(
+        &mut writer,
+        &sp,
+        "request_id: tc-rollback\nstatements:\n  - insert: {into: jobs, rows: [{key: e, rank: 0}]}\n  - insert: {into: jobs, rows: [{key: a, rank: 1}], on_conflict: reject}\n",
+    );
+    assert_eq!(rej.status, Status::Rejected);
+    let (two, r2) = page(&mut reader, next.clone());
+    assert_eq!(r2, r1, "a rolled-back write leaves the revision");
+    let ranks: Vec<_> = two.iter().map(|r| r["rank"].as_i64().unwrap()).collect();
+    assert_eq!(ranks, [3, 4], "and loses no rows");
+    let (again, r1b) = page(&mut reader, None);
+    assert_eq!(
+        (again, r1b),
+        (one.clone(), r1),
+        "the rolled-back row never shows"
+    );
+
+    // (a) a write that commits.
+    run(
+        &mut writer,
+        &sp,
+        "request_id: tc-commit\nstatements:\n  - insert: {into: jobs, rows: [{key: f, rank: 3}]}\n",
+    );
+    let (three, r3) = page(&mut reader, next.clone());
+    assert!(
+        r3 > r1,
+        "a commit is detectable on the next page: {r1} then {r3}"
+    );
+    assert_eq!(three.len(), 2);
+
+    // (c) a retention removal.
+    reader.set_now(Some("2030-01-01T00:00:00Z"));
+    writer.set_now(Some("2030-01-01T00:00:00Z"));
+    let claimed = run(
+        &mut writer,
+        &sp,
+        "request_id: tc-claim\nstatements:\n  - claim: {from: jobs, limit: 10, lease: 30s, worker: w}\n",
+    );
+    let refs: Vec<String> = rows(&claimed, 0)
+        .iter()
+        .map(|i| {
+            format!(
+                "{{id: {}, token: \"{}\"}}",
+                i["id"],
+                i["token"].as_str().unwrap()
+            )
+        })
+        .collect();
+    run(
+        &mut writer,
+        &sp,
+        &format!(
+            "request_id: tc-settle\nstatements:\n  - settle: {{queue: jobs, outcome: complete, items: [{}]}}\n",
+            refs.join(", ")
+        ),
+    );
+    let (_, r4) = page(&mut reader, None);
+    writer.set_now(Some("2030-01-20T00:00:00Z"));
+    let swept = writer.sweep(TENANT, &sp, 100).unwrap();
+    assert!(swept.deleted >= 5, "{swept:?}");
+    let (left, r5) = page(&mut reader, next);
+    assert!(r5 > r4, "a removal invalidates the paging: {r4} then {r5}");
+    assert!(left.is_empty());
+    reader.set_now(None);
+}

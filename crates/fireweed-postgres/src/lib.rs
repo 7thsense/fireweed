@@ -70,6 +70,24 @@ fn retryable(e: &tokio_postgres::Error) -> bool {
         .is_some_and(|c| matches!(c.code(), "40001" | "40P01"))
 }
 
+/// True if the program has a `page`, which reads under one snapshot.
+fn reads_a_page(p: &Program) -> bool {
+    p.statements
+        .iter()
+        .any(|s| matches!(s, fireweed_dsl::Statement::Page(_)))
+}
+
+/// Starts a transaction. One that reads a page runs at REPEATABLE READ: the
+/// space revision and every row range of the page come from one snapshot
+/// (API-008 §Seek paging). Everything else keeps READ COMMITTED.
+async fn begin(c: &mut Client, page: bool) -> Result<tokio_postgres::Transaction<'_>> {
+    let mut b = c.build_transaction();
+    if page {
+        b = b.isolation_level(tokio_postgres::IsolationLevel::RepeatableRead);
+    }
+    b.start().await.map_err(db)
+}
+
 /// Runs `q` unprepared, every parameter typed `text`.
 pub(crate) async fn rows(
     tx: &Transaction<'_>,
@@ -301,7 +319,7 @@ async fn execute_inner(
     };
     for _attempt in 0..RETRIES {
         let settings = setup(sync, clock)?;
-        let tx = c.transaction().await.map_err(db)?;
+        let tx = begin(c, reads_a_page(p)).await?;
         match program(&tx, tenant, space, None, p, &request, &settings, achieved).await {
             Ok(r) => {
                 if achieved == Some(Durability::Durable) {
@@ -421,7 +439,8 @@ async fn execute_batch_inner(
             SyncCommit::Leave
         };
         let settings = setup(sync, clock)?;
-        let tx = c.transaction().await.map_err(db)?;
+        let paged = pending.iter().any(|&i| reads_a_page(&programs[i]));
+        let tx = begin(c, paged).await?;
         let sp = match load_in_tx(&tx, tenant, space, &settings).await {
             Ok(Some(sp)) => sp,
             Ok(None) => return Err(Error::SpaceNotFound),
@@ -795,6 +814,9 @@ async fn program(
     // A rejection undoes the statements but keeps the request record.
     if is_rejected {
         tx.batch_execute("ROLLBACK TO SAVEPOINT program").await?;
+    } else if r.writes {
+        // Last, so the row lock on the revision is held only until commit.
+        run::bump_revision(tx, sp).await?;
     }
     let Some(rid) = &p.request_id else {
         return Ok(resp);

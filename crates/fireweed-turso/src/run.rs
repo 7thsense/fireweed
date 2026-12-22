@@ -213,6 +213,13 @@ fn row_json(cols: &[(String, String, FieldType)], row: &[V]) -> Result<Value> {
 }
 
 impl Run<'_> {
+    /// Moves the space revision, once per committed write (a rejected
+    /// program is rolled back and never gets here). A page reports it.
+    pub fn bump_revision(&mut self) -> Result<()> {
+        self.counters.take(self.db, "revision", 1)?;
+        Ok(())
+    }
+
     fn version(&mut self) -> Result<i64> {
         self.counters.take(self.db, "version", 1)
     }
@@ -298,9 +305,6 @@ impl Run<'_> {
                 let take_rows = &matched[..matched.len().min(d.limit as usize)];
                 let take: Vec<i64> = take_rows.iter().map(|(id, _)| *id).collect();
                 self.delete_rows(&Obj::new(&d.obj, "o"), &take)?;
-                if !take.is_empty() {
-                    self.version()?;
-                }
                 let mut out = with_met(json!({"matched": total.min(d.limit as i64)}), &d.expect);
                 if d.on_limit == OnLimit::Step {
                     out["last"] = json!(take.last());
@@ -1093,7 +1097,7 @@ impl Run<'_> {
         let Output::Fields(fields) = &s.output else {
             unreachable!("checked")
         };
-        let revision = self.counters.current(self.db, "version")?;
+        let revision = self.counters.current(self.db, "revision")?;
         let hint = match &k.index {
             SeekIndex::Id => String::new(),
             SeekIndex::Key => format!(" INDEXED BY \"{}_key\"", ob.table),
@@ -1720,6 +1724,10 @@ impl Run<'_> {
     pub fn sweep(&mut self, batch: i64, request_retention_ms: i64) -> Result<Swept> {
         let mut out = Swept::default();
         let schema = self.schema;
+        // A page reads queue rows, so a lease written back or a retention
+        // removal moves the revision. Expiring tables never page: no sweep of
+        // one can change a page.
+        let mut moved = false;
         for (name, decl) in &schema.queues {
             let o = DslObj::Queue(QueueObj {
                 name: name.clone(),
@@ -1753,6 +1761,7 @@ impl Run<'_> {
                     &[Val::I(version), ids_json(&ids)],
                 )?;
                 out.expired_leases += ids.len() as u64;
+                moved = true;
             }
             let bound = self.now - decl.retention.0.saturating_mul(1000);
             let ids: Vec<i64> = self
@@ -1767,7 +1776,12 @@ impl Run<'_> {
                 .iter()
                 .map(|r| r[0].int())
                 .collect::<std::result::Result<_, _>>()?;
-            out.deleted += self.delete_rows(&ob, &ids)?;
+            let gone = self.delete_rows(&ob, &ids)?;
+            moved |= gone > 0;
+            out.deleted += gone;
+        }
+        if moved {
+            self.bump_revision()?;
         }
         for (name, decl) in &schema.tables {
             if decl.expire_after_write.is_none() {

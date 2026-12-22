@@ -277,6 +277,8 @@ CREATE TABLE \"{schema}\".fw_requests (
   issued_at timestamptz NOT NULL);
 CREATE INDEX ON \"{schema}\".fw_requests (issued_at);
 CREATE SEQUENCE \"{schema}\".fw_versions;
+CREATE TABLE \"{schema}\".fw_revision (k boolean PRIMARY KEY DEFAULT true CHECK (k), n bigint NOT NULL);
+INSERT INTO \"{schema}\".fw_revision (k, n) VALUES (true, 0);
 CREATE TABLE \"{schema}\".fw_queue_state (queue text PRIMARY KEY, paused boolean NOT NULL);
 CREATE TABLE \"{schema}\".fw_sequences (tbl text PRIMARY KEY, last bigint NOT NULL);
 "
@@ -293,7 +295,12 @@ CREATE TABLE \"{schema}\".fw_sequences (tbl text PRIMARY KEY, last bigint NOT NU
 /// DDL that takes a space from `old` to `new`, which only adds (checked by
 /// `fireweed_dsl::check::change`).
 pub fn change(schema: &str, old: &Schema, new: &Schema) -> String {
-    let mut sql = String::new();
+    // A space made before the revision counter gets it on its next change.
+    let mut sql = format!(
+        "CREATE TABLE IF NOT EXISTS \"{schema}\".fw_revision (k boolean PRIMARY KEY DEFAULT true CHECK (k), n bigint NOT NULL);
+INSERT INTO \"{schema}\".fw_revision (k, n) VALUES (true, 0) ON CONFLICT DO NOTHING;
+"
+    );
     for (n, q) in &new.queues {
         match old.queues.get(n) {
             None => sql.push_str(&queue(schema, n, q)),

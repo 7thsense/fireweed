@@ -771,7 +771,7 @@
               </table></div>
             </div>
             <div class="api-panel" id="panel-page-rules" role="tabpanel">
-              <ul class="stmt-rules"><li>An order no stored index serves as an ordered seek is refused with unservable_order, never scanned or sorted.</li><li>The revision is the space version counter read before the rows in the same transaction; compare it across pages.</li></ul>
+              <ul class="stmt-rules"><li>An order no stored index serves as an ordered seek is refused with unservable_order, never scanned or sorted.</li><li>The revision is a counter each writing transaction advances once, visible only at its commit; a PostgreSQL page reads it and its rows in one REPEATABLE READ snapshot. Compare it across pages.</li><li>An order is judged before the projection and type checks, so an order no index serves is unservable_order. A where with no access term is invalid even with an order index.</li></ul>
               <div class="stmt-result-grid">
                 <div class="stmt-meta-box">
                   <strong>Result shape</strong>

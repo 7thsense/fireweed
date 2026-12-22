@@ -1359,7 +1359,7 @@ async fn durable_write_does_not_inherit_synchronous_commit_off() {
              ALTER ROLE {role} SET synchronous_commit = off; \
              GRANT USAGE ON SCHEMA fireweed, fws_{id} TO {role}; \
              GRANT SELECT ON fireweed.spaces TO {role}; \
-             GRANT SELECT, INSERT, UPDATE ON fws_{id}.fw_requests, fws_{id}.q_work TO {role}; \
+             GRANT SELECT, INSERT, UPDATE ON fws_{id}.fw_requests, fws_{id}.q_work, fws_{id}.fw_revision TO {role}; \
              GRANT USAGE ON SEQUENCE fws_{id}.q_work_id_seq, fws_{id}.fw_versions TO {role};"
         ))
         .await
@@ -1604,3 +1604,348 @@ fn lsn(s: &str) -> u64 {
 
 #[cfg(feature = "telemetry")]
 mod telemetry;
+
+/// The revision a page reports advances only when a writer commits, never
+/// while it is in flight. A writer that has taken a row version and bumped
+/// the revision but not committed is invisible to a page; once it commits, the
+/// next page reports a larger revision and the new row. (A sequence would
+/// have shown the in-flight value, so page one and page two could have
+/// reported the same revision over different rows.)
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn page_revision_advances_only_at_commit_visibility() {
+    let pg = Pg::require();
+    let url = pg.url;
+    let connect = || async {
+        let (c, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+        tokio::spawn(conn);
+        c
+    };
+    let mut c = connect().await;
+    let sp = space("page-commit");
+    let s: Schema = from_yaml(
+        "version: 1\nqueues:\n  jobs:\n    max_attempts: 2\n    fields:\n      rank: {type: int, index: true}\n",
+    )
+    .unwrap();
+    fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
+        .await
+        .unwrap();
+    let schema: String = c
+        .query_one(
+            "SELECT 'fws_' || id FROM fireweed.spaces WHERE tenant = 't' AND space = $1",
+            &[&sp],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let insert = |key: &str, rank: i32| {
+        format!(
+            "INSERT INTO \"{schema}\".q_jobs (key, state, priority, due_at, attempts, version, created_at, updated_at, f_rank)
+             VALUES ('{key}', 'pending', 0, now(), 0, nextval('\"{schema}\".fw_versions'), now(), now(), {rank})"
+        )
+    };
+    c.batch_execute(&format!(
+        "{}; {}; UPDATE \"{schema}\".fw_revision SET n = n + 1",
+        insert("a", 1),
+        insert("b", 2)
+    ))
+    .await
+    .unwrap();
+    let page: Program = from_yaml(
+        "statements:\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 10}\n",
+    )
+    .unwrap();
+    let (n0, r0) = read_page(&mut c, &sp, &page).await;
+    assert_eq!(n0, 2);
+
+    // A writer in flight: version taken, revision bumped, not committed.
+    let mut writer = connect().await;
+    let tx = writer.transaction().await.unwrap();
+    tx.batch_execute(&format!(
+        "{}; UPDATE \"{schema}\".fw_revision SET n = n + 1",
+        insert("c", 3)
+    ))
+    .await
+    .unwrap();
+    let (n1, r1) = read_page(&mut c, &sp, &page).await;
+    assert_eq!((n1, r1), (2, r0), "an uncommitted write is not visible");
+    tx.commit().await.unwrap();
+    let (n2, r2) = read_page(&mut c, &sp, &page).await;
+    assert_eq!(n2, 3, "the committed row shows");
+    assert_eq!(r2, r0 + 1, "and the revision moved with it");
+}
+
+/// A page reads its revision and every row range in one snapshot: the
+/// transaction runs at REPEATABLE READ, where a plain program runs READ
+/// COMMITTED. Observed from inside, with a statement that reports the level.
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn page_reads_in_one_repeatable_read_snapshot() {
+    let pg = Pg::require();
+    let (mut c, conn) = tokio_postgres::connect(&pg.url, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    // Seen from the server: the level of the transaction the library opens
+    // for a page, and for a program with none.
+    let sp = space("page-level");
+    let s: Schema = from_yaml(
+        "version: 1\nqueues:\n  jobs:\n    max_attempts: 2\n    fields:\n      rank: {type: int, index: true}\n",
+    )
+    .unwrap();
+    fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
+        .await
+        .unwrap();
+    c.batch_execute(
+        "CREATE OR REPLACE FUNCTION public.fw_test_level() RETURNS text LANGUAGE sql AS $$ SELECT current_setting('transaction_isolation') $$",
+    )
+    .await
+    .unwrap();
+    // The page's statements run in the library's transaction; observe it
+    // through a log of isolation levels the revision UPDATE trigger records.
+    let schema: String = c
+        .query_one(
+            "SELECT 'fws_' || id FROM fireweed.spaces WHERE tenant = 't' AND space = $1",
+            &[&sp],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    c.batch_execute(&format!(
+        "CREATE TABLE IF NOT EXISTS public.fw_test_levels (at timestamptz DEFAULT now(), space text, level text);
+         CREATE OR REPLACE FUNCTION public.fw_test_log() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO public.fw_test_levels (space, level) VALUES (TG_TABLE_SCHEMA, public.fw_test_level()); RETURN NULL; END $$;
+         CREATE TRIGGER fw_test_log AFTER INSERT ON \"{schema}\".q_jobs FOR EACH STATEMENT EXECUTE FUNCTION public.fw_test_log();"
+    ))
+    .await
+    .unwrap();
+    let at: String = c
+        .query_one("SELECT to_json(now()) #>> '{}'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    // A write and a page in one program: the page forces REPEATABLE READ.
+    let both: Program = from_yaml(&format!(
+        "request_id: lvl\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: jobs, rows: [{{key: a, rank: 1}}]}}\n  - page: {{from: jobs, fields: [id, rank], order_by: [{{field: rank}}], limit: 5}}\n"
+    ))
+    .unwrap();
+    fireweed_postgres::execute(&mut c, "t", &sp, &both)
+        .await
+        .unwrap();
+    let plain: Program = from_yaml(&format!(
+        "request_id: lvl2\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: jobs, rows: [{{key: b, rank: 2}}]}}\n"
+    ))
+    .unwrap();
+    fireweed_postgres::execute(&mut c, "t", &sp, &plain)
+        .await
+        .unwrap();
+    let levels: Vec<String> = c
+        .query(
+            "SELECT level FROM public.fw_test_levels WHERE space = $1 ORDER BY at",
+            &[&schema],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(levels, ["repeatable read", "read committed"]);
+    c.batch_execute(
+        "DROP TABLE public.fw_test_levels; DROP FUNCTION public.fw_test_log() CASCADE; DROP FUNCTION public.fw_test_level()",
+    )
+    .await
+    .unwrap();
+}
+
+/// The page statement is planned as an ordered index scan with no sort, at a
+/// size where the planner could have chosen otherwise: 20,000 rows, in every
+/// segment of the seek (rows after the key among the non-null values, and
+/// the null rows). `enable_seqscan = off` only discourages a sequential scan,
+/// so this is the proof that the plan the page statement gets reads the
+/// index in order and stops at the limit.
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn page_plan_is_an_ordered_index_scan_without_a_sort() {
+    let pg = Pg::require();
+    let (mut c, conn) = tokio_postgres::connect(&pg.url, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let sp = space("page-plan");
+    let s: Schema = from_yaml(
+        "version: 1\ntables:\n  members:\n    key: [tenant, email]\n    fields:\n      tenant: {type: text}\n      email: {type: text}\n      tier: {type: int, index: true}\n",
+    )
+    .unwrap();
+    fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
+        .await
+        .unwrap();
+    let schema: String = c
+        .query_one(
+            "SELECT 'fws_' || id FROM fireweed.spaces WHERE tenant = 't' AND space = $1",
+            &[&sp],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    c.batch_execute(&format!(
+        "INSERT INTO \"{schema}\".t_members (version, created_at, updated_at, f_tenant, f_email, f_tier)
+         SELECT 1, now(), now(), 't' || (i % 4), 'e' || lpad(i::text, 8, '0'),
+                CASE WHEN i % 10 = 0 THEN NULL ELSE i % 500 END
+         FROM generate_series(1, 20000) i;
+         ANALYZE \"{schema}\".t_members"
+    ))
+    .await
+    .unwrap();
+    let t = format!("\"{schema}\".t_members");
+    // The statements the page executor emits, one per segment, under the
+    // settings its transaction runs with.
+    let plans = [
+        (
+            "tier after a key",
+            format!(
+                "SELECT row_to_json(o)::text FROM {t} o WHERE f_tier IS NOT NULL AND (f_tier, id) > (250, 9000) ORDER BY f_tier ASC NULLS LAST, id ASC NULLS LAST LIMIT 100"
+            ),
+        ),
+        (
+            "tier descending",
+            format!(
+                "SELECT row_to_json(o)::text FROM {t} o WHERE f_tier IS NOT NULL AND (f_tier, id) < (250, 9000) ORDER BY f_tier DESC NULLS FIRST, id DESC NULLS FIRST LIMIT 100"
+            ),
+        ),
+        (
+            "null tier rows",
+            format!(
+                "SELECT row_to_json(o)::text FROM {t} o WHERE f_tier IS NULL AND id > 5000 ORDER BY f_tier ASC NULLS LAST, id ASC NULLS LAST LIMIT 100"
+            ),
+        ),
+        (
+            "unique key prefix",
+            format!(
+                "SELECT row_to_json(o)::text FROM {t} o WHERE f_tenant = 't1' AND (f_email) > ('e00010000') ORDER BY f_email ASC NULLS LAST LIMIT 100"
+            ),
+        ),
+        (
+            "id",
+            format!(
+                "SELECT row_to_json(o)::text FROM {t} o WHERE id > 7000 ORDER BY id ASC NULLS LAST LIMIT 100"
+            ),
+        ),
+    ];
+    for (what, sql) in plans {
+        let tx = c.transaction().await.unwrap();
+        tx.batch_execute("SET LOCAL enable_seqscan = off")
+            .await
+            .unwrap();
+        let plan: Vec<String> = tx
+            .query(&format!("EXPLAIN (COSTS OFF) {sql}"), &[])
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        let plan = plan.join("\n");
+        assert!(plan.contains("Index Scan"), "{what}: {plan}");
+        assert!(!plan.contains("Sort"), "{what}: {plan}");
+        assert!(!plan.contains("Seq Scan"), "{what}: {plan}");
+        tx.rollback().await.unwrap();
+    }
+}
+
+/// A write open on a second connection while page one is read: when it rolls
+/// back, no rows are lost and the revision is unchanged on the next page;
+/// when it commits, the next page reports a different revision.
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn pending_write_rolled_back_or_committed_between_pages() {
+    let pg = Pg::require();
+    let url = pg.url;
+    let connect = || async {
+        let (c, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+        tokio::spawn(conn);
+        c
+    };
+    let mut c = connect().await;
+    let sp = space("page-pending");
+    let s: Schema = from_yaml(
+        "version: 1\nqueues:\n  jobs:\n    max_attempts: 2\n    fields:\n      rank: {type: int, index: true}\n",
+    )
+    .unwrap();
+    fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
+        .await
+        .unwrap();
+    let at: String = c
+        .query_one("SELECT to_json(now()) #>> '{}'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    run_doc(&mut c, &sp,
+        format!("request_id: pend-seed\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: jobs, rows: [{{key: a, rank: 1}}, {{key: b, rank: 2}}, {{key: c, rank: 3}}]}}\n"),
+    )
+    .await;
+    let page = |after: &str| {
+        format!(
+            "statements:\n  - page: {{from: jobs, fields: [id, rank], order_by: [{{field: rank}}]{after}, limit: 2}}\n"
+        )
+    };
+    let first = run_doc(&mut c, &sp, page("")).await;
+    let r1 = first.results[0]["revision"].as_i64().unwrap();
+    let rows = first.results[0]["rows"].as_array().unwrap().clone();
+    let last = rows.last().unwrap();
+    let after = format!(", after: [{}, {}]", last["rank"], last["id"]);
+
+    // A real write held open on a second connection, then rolled back.
+    let mut writer = connect().await;
+    let sp_w = sp.clone();
+    let hold = format!(
+        "request_id: pend-rb\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: jobs, rows: [{{key: d, rank: 0}}]}}\n  - insert: {{into: jobs, rows: [{{key: a, rank: 1}}], on_conflict: reject}}\n"
+    );
+    let rejected = fireweed_postgres::execute(&mut writer, "t", &sp_w, &from_yaml(&hold).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(rejected.status, Status::Rejected);
+    let next = run_doc(&mut c, &sp, page(&after)).await;
+    assert_eq!(next.results[0]["revision"].as_i64().unwrap(), r1);
+    assert_eq!(next.results[0]["rows"].as_array().unwrap().len(), 1);
+
+    // A raw open transaction rolled back: nothing it did is visible, and the
+    // revision stays.
+    let tx = writer.transaction().await.unwrap();
+    let schema: String = c
+        .query_one(
+            "SELECT 'fws_' || id FROM fireweed.spaces WHERE tenant = 't' AND space = $1",
+            &[&sp],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    tx.batch_execute(&format!(
+        "INSERT INTO \"{schema}\".q_jobs (key, state, priority, due_at, attempts, version, created_at, updated_at, f_rank)
+         VALUES ('z', 'pending', 0, now(), 0, nextval('\"{schema}\".fw_versions'), now(), now(), 0);
+         UPDATE \"{schema}\".fw_revision SET n = n + 1"
+    ))
+    .await
+    .unwrap();
+    let during = run_doc(&mut c, &sp, page("")).await;
+    assert_eq!(during.results[0]["revision"].as_i64().unwrap(), r1);
+    tx.rollback().await.unwrap();
+    let after_rb = run_doc(&mut c, &sp, page("")).await;
+    assert_eq!(after_rb.results[0]["revision"].as_i64().unwrap(), r1);
+    assert_eq!(after_rb.results[0]["rows"], first.results[0]["rows"]);
+
+    // A commit between the pages is detectable.
+    run_doc(&mut writer, &sp,
+        format!("request_id: pend-ok\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: jobs, rows: [{{key: e, rank: 5}}]}}\n"),
+    )
+    .await;
+    let after_commit = run_doc(&mut c, &sp, page(&after)).await;
+    assert_ne!(after_commit.results[0]["revision"].as_i64().unwrap(), r1);
+}
+
+async fn read_page(c: &mut Client, sp: &str, page: &Program) -> (usize, i64) {
+    let r = fireweed_postgres::execute(c, "t", sp, page).await.unwrap();
+    (
+        r.results[0]["rows"].as_array().unwrap().len(),
+        r.results[0]["revision"].as_i64().unwrap(),
+    )
+}
+
+async fn run_doc(c: &mut Client, sp: &str, doc: String) -> Response {
+    let p: Program = from_yaml(&doc).unwrap();
+    fireweed_postgres::execute(c, "t", sp, &p).await.unwrap()
+}

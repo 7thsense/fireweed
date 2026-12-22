@@ -624,22 +624,61 @@ offset; a `page` with an `offset` is refused by the parser.
   columns of one ordered index, read in one direction (every `order_by`
   field ascending, or every one descending), starting after any leading
   index columns that the `where` equates to a value: `id`; a table's key
-  fields; or an `index: true` field followed by `id`. When no index serves
-  the order, the statement is refused with `Error::UnservableOrder`
-  (wire code `unservable_order`), never read by scanning or sorting. Tables
-  with `expire_after_write` have no such index. A `where` is still bound by
-  the index rule; a `page` with no `where` reads one index range. Terms of
-  the `where` other than the equalities that fix the index prefix are
-  residual filters on that range, so rows they exclude are read and skipped.
-- **Result.** An object `{rows: [...], revision: N}`. `revision` is the
-  space's version counter at the start of the statement, read in the same
-  transaction before the rows. Every write that adds, changes or removes
-  rows (`insert`, `update`, `delete`, `claim`, `settle`, `renew`) advances
-  it, so a caller keeps the revision of the first page and rejects the
-  paging when a later page reports a different one. A write that lands
-  after the revision was read moves the next page's revision, so a changed
-  space is never reported as unchanged. Queue claims and settles move it
-  too, so a space whose queues are active moves it constantly.
+  fields; or an `index: true` field followed by `id`. A unique key whose
+  leading fields the `where` equates is served from its next field: with
+  key `[tenant, email]`, `where: {eq: [tenant, a]}` and `order_by: [email]`
+  is a seek on the key, and no `id` is added or needed in `fields`. The
+  same holds for any equality prefix of a key (`domain`, then
+  `subject_key`). A `where` equality on a column that leads a stored index
+  must be held by the index that serves the order: `where` `domain = x`
+  with `order_by: [name]` is refused when no index holds `domain` then
+  `name`, because it would walk the `name` index and discard rows. When no
+  index serves the order, the statement is refused with
+  `Error::UnservableOrder` (wire code `unservable_order`), never read by
+  scanning or sorting. The order is judged first: a page whose order no
+  index serves is `unservable_order` even when its `fields` omit a key
+  column, its order field is a `json` or `text_set` field, or a declared
+  field shadows `id`. Once an index serves the order, those faults are
+  `Error::Invalid`. Tables with `expire_after_write` have no such index,
+  so they cannot be paged, and a table expiry sweep cannot change a page.
+- **The index rule for `where`.** A `where` is still bound by the index
+  rule: it needs a top-level condition on an indexed column, and a `page`
+  whose `where` has none is `Error::Invalid` even when the order has an
+  index (`where: {eq: [note, x]}` on an unindexed field). That is a
+  decision, not an oversight: a filter with no access term would read the
+  order's whole index range and skip every row it excludes, a cost that
+  depends on how selective the filter is, not on `limit`. A `page` with no
+  `where` reads one index range. Terms of the `where` other than the
+  equalities that fix the index prefix are residual filters on that
+  range, so rows they exclude are read and skipped.
+- **Indexes the order check does not offer.** A seek is served by `id`, a
+  table's unique key, and the `(field, id)` index of each `index: true`
+  field that is not a text set (a table's first key field has no such index;
+  the key leads with it). The checker omits these physical indexes, so no
+  `order_by` is served by them and ordering by one is `unservable_order`: a
+  queue's unique `key` index (the column is nullable, and its nulls would
+  not be a unique order), the queue claim index `(due_at, priority, id)`
+  (partial: pending and leased items only), `(state, due_at, attempts)`, the
+  partial `finished_at` index, the partial `expires_at` indexes of tables,
+  the gin index of a text-set field, and the request-record index.
+
+- **Result.** An object `{rows: [...], revision: N}`. The revision is a
+  counter row of the space that each transaction which writes advances once,
+  last, in that transaction (`insert`, `update`, `delete`, `claim`, `settle`,
+  `renew`, and the sweep of queue leases and queue retention). The new value
+  becomes visible only when the transaction commits, and writers take the
+  counter's lock in commit order. On PostgreSQL a transaction with a `page`
+  runs at REPEATABLE READ, so the revision and every row range of the page
+  come from one snapshot: a page that reports revision N holds exactly what
+  was committed up to N. A caller keeps the revision of the first page and
+  rejects the paging when a later page reports a different one. A write that
+  commits after a page's snapshot gives the next page a larger revision, so a
+  changed space is never reported as unchanged. Queue claims and settles move
+  it too, so a space whose queues are active moves it constantly. Because the
+  counter is one row per space, writing transactions of a space serialize on
+  it for the length of their commit.
+  A PostgreSQL role that runs programs needs `SELECT` and `UPDATE` on the
+  space's `fw_revision` table, like its other space tables.
 
 `StatementResult::Page { rows, revision }` decodes the result in Rust. A
 `page` is not valid in a declared `read`.

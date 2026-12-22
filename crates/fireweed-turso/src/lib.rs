@@ -1334,6 +1334,14 @@ fn program(
     }
     if results.is_rejected() {
         db.batch("ROLLBACK TO SAVEPOINT program")?;
+    } else if r.writes {
+        Run {
+            db: &mut *db,
+            schema,
+            now,
+            counters: &mut *counters,
+        }
+        .bump_revision()?;
     }
     db.batch("RELEASE SAVEPOINT program")?;
     let resp = results.response(p.request_id.clone(), asked);

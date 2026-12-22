@@ -440,7 +440,8 @@ statements:
       - {name: limit, type: int, req: "1..10000", desc: Maximum rows returned (required).}
     rules:
       - An order no stored index serves as an ordered seek is refused with unservable_order, never scanned or sorted.
-      - The revision is the space version counter read before the rows in the same transaction; compare it across pages.
+      - The revision is a counter each writing transaction advances once, visible only at its commit; a PostgreSQL page reads it and its rows in one REPEATABLE READ snapshot. Compare it across pages.
+      - An order is judged before the projection and type checks, so an order no index serves is unservable_order. A where with no access term is invalid even with an order index.
     result_wire: "{rows: [{col: val, ...}], revision: N}"
     result_rust: "StatementResult::Page { rows, revision }"
     rejections: []
