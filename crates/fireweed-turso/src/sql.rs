@@ -417,6 +417,8 @@ pub enum Fault {
     PanicBeforeCommit,
     /// `COMMIT` runs, then panics.
     PanicAfterCommit,
+    /// The insert of the request record of request `boom` fails.
+    FailRequestRecord,
 }
 
 /// Prepared statements kept per connection; statement texts vary with the
@@ -583,6 +585,13 @@ impl Db {
 
     pub fn query(&mut self, sql: &str, p: &[Val]) -> DpResult<Vec<Vec<V>>> {
         self.call(|db| {
+            #[cfg(test)]
+            if db.fault == Some(Fault::FailRequestRecord)
+                && sql.starts_with("INSERT INTO fw_requests")
+                && matches!(p.first(), Some(Val::T(id)) if id == "boom")
+            {
+                return Err(unavailable("injected: the request record"));
+            }
             #[cfg(feature = "probe")]
             if let Some(plans) = &mut db.plans {
                 plans.probe.statements.fetch_add(1, Ordering::SeqCst);

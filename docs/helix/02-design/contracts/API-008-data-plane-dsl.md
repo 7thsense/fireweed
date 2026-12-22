@@ -634,13 +634,35 @@ offset; a `page` with an `offset` is refused by the parser.
   with `order_by: [name]` is refused when no index holds `domain` then
   `name`, because it would walk the `name` index and discard rows. When no
   index serves the order, the statement is refused with
-  `Error::UnservableOrder` (wire code `unservable_order`), never read by
-  scanning or sorting. The order is judged first: a page whose order no
-  index serves is `unservable_order` even when its `fields` omit a key
-  column, its order field is a `json` or `text_set` field, or a declared
-  field shadows `id`. Once an index serves the order, those faults are
+  `Error::UnservableOrder` (wire code `unservable_order`), and the executor
+  emits no statement for it that orders by anything but the index. What the
+  executor guarantees is the statement it emits: a keyset predicate and an
+  `ORDER BY` that are the index's own columns and direction, with a `LIMIT`.
+  Which plan the database runs for it is the planner's choice. The
+  PostgreSQL executor runs a page with `enable_seqscan = off`, and the suite
+  (`page_plan_is_an_ordered_index_scan_without_a_sort`) shows on a
+  20,000-row table, with hand-written statements of the shape the executor
+  emits and not the executor's own parameterized text, that the planner reads
+  the index in order and does not sort; it does not show that every plan of
+  every statement the executor emits is so. The order is judged first, for
+  every shape of a page: a page whose order no index serves is
+  `unservable_order` even when its `fields` are empty, omit a key column or
+  name a field that does not exist, its order field is a `json` or
+  `text_set` field, a declared field shadows `id`, its `limit` or `after` is
+  malformed, or its `where` does not resolve (the `where` counts only for the
+  columns it equates). Once an index serves the order, those faults are
   `Error::Invalid`. Tables with `expire_after_write` have no such index,
   so they cannot be paged, and a table expiry sweep cannot change a page.
+- **No membership that turns on the clock.** The revision moves only with
+  writes, so a page whose rows could change with time alone is refused with
+  `Error::Invalid`: a `where` that reads `now`, a queue's `state` (its
+  effective state turns from `leased` to `pending` or `failed` when a lease
+  runs out, before any sweep writes that back), or a `lookup` (`exists`)
+  into a table with `expire_after_write` or whose own `where` reads such a
+  thing. Pass a timestamp as a param instead, and page the stored state.
+  A `select` takes them as before. What a page projects is a value read at
+  that moment: the effective `state` of a queue item, if `fields` asks for
+  it, is not covered by the revision.
 - **The index rule for `where`.** A `where` is still bound by the index
   rule: it needs a top-level condition on an indexed column, and a `page`
   whose `where` has none is `Error::Invalid` even when the order has an
@@ -663,22 +685,67 @@ offset; a `page` with an `offset` is refused by the parser.
   the gin index of a text-set field, and the request-record index.
 
 - **Result.** An object `{rows: [...], revision: N}`. The revision is a
-  counter row of the space that each transaction which writes advances once,
-  last, in that transaction (`insert`, `update`, `delete`, `claim`, `settle`,
-  `renew`, and the sweep of queue leases and queue retention). The new value
-  becomes visible only when the transaction commits, and writers take the
-  counter's lock in commit order. On PostgreSQL a transaction with a `page`
-  runs at REPEATABLE READ, so the revision and every row range of the page
-  come from one snapshot: a page that reports revision N holds exactly what
-  was committed up to N. A caller keeps the revision of the first page and
-  rejects the paging when a later page reports a different one. A write that
-  commits after a page's snapshot gives the next page a larger revision, so a
-  changed space is never reported as unchanged. Queue claims and settles move
-  it too, so a space whose queues are active moves it constantly. Because the
-  counter is one row per space, writing transactions of a space serialize on
-  it for the length of their commit.
+  counter row of the space that each committing transaction which writes
+  advances once, last: after every statement of every program and after the
+  request records of the transaction, when it has nothing left to run
+  (`insert`, `update`, `delete`, `claim`, `settle`, `renew`, and the sweep of
+  queue leases and queue retention). A program that writes, or a batch with
+  a writing program that did not reject or fail, moves it by one however many
+  statements and programs write; a rejected or failed program moves nothing.
+  The new value becomes visible only when the transaction commits, and
+  writers take the counter's lock in commit order. On PostgreSQL a
+  transaction with a `page` runs at REPEATABLE READ, so the revision and
+  every row range of the page come from one snapshot: a page that reports
+  revision N holds exactly what was committed up to N. On Turso the space has
+  one writer, and the counter is written with the transaction's commit.
+  A caller keeps the revision of the first page and rejects the paging when a
+  later page reports a different one. A write that commits after a page's
+  snapshot gives the next page a larger revision, so a changed space is never
+  reported as unchanged.
+  **A page inside a writing transaction** reads the transaction's own rows,
+  and the transaction has not moved the revision yet. It is defined to report
+  the *pending revision*: the committed revision plus one, the value the
+  transaction publishes if it commits. This holds for a page after a write in
+  its program, and for a page of a batch after a program of the batch that
+  wrote; the response is only a result if its program committed (a rejected
+  program reports no results). A page that comes before every write of its
+  transaction reports the committed revision, and the commit then supersedes
+  it: a cursor taken from it is stale, never wrong. A write after a page
+  that reported a pending revision is refused, as `Error::Invalid` for that
+  program (`a write after a page that read a pending revision`): the page
+  would not hold it while its revision already stood for it. Put the writes
+  first, or page in another program.
+  Queue claims and settles move it too, so a space whose queues are active
+  moves it constantly. The counter is one number for the whole space, not
+  one per queue or table: a write to any object, related to the paged one or
+  not, moves it, so a paging consumer sees a changed revision far more often
+  than its own audience changes, and treats that as "start again", not as
+  "something it reads changed". Because the counter is one row per space,
+  writing transactions of a space serialize on it for the length of their
+  commit.
   A PostgreSQL role that runs programs needs `SELECT` and `UPDATE` on the
-  space's `fw_revision` table, like its other space tables.
+  space's `fw_revision` table, like its other space tables, and no more.
+  **Upgrading a PostgreSQL deployment.** A space made before the counter has
+  no `fw_revision`, so its first `page` and its first write fail, and a role
+  granted the space's tables one by one has no grant on a table made later.
+  Before the new build takes traffic, call
+  `fireweed_postgres::upgrade_revision(client, runtime_roles)` as the role
+  that owns the space schemas, and again after an `apply_schema` that adds a
+  space or changes a pre-counter one. For every space it creates the counter
+  if it is missing and seeds it at 0, and grants `SELECT` and `UPDATE` on it
+  (not `INSERT`) to each runtime role; it changes no schema version, and a
+  repeat leaves a counter and its grants as they are. A Turso space needs
+  nothing: opened after an upgrade, a space without the counter reads 0 and
+  starts it on its first committed write.
+  **What a consumer still has to build.** The revision is a space-wide
+  fact; it is not a cursor. Fireweed does not tie a revision to a query, a
+  position, or the audience a caller means (the `where` and order of a
+  page, and the set of stops it pages with); a consumer that wants a
+  cursor stores and checks those itself. The ordered table API and the
+  propagation of a table's revision to a consumer are not part of this
+  contract (Snorri). The binding layer that ties query, position and the
+  audience/stops pair to a cursor and maps a stale one to a 409
+  `audience_changed` belongs to the consumer's service (Cayce).
 
 `StatementResult::Page { rows, revision }` decodes the result in Rust. A
 `page` is not valid in a declared `read`.

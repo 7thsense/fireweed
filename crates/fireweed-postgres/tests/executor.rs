@@ -1755,12 +1755,16 @@ async fn page_reads_in_one_repeatable_read_snapshot() {
     .unwrap();
 }
 
-/// The page statement is planned as an ordered index scan with no sort, at a
-/// size where the planner could have chosen otherwise: 20,000 rows, in every
-/// segment of the seek (rows after the key among the non-null values, and
-/// the null rows). `enable_seqscan = off` only discourages a sequential scan,
-/// so this is the proof that the plan the page statement gets reads the
-/// index in order and stops at the limit.
+/// The planner reads an ordered index scan with no sort for statements of
+/// the shape the page executor emits, at a size where it could have chosen
+/// otherwise: 20,000 rows, in every segment of the seek (rows after the key
+/// among the non-null values, and the null rows). The statements here are
+/// written by hand with literal values, and not the executor's own
+/// parameterized text, and run under `enable_seqscan = off`, which the
+/// executor's transaction also sets but which only discourages a sequential
+/// scan. So this shows the planner can and does take the index in order for
+/// that shape; it does not prove the plan of every statement the executor
+/// emits, which the planner chooses (API-008 §Seek paging says so).
 #[tokio::test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn page_plan_is_an_ordered_index_scan_without_a_sort() {
@@ -1948,4 +1952,378 @@ async fn read_page(c: &mut Client, sp: &str, page: &Program) -> (usize, i64) {
 async fn run_doc(c: &mut Client, sp: &str, doc: String) -> Response {
     let p: Program = from_yaml(&doc).unwrap();
     fireweed_postgres::execute(c, "t", sp, &p).await.unwrap()
+}
+
+/// The revision moves once per committing transaction, and last: after every
+/// program of a batch and after every request record it writes, so no page
+/// of the transaction and no later program can read it moved. Observed
+/// through row triggers that log the order of the updates.
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn the_revision_moves_once_and_after_the_request_records() {
+    let pg = Pg::require();
+    let (mut c, conn) = tokio_postgres::connect(&pg.url, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let sp = space("page-order");
+    let s: Schema = from_yaml(
+        "version: 1\nqueues:\n  jobs:\n    max_attempts: 2\n    fields:\n      rank: {type: int, index: true}\n",
+    )
+    .unwrap();
+    fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
+        .await
+        .unwrap();
+    let schema: String = c
+        .query_one(
+            "SELECT 'fws_' || id FROM fireweed.spaces WHERE tenant = 't' AND space = $1",
+            &[&sp],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let log = format!("public.fw_order_{}", schema.trim_start_matches("fws_"));
+    c.batch_execute(&format!(
+        "CREATE TABLE {log} (seq bigserial, what text);
+         CREATE FUNCTION {log}_f() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO {log} (what) VALUES (TG_ARGV[0]); RETURN NULL; END $$;
+         CREATE TRIGGER fw_log AFTER UPDATE ON \"{schema}\".fw_requests
+           FOR EACH ROW EXECUTE FUNCTION {log}_f('request');
+         CREATE TRIGGER fw_log AFTER UPDATE ON \"{schema}\".fw_revision
+           FOR EACH ROW EXECUTE FUNCTION {log}_f('revision');
+         CREATE TRIGGER fw_log AFTER INSERT ON \"{schema}\".q_jobs
+           FOR EACH STATEMENT EXECUTE FUNCTION {log}_f('rows');"
+    ))
+    .await
+    .unwrap();
+    let at: String = c
+        .query_one("SELECT to_json(now()) #>> '{}'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let write = |id: &str, rank: i32| -> Program {
+        from_yaml(&format!(
+            "request_id: {id}\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: jobs, rows: [{{key: {id}, rank: {rank}}}]}}\n"
+        ))
+        .unwrap()
+    };
+    let page: Program = from_yaml(
+        "statements:\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 10}\n",
+    )
+    .unwrap();
+
+    // One program, one request record: rows, record, then the revision.
+    fireweed_postgres::execute(&mut c, "t", &sp, &write("one", 1))
+        .await
+        .unwrap();
+    assert_eq!(log_order(&c, &log).await, ["rows", "request", "revision"]);
+
+    // A batch of two writers and a page: the revision moves once, at the end.
+    let out = fireweed_postgres::execute_batch(
+        &mut c,
+        "t",
+        &sp,
+        &[write("two", 2), write("three", 3), page.clone()],
+    )
+    .await
+    .unwrap();
+    assert!(out.iter().all(Result::is_ok));
+    assert_eq!(
+        log_order(&c, &log).await,
+        ["rows", "request", "rows", "request", "revision"]
+    );
+    let seen = out[2].as_ref().unwrap();
+    assert_eq!(seen.results[0]["rows"].as_array().unwrap().len(), 3);
+    let (_, committed) = read_page(&mut c, &sp, &page).await;
+    assert_eq!(
+        seen.results[0]["revision"].as_i64().unwrap(),
+        committed,
+        "the page in the batch reported the revision the batch published"
+    );
+
+    // A batch where one program fails after its statements: still one move.
+    let bad = write("bad", 4);
+    let clash: Program = from_yaml(&format!(
+        "request_id: clash\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: jobs, rows: [{{key: one, rank: 1}}], on_conflict: reject}}\n"
+    ))
+    .unwrap();
+    let out = fireweed_postgres::execute_batch(&mut c, "t", &sp, &[clash, bad])
+        .await
+        .unwrap();
+    assert_eq!(out[0].as_ref().unwrap().status, Status::Rejected);
+    assert_eq!(out[1].as_ref().unwrap().status, Status::Committed);
+    let moves = log_order(&c, &log)
+        .await
+        .iter()
+        .filter(|w| *w == "revision")
+        .count();
+    assert_eq!(moves, 1);
+
+    // Only rejected programs: no move at all.
+    let clash2: Program = from_yaml(&format!(
+        "request_id: clash2\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: jobs, rows: [{{key: one, rank: 1}}], on_conflict: reject}}\n"
+    ))
+    .unwrap();
+    fireweed_postgres::execute_batch(&mut c, "t", &sp, &[clash2])
+        .await
+        .unwrap();
+    assert!(!log_order(&c, &log).await.iter().any(|w| w == "revision"));
+    c.batch_execute(&format!(
+        "DROP TABLE {log}; DROP FUNCTION {log}_f() CASCADE"
+    ))
+    .await
+    .ok();
+}
+
+/// A space made before the revision counter, under a runtime role granted its
+/// tables one by one. Before the migration its first page and its first write
+/// fail; `upgrade_revision` creates and seeds the counter and grants the role
+/// `SELECT` and `UPDATE` on it (not `INSERT`), changes no schema version,
+/// leaves rows and the counter as they are on a repeat, and from then on a
+/// rejected program changes neither rows nor revision and a commit moves the
+/// revision by one.
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn upgrade_revision_serves_a_pre_counter_space_under_a_restricted_role() {
+    let pg = Pg::require();
+    let url = pg.url.clone();
+    let (mut admin, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    // Reads the migration's effects without borrowing the owner's connection.
+    let (obs, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let s: Schema = from_yaml(
+        "version: 1\nqueues:\n  jobs:\n    max_attempts: 2\n    fields:\n      rank: {type: int, index: true}\n",
+    )
+    .unwrap();
+    let credentials = admin
+        .query_one(
+            "SELECT pg_catalog.replace(pg_catalog.gen_random_uuid()::text, '-', ''), \
+             pg_catalog.gen_random_uuid()::text",
+            &[],
+        )
+        .await
+        .unwrap();
+    let role = format!("fw_rev_{}", credentials.get::<_, &str>(0));
+    let password: String = credentials.get::<_, &str>(1).to_owned();
+    admin
+        .batch_execute(&format!("CREATE ROLE {role} LOGIN PASSWORD '{password}'"))
+        .await
+        .unwrap();
+
+    // Two pre-counter spaces with data: one met by a page, one by a write.
+    let mut spaces = vec![];
+    for tag in ["upgrade-page-first", "upgrade-write-first"] {
+        let sp = space(tag);
+        fireweed_postgres::apply_schema(&mut admin, "t", &sp, &s, None)
+            .await
+            .unwrap();
+        let at: String = admin
+            .query_one("SELECT to_json(now()) #>> '{}'", &[])
+            .await
+            .unwrap()
+            .get(0);
+        run_doc(&mut admin, &sp, format!(
+            "request_id: seed\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: jobs, rows: [{{key: a, rank: 1}}, {{key: b, rank: 2}}]}}\n"
+        ))
+        .await;
+        let id: i64 = admin
+            .query_one(
+                "SELECT id FROM fireweed.spaces WHERE tenant = 't' AND space = $1",
+                &[&sp],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        // The old layout: no counter, and grants as the old build needed.
+        admin
+            .batch_execute(&format!(
+                "DROP TABLE fws_{id}.fw_revision; \
+                 GRANT USAGE ON SCHEMA fws_{id} TO {role}; \
+                 GRANT SELECT, INSERT, UPDATE ON fws_{id}.fw_requests, fws_{id}.q_jobs TO {role}; \
+                 GRANT USAGE ON SEQUENCE fws_{id}.q_jobs_id_seq, fws_{id}.fw_versions TO {role};"
+            ))
+            .await
+            .unwrap();
+        spaces.push((sp, id, at));
+    }
+    admin
+        .batch_execute(&format!(
+            "GRANT USAGE ON SCHEMA fireweed TO {role}; GRANT SELECT ON fireweed.spaces TO {role}"
+        ))
+        .await
+        .unwrap();
+    let version_of = |sp: String| {
+        let admin = &obs;
+        async move {
+            admin
+                .query_one(
+                    "SELECT version FROM fireweed.spaces WHERE tenant = 't' AND space = $1",
+                    &[&sp],
+                )
+                .await
+                .unwrap()
+                .get::<_, i64>(0)
+        }
+    };
+    let mut cfg: tokio_postgres::Config = url.parse().unwrap();
+    cfg.user(&role).password(&password);
+    let (mut c, conn) = cfg.connect(NoTls).await.expect("connect as the role");
+    tokio::spawn(conn);
+    let page: Program = from_yaml(
+        "statements:\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 10}\n",
+    )
+    .unwrap();
+
+    // Before the migration, a page and a write both fail.
+    let (sp_page, id_page, at_page) = spaces[0].clone();
+    let (sp_write, id_write, at_write) = spaces[1].clone();
+    assert!(
+        fireweed_postgres::execute(&mut c, "t", &sp_page, &page)
+            .await
+            .is_err()
+    );
+    let write = |at: &str, id: &str, rank: i32| -> Program {
+        from_yaml(&format!(
+            "request_id: {id}\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: jobs, rows: [{{key: {id}, rank: {rank}}}]}}\n"
+        ))
+        .unwrap()
+    };
+    assert!(
+        fireweed_postgres::execute(&mut c, "t", &sp_write, &write(&at_write, "w0", 3))
+            .await
+            .is_err()
+    );
+    let versions = [
+        version_of(sp_page.clone()).await,
+        version_of(sp_write.clone()).await,
+    ];
+
+    // The migration, as the owner, before traffic.
+    let first = fireweed_postgres::upgrade_revision(&mut admin, &[role.as_str()])
+        .await
+        .unwrap();
+    assert!(
+        first.created >= 2 && first.spaces >= first.created,
+        "{first:?}"
+    );
+    assert_eq!(
+        [
+            version_of(sp_page.clone()).await,
+            version_of(sp_write.clone()).await
+        ],
+        versions,
+        "no schema version moved"
+    );
+    let privileges: Vec<bool> = {
+        let mut v = vec![];
+        for p in ["SELECT", "UPDATE", "INSERT", "DELETE"] {
+            v.push(
+                obs.query_one(
+                    &format!(
+                        "SELECT has_table_privilege('{role}', 'fws_{id_page}.fw_revision', '{p}')"
+                    ),
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0),
+            );
+        }
+        v
+    };
+    assert_eq!(privileges, [true, true, false, false]);
+    let counter = |schema: String| {
+        let admin = &obs;
+        async move {
+            admin
+                .query_one(&format!("SELECT n FROM \"{schema}\".fw_revision"), &[])
+                .await
+                .unwrap()
+                .get::<_, i64>(0)
+        }
+    };
+    assert_eq!(counter(format!("fws_{id_page}")).await, 0);
+
+    // Page first: the rows are as they were, at revision 0.
+    let r = fireweed_postgres::execute(&mut c, "t", &sp_page, &page)
+        .await
+        .unwrap();
+    assert_eq!(r.results[0]["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(r.results[0]["revision"].as_i64(), Some(0));
+    // A rejection changes neither rows nor revision.
+    let reject: Program = from_yaml(&format!(
+        "request_id: rej\nissued_at: \"{at_page}\"\nstatements:\n  - insert: {{into: jobs, rows: [{{key: n, rank: 0}}]}}\n  - insert: {{into: jobs, rows: [{{key: a, rank: 1}}], on_conflict: reject}}\n"
+    ))
+    .unwrap();
+    let rej = fireweed_postgres::execute(&mut c, "t", &sp_page, &reject)
+        .await
+        .unwrap();
+    assert_eq!(rej.status, Status::Rejected);
+    let r = fireweed_postgres::execute(&mut c, "t", &sp_page, &page)
+        .await
+        .unwrap();
+    assert_eq!(r.results[0]["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(r.results[0]["revision"].as_i64(), Some(0));
+    // A commit moves it by one.
+    fireweed_postgres::execute(&mut c, "t", &sp_page, &write(&at_page, "w1", 3))
+        .await
+        .unwrap();
+    let r = fireweed_postgres::execute(&mut c, "t", &sp_page, &page)
+        .await
+        .unwrap();
+    assert_eq!(r.results[0]["rows"].as_array().unwrap().len(), 3);
+    assert_eq!(r.results[0]["revision"].as_i64(), Some(1));
+
+    // Write first, on the other space: the commit is the first thing met.
+    let wf = fireweed_postgres::execute(&mut c, "t", &sp_write, &write(&at_write, "w0", 3))
+        .await
+        .unwrap();
+    assert_eq!(wf.status, Status::Committed);
+    assert_eq!(counter(format!("fws_{id_write}")).await, 1);
+    let rej2: Program = from_yaml(&format!(
+        "request_id: rej2\nissued_at: \"{at_write}\"\nstatements:\n  - insert: {{into: jobs, rows: [{{key: m, rank: 0}}]}}\n  - insert: {{into: jobs, rows: [{{key: a, rank: 1}}], on_conflict: reject}}\n"
+    ))
+    .unwrap();
+    assert_eq!(
+        fireweed_postgres::execute(&mut c, "t", &sp_write, &rej2)
+            .await
+            .unwrap()
+            .status,
+        Status::Rejected
+    );
+    assert_eq!(counter(format!("fws_{id_write}")).await, 1);
+
+    // A repeat preserves the counter and the grants, and creates nothing.
+    let again = fireweed_postgres::upgrade_revision(&mut admin, &[role.as_str()])
+        .await
+        .unwrap();
+    assert_eq!(again.created, 0, "{again:?}");
+    assert_eq!(counter(format!("fws_{id_page}")).await, 1);
+    assert_eq!(counter(format!("fws_{id_write}")).await, 1);
+    let r = fireweed_postgres::execute(&mut c, "t", &sp_page, &page)
+        .await
+        .unwrap();
+    assert_eq!(r.results[0]["revision"].as_i64(), Some(1));
+
+    // A role that is not there is refused, and nothing is changed.
+    let nobody = fireweed_postgres::upgrade_revision(&mut admin, &["fw_no_such_role"]).await;
+    assert!(
+        matches!(nobody, Err(fireweed_dsl::Error::Invalid(_))),
+        "{nobody:?}"
+    );
+
+    drop(c);
+    admin
+        .batch_execute(&format!("DROP OWNED BY {role}; DROP ROLE {role}"))
+        .await
+        .unwrap();
+}
+
+/// The updates the order triggers logged since the last call, in order.
+async fn log_order(c: &Client, log: &str) -> Vec<String> {
+    let rows = c
+        .query(&format!("SELECT what FROM {log} ORDER BY seq"), &[])
+        .await
+        .unwrap();
+    c.batch_execute(&format!("TRUNCATE {log}")).await.unwrap();
+    rows.iter().map(|r| r.get::<_, String>(0)).collect()
 }

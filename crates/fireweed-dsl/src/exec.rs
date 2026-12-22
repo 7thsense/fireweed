@@ -8,7 +8,10 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use crate::check::{QueueObj, RStatement, Resolved};
-use crate::{Durability, Expect, FieldType, OnUnmet, RejectReason, Rejection, Response, Status};
+use crate::{
+    Durability, Error, Expect, FieldType, OnUnmet, Program, RejectReason, Rejection, Response,
+    Result, Statement, Status,
+};
 
 /// The system columns a claimed item reports (API-008 §claim), besides its
 /// lease token and its declared fields.
@@ -142,5 +145,64 @@ pub fn rehydrate_claim(result: &mut Value, mut current: BTreeMap<i64, Value>) {
             v["token"] = it["token"].clone();
             *it = v;
         }
+    }
+}
+
+/// What one transaction has done so far, as far as its pages are concerned
+/// (API-008 §Seek paging). A transaction moves the space revision once, last,
+/// when it commits with a write; a page that runs inside it reads the revision
+/// that was committed before the transaction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TxPages {
+    /// A write has run earlier in the transaction (a program of a batch that
+    /// committed its statements, or an earlier statement of this program), so
+    /// the transaction's commit will publish a new revision.
+    pub wrote: bool,
+    /// A page has already reported that new, pending revision.
+    pub pending_page: bool,
+}
+
+/// Plans the pages of `p`, which runs in a transaction that is in state
+/// `before`. The first value holds, for each statement, true for a `page`
+/// that must report the pending revision: the committed revision plus one,
+/// the value this transaction publishes if it commits, because the page reads
+/// rows the transaction itself wrote. The second is the transaction's state
+/// once `p` has run.
+///
+/// A write after a page that reported the pending revision is refused: the
+/// page's rows would miss it while the revision it carries would already
+/// stand for it, and a later page could not tell. A page that comes before
+/// every write reports the committed revision, so the commit makes it stale
+/// rather than wrong.
+pub fn plan_pages(p: &Program, before: TxPages) -> Result<(Vec<bool>, TxPages)> {
+    let mut state = before;
+    let mut pending = Vec::with_capacity(p.statements.len());
+    for (i, st) in p.statements.iter().enumerate() {
+        if st.writes() {
+            if state.pending_page {
+                return Err(Error::Invalid(format!(
+                    "statement {i}: a write after a page that read a pending revision; \
+                     put the writes first, or page in another program (API-008 §Seek paging)"
+                )));
+            }
+            state.wrote = true;
+        }
+        let page = matches!(st, Statement::Page(_));
+        pending.push(page && state.wrote);
+        state.pending_page |= page && state.wrote;
+    }
+    Ok((pending, state))
+}
+
+/// A page's result with its revision moved to the pending one.
+pub fn pending_revision(outcome: StatementOutcome) -> StatementOutcome {
+    match outcome {
+        StatementOutcome::Done(mut v) => {
+            if let Some(n) = v["revision"].as_i64() {
+                v["revision"] = json!(n + 1);
+            }
+            StatementOutcome::Done(v)
+        }
+        other => other,
     }
 }

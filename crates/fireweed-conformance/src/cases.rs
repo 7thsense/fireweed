@@ -4953,6 +4953,24 @@ pub fn two_connection_paging_detects_commits_and_removals_not_rollbacks<E: Harne
         "a commit is detectable on the next page: {r1} then {r3}"
     );
     assert_eq!(three.len(), 2);
+    // And the row it reads is the committed one: after the (rank 2, b) key,
+    // rank 3 holds `c` (seen on the rolled-back arm's page) and then the new
+    // row, whose id is the newest of the space.
+    let seen: Vec<i64> = one
+        .iter()
+        .chain(&two)
+        .map(|r| r["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(
+        three[0], two[0],
+        "the earlier row of rank 3 is where it was"
+    );
+    assert_eq!(three[1]["rank"].as_i64(), Some(3), "the new row has rank 3");
+    let new_id = three[1]["id"].as_i64().unwrap();
+    assert!(
+        seen.iter().all(|id| *id < new_id),
+        "the new row is a row not seen before: {new_id} among {seen:?}"
+    );
 
     // (c) a retention removal.
     reader.set_now(Some("2030-01-01T00:00:00Z"));
@@ -4988,4 +5006,323 @@ pub fn two_connection_paging_detects_commits_and_removals_not_rollbacks<E: Harne
     assert!(r5 > r4, "a removal invalidates the paging: {r4} then {r5}");
     assert!(left.is_empty());
     reader.set_now(None);
+}
+
+fn revision_of<C: Conn>(c: &mut C, sp: &str) -> (Vec<Value>, i64) {
+    page_of(
+        &run(
+            c,
+            sp,
+            "statements:\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 100}\n",
+        ),
+        0,
+    )
+}
+
+/// A page inside a writing program reports the pending revision: the
+/// revision its transaction publishes if it commits, one more than the
+/// committed one, because it reads the rows the program wrote. A page before
+/// every write reports the committed revision, which the commit then
+/// supersedes. A write after a page that read the pending revision is
+/// refused (API-008 §Seek paging).
+pub fn page_in_a_writing_program_reports_the_pending_revision<E: Harness>(e: &E) {
+    let (mut c, sp) = audience_setup(e, "page-pending-rev");
+    run(
+        &mut c,
+        &sp,
+        "request_id: pr-seed\nstatements:\n  - insert: {into: jobs, rows: [{key: a, rank: 1}, {key: b, rank: 2}]}\n",
+    );
+    let (_, r0) = revision_of(&mut c, &sp);
+
+    // A write, then a page: the page holds the write and the new revision.
+    let r = run(
+        &mut c,
+        &sp,
+        "request_id: pr-wp\nstatements:\n  - insert: {into: jobs, rows: [{key: c, rank: 3}]}\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 100}\n",
+    );
+    let (inside, rev) = page_of(&r, 1);
+    assert_eq!(inside.len(), 3, "the page reads the program's own row");
+    assert_eq!(rev, r0 + 1, "and reports the revision it will publish");
+    let (after, r1) = revision_of(&mut c, &sp);
+    assert_eq!(r1, r0 + 1, "which is the committed one");
+    assert_eq!(after, inside, "over the same rows");
+
+    // A page, then a write: the page holds the old rows and the old revision;
+    // the commit moves the revision, so a cursor from it is stale, never wrong.
+    let r = run(
+        &mut c,
+        &sp,
+        "request_id: pr-pw\nstatements:\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 100}\n  - insert: {into: jobs, rows: [{key: d, rank: 4}]}\n",
+    );
+    let (inside, rev) = page_of(&r, 0);
+    assert_eq!((inside.len(), rev), (3, r1));
+    let (_, r2) = revision_of(&mut c, &sp);
+    assert_eq!(r2, r1 + 1, "the program moved it once");
+
+    // Several writing statements move it once.
+    run(
+        &mut c,
+        &sp,
+        "request_id: pr-many\nstatements:\n  - insert: {into: jobs, rows: [{key: e, rank: 5}]}\n  - insert: {into: jobs, rows: [{key: f, rank: 6}]}\n  - delete: {target: jobs, keys: [e]}\n",
+    );
+    let (_, r3) = revision_of(&mut c, &sp);
+    assert_eq!(r3, r2 + 1);
+
+    // A write after a pending page is refused, and nothing of it is kept.
+    let refused = try_run(
+        &mut c,
+        &sp,
+        "request_id: pr-wpw\nstatements:\n  - insert: {into: jobs, rows: [{key: g, rank: 7}]}\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 100}\n  - insert: {into: jobs, rows: [{key: h, rank: 8}]}\n",
+    );
+    assert!(
+        matches!(&refused, Err(Error::Invalid(m)) if m.contains("pending revision")),
+        "{refused:?}"
+    );
+    let (rows_now, r4) = revision_of(&mut c, &sp);
+    assert_eq!(r4, r3, "a refused program changes nothing");
+    assert!(rows_now.iter().all(|r| r["rank"] != 7 && r["rank"] != 8));
+
+    // A rejected program publishes nothing, and its page is void.
+    let rej = run(
+        &mut c,
+        &sp,
+        "request_id: pr-rej\nstatements:\n  - insert: {into: jobs, rows: [{key: i, rank: 9}]}\n  - insert: {into: jobs, rows: [{key: a, rank: 1}], on_conflict: reject}\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 100}\n",
+    );
+    assert_eq!(rej.status, Status::Rejected);
+    assert_eq!(revision_of(&mut c, &sp).1, r3);
+}
+
+/// A batch is one transaction: the revision moves once, after every program
+/// and request record of it, and only if a program's writes survived. A page
+/// program after a writer reports the pending revision; a writer after such
+/// a page is refused for that program alone.
+pub fn a_batch_moves_the_revision_once_and_last<E: Harness>(e: &E) {
+    let (mut c, sp) = audience_setup(e, "page-batch-rev");
+    run(
+        &mut c,
+        &sp,
+        "request_id: br-seed\nstatements:\n  - insert: {into: jobs, rows: [{key: a, rank: 1}]}\n",
+    );
+    let (_, r0) = revision_of(&mut c, &sp);
+    let prog = |doc: &str, c: &mut E::Conn| program(c, &sp, doc);
+    let write = |key: &str, rank: i32| {
+        format!(
+            "request_id: br-{key}\nstatements:\n  - insert: {{into: jobs, rows: [{{key: {key}, rank: {rank}}}]}}\n"
+        )
+    };
+    let page = "statements:\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 100}\n";
+
+    // Two writers and a page after them: one move, and the page says so.
+    let batch = vec![
+        prog(&write("b", 2), &mut c),
+        prog(&write("c", 3), &mut c),
+        prog(page, &mut c),
+    ];
+    let out = c.execute_batch(TENANT, &sp, &batch).unwrap();
+    let seen = out[2].as_ref().unwrap();
+    let (rows, rev) = page_of(seen, 0);
+    assert_eq!(rows.len(), 3, "the page reads the batch's writes");
+    assert_eq!(rev, r0 + 1, "and the revision the batch publishes");
+    let (_, r1) = revision_of(&mut c, &sp);
+    assert_eq!(r1, r0 + 1, "two writing programs moved it once");
+
+    // A page before the writers reads the committed revision.
+    let batch = vec![
+        prog(page, &mut c),
+        prog(&write("d", 4), &mut c),
+        prog(&write("e", 5), &mut c),
+    ];
+    let out = c.execute_batch(TENANT, &sp, &batch).unwrap();
+    let (rows, rev) = page_of(out[0].as_ref().unwrap(), 0);
+    assert_eq!((rows.len(), rev), (3, r1));
+    let (_, r2) = revision_of(&mut c, &sp);
+    assert_eq!(r2, r1 + 1);
+
+    // A writer after a pending page is refused; the others commit, once.
+    let batch = vec![
+        prog(&write("f", 6), &mut c),
+        prog(page, &mut c),
+        prog(&write("g", 7), &mut c),
+    ];
+    let out = c.execute_batch(TENANT, &sp, &batch).unwrap();
+    assert!(out[0].is_ok() && out[1].is_ok());
+    assert!(
+        matches!(&out[2], Err(Error::Invalid(m)) if m.contains("pending revision")),
+        "{:?}",
+        out[2]
+    );
+    let (rows, r3) = revision_of(&mut c, &sp);
+    assert_eq!(r3, r2 + 1);
+    assert!(rows.iter().any(|r| r["rank"] == 6) && rows.iter().all(|r| r["rank"] != 7));
+
+    // Only rejected writers: nothing moves.
+    let rejects = |key: &str| {
+        format!(
+            "request_id: br-rej-{key}\nstatements:\n  - insert: {{into: jobs, rows: [{{key: {key}, rank: 0}}]}}\n  - insert: {{into: jobs, rows: [{{key: a, rank: 1}}], on_conflict: reject}}\n"
+        )
+    };
+    let batch = vec![prog(&rejects("x"), &mut c), prog(&rejects("y"), &mut c)];
+    let out = c.execute_batch(TENANT, &sp, &batch).unwrap();
+    assert!(
+        out.iter()
+            .all(|r| r.as_ref().unwrap().status == Status::Rejected)
+    );
+    assert_eq!(revision_of(&mut c, &sp).1, r3);
+
+    // A rejected writer beside a committed one: one move, no rows of the first.
+    let batch = vec![prog(&rejects("z"), &mut c), prog(&write("h", 8), &mut c)];
+    c.execute_batch(TENANT, &sp, &batch).unwrap();
+    let (rows, r4) = revision_of(&mut c, &sp);
+    assert_eq!(r4, r3 + 1);
+    assert!(rows.iter().all(|r| r["rank"] != 0));
+}
+
+/// A page's membership may not turn on the clock: the revision moves only
+/// with writes, so a `where` that reads `now`, a queue's effective `state`,
+/// or an expiring table through a lookup is refused (API-008 §Seek paging).
+/// The same predicates still run in a `select`.
+pub fn page_refuses_a_where_that_turns_on_the_clock<E: Harness>(e: &E) {
+    let (mut c, sp) = audience_setup(e, "page-clock");
+    let page = |c: &mut E::Conn, page: &str| {
+        try_run(c, &sp, &format!("statements:\n  - page: {{{page}}}\n"))
+    };
+    for (what, page_doc) in [
+        (
+            "queue state",
+            "from: jobs, where: {and: [{eq: [rank, 1]}, {ne: [state, leased]}]}, fields: [id, rank], order_by: [{field: rank}], limit: 5",
+        ),
+        (
+            "queue state, negated",
+            "from: jobs, where: {and: [{eq: [rank, 1]}, {not: {eq: [state, leased]}}]}, fields: [id, rank], order_by: [{field: rank}], limit: 5",
+        ),
+        (
+            "now",
+            "from: jobs, where: {and: [{eq: [rank, 1]}, {lt: [due_at, {now: {}}]}]}, fields: [id, rank], order_by: [{field: rank}], limit: 5",
+        ),
+        (
+            "now with an offset",
+            "from: members, where: {and: [{eq: [domain, x]}, {gt: [created_at, {now: -1h}]}]}, fields: [id, domain], order_by: [{field: domain}], limit: 5",
+        ),
+        (
+            "a lookup into an expiring table",
+            "from: members, where: {and: [{eq: [domain, x]}, {exists: {in: sessions, match: {owner: {field: email}}}}]}, fields: [id, domain], order_by: [{field: domain}], limit: 5",
+        ),
+        (
+            "a negated lookup into an expiring table",
+            "from: members, where: {and: [{eq: [domain, x]}, {not: {exists: {in: sessions, match: {owner: {field: email}}}}}]}, fields: [id, domain], order_by: [{field: domain}], limit: 5",
+        ),
+        (
+            "a lookup that reads a queue's state",
+            "from: members, where: {and: [{eq: [domain, x]}, {exists: {in: jobs, match: {key: {field: email}}, where: {eq: [state, pending]}}}]}, fields: [id, domain], order_by: [{field: domain}], limit: 5",
+        ),
+    ] {
+        let r = page(&mut c, page_doc);
+        assert!(
+            matches!(&r, Err(Error::Invalid(m)) if m.contains("clock")),
+            "{what}: {r:?}"
+        );
+    }
+    // Lookups into objects whose rows stay put are served.
+    for page_doc in [
+        "from: members, where: {and: [{eq: [domain, x]}, {exists: {in: mailbox, match: {domain: {field: domain}}}}]}, fields: [id, domain], order_by: [{field: domain}], limit: 5",
+        "from: jobs, where: {and: [{eq: [rank, 1]}, {gt: [attempts, 0]}]}, fields: [id, rank], order_by: [{field: rank}], limit: 5",
+    ] {
+        let r = page(&mut c, page_doc);
+        assert!(r.is_ok(), "{page_doc}: {r:?}");
+    }
+    // The same clock-driven predicates are fine where nothing is paged.
+    for select in [
+        "from: jobs, where: {and: [{eq: [rank, 1]}, {eq: [state, pending]}]}, fields: [id], limit: 5",
+        "from: members, where: {and: [{eq: [domain, x]}, {exists: {in: sessions, match: {owner: {field: email}}}}]}, fields: [id], limit: 5",
+    ] {
+        let r = try_run(
+            &mut c,
+            &sp,
+            &format!("statements:\n  - select: {{{select}}}\n"),
+        );
+        assert!(r.is_ok(), "{select}: {r:?}");
+    }
+}
+
+/// The order is judged first for every shape of a page: an order no index
+/// serves is `unservable_order` whatever else is wrong, including empty or
+/// unknown `fields`, a `where` that does not resolve, a bad `limit` and a
+/// malformed position. The same pages with a servable order reach their own
+/// `invalid` errors.
+pub fn page_order_is_judged_before_every_other_fault<E: Harness>(e: &E) {
+    let (mut c, sp) = audience_setup(e, "page-first");
+    let page = |c: &mut E::Conn, page: &str| {
+        try_run(c, &sp, &format!("statements:\n  - page: {{{page}}}\n"))
+    };
+    let faults = [
+        ("empty fields", "fields: []"),
+        ("unknown projected field", "fields: [id, nosuch]"),
+        ("unknown field after the key", "fields: [email, nosuch]"),
+        ("limit zero", "fields: [id], limit: 0"),
+        (
+            "position of the wrong length",
+            "fields: [id], after: [1, 2, 3, 4]",
+        ),
+        (
+            "position of the wrong type",
+            "fields: [id], after: [{x: 1}]",
+        ),
+    ];
+    for (what, fault) in faults {
+        let limit = if fault.contains("limit") {
+            ""
+        } else {
+            ", limit: 5"
+        };
+        // No index holds `note`.
+        let unservable = format!("from: members, {fault}, order_by: [{{field: note}}]{limit}");
+        let r = page(&mut c, &unservable);
+        assert!(matches!(r, Err(Error::UnservableOrder(_))), "{what}: {r:?}");
+        // A table whose rows expire has none either.
+        let unservable = format!("from: sessions, {fault}, order_by: [{{field: id}}]{limit}");
+        let r = page(&mut c, &unservable);
+        assert!(
+            matches!(r, Err(Error::UnservableOrder(_))),
+            "{what}, expiring: {r:?}"
+        );
+        // A servable order reaches the fault itself.
+        let servable = format!("from: members, {fault}, order_by: [{{field: name}}]{limit}");
+        let r = page(&mut c, &servable);
+        assert!(
+            matches!(r, Err(Error::Invalid(_))),
+            "{what}, servable: {r:?}"
+        );
+    }
+    // A `where` that does not resolve, with an order that no index serves.
+    for (what, filter) in [
+        ("unknown field", "{eq: [nosuch, 1]}"),
+        ("no access term", "{eq: [note, x]}"),
+        ("an unknown operand", "{eq: [domain, {field: nosuch}]}"),
+    ] {
+        let r = page(
+            &mut c,
+            &format!(
+                "from: members, where: {filter}, fields: [id], order_by: [{{field: note}}], limit: 5"
+            ),
+        );
+        assert!(matches!(r, Err(Error::UnservableOrder(_))), "{what}: {r:?}");
+        let r = page(
+            &mut c,
+            &format!(
+                "from: members, where: {filter}, fields: [id, name], order_by: [{{field: name}}], limit: 5"
+            ),
+        );
+        assert!(
+            matches!(r, Err(Error::Invalid(_))),
+            "{what}, servable: {r:?}"
+        );
+    }
+    // The where's equality still decides the order's index when the where
+    // fails later: `domain` leads the stored index on members, so ordering
+    // by `name` under it has no index, however wrong the rest of the where.
+    let r = page(
+        &mut c,
+        "from: members, where: {and: [{eq: [domain, x]}, {eq: [nosuch, 1]}]}, fields: [id, name], order_by: [{field: name}], limit: 5",
+    );
+    assert!(matches!(r, Err(Error::UnservableOrder(_))), "{r:?}");
 }

@@ -10,10 +10,24 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 - `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`: added the `page` statement, a
   keyset page of rows after a key tuple in a total order (the `order_by` fields, then the row
-  `id`), with a cost that does not grow with depth. A page returns `{rows, revision}`, the space
-  version counter read in the same transaction. An order no stored index serves as an ordered
-  seek is refused with `Error::UnservableOrder`. There is no offset. `delete` now advances the
-  space version counter, so deletes move the revision.
+  `id`), with a cost that does not grow with depth. A page returns `{rows, revision}`. An order
+  no stored index serves as an ordered seek is refused with `Error::UnservableOrder`, and the
+  order is judged before every other fault of the page. There is no offset. A page whose
+  `where` reads `now`, a queue's `state`, or an expiring table through a lookup is refused
+  (`Error::Invalid`): its rows would change with the clock while the revision stood still.
+- Release gate, `page` revision. The revision is one counter for the whole space: every
+  committing transaction that writes moves it once, last, whatever it wrote (claims and settles
+  too), so unrelated writes bump it. A page inside a writing transaction reports the pending
+  revision (committed plus one); a write after such a page is refused. On PostgreSQL a page
+  runs at REPEATABLE READ and reads the counter with its rows in one snapshot.
+  **Upgrading PostgreSQL:** before the new build takes traffic, run
+  `fireweed_postgres::upgrade_revision(client, runtime_roles)` as the schema owner. It creates
+  and seeds the counter (`fw_revision`) of every existing space and grants `SELECT` and
+  `UPDATE` on it to the runtime roles; it is idempotent and changes no schema version. Without
+  it, an untouched existing space fails its first page or write. A Turso space needs nothing.
+  Still to come, outside this crate: Snorri's ordered table API and propagation of the
+  revision; Cayce's binding of query, position and the audience/stops pair to a cursor, with a
+  stale cursor mapped to a 409 `audience_changed`.
 - `fireweed-postgres`: `fireweed.json_set` keeps array parents, so patch paths
   can set and append through array elements instead of replacing the array with
   `{}`. An array index past the end appends at the next index, like

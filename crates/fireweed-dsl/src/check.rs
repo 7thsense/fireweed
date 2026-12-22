@@ -451,6 +451,16 @@ pub enum SeekIndex {
     Field(String),
 }
 
+/// A seek order that an index serves.
+struct SeekOrder {
+    /// The order's columns, ending in the unique tiebreak.
+    cols: Vec<Column>,
+    desc: bool,
+    index: SeekIndex,
+    /// The row id was added as the tiebreak.
+    tied: bool,
+}
+
 /// A checked `seek`: the total order, the index that serves it, and the
 /// position to continue after (API-008 §Seek paging).
 #[derive(Clone, Debug, PartialEq)]
@@ -1348,18 +1358,16 @@ impl Ctx<'_> {
         out
     }
 
-    /// Checks a `seek`: one total order whose columns an index serves from
-    /// its first unbound column, in one direction.
-    fn seek(
+    /// Judges the order of a `seek`: one total order whose columns an index
+    /// serves from its first unbound column, in one direction. `bound` holds
+    /// the stored columns the `where` equates. This is the first thing a page
+    /// is judged on, before its fields, filter or position are looked at
+    /// (API-008 §Seek paging), so it reads none of them.
+    fn seek_order(
         &self,
-        after: &Option<Vec<Value>>,
-        output: &Output,
         order_by: &[(String, bool)],
-        filter: Option<&RPred>,
-    ) -> Result<RSeek> {
-        let Output::Fields(fields) = output else {
-            return invalid("page takes fields, not aggregate");
-        };
+        bound: &BTreeSet<String>,
+    ) -> Result<SeekOrder> {
         let Some((_, desc)) = order_by.first() else {
             return invalid("seek needs order_by");
         };
@@ -1388,10 +1396,6 @@ impl Ctx<'_> {
         };
         let names = |cols: &[Column]| cols.iter().map(&physical).collect::<Vec<_>>();
         let indexes = self.seek_indexes();
-        let mut bound = BTreeSet::new();
-        if let Some(p) = filter {
-            eq_bound(p, &mut bound);
-        }
         // An index serves an order when the order is its tail and the
         // columns before the tail are all equated by the filter.
         let tail_of = |ix: &[String], want: &[String]| {
@@ -1448,7 +1452,31 @@ impl Ctx<'_> {
                 }
             )));
         };
-        // The order is servable; what remains is the shape of the request.
+        Ok(SeekOrder {
+            cols,
+            desc,
+            index,
+            tied,
+        })
+    }
+
+    /// Checks the rest of a `seek` once its order is judged: the shape of the
+    /// request.
+    fn seek(
+        &self,
+        judged: SeekOrder,
+        after: &Option<Vec<Value>>,
+        output: &Output,
+    ) -> Result<RSeek> {
+        let SeekOrder {
+            cols,
+            desc,
+            index,
+            tied,
+        } = judged;
+        let Output::Fields(fields) = output else {
+            return invalid("page takes fields, not aggregate");
+        };
         if tied && self.declared().contains_key("id") {
             return invalid("seek orders by the row id as a tiebreak: rename the field id");
         }
@@ -1522,6 +1550,78 @@ fn eq_bound(p: &RPred, out: &mut BTreeSet<String>) {
             });
         }
         _ => {}
+    }
+}
+
+/// Like [`eq_bound`], over a `where` that does not resolve: the stored
+/// columns its top-level conjunction equates to something that is neither a
+/// column, a path nor null. A best reading, used only to judge a page's order
+/// before the `where`'s own fault is reported.
+fn raw_eq_bound(c: &Ctx<'_>, p: &Pred, out: &mut BTreeSet<String>) {
+    match p {
+        Pred::And(ps) => ps.iter().for_each(|p| raw_eq_bound(c, p, out)),
+        Pred::Eq(args) => {
+            let [a, b] = args.as_slice() else { return };
+            let name = match a {
+                Value::String(n) => n.as_str(),
+                Value::Object(m) if m.len() == 1 => match m.get("field").and_then(Value::as_str) {
+                    Some(n) => n,
+                    None => return,
+                },
+                _ => return,
+            };
+            let other_is_value = match b {
+                Value::Null => false,
+                Value::Object(m) => !m.contains_key("field") && !m.contains_key("path"),
+                _ => true,
+            };
+            if let (true, Ok(col)) = (other_is_value, c.column(name)) {
+                out.insert(if col.system {
+                    col.name
+                } else {
+                    format!("f_{}", col.name)
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+/// What in a page's `where` makes its rows change with the clock, if
+/// anything: `now`, a queue's `state` (its effective state turns on lease
+/// expiry), or a lookup into a table whose rows expire. Each can change what
+/// a page holds without any write, so the space revision would not move.
+fn time_driven(p: &RPred, obj: &Obj) -> Option<&'static str> {
+    fn operand(o: &Operand, obj: &Obj) -> Option<&'static str> {
+        match o {
+            Operand::Now(_) => Some("now"),
+            Operand::Column(c) if c.system && c.name == "state" && obj.kind() == Kind::Queue => {
+                Some("a queue's state")
+            }
+            _ => None,
+        }
+    }
+    match p {
+        RPred::And(ps) | RPred::Or(ps) => ps.iter().find_map(|p| time_driven(p, obj)),
+        RPred::Not(b) => time_driven(b, obj),
+        RPred::Cmp(_, a, b) | RPred::Contains(a, b) => operand(a, obj).or_else(|| operand(b, obj)),
+        RPred::In(a, vs) => operand(a, obj).or_else(|| vs.iter().find_map(|v| operand(v, obj))),
+        RPred::IsNull(a) | RPred::NotNull(a) => operand(a, obj),
+        RPred::Exists {
+            obj: inner,
+            matches,
+            filter,
+        } => {
+            if matches!(inner, Obj::Table(t) if t.decl.expire_after_write.is_some()) {
+                return Some("a lookup into a table with expire_after_write");
+            }
+            matches
+                .iter()
+                .find_map(|(c, v)| {
+                    operand(&Operand::Column(c.clone()), inner).or_else(|| operand(v, obj))
+                })
+                .or_else(|| filter.as_ref().and_then(|f| time_driven(f, inner)))
+        }
     }
 }
 
@@ -1979,7 +2079,32 @@ fn resolve_select_after(
     params: &Params,
 ) -> Result<RSelect> {
     let c = ctx(s, &sel.from, params)?;
-    let filter = sel.filter.as_ref().map(|p| c.pred(p)).transpose()?;
+    let filter = sel.filter.as_ref().map(|p| c.pred(p));
+    // A page's order is judged first, before its filter, fields and position
+    // are looked at: an order no index serves is `unservable_order` however
+    // else the page is wrong (API-008 §Seek paging). The filter matters to
+    // it only through the columns it equates.
+    let judged = after
+        .map(|_| {
+            let mut bound = BTreeSet::new();
+            match &filter {
+                Some(Ok(p)) => eq_bound(p, &mut bound),
+                Some(Err(_)) => {
+                    if let Some(p) = &sel.filter {
+                        raw_eq_bound(&c, p, &mut bound);
+                    }
+                }
+                None => {}
+            }
+            let order: Vec<(String, bool)> = sel
+                .order_by
+                .iter()
+                .map(|o| (o.field.clone(), o.desc))
+                .collect();
+            c.seek_order(&order, &bound)
+        })
+        .transpose()?;
+    let filter = filter.transpose()?;
     let output = match (sel.fields.is_empty(), sel.aggregate.is_empty()) {
         (false, true) => {
             if !sel.group_by.is_empty() {
@@ -2019,11 +2144,8 @@ fn resolve_select_after(
         .order_by
         .iter()
         .map(|o| {
-            // A page's order is judged by its seek check, which comes first
-            // for the order's own faults: an order no index serves is
-            // `unservable_order` before projection and type errors apply.
+            // A page's order is already judged, with its columns.
             if after.is_some() {
-                c.column(&o.field)?;
                 return Ok((o.field.clone(), o.desc));
             }
             let Some(col) = output_columns.iter().find(|col| col.name == o.field) else {
@@ -2046,9 +2168,18 @@ fn resolve_select_after(
             Ok((o.field.clone(), o.desc))
         })
         .collect::<Result<_>>()?;
-    let seek = after
-        .map(|after| c.seek(after, &output, &order_by, filter.as_ref()))
+    let seek = judged
+        .zip(after)
+        .map(|(judged, after)| c.seek(judged, after, &output))
         .transpose()?;
+    if seek.is_some()
+        && let Some(why) = filter.as_ref().and_then(|p| time_driven(p, &c.obj))
+    {
+        return invalid(format!(
+            "a page's where can't read {why}: its rows would change with the clock while the \
+             space revision stood still (API-008 §Seek paging)"
+        ));
+    }
     // An access term bounds the rows read. Without one, an aggregate may
     // still run if a single index holds every column it reads. A seek with
     // no `where` reads one index range.

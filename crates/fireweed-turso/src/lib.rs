@@ -45,6 +45,8 @@ mod lower;
 #[cfg(test)]
 mod panic_test;
 mod record;
+#[cfg(test)]
+mod revision_test;
 mod run;
 #[cfg(feature = "s3")]
 pub mod s3;
@@ -66,6 +68,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
+use fireweed_dsl::exec::{TxPages, pending_revision, plan_pages};
 use fireweed_dsl::time::Clock;
 use fireweed_dsl::{Applied, Durability, Error, Program, Response, Result, Schema, Swept};
 use fireweed_dsl::{check, time};
@@ -1049,11 +1052,13 @@ impl Session {
                 move |db, now, counters| {
                     let mut out = vec![];
                     let mut replays = true;
+                    // What the transaction has done so far, for its pages.
+                    let mut state = TxPages::default();
                     for p in &owned {
                         let p_asked = asked_durability(p);
                         let r = check::request(p).and_then(|request| {
                             db.batch("SAVEPOINT open")?;
-                            let r = program(db, now, p, &request, p_asked, counters);
+                            let r = program_in(db, now, p, &request, p_asked, counters, state);
                             let undo = if r.is_ok() {
                                 "RELEASE SAVEPOINT open"
                             } else {
@@ -1064,8 +1069,16 @@ impl Session {
                             }
                             r
                         });
-                        replays &= r.as_ref().is_ok_and(|(_, replay)| *replay);
-                        out.push(r.map(|(resp, _)| resp));
+                        replays &= r.as_ref().is_ok_and(|(_, replay, _)| *replay);
+                        if let Ok((_, _, after)) = &r {
+                            state = *after;
+                        }
+                        out.push(r.map(|(resp, ..)| resp));
+                    }
+                    // The revision moves once, last: after every program and
+                    // request record, and only if a program's writes survived.
+                    if state.wrote {
+                        publish_revision(db, now, counters)?;
                     }
                     Ok((out, replays))
                 },
@@ -1272,6 +1285,42 @@ fn program(
     asked: Option<Durability>,
     counters: &mut Counters,
 ) -> Result<(Response, bool)> {
+    let (resp, replay, after) =
+        program_in(db, now, p, request, asked, counters, TxPages::default())?;
+    // The program is the whole transaction: the revision moves once, last.
+    if after.wrote {
+        publish_revision(db, now, counters)?;
+    }
+    Ok((resp, replay))
+}
+
+/// Moves the space revision. A committing transaction that wrote calls it
+/// once, after every program and request record, so a rollback of anything
+/// earlier leaves the counter as it was and no page of the transaction reads
+/// it moved (API-008 §Seek paging).
+fn publish_revision(db: &mut Db, now: i64, counters: &mut Counters) -> Result<()> {
+    let (schema, _) = cached_schema(db, counters)?;
+    Run {
+        db,
+        schema: &schema,
+        now,
+        counters,
+    }
+    .bump_revision()
+}
+
+/// Runs one program of a transaction that is in state `before`. Returns its
+/// response, whether it was a replay, and the transaction's state after it.
+/// The caller moves the revision when the whole transaction is done.
+fn program_in(
+    db: &mut Db,
+    now: i64,
+    p: &Program,
+    request: &check::Request,
+    asked: Option<Durability>,
+    counters: &mut Counters,
+    before: TxPages,
+) -> Result<(Response, bool, TxPages)> {
     let (schema, horizon) = cached_schema(db, counters)?;
     let schema = &*schema;
     let mut recorded: Option<(String, Option<String>)> = None;
@@ -1315,8 +1364,10 @@ fn program(
         }
         .rehydrate_claims(&r, &mut resp)?;
         resp.replayed = true;
-        return Ok((resp, true));
+        return Ok((resp, true, before));
     }
+    // Where the pages stand in this transaction, judged before anything runs.
+    let (pending, mut after) = plan_pages(p, before)?;
     db.batch("SAVEPOINT program")?;
     let mut results = fireweed_dsl::exec::Results::default();
     {
@@ -1326,22 +1377,19 @@ fn program(
             now,
             counters: &mut *counters,
         };
-        for st in &r.statements {
-            if !results.push(run.statement(st)?) {
+        for (st, pending) in r.statements.iter().zip(pending) {
+            let mut outcome = run.statement(st)?;
+            if pending {
+                outcome = pending_revision(outcome);
+            }
+            if !results.push(outcome) {
                 break;
             }
         }
     }
     if results.is_rejected() {
         db.batch("ROLLBACK TO SAVEPOINT program")?;
-    } else if r.writes {
-        Run {
-            db: &mut *db,
-            schema,
-            now,
-            counters: &mut *counters,
-        }
-        .bump_revision()?;
+        after = before;
     }
     db.batch("RELEASE SAVEPOINT program")?;
     let resp = results.response(p.request_id.clone(), asked);
@@ -1365,5 +1413,5 @@ fn program(
         )?;
     }
     let no_write = p.request_id.is_none() && !p.statements.iter().any(|s| s.writes());
-    Ok((resp, no_write))
+    Ok((resp, no_write, after))
 }

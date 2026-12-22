@@ -728,10 +728,10 @@ async fn select(tx: &Transaction<'_>, sp: &Space, s: &RSelect) -> R {
 /// what committed up to N, and any later commit shows as a larger revision.
 pub async fn bump_revision(
     tx: &Transaction<'_>,
-    sp: &Space,
+    schema_name: &str,
 ) -> std::result::Result<(), tokio_postgres::Error> {
     let q = Q {
-        sql: format!("UPDATE \"{}\".fw_revision SET n = n + 1", sp.schema_name),
+        sql: format!("UPDATE \"{schema_name}\".fw_revision SET n = n + 1"),
         ..Default::default()
     };
     rows(tx, &q).await?;
@@ -1293,7 +1293,7 @@ pub async fn sweep(
         moved |= n > 0 && i < queue_work;
     }
     if moved {
-        bump_revision(tx, sp).await?;
+        bump_revision(tx, &sp.schema_name).await?;
     }
     Ok(out)
 }
