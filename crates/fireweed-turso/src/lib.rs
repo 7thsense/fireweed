@@ -374,6 +374,22 @@ impl Shared {
         lock(&self.grants).entry(key.clone()).or_default().clone()
     }
 
+    /// Drops a key's grant entry once nothing depends on it: no explicit
+    /// epoch, and no other holder (an in-flight open keeps its clone and
+    /// its generation check, so a release still invalidates it). Takes the
+    /// caller's clone, which with the map's makes two. Holders clone under
+    /// the map lock, so the count cannot rise while it is held.
+    fn prune_grant(&self, key: &SpaceKey, slot: &Arc<Mutex<GrantSlot>>) {
+        let mut grants = lock(&self.grants);
+        if grants
+            .get(key)
+            .is_some_and(|cur| Arc::ptr_eq(cur, slot) && Arc::strong_count(slot) == 2)
+            && lock(slot).epoch.is_none()
+        {
+            grants.remove(key);
+        }
+    }
+
     /// The epoch a slot currently grants: its explicit epoch, else the
     /// configured epoch under `Ownership::All`; `NotGranted` under
     /// `Ownership::Granted` without an explicit grant.
@@ -396,11 +412,19 @@ impl Shared {
         let slot = self.grant_slot(key);
         let token = {
             let g = lock(&slot);
-            self.check_running()?;
-            let epoch = self.effective_epoch(&g)?;
-            GrantToken {
-                epoch,
-                generation: g.generation,
+            let token = self.check_running().and_then(|()| {
+                Ok(GrantToken {
+                    epoch: self.effective_epoch(&g)?,
+                    generation: g.generation,
+                })
+            });
+            drop(g);
+            match token {
+                Ok(t) => t,
+                Err(e) => {
+                    self.prune_grant(key, &slot);
+                    return Err(e);
+                }
             }
         };
         Ok((slot, token))
@@ -564,10 +588,14 @@ impl TursoExecutor {
             lock(&self.shared.spaces).remove(key)
         };
         lock(&self.shared.lanes).remove(key);
-        let Some(h) = h else {
-            return Ok(());
+        let released = match h {
+            Some(h) => finish_release_space(h),
+            None => Ok(()),
         };
-        finish_release_space(h)
+        // The key needs no entry once the release leaves no grant; an open
+        // still in flight keeps it, and its generation check.
+        self.shared.prune_grant(key, &slot);
+        released
     }
 
     pub fn shipper(&self, key: &SpaceKey) -> Option<Arc<ship::SpaceShipper>> {
@@ -720,6 +748,19 @@ impl Session {
             return Ok(Some(s.clone()));
         }
         let (slot, token) = self.shared.capture_grant(key)?;
+        let opened = self.open_granted(key, create, token, &slot);
+        // A grant nothing holds or depends on goes with the open.
+        self.shared.prune_grant(key, &slot);
+        opened
+    }
+
+    fn open_granted(
+        &self,
+        key: &SpaceKey,
+        create: bool,
+        token: GrantToken,
+        slot: &Arc<Mutex<GrantSlot>>,
+    ) -> Result<Option<Arc<Mutex<OpenSpace>>>> {
         let dir = self.path(key);
         let db_path = dir.join("space.db");
         if !create && !db_path.exists() {
@@ -731,7 +772,7 @@ impl Session {
                 return Ok(None);
             }
         }
-        let s = self.open_space(key, &dir, &db_path, token, &slot)?;
+        let s = self.open_space(key, &dir, &db_path, token, slot)?;
         Ok(Some(s))
     }
 
@@ -819,13 +860,9 @@ impl Session {
             let mut db = self.open_local_db(db_path, false)?;
             let g = lock(slot);
             self.shared.check_grant(&g, token)?;
-            if let Err(e) = shipped_truncate_checkpoint(
-                || opened.shipper.before_checkpoint(),
-                || db.checkpoint(),
-                || opened.shipper.after_base_checkpoint(),
-            ) {
+            if let Err(e) = Self::start_log(&opened, &mut db) {
                 opened.shipper.abandon();
-                return Err(e.into());
+                return Err(e);
             }
             let s = Arc::new(Mutex::new(OpenSpace {
                 db: Some(db),
@@ -843,6 +880,23 @@ impl Session {
             return Ok(s);
         }
         Err(DataPlaneError::SpaceBusy.into())
+    }
+
+    /// Starts a new owner's log once its database is open. A takeover, kept
+    /// local files and a new space queue a full base. A space restored at
+    /// its own epoch whose initialization left the local log as restored
+    /// queues nothing: the log already holds its image.
+    fn start_log(opened: &ship::Opened, db: &mut Db) -> Result<()> {
+        if opened.needs_base || opened.took_over || !opened.shipper.matches_local_log()? {
+            shipped_truncate_checkpoint(
+                || opened.shipper.before_checkpoint(),
+                || db.checkpoint(),
+                || opened.shipper.after_base_checkpoint(),
+            )?;
+        } else {
+            opened.shipper.after_commit()?;
+        }
+        Ok(())
     }
 
     /// Opens a space's database file, its catalog and any older-layout

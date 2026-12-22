@@ -779,6 +779,9 @@ pub(crate) struct Opened {
     pub shipper: Arc<SpaceShipper>,
     /// The local files were kept (or are new): ship a fresh base once open.
     pub needs_base: bool,
+    /// A lower epoch wrote the log last: this open takes the space over,
+    /// and the log must carry a full base after the takeover record.
+    pub took_over: bool,
 }
 
 pub(crate) fn hex(s: &str) -> String {
@@ -905,6 +908,7 @@ pub(crate) struct PreparedShipper {
     st: ShipState,
     pool: Arc<Pool>,
     needs_base: bool,
+    took_over: bool,
 }
 
 impl PreparedShipper {
@@ -947,6 +951,7 @@ impl PreparedShipper {
                 pool: self.pool,
             }),
             needs_base: self.needs_base,
+            took_over: self.took_over,
         }))
     }
 }
@@ -1125,6 +1130,7 @@ impl SpaceShipper {
             st,
             pool: uploader.pool.clone(),
             needs_base,
+            took_over: restore && newest_epoch < epoch,
         })
     }
 

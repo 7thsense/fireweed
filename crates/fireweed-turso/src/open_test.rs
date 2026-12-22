@@ -895,3 +895,176 @@ fn a_slow_open_does_not_delay_a_cold_open_of_another_space() {
     assert!(opened.load(Ordering::SeqCst));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The kind byte of each record in a space's log, in order: 0 is a takeover
+/// and 4 a base reference.
+fn log_kinds(store: &DirLogStore, key: &SpaceKey) -> Vec<u8> {
+    store
+        .list(&log_prefix("handoff", key))
+        .unwrap()
+        .iter()
+        .map(|k| store.get(k).unwrap().unwrap()[4])
+        .collect()
+}
+
+const TAKEOVER: u8 = 0;
+const BASE: u8 = 4;
+
+/// Writes a space at epoch 1 from a first engine, optionally dropping a
+/// catalog table first so that the next open's initialization rebuilds it.
+fn shipped_space(
+    dir: &std::path::Path,
+    store: &Arc<DirLogStore>,
+    key: &SpaceKey,
+    damage: bool,
+) -> TursoExecutor {
+    let old = shipping_engine(&dir.join("old"), store.clone());
+    assert!(!old.acquire(key, 1).unwrap());
+    let mut s = old.session();
+    s.set_now(Some(T0)).unwrap();
+    s.blocking_apply_schema(&key.tenant, &key.space, &schema(), None)
+        .unwrap();
+    if damage {
+        let space = crate::lock(&old.shared.spaces).get(key).unwrap().clone();
+        crate::lock(&space)
+            .db()
+            .batch("DROP TABLE fw_queue_state")
+            .unwrap();
+        old.shipper(key).unwrap().after_commit().unwrap();
+    }
+    old.release(key).unwrap();
+    old
+}
+
+/// Opening an existing space queues a full base unless the log already
+/// holds exactly what was restored: a restore at the log's own epoch whose
+/// initialization changed nothing queues none, and one whose
+/// initialization wrote something, a takeover from a lower epoch, and kept
+/// local files each queue one.
+#[test]
+fn an_open_queues_a_base_only_when_the_log_needs_one() {
+    let key = SpaceKey::new("t", "a");
+    let fresh = |name: &str, damage: bool| {
+        let dir = scratch(name);
+        let store = Arc::new(DirLogStore::new(dir.join("store")));
+        let old = shipped_space(&dir, &store, &key, damage);
+        let before = log_kinds(&store, &key);
+        (dir, store, old, before)
+    };
+    let opened_at = |dir: &std::path::Path, store: &Arc<DirLogStore>, epoch: u64| {
+        let next = shipping_engine(&dir.join("next"), store.clone());
+        assert!(next.acquire(&key, epoch).unwrap());
+        next.release(&key).unwrap();
+        log_kinds(store, &key)
+    };
+
+    // Same epoch, files restored, initialization changed nothing.
+    let (dir, store, _old, before) = fresh("base-skip", false);
+    let after = opened_at(&dir, &store, 1);
+    assert_eq!(after[before.len()..], [TAKEOVER], "no base was needed");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Same epoch, files restored, initialization rebuilt a catalog table.
+    let (dir, store, _old, before) = fresh("base-init", true);
+    let after = opened_at(&dir, &store, 1);
+    assert_eq!(after[before.len()..], [TAKEOVER, BASE]);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // A later epoch takes the space over.
+    let (dir, store, _old, before) = fresh("base-takeover", false);
+    let after = opened_at(&dir, &store, 2);
+    assert_eq!(after[before.len()..], [TAKEOVER, BASE]);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // The same host reopens its own kept files.
+    let (dir, store, _old, before) = fresh("base-kept", false);
+    let again = shipping_engine(&dir.join("old"), store.clone());
+    assert!(again.acquire(&key, 1).unwrap());
+    again.release(&key).unwrap();
+    let after = log_kinds(&store, &key);
+    assert_eq!(after[before.len()..], [TAKEOVER, BASE]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn grants(eng: &TursoExecutor) -> usize {
+    crate::lock(&eng.shared.grants).len()
+}
+
+/// A probe of a space that does not exist, and a released grant, leave no
+/// entry behind; a held grant keeps its entry.
+#[test]
+fn grant_entries_go_when_nothing_needs_them() {
+    let dir = scratch("grant-prune");
+    let store = Arc::new(DirLogStore::new(dir.join("store")));
+    let eng = shipping_engine(&dir.join("db"), store);
+    // No grant: the request is refused and leaves nothing.
+    for i in 0..3 {
+        let mut s = eng.session();
+        s.set_now(Some(T0)).unwrap();
+        let r = s.blocking_execute("t", &format!("probe{i}"), &claim_prog("c"));
+        assert!(matches!(r, Err(Error::NotOwner)), "got {r:?}");
+    }
+    assert_eq!(grants(&eng), 0);
+
+    let key = SpaceKey::new("t", "a");
+    assert!(!eng.acquire(&key, 1).unwrap());
+    assert_eq!(grants(&eng), 1, "the grant is held");
+    eng.session()
+        .blocking_apply_schema("t", "a", &schema(), None)
+        .unwrap();
+    assert_eq!(grants(&eng), 1);
+    eng.release(&key).unwrap();
+    assert_eq!(grants(&eng), 0, "a released grant needs no entry");
+    let mut s = eng.session();
+    s.set_now(Some(T0)).unwrap();
+    let r = s.blocking_execute("t", "a", &claim_prog("c"));
+    assert!(matches!(r, Err(Error::NotOwner)), "got {r:?}");
+    assert_eq!(grants(&eng), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Without shipping a probe of a missing space leaves no entry either.
+#[test]
+fn a_probe_of_a_missing_space_leaves_no_grant_entry() {
+    let dir = scratch("grant-missing");
+    let eng = TursoExecutor::open(Config::new(&dir)).unwrap();
+    let mut s = eng.session();
+    s.set_now(Some(T0)).unwrap();
+    let r = s.blocking_execute("t", "nope", &claim_prog("c"));
+    assert!(matches!(r, Err(Error::SpaceNotFound)), "got {r:?}");
+    assert_eq!(grants(&eng), 0);
+    eng.close().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A release during an open keeps the entry, and its revocation, until the
+/// open ends; then the entry goes.
+#[test]
+fn a_release_during_an_open_keeps_its_fence_until_the_open_ends() {
+    let dir = scratch("grant-fence");
+    let store = Arc::new(DirLogStore::new(dir.join("store")));
+    let eng = shipping_engine(&dir.join("db"), store);
+    let key = SpaceKey::new("t", "a");
+    assert!(!eng.acquire(&key, 1).unwrap());
+    let held = holding_open();
+    eng.shared
+        .open_hook
+        .lock()
+        .unwrap()
+        .insert(key.clone(), held.hook);
+    let opening = eng.clone();
+    let (opener, opened) = spawn_result(move || {
+        let mut s = opening.session();
+        s.set_now(Some(T0)).unwrap();
+        s.blocking_apply_schema("t", "a", &schema(), None)
+    });
+    recv(&held.inside);
+    eng.release(&key).unwrap();
+    assert_eq!(grants(&eng), 1, "the open in flight still holds the entry");
+    held.go.lock().unwrap().send(()).unwrap();
+    assert!(matches!(recv(&opened), Err(Error::NotOwner)));
+    opener.join().unwrap();
+    assert_eq!(grants(&eng), 0);
+    assert!(eng.open_spaces().is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
