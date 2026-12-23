@@ -787,7 +787,7 @@ impl From<Error> for Attempt {
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "the program run takes the transaction, the space, the request and the page state as separate values"
+    reason = "program takes eight parameters: the transaction, the tenant and space, the loaded space, the page, the request, the setup SQL, the durability and the transaction state before"
 )]
 async fn program(
     tx: &Transaction<'_>,
