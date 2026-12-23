@@ -638,6 +638,47 @@ pub enum RStatement {
     SetPaused(RSetPaused),
 }
 
+impl RStatement {
+    /// The object a write statement changes, whose revision it moves; none
+    /// for a read or an assert.
+    pub fn written(&self) -> Option<&str> {
+        match self {
+            RStatement::InsertQueue(s) => Some(&s.queue.name),
+            RStatement::InsertTable(s) => Some(&s.table.name),
+            RStatement::Claim(s) => Some(&s.queue.name),
+            RStatement::Settle(s) => Some(&s.queue.name),
+            RStatement::Renew(s) => Some(&s.queue.name),
+            RStatement::Update(s) => Some(s.obj.name()),
+            RStatement::Delete(s) => Some(s.obj.name()),
+            RStatement::SetPaused(s) => Some(&s.queue.name),
+            RStatement::Assert(_) | RStatement::Select(_) => None,
+        }
+    }
+}
+
+/// The objects a select or page reads: its own, and every object its `where`
+/// looks into. A page's revision is the sum of these objects' revisions.
+pub fn read_objects(s: &RSelect) -> BTreeSet<String> {
+    fn pred(p: &RPred, out: &mut BTreeSet<String>) {
+        match p {
+            RPred::And(ps) | RPred::Or(ps) => ps.iter().for_each(|p| pred(p, out)),
+            RPred::Not(b) => pred(b, out),
+            RPred::Exists { obj, filter, .. } => {
+                out.insert(obj.name().to_owned());
+                if let Some(f) = filter {
+                    pred(f, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = BTreeSet::from([s.obj.name().to_owned()]);
+    if let Some(f) = &s.filter {
+        pred(f, &mut out);
+    }
+    out
+}
+
 /// A checked program.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Resolved {
@@ -1598,7 +1639,7 @@ fn raw_eq_bound(c: &Ctx<'_>, p: &Pred, out: &mut BTreeSet<String>) {
 /// What in a page's `where` makes its rows change with the clock, if
 /// anything: `now`, a queue's `state` (its effective state turns on lease
 /// expiry), or a lookup into a table whose rows expire. Each can change what
-/// a page holds without any write, so the space revision would not move.
+/// a page holds without any write, so the revision of what it reads would not move.
 fn time_driven(p: &RPred, obj: &Obj) -> Option<&'static str> {
     fn operand(o: &Operand, obj: &Obj) -> Option<&'static str> {
         match o {
@@ -2185,7 +2226,7 @@ fn resolve_select_after(
     {
         return invalid(format!(
             "a page's where can't read {why}: its rows would change with the clock while the \
-             space revision stood still (API-008 §Seek paging)"
+             revision stood still (API-008 §Seek paging)"
         ));
     }
     // An access term bounds the rows read. Without one, an aggregate may

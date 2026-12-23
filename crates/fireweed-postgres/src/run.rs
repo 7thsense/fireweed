@@ -721,51 +721,66 @@ async fn select(tx: &Transaction<'_>, sp: &Space, s: &RSelect) -> R {
     Ok(Outcome::Done(Value::Array(out)))
 }
 
-/// Moves the space revision. A writing transaction calls it once, last: the
-/// counter is a row, so its new value is visible only with the writer's
-/// commit, and writers take its lock in commit order. A page reads it with
-/// its rows in one snapshot, so a page that reads revision N holds exactly
-/// what committed up to N, and any later commit shows as a larger revision.
+/// Moves the revision of each object a transaction wrote, by one. A writing
+/// transaction calls it once, last: a counter is a row, so its new value is
+/// visible only with the writer's commit, and writers of one object take its
+/// lock in commit order. A page reads the counters of what it reads with its
+/// rows in one snapshot, so a page that reads revision N holds exactly what
+/// committed up to N, and any later commit to those objects shows as a larger
+/// revision. The rows are updated in name order, so two transactions that
+/// write the same objects never wait on each other crosswise. A write to an
+/// object no page reads, such as a queue, moves only that object's counter.
 ///
-/// The counter row must exist and be visible: a bump that updates no row, or
+/// Each counter row must exist and be visible: a bump that updates no row, or
 /// more than one, fails the transaction (it rolls back) instead of writing
-/// without moving the revision. A space made before the counter whose seed a
+/// without moving the revision. A space made before the counters whose seed a
 /// writer cannot see is such a case; see [`upgrade_revision`](crate::upgrade_revision).
 pub(crate) async fn bump_revision(
     tx: &Transaction<'_>,
     schema_name: &str,
+    objects: &std::collections::BTreeSet<String>,
 ) -> std::result::Result<(), Attempt> {
-    let sql = format!("UPDATE \"{schema_name}\".fw_revision SET n = n + 1");
-    let n = tx.execute(sql.as_str(), &[]).await.map_err(Attempt::from)?;
-    if n != 1 {
-        return Err(Attempt::Failed(fireweed_dsl::Error::Unavailable(format!(
-            "the space revision counter updated {n} rows, not 1: run upgrade_revision"
-        ))));
+    let sql = format!("UPDATE \"{schema_name}\".fw_revision SET n = n + 1 WHERE obj = $1");
+    for obj in objects {
+        let n = tx
+            .execute_typed(sql.as_str(), &[(obj, Type::TEXT)])
+            .await
+            .map_err(Attempt::from)?;
+        if n != 1 {
+            return Err(Attempt::Failed(fireweed_dsl::Error::Unavailable(format!(
+                "the revision counter of {obj} updated {n} rows, not 1: run upgrade_revision"
+            ))));
+        }
     }
     Ok(())
 }
 
-/// A seek page: the space revision, then the rows after the position, one
-/// ordered index range per segment, all in the page's one snapshot (the
-/// transaction runs at REPEATABLE READ).
+/// A seek page: the revision of the objects it reads, then the rows after the
+/// position, one ordered index range per segment, all in the page's one
+/// snapshot (the transaction runs at REPEATABLE READ).
 async fn seek_select(tx: &Transaction<'_>, sp: &Space, ob: &Obj, s: &RSelect, k: &RSeek) -> R {
     let Output::Fields(fields) = &s.output else {
         unreachable!("checked")
     };
-    let rq = Q {
-        sql: format!("SELECT n FROM \"{}\".fw_revision", sp.schema_name),
-        ..Default::default()
-    };
-    let revision: i64 = match query(tx, &rq).await?.first() {
-        Some(r) => r.get(0),
-        None => {
-            return Err(Attempt::Failed(fireweed_dsl::Error::Unavailable(
-                "the space has no visible revision counter: run upgrade_revision, and drain \
-                 writers that predate the counter before serving pages"
-                    .into(),
-            )));
-        }
-    };
+    // The sum of the counters of every object the page reads: each only
+    // grows, so the sum changes exactly when one of them does.
+    let read: Vec<String> = fireweed_dsl::check::read_objects(s).into_iter().collect();
+    let mut rq = Q::default();
+    let names = rq.bind_json(&json!(read));
+    rq.sql = format!(
+        "SELECT count(*), coalesce(sum(n), 0)::bigint FROM \"{}\".fw_revision \
+         WHERE obj IN (SELECT jsonb_array_elements_text({names}))",
+        sp.schema_name
+    );
+    let rr = query(tx, &rq).await?;
+    let (found, revision): (i64, i64) = (rr[0].get(0), rr[0].get(1));
+    if found != read.len() as i64 {
+        return Err(Attempt::Failed(fireweed_dsl::Error::Unavailable(
+            "the space has no visible revision counter for an object the page reads: run \
+             upgrade_revision, and drain writers that predate the counters before serving pages"
+                .into(),
+        )));
+    }
     let cols: Vec<(String, String)> = fields.iter().map(|c| (c.name.clone(), ob.col(c))).collect();
     let key: Vec<String> = k.cols.iter().map(|c| ob.col(c)).collect();
     let (dir, cmp) = if k.desc {
@@ -1212,6 +1227,9 @@ pub async fn sweep(
     let mut out = Swept::default();
     // (counts as expired leases, pick CTE, write SQL using `s`, retention bound as $2 if any)
     let mut work: Vec<(bool, String, String, Option<i64>)> = vec![];
+    // The queue each of the first `queue_work` entries changes, whose
+    // revision the sweep moves when it changed a row.
+    let mut owners: Vec<&str> = vec![];
     // How many of the first `work` entries change queue rows, which a page
     // can read. Expiring tables never page, and request records are not rows.
     let mut queue_work = 0;
@@ -1243,6 +1261,7 @@ pub async fn sweep(
             ),
             None,
         ));
+        owners.push(name);
         let done = aged("finished_at");
         work.push((
             false,
@@ -1250,6 +1269,7 @@ pub async fn sweep(
             format!("DELETE FROM {t} o USING s WHERE o.id = s.id AND {done}"),
             Some(decl.retention.0),
         ));
+        owners.push(name);
         queue_work = work.len();
     }
     for (name, decl) in &sp.schema.tables {
@@ -1288,7 +1308,7 @@ pub async fn sweep(
         format!("DELETE FROM {r} o USING s WHERE o.request_id = s.request_id AND {old}"),
         None,
     ));
-    let mut moved = false;
+    let mut moved = std::collections::BTreeSet::new();
     for (i, (leases, sel, sql, bound)) in work.into_iter().enumerate() {
         let mut params = vec![Some(batch.to_string())];
         params.extend(bound.map(|b| Some(b.to_string())));
@@ -1306,11 +1326,11 @@ pub async fn sweep(
         }
         // Table entries follow the queues in `work`, so the queue ones
         // are the first `queue_work`.
-        moved |= n > 0 && i < queue_work;
+        if n > 0 && i < queue_work {
+            moved.insert(owners[i].to_owned());
+        }
     }
-    if moved {
-        bump_revision(tx, &sp.schema_name).await?;
-    }
+    bump_revision(tx, &sp.schema_name, &moved).await?;
     Ok(out)
 }
 

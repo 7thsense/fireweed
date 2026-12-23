@@ -79,7 +79,7 @@ fn reads_a_page(p: &Program) -> bool {
 }
 
 /// Starts a transaction. One that reads a page runs at REPEATABLE READ: the
-/// space revision and every row range of the page come from one snapshot
+/// revision of the objects it reads and every row range of the page come from one snapshot
 /// (API-008 §Seek paging). Everything else keeps READ COMMITTED.
 async fn begin(c: &mut Client, page: bool) -> Result<tokio_postgres::Transaction<'_>> {
     let mut b = c.build_transaction();
@@ -284,23 +284,27 @@ pub async fn apply_schema(
 pub struct RevisionUpgrade {
     /// Spaces looked at.
     pub spaces: u64,
-    /// Spaces that had no revision counter and got one, at 0.
+    /// Counters that were missing and got created, at 0: one per queue and
+    /// table of a space that had none.
     pub created: u64,
 }
 
-/// Gives every existing space the revision counter a `page` reads
-/// (API-008 §Seek paging), and the runtime roles the access they need to it.
+/// Gives every existing space the per-object revision counters a `page`
+/// reads (API-008 §Seek paging), and the runtime roles the access they need.
 ///
-/// A space made before the counter existed has no `fw_revision` table, so its
-/// first `page` and its first write would fail; a space whose runtime roles
-/// were granted its tables one by one has no grant on a table made later.
-/// Run this once, as the role that owns the space schemas, before the new
-/// build takes traffic, and again after any `apply_schema` that adds a space
-/// or changes a pre-counter one. It is idempotent: a counter that exists is
-/// left as it is, so a repeat never moves a revision back, and the grants are
-/// the same each time. It grants `SELECT` and `UPDATE` on `fw_revision` to
-/// each of `runtime_roles` (no `INSERT`: the row is seeded here, and a program
-/// only reads it and adds one), and changes no space's schema version.
+/// A space made before the counters existed has no `fw_revision` table, so
+/// its first `page` and its first write would fail; a space whose runtime
+/// roles were granted its tables one by one has no grant on a table made
+/// later. Run this once, as the role that owns the space schemas, before the
+/// new build takes traffic, and again after any `apply_schema` that adds a
+/// space or changes a pre-counter one. It is idempotent: a counter that
+/// exists is left as it is, so a repeat never moves a revision back, and the
+/// grants are the same each time. For each space it creates `fw_revision` if
+/// it is missing and seeds one counter, at 0, for each queue and table in the
+/// space's stored schema that has none. It grants `SELECT` and `UPDATE` on
+/// `fw_revision` to each of `runtime_roles` (no `INSERT`: the rows are seeded
+/// here, and a program only reads them and adds one), and changes no space's
+/// schema version.
 pub async fn upgrade_revision(c: &mut Client, runtime_roles: &[&str]) -> Result<RevisionUpgrade> {
     for r in runtime_roles {
         if r.is_empty() || r.contains('\0') {
@@ -327,11 +331,17 @@ pub async fn upgrade_revision(c: &mut Client, runtime_roles: &[&str]) -> Result<
             return Err(Error::Invalid(format!("no role {r:?}")));
         }
     }
-    let ids = match tx
-        .query("SELECT id FROM fireweed.spaces ORDER BY id", &[])
+    let spaces = match tx
+        .query(
+            "SELECT id, schema_doc::text FROM fireweed.spaces ORDER BY id",
+            &[],
+        )
         .await
     {
-        Ok(rows) => rows.iter().map(|r| r.get::<_, i64>(0)).collect::<Vec<_>>(),
+        Ok(rows) => rows
+            .iter()
+            .map(|r| (r.get::<_, i64>(0), r.get::<_, String>(1)))
+            .collect::<Vec<_>>(),
         // No catalog yet: no space exists.
         Err(e)
             if e.code()
@@ -347,22 +357,17 @@ pub async fn upgrade_revision(c: &mut Client, runtime_roles: &[&str]) -> Result<
         .collect::<Vec<_>>()
         .join(", ");
     let mut out = RevisionUpgrade::default();
-    for id in ids {
+    for (id, doc) in spaces {
         let schema = ddl::schema_name(id);
-        tx.batch_execute(&format!(
-            "CREATE TABLE IF NOT EXISTS \"{schema}\".fw_revision (k boolean PRIMARY KEY DEFAULT true CHECK (k), n bigint NOT NULL);"
-        ))
-        .await
-        .map_err(db)?;
-        let seeded = tx
-            .execute(
-                &format!(
-                    "INSERT INTO \"{schema}\".fw_revision (k, n) VALUES (true, 0) ON CONFLICT DO NOTHING"
-                ),
-                &[],
-            )
+        let stored: Schema = serde_json::from_str(&doc)
+            .map_err(|e| Error::Unavailable(format!("stored schema of space {id}: {e}")))?;
+        tx.batch_execute(&ddl::revision_table(&schema))
             .await
             .map_err(db)?;
+        let seeded = match ddl::revision_rows(&schema, &stored) {
+            Some(sql) => tx.execute(sql.as_str(), &[]).await.map_err(db)?,
+            None => 0,
+        };
         if !grantees.is_empty() {
             tx.batch_execute(&format!(
                 "GRANT SELECT, UPDATE ON \"{schema}\".fw_revision TO {grantees}"
@@ -436,9 +441,7 @@ async fn execute_inner(
                 // The revision moves last: once per committing transaction,
                 // after every statement and the request record, so no page
                 // of the transaction can read it moved (API-008 §Seek paging).
-                if ran.after.wrote
-                    && let Err(a) = run::bump_revision(&tx, &ran.schema).await
-                {
+                if let Err(a) = run::bump_revision(&tx, &ran.schema, &ran.after.written).await {
                     settle_attempt(a, "execute", _attempt + 2)?;
                     continue;
                 }
@@ -595,7 +598,7 @@ async fn execute_batch_inner(
                 request,
                 "",
                 achieved,
-                state,
+                state.clone(),
             )
             .await;
             // Keep the record inside the savepoint so a failed emit rolls back
@@ -633,9 +636,7 @@ async fn execute_batch_inner(
         }
         // The revision moves once, last: after every program and request
         // record of the batch, only if a program's writes survived.
-        if state.wrote
-            && let Err(a) = run::bump_revision(&tx, &sp.schema_name).await
-        {
+        if let Err(a) = run::bump_revision(&tx, &sp.schema_name, &state.written).await {
             settle_attempt(a, "execute_batch", _attempt + 2)?;
             continue;
         }
@@ -954,13 +955,10 @@ async fn program(
         });
     }
     // Where the pages stand in this transaction, judged before anything runs.
-    let (pending, mut after) = plan_pages(p, before)?;
+    let (pending, mut after) = plan_pages(p, &r, before.clone())?;
     let mut results = fireweed_dsl::exec::Results::default();
     for (st, pending) in r.statements.iter().zip(pending) {
-        let mut outcome = run::statement(tx, sp, st).await?;
-        if pending {
-            outcome = pending_revision(outcome);
-        }
+        let outcome = pending_revision(run::statement(tx, sp, st).await?, pending);
         if !results.push(outcome) {
             break;
         }

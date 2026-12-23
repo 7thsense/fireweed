@@ -212,11 +212,23 @@ fn row_json(cols: &[(String, String, FieldType)], row: &[V]) -> Result<Value> {
     Ok(Value::Object(m))
 }
 
+/// The counter that holds an object's revision. Its own namespace in
+/// `fw_counters`, beside `version` and the table sequences.
+fn revision_counter(object: &str) -> String {
+    format!("revision:{object}")
+}
+
 impl Run<'_> {
-    /// Moves the space revision, once per committed write (a rejected
-    /// program is rolled back and never gets here). A page reports it.
-    pub fn bump_revision(&mut self) -> Result<()> {
-        self.counters.take(self.db, "revision", 1)?;
+    /// Moves the revision of each object in `objects`, once per committed
+    /// transaction that wrote it (a rejected program is rolled back and never
+    /// gets here). A page reports the sum of those of the objects it reads.
+    pub fn bump_revision<'o>(
+        &mut self,
+        objects: impl IntoIterator<Item = &'o String>,
+    ) -> Result<()> {
+        for o in objects {
+            self.counters.take(self.db, &revision_counter(o), 1)?;
+        }
         Ok(())
     }
 
@@ -1091,13 +1103,17 @@ impl Run<'_> {
         Ok(Outcome::Done(Value::Array(out)))
     }
 
-    /// A seek page: the space revision, then the rows after the position,
-    /// one ordered index range per segment. The revision is read first.
+    /// A seek page: the revision of the objects it reads, then the rows after
+    /// the position, one ordered index range per segment. The revision is read
+    /// first.
     fn seek_select(&mut self, ob: &Obj<'_>, s: &RSelect, k: &RSeek) -> Result<Outcome> {
         let Output::Fields(fields) = &s.output else {
             unreachable!("checked")
         };
-        let revision = self.counters.current(self.db, "revision")?;
+        let mut revision = 0;
+        for o in fireweed_dsl::check::read_objects(s) {
+            revision += self.counters.current(self.db, &revision_counter(&o))?;
+        }
         let hint = match &k.index {
             SeekIndex::Id => String::new(),
             SeekIndex::Key => format!(" INDEXED BY \"{}_key\"", ob.table),
@@ -1740,10 +1756,10 @@ impl Run<'_> {
         let mut out = Swept::default();
         let schema = self.schema;
         // A page reads queue rows, so a lease written back or a retention
-        // removal moves the revision. Expiring tables never page: no sweep of
-        // one can change a page.
-        let mut moved = false;
+        // removal moves that queue's revision. Expiring tables never page: no
+        // sweep of one can change a page.
         for (name, decl) in &schema.queues {
+            let mut moved = false;
             let o = DslObj::Queue(QueueObj {
                 name: name.clone(),
                 decl: decl.clone(),
@@ -1794,9 +1810,9 @@ impl Run<'_> {
             let gone = self.delete_rows(&ob, &ids)?;
             moved |= gone > 0;
             out.deleted += gone;
-        }
-        if moved {
-            self.bump_revision()?;
+            if moved {
+                self.bump_revision([name])?;
+            }
         }
         for (name, decl) in &schema.tables {
             if decl.expire_after_write.is_none() {

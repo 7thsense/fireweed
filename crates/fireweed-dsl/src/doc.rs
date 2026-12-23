@@ -737,7 +737,7 @@ pub enum StatementResult {
     LeaseItems(Vec<LeaseItemResult>),
     Affected(AffectedResult),
     Rows(Vec<BTreeMap<String, Value>>),
-    /// A seek page: its rows and the space revision read with them.
+    /// A seek page: its rows and the revision of the objects it reads, read with them.
     Page {
         rows: Vec<BTreeMap<String, Value>>,
         revision: i64,

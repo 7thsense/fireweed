@@ -4818,12 +4818,13 @@ pub fn page_revision_changes_when_a_write_commits_between_pages<E: Harness>(e: &
     assert!(r2 > r1);
 }
 
-/// The revision is space-wide and conservative (API-008 §Seek paging): a
-/// committed program that runs a write statement moves it by one, whether or
-/// not the statement matched a row, whether the field it sets is any order's,
-/// and whichever object it writes. Both engines do the same: an update that
-/// matches no row moves it exactly as one that matches does. A consumer that
-/// reads it as "the paged result changed" sees more changes than there are.
+/// The revision is per object and conservative (API-008 §Seek paging): a
+/// committed program that runs a write statement on the paged object moves
+/// its revision by one, whether or not the statement matched a row and
+/// whether the field it sets is any order's. Both engines do the same: an
+/// update that matches no row moves it exactly as one that matches does. A
+/// write to another object of the space moves that object's revision, not
+/// this one's.
 pub fn the_revision_moves_with_any_committed_write_statement<E: Harness>(e: &E) {
     let (mut c, sp) = page_setup(e, "page-any-write");
     run(
@@ -4839,15 +4840,11 @@ pub fn the_revision_moves_with_any_committed_write_statement<E: Harness>(e: &E) 
         ),
         (
             "an update that matches no row (keys)",
-            "update: {target: members, keys: [{email: nobody}], set: {tier: 2}}",
+            "update: {target: jobs, keys: [nobody], set: {note: z}}",
         ),
         (
             "an update of a field no order reads",
             "update: {target: jobs, where: {eq: [rank, 1]}, set: {note: z}}",
-        ),
-        (
-            "a write to another object",
-            "update: {target: members, keys: [{email: x}], set: {tier: 2}}",
         ),
     ]
     .into_iter()
@@ -4862,12 +4859,172 @@ pub fn the_revision_moves_with_any_committed_write_statement<E: Harness>(e: &E) 
         assert_eq!(now, last + 1, "{what}");
         last = now;
     }
+    // A write to another object, matching a row or not, moves that object's
+    // revision, not this one's.
+    for (n, st) in [
+        "update: {target: members, keys: [{email: nobody}], set: {tier: 2}}",
+        "update: {target: members, keys: [{email: x}], set: {tier: 2}}",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        run(
+            &mut c,
+            &sp,
+            &format!("request_id: any-other-{n}\nstatements:\n  - {st}\n"),
+        );
+        assert_eq!(
+            revision_of(&mut c, &sp).1,
+            last,
+            "a write to another object: {st}"
+        );
+    }
     // A read moves nothing.
     assert_eq!(revision_of(&mut c, &sp).1, last);
 }
 
+/// The revision of a table is moved by committed writes to that table only,
+/// never by the queue work of its space, a write to another table, or a write
+/// that rolled back. Snorri keeps its workflow queue in the space of its
+/// audience table: claims, lease write-back and delivery-state transitions
+/// during a page walk must not make the walk stale, and an edit of the
+/// audience table must (API-008 §Seek paging).
+pub fn a_tables_revision_ignores_queue_and_other_table_writes<E: Harness>(e: &E) {
+    let (mut c, sp) = audience_setup(e, "page-table-rev");
+    let members = |c: &mut E::Conn| {
+        page_of(
+            &run(
+                c,
+                &sp,
+                "statements:\n  - page: {from: members, fields: [tenant, email], order_by: [{field: tenant}, {field: email}], limit: 100}\n",
+            ),
+            0,
+        )
+    };
+    run(
+        &mut c,
+        &sp,
+        "request_id: tr-seed\nstatements:\n  - insert: {into: members, rows: [{tenant: t, email: a}, {tenant: t, email: b}]}\n  - insert: {into: contacts, rows: [{domain: d, subject_key: s}]}\n  - insert: {into: jobs, rows: [{key: j1, rank: 1}, {key: j2, rank: 2}, {key: j3, rank: 3}]}\n",
+    );
+    let (seen, r0) = members(&mut c);
+    assert_eq!(seen.len(), 2);
+
+    // Queue work: enqueue, claim, renew (lease write-back), settle (delivery
+    // state), a pause and a resume, an update of queue items, a replay.
+    run(
+        &mut c,
+        &sp,
+        "request_id: tr-enq\nstatements:\n  - insert: {into: jobs, rows: [{key: j4, rank: 4}]}\n",
+    );
+    let claimed = run(
+        &mut c,
+        &sp,
+        "request_id: tr-claim\nstatements:\n  - claim: {from: jobs, limit: 3, lease: 30s, worker: w}\n",
+    );
+    let items = rows(&claimed, 0);
+    assert_eq!(items.len(), 3);
+    let refs: Vec<String> = items
+        .iter()
+        .map(|i| {
+            format!(
+                "{{id: {}, token: \"{}\"}}",
+                i["id"],
+                i["token"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(members(&mut c).1, r0, "a claim");
+    run(
+        &mut c,
+        &sp,
+        &format!(
+            "request_id: tr-renew\nstatements:\n  - renew: {{queue: jobs, lease: 60s, items: [{}]}}\n",
+            refs.join(", ")
+        ),
+    );
+    assert_eq!(members(&mut c).1, r0, "a lease write-back");
+    run(
+        &mut c,
+        &sp,
+        &format!(
+            "request_id: tr-settle\nstatements:\n  - settle: {{queue: jobs, outcome: complete, items: [{}]}}\n",
+            refs[..2].join(", ")
+        ),
+    );
+    assert_eq!(members(&mut c).1, r0, "a delivery-state transition");
+    run(
+        &mut c,
+        &sp,
+        "request_id: tr-pause\nstatements:\n  - pause: {queue: jobs}\n  - resume: {queue: jobs}\n  - update: {target: jobs, where: {eq: [rank, 4]}, set: {rank: 5}}\n",
+    );
+    assert_eq!(members(&mut c).1, r0, "a pause, a resume, a queue update");
+    run(
+        &mut c,
+        &sp,
+        "request_id: tr-claim\nstatements:\n  - claim: {from: jobs, limit: 3, lease: 30s, worker: w}\n",
+    );
+    assert_eq!(members(&mut c).1, r0, "a replayed claim");
+
+    // A write to another table, a write that rolled back, and a program
+    // refused before it ran move nothing of this table.
+    run(
+        &mut c,
+        &sp,
+        "request_id: tr-other\nstatements:\n  - delete: {target: contacts, keys: [{domain: d, subject_key: s}]}\n  - insert: {into: roster, rows: [{domain: d, name: n}]}\n",
+    );
+    assert_eq!(members(&mut c).1, r0, "a write to another table");
+    let rejected = run(
+        &mut c,
+        &sp,
+        "request_id: tr-rb\nstatements:\n  - insert: {into: members, rows: [{tenant: t, email: z}]}\n  - insert: {into: members, rows: [{tenant: t, email: a}], on_conflict: reject}\n",
+    );
+    assert_eq!(rejected.status, Status::Rejected);
+    assert_eq!(members(&mut c).1, r0, "a rolled-back write");
+
+    // An edit of the table, even one that matches nothing, moves it, once.
+    let mut last = r0;
+    for (n, st) in [
+        "update: {target: members, where: {eq: [domain, nobody]}, set: {note: z}}",
+        "insert: {into: members, rows: [{tenant: t, email: c}]}",
+        "update: {target: members, keys: [{tenant: t, email: a}], set: {note: z}}",
+        "delete: {target: members, keys: [{tenant: t, email: c}]}",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        run(
+            &mut c,
+            &sp,
+            &format!("request_id: tr-edit-{n}\nstatements:\n  - {st}\n"),
+        );
+        let now = members(&mut c).1;
+        assert_eq!(now, last + 1, "an edit of the table: {st}");
+        last = now;
+    }
+    // One program that writes the table and a queue moves the table once,
+    // and the queue's own revision is the queue's.
+    let jobs = |c: &mut E::Conn| revision_of(c, &sp).1;
+    let j0 = jobs(&mut c);
+    run(
+        &mut c,
+        &sp,
+        "request_id: tr-both\nstatements:\n  - insert: {into: members, rows: [{tenant: t, email: d}]}\n  - insert: {into: jobs, rows: [{key: j9, rank: 9}]}\n  - update: {target: members, keys: [{tenant: t, email: d}], set: {note: y}}\n",
+    );
+    let r_end = members(&mut c).1;
+    assert_eq!(r_end, last + 1);
+    assert_eq!(jobs(&mut c), j0 + 1);
+
+    // A sweep that writes back expired leases and removes retained items of
+    // the queue, last since it moves the space's request horizon.
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+    let swept = c.sweep(TENANT, &sp, 100).unwrap();
+    assert!(swept.expired_leases > 0, "{swept:?}");
+    assert_eq!(members(&mut c).1, r_end, "a sweep of the queue");
+    c.set_now(None);
+}
+
 /// Retention and lease-expiry sweeps change queue rows a page reads, so they
-/// move the revision. An expiring table's sweep cannot reach a page: such a
+/// move that queue's revision. An expiring table's sweep cannot reach a page: such a
 /// table is refused by `page` (see the unservable cases).
 pub fn sweeps_of_paged_queue_rows_move_the_revision<E: Harness>(e: &E) {
     let (mut c, sp) = audience_setup(e, "page-sweep");
@@ -4935,6 +5092,76 @@ statements:
     assert!(gone.is_empty());
     assert!(r3 > r2, "retention removal moves it: {r2} then {r3}");
     c.set_now(None);
+}
+
+/// A walk of a table is not made stale by the queue work of its space on
+/// another connection: claims, renewals and settles between pages leave the
+/// next page's revision as page one's, while an edit of the table on that
+/// connection changes it (API-008 §Seek paging).
+pub fn queue_work_on_another_connection_does_not_stale_a_table_walk<E: Harness>(e: &E) {
+    let (mut reader, sp) = audience_setup(e, "page-queue-walk");
+    let mut worker = e.connect();
+    let page = |c: &mut E::Conn, after: Option<(Value, Value)>| {
+        let after = after
+            .map(|(t, m)| format!(", after: [{t}, {m}]"))
+            .unwrap_or_default();
+        page_of(
+            &run(
+                c,
+                &sp,
+                &format!(
+                    "statements:\n  - page: {{from: members, fields: [tenant, email], order_by: [{{field: tenant}}, {{field: email}}]{after}, limit: 2}}\n"
+                ),
+            ),
+            0,
+        )
+    };
+    run(
+        &mut worker,
+        &sp,
+        "request_id: qw-seed\nstatements:\n  - insert: {into: members, rows: [{tenant: t, email: a}, {tenant: t, email: b}, {tenant: t, email: c}, {tenant: t, email: d}]}\n  - insert: {into: jobs, rows: [{key: j1, rank: 1}, {key: j2, rank: 2}]}\n",
+    );
+    let (one, r1) = page(&mut reader, None);
+    assert_eq!(one.len(), 2);
+    let last = one.last().unwrap();
+    let after = Some((last["tenant"].clone(), last["email"].clone()));
+    // Every page of the walk, with queue work on the other connection before it.
+    let claimed = run(
+        &mut worker,
+        &sp,
+        "request_id: qw-claim\nstatements:\n  - claim: {from: jobs, limit: 2, lease: 5m, worker: w}\n",
+    );
+    let items = rows(&claimed, 0);
+    assert_eq!(items.len(), 2);
+    let refs: Vec<String> = items
+        .iter()
+        .map(|i| {
+            format!(
+                "{{id: {}, token: \"{}\"}}",
+                i["id"],
+                i["token"].as_str().unwrap()
+            )
+        })
+        .collect();
+    run(
+        &mut worker,
+        &sp,
+        &format!(
+            "request_id: qw-settle\nstatements:\n  - settle: {{queue: jobs, outcome: complete, items: [{}]}}\n",
+            refs.join(", ")
+        ),
+    );
+    let (two, r2) = page(&mut reader, after.clone());
+    assert_eq!(r2, r1, "queue claims and settles do not stale the walk");
+    assert_eq!(two.len(), 2);
+    // An edit of the table on the other connection does.
+    run(
+        &mut worker,
+        &sp,
+        "request_id: qw-edit\nstatements:\n  - insert: {into: members, rows: [{tenant: t, email: bb}]}\n",
+    );
+    let (_, r3) = page(&mut reader, after);
+    assert!(r3 > r1, "an edit of the table is detected: {r1} then {r3}");
 }
 
 /// Two connections page one space. A reader takes page one; a second

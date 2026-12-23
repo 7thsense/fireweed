@@ -3,11 +3,11 @@
 //! restores claim results. Executors lower statements to their own SQL and
 //! use these to give the same results.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
-use crate::check::{QueueObj, RStatement, Resolved};
+use crate::check::{QueueObj, RStatement, Resolved, read_objects};
 use crate::{
     Durability, Error, Expect, FieldType, OnUnmet, Program, RejectReason, Rejection, Response,
     Result, Statement, Status,
@@ -149,57 +149,79 @@ pub fn rehydrate_claim(result: &mut Value, mut current: BTreeMap<i64, Value>) {
 }
 
 /// What one transaction has done so far, as far as its pages are concerned
-/// (API-008 §Seek paging). A transaction moves the space revision once, last,
-/// when it commits with a write; a page that runs inside it reads the revision
-/// that was committed before the transaction.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// (API-008 §Seek paging). A page's revision is that of the objects it reads;
+/// a transaction moves the revision of each object it writes once, last, when
+/// it commits. A page that runs inside the transaction reads the revisions
+/// that were committed before it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TxPages {
-    /// A write has run earlier in the transaction (a program of a batch that
-    /// committed its statements, or an earlier statement of this program), so
-    /// the transaction's commit will publish a new revision.
-    pub wrote: bool,
-    /// A page has already reported that new, pending revision.
-    pub pending_page: bool,
+    /// The objects written so far (a program of a batch that committed its
+    /// statements, or an earlier statement of this program): the transaction's
+    /// commit will move each one's revision by one, however many statements
+    /// wrote it.
+    pub written: BTreeSet<String>,
+    /// The objects read by pages that already reported a pending revision.
+    pub pending_pages: BTreeSet<String>,
 }
 
-/// Plans the pages of `p`, which runs in a transaction that is in state
-/// `before`. The first value holds, for each statement, true for a `page`
-/// that must report the pending revision: the committed revision plus one,
-/// the value this transaction publishes if it commits, because the page reads
-/// rows the transaction itself wrote. The second is the transaction's state
-/// once `p` has run.
+impl TxPages {
+    /// True if the transaction has written anything.
+    pub fn wrote(&self) -> bool {
+        !self.written.is_empty()
+    }
+}
+
+/// Plans the pages of a program `p`, resolved to `r`, that runs in a
+/// transaction in state `before`. The first value holds, for each statement,
+/// how far a `page` must move the revision it reads to report the pending one:
+/// the number of objects the page reads that the transaction has written,
+/// because the page reads rows the transaction itself wrote and each such
+/// object publishes one more at commit. It is 0 for every other statement.
+/// The second is the transaction's state once `p` has run.
 ///
-/// A write after a page that reported the pending revision is refused: the
-/// page's rows would miss it while the revision it carries would already
-/// stand for it, and a later page could not tell. A page that comes before
-/// every write reports the committed revision, so the commit makes it stale
-/// rather than wrong.
-pub fn plan_pages(p: &Program, before: TxPages) -> Result<(Vec<bool>, TxPages)> {
+/// A write to an object that a pending page read is refused: the page's rows
+/// would miss it while the revision it carries would already stand for it. A
+/// page that comes before every write to what it reads reports the committed
+/// revision, so the commit makes it stale rather than wrong. A write to an
+/// object the page did not read is not affected.
+pub fn plan_pages(p: &Program, r: &Resolved, before: TxPages) -> Result<(Vec<i64>, TxPages)> {
     let mut state = before;
     let mut pending = Vec::with_capacity(p.statements.len());
-    for (i, st) in p.statements.iter().enumerate() {
+    for (i, (st, rs)) in p.statements.iter().zip(&r.statements).enumerate() {
         if st.writes() {
-            if state.pending_page {
-                return Err(Error::Invalid(format!(
-                    "statement {i}: a write after a page that read a pending revision; \
-                     put the writes first, or page in another program (API-008 §Seek paging)"
-                )));
+            if let Some(name) = rs.written() {
+                if state.pending_pages.contains(name) {
+                    return Err(Error::Invalid(format!(
+                        "statement {i}: a write to {name} after a page that read its pending \
+                         revision; put the writes first, or page in another program \
+                         (API-008 §Seek paging)"
+                    )));
+                }
+                state.written.insert(name.to_owned());
             }
-            state.wrote = true;
         }
-        let page = matches!(st, Statement::Page(_));
-        pending.push(page && state.wrote);
-        state.pending_page |= page && state.wrote;
+        let mut moved = 0;
+        if let (Statement::Page(_), RStatement::Select(sel)) = (st, rs) {
+            let read = read_objects(sel);
+            moved = read.iter().filter(|o| state.written.contains(*o)).count() as i64;
+            if moved > 0 {
+                state.pending_pages.extend(read);
+            }
+        }
+        pending.push(moved);
     }
     Ok((pending, state))
 }
 
-/// A page's result with its revision moved to the pending one.
-pub fn pending_revision(outcome: StatementOutcome) -> StatementOutcome {
+/// A page's result with its revision moved to the pending one, `by` more.
+pub fn pending_revision(outcome: StatementOutcome, by: i64) -> StatementOutcome {
+    if by == 0 {
+        return outcome;
+    }
     match outcome {
         StatementOutcome::Done(mut v) => {
             if let Some(n) = v["revision"].as_i64() {
-                v["revision"] = json!(n + 1);
+                v["revision"] = json!(n + by);
             }
             StatementOutcome::Done(v)
         }

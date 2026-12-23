@@ -266,8 +266,43 @@ CREATE INDEX ON {t} (expires_at) WHERE NOT (expires_at IS NULL);
     sql
 }
 
+/// DDL for the revision counters of `s`: the `fw_revision` table if it is
+/// missing, and a row at 0 for each queue and table that has none. A page's
+/// revision is the sum of the rows of the objects it reads, and a committing
+/// transaction moves the row of each object it writes (API-008 §Seek paging).
+pub fn revision(schema: &str, s: &Schema) -> String {
+    let mut sql = revision_table(schema);
+    sql.push_str(&revision_rows(schema, s).unwrap_or_default());
+    sql
+}
+
+/// DDL for the `fw_revision` table, if it is missing.
+pub fn revision_table(schema: &str) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS \"{schema}\".fw_revision (obj text COLLATE \"C\" PRIMARY KEY, n bigint NOT NULL);\n"
+    )
+}
+
+/// The statement that seeds a counter at 0 for each object of `s` that has
+/// none; none if `s` has no object.
+pub fn revision_rows(schema: &str, s: &Schema) -> Option<String> {
+    let names: Vec<String> = s
+        .queues
+        .keys()
+        .chain(s.tables.keys())
+        .map(|n| format!("('{}', 0)", n.replace('\'', "''")))
+        .collect();
+    (!names.is_empty()).then(|| {
+        format!(
+            "INSERT INTO \"{schema}\".fw_revision (obj, n) VALUES {} ON CONFLICT DO NOTHING;\n",
+            names.join(", ")
+        )
+    })
+}
+
 /// DDL for a new space.
 pub fn create(schema: &str, s: &Schema) -> String {
+    let revision_table = revision(schema, s);
     let mut sql = format!(
         "CREATE SCHEMA \"{schema}\";
 CREATE TABLE \"{schema}\".fw_requests (
@@ -277,8 +312,7 @@ CREATE TABLE \"{schema}\".fw_requests (
   issued_at timestamptz NOT NULL);
 CREATE INDEX ON \"{schema}\".fw_requests (issued_at);
 CREATE SEQUENCE \"{schema}\".fw_versions;
-CREATE TABLE \"{schema}\".fw_revision (k boolean PRIMARY KEY DEFAULT true CHECK (k), n bigint NOT NULL);
-INSERT INTO \"{schema}\".fw_revision (k, n) VALUES (true, 0);
+{revision_table}
 CREATE TABLE \"{schema}\".fw_queue_state (queue text PRIMARY KEY, paused boolean NOT NULL);
 CREATE TABLE \"{schema}\".fw_sequences (tbl text PRIMARY KEY, last bigint NOT NULL);
 "
@@ -295,12 +329,8 @@ CREATE TABLE \"{schema}\".fw_sequences (tbl text PRIMARY KEY, last bigint NOT NU
 /// DDL that takes a space from `old` to `new`, which only adds (checked by
 /// `fireweed_dsl::check::change`).
 pub fn change(schema: &str, old: &Schema, new: &Schema) -> String {
-    // A space made before the revision counter gets it on its next change.
-    let mut sql = format!(
-        "CREATE TABLE IF NOT EXISTS \"{schema}\".fw_revision (k boolean PRIMARY KEY DEFAULT true CHECK (k), n bigint NOT NULL);
-INSERT INTO \"{schema}\".fw_revision (k, n) VALUES (true, 0) ON CONFLICT DO NOTHING;
-"
-    );
+    // A space made before the revision counters gets them on its next change.
+    let mut sql = revision(schema, new);
     for (n, q) in &new.queues {
         match old.queues.get(n) {
             None => sql.push_str(&queue(schema, n, q)),

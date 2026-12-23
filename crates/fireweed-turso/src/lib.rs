@@ -1058,7 +1058,7 @@ impl Session {
                         let p_asked = asked_durability(p);
                         let r = check::request(p).and_then(|request| {
                             db.batch("SAVEPOINT open")?;
-                            let r = program_in(db, now, p, &request, p_asked, counters, state);
+                            let r = program_in(db, now, p, &request, p_asked, counters, state.clone());
                             let undo = if r.is_ok() {
                                 "RELEASE SAVEPOINT open"
                             } else {
@@ -1071,15 +1071,13 @@ impl Session {
                         });
                         replays &= r.as_ref().is_ok_and(|(_, replay, _)| *replay);
                         if let Ok((_, _, after)) = &r {
-                            state = *after;
+                            state = after.clone();
                         }
                         out.push(r.map(|(resp, ..)| resp));
                     }
                     // The revision moves once, last: after every program and
                     // request record, and only if a program's writes survived.
-                    if state.wrote {
-                        publish_revision(db, now, counters)?;
-                    }
+                    publish_revision(db, now, counters, &state.written)?;
                     Ok((out, replays))
                 },
             )?;
@@ -1288,17 +1286,23 @@ fn program(
     let (resp, replay, after) =
         program_in(db, now, p, request, asked, counters, TxPages::default())?;
     // The program is the whole transaction: the revision moves once, last.
-    if after.wrote {
-        publish_revision(db, now, counters)?;
-    }
+    publish_revision(db, now, counters, &after.written)?;
     Ok((resp, replay))
 }
 
-/// Moves the space revision. A committing transaction that wrote calls it
-/// once, after every program and request record, so a rollback of anything
-/// earlier leaves the counter as it was and no page of the transaction reads
-/// it moved (API-008 §Seek paging).
-fn publish_revision(db: &mut Db, now: i64, counters: &mut Counters) -> Result<()> {
+/// Moves the revision of each object the transaction wrote. A committing
+/// transaction that wrote calls it once, after every program and request
+/// record, so a rollback of anything earlier leaves the counters as they were
+/// and no page of the transaction reads one moved (API-008 §Seek paging).
+fn publish_revision(
+    db: &mut Db,
+    now: i64,
+    counters: &mut Counters,
+    written: &std::collections::BTreeSet<String>,
+) -> Result<()> {
+    if written.is_empty() {
+        return Ok(());
+    }
     let (schema, _) = cached_schema(db, counters)?;
     Run {
         db,
@@ -1306,7 +1310,7 @@ fn publish_revision(db: &mut Db, now: i64, counters: &mut Counters) -> Result<()
         now,
         counters,
     }
-    .bump_revision()
+    .bump_revision(written)
 }
 
 /// Runs one program of a transaction that is in state `before`. Returns its
@@ -1367,7 +1371,7 @@ fn program_in(
         return Ok((resp, true, before));
     }
     // Where the pages stand in this transaction, judged before anything runs.
-    let (pending, mut after) = plan_pages(p, before)?;
+    let (pending, mut after) = plan_pages(p, &r, before.clone())?;
     db.batch("SAVEPOINT program")?;
     let mut results = fireweed_dsl::exec::Results::default();
     {
@@ -1378,10 +1382,7 @@ fn program_in(
             counters: &mut *counters,
         };
         for (st, pending) in r.statements.iter().zip(pending) {
-            let mut outcome = run.statement(st)?;
-            if pending {
-                outcome = pending_revision(outcome);
-            }
+            let outcome = pending_revision(run.statement(st)?, pending);
             if !results.push(outcome) {
                 break;
             }

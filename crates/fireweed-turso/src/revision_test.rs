@@ -1,4 +1,4 @@
-//! The space revision a page reads (API-008 §Seek paging): it moves once per
+//! The revision of the objects a page reads (API-008 §Seek paging): it moves once per
 //! committing transaction, last, so an error after a program's statements
 //! cannot leave it moved; and a space made before the counter existed starts
 //! it on first use.
@@ -142,7 +142,7 @@ fn a_pre_counter_space_starts_its_revision_on_reopen() {
         }
         assert_eq!(page(&s), (vec![1, 2, 3], 3));
     }
-    // Make it a pre-counter space: the counters it had, without `revision`.
+    // Make it a pre-counter space: the counters it had, without the per-object `revision:` ones.
     {
         let mut db = Db::open(
             &space_db(&dir),
@@ -150,10 +150,13 @@ fn a_pre_counter_space_starts_its_revision_on_reopen() {
             None,
         )
         .unwrap();
-        db.batch("DELETE FROM fw_counters WHERE name = 'revision'")
+        db.batch("DELETE FROM fw_counters WHERE name LIKE 'revision:%'")
             .unwrap();
         let n = db
-            .query("SELECT name FROM fw_counters WHERE name = 'revision'", &[])
+            .query(
+                "SELECT name FROM fw_counters WHERE name LIKE 'revision:%'",
+                &[],
+            )
             .unwrap()
             .len();
         assert_eq!(n, 0);
