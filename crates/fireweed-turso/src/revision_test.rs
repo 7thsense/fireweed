@@ -207,7 +207,7 @@ fn an_old_shape_store_carries_its_revision_into_each_object() {
         )
         .unwrap()
     };
-    let page_of = |s: &Session, from: &str| -> (usize, i64) {
+    let page_of = |s: &Session, from: &str| -> (Vec<i64>, i64) {
         let r = s
             .blocking_execute(
                 "t",
@@ -219,17 +219,22 @@ fn an_old_shape_store_carries_its_revision_into_each_object() {
             )
             .unwrap();
         (
-            r.results[0]["rows"].as_array().unwrap().len(),
+            r.results[0]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["rank"].as_i64().unwrap())
+                .collect(),
             r.results[0]["revision"].as_i64().unwrap(),
         )
     };
-    let put = |s: &Session, into: &str, id: &str| {
+    let put = |s: &Session, into: &str, id: &str, rank: i64| {
         s.blocking_execute(
             "t",
             "s",
             &program(json!({
                 "request_id": id, "issued_at": T0,
-                "statements": [{"insert": {"into": into, "rows": [{"key": id, "rank": 1}]}}],
+                "statements": [{"insert": {"into": into, "rows": [{"key": id, "rank": rank}]}}],
             })),
         )
         .unwrap();
@@ -242,7 +247,10 @@ fn an_old_shape_store_carries_its_revision_into_each_object() {
         )
         .unwrap();
         let mut v: Vec<(String, i64)> = db
-            .query("SELECT name, last FROM fw_counters WHERE name LIKE 'revision%'", &[])
+            .query(
+                "SELECT name, last FROM fw_counters WHERE name LIKE 'revision%'",
+                &[],
+            )
             .unwrap()
             .iter()
             .map(|r| (r[0].text().unwrap().to_owned(), r[1].int().unwrap()))
@@ -253,8 +261,8 @@ fn an_old_shape_store_carries_its_revision_into_each_object() {
     {
         let (_engine, s) = open(&dir);
         s.blocking_apply_schema("t", "s", &two(), None).unwrap();
-        put(&s, "jobs", "a");
-        put(&s, "mail", "m");
+        put(&s, "jobs", "a", 1);
+        put(&s, "mail", "m", 2);
     }
     {
         let mut db = Db::open(
@@ -272,19 +280,19 @@ fn an_old_shape_store_carries_its_revision_into_each_object() {
     let after_first = {
         let (_engine, s) = open(&dir);
         // The old cursor's revision, 3, is each object's, not 0.
-        assert_eq!(page_of(&s, "jobs"), (1, 3));
-        assert_eq!(page_of(&s, "mail"), (1, 3));
+        assert_eq!(page_of(&s, "jobs"), (vec![1], 3));
+        assert_eq!(page_of(&s, "mail"), (vec![2], 3));
         // A write moves its own object by one and leaves the other.
-        put(&s, "jobs", "b");
-        assert_eq!(page_of(&s, "jobs"), (2, 4));
-        assert_eq!(page_of(&s, "mail"), (1, 3));
+        put(&s, "jobs", "b", 3);
+        assert_eq!(page_of(&s, "jobs"), (vec![1, 3], 4));
+        assert_eq!(page_of(&s, "mail"), (vec![2], 3));
         counters()
     };
     // A second open carries the same values: nothing is seeded again.
     let (_engine, s) = open(&dir);
     assert_eq!(counters(), after_first);
-    assert_eq!(page_of(&s, "jobs"), (2, 4));
-    assert_eq!(page_of(&s, "mail"), (1, 3));
+    assert_eq!(page_of(&s, "jobs"), (vec![1, 3], 4));
+    assert_eq!(page_of(&s, "mail"), (vec![2], 3));
     assert_eq!(counters(), after_first);
     let _ = std::fs::remove_dir_all(&dir);
 }

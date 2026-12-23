@@ -4,14 +4,25 @@
 //! list of: `seed`, `a1`, `a2`, `rest`). Lines that start `ACCEPT` are the
 //! report.
 //!
-//! The walk can run in its own process, so `/usr/bin/time -v` gives its peak
-//! RSS without the seeding (Turso; the same two commands, with
-//! `FIREWEED_ACCEPT_DIR` set to a directory that outlives the process):
+//! The walk can run in its own process, so its peak RSS (`VmHWM` in
+//! `/proc/<pid>/status`) is free of the seeding. Measure the prebuilt test
+//! binary directly, not under `cargo` (its process tree inflates RSS).
+//! Build once, find the binary, run exactly one test (`--exact accept`), and
+//! set `FIREWEED_ACCEPT_DIR` to a directory that outlives the process. Each
+//! test works in its own subdirectory of it (`accept/` here, `depth/` for
+//! the depth test), so one test never seeds or deletes another's data:
 //!
 //! ```text
-//! FIREWEED_ACCEPT=seed cargo test --release -p fireweed-turso --test accept -- --ignored --nocapture
-//! FIREWEED_ACCEPT=a1 FIREWEED_ACCEPT_WALK_ONLY=1 /usr/bin/time -v cargo test --release -p fireweed-turso --test accept -- --ignored --nocapture
+//! cargo test --release -p fireweed-turso --test accept --no-run   # prints the binary path
+//! BIN=$(ls -t target/release/deps/accept-* | grep -v '\.d$' | head -1)
+//! export FIREWEED_ACCEPT_DIR=/var/tmp/fw-accept FIREWEED_ACCEPT_ROWS=1000000
+//! FIREWEED_ACCEPT=seed $BIN --ignored --exact accept --nocapture
+//! FIREWEED_ACCEPT=a1 FIREWEED_ACCEPT_WALK_ONLY=1 $BIN --ignored --exact accept --nocapture
 //! ```
+//!
+//! (With `CARGO_TARGET_DIR` set, look there instead of `target/`.) The
+//! walk's verifier keeps O(1) state, so the walk's RSS does not grow with the
+//! row count.
 //!
 //! `seed` alone seeds and stops. With `FIREWEED_ACCEPT_WALK_ONLY=1` the
 //! process neither clears the directory nor seeds: it opens the seeded space
@@ -290,7 +301,11 @@ fn a1<C: Conn>(c: &mut C, sp: &str) -> bool {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(f64::MAX);
-    let mut seen = vec![false; total + 1];
+    // The verifier holds O(1) state, so peak RSS does not carry a per-row
+    // term: strict key order (no repeated position), a running count, every
+    // id in range, and the sum and sum of squares of the ids against the
+    // closed forms for 1..=total (so a repeated id with a missing one shows).
+    let (mut id_sum, mut id_sq) = (0u128, 0u128);
     let (mut count, mut pages, mut dups, mut bad_order) = (0usize, 0usize, 0usize, 0usize);
     let mut after = None;
     let mut prev: Option<(String, i64, i64)> = None;
@@ -303,8 +318,11 @@ fn a1<C: Conn>(c: &mut C, sp: &str) -> bool {
         pages += 1;
         for r in &rows {
             let id = r["id"].as_i64().unwrap();
-            if id < 1 || id as usize > total || std::mem::replace(&mut seen[id as usize], true) {
+            if id < 1 || id as usize > total {
                 dups += 1;
+            } else {
+                id_sum += id as u128;
+                id_sq += (id as u128) * (id as u128);
             }
             let k = order.sort_key(r);
             if prev.as_ref().is_some_and(|p| *p >= k) {
@@ -330,7 +348,11 @@ fn a1<C: Conn>(c: &mut C, sp: &str) -> bool {
             break;
         }
     }
-    let missing = seen[1..].iter().filter(|s| !**s).count();
+    let t128 = total as u128;
+    let want_sum = t128 * (t128 + 1) / 2;
+    let want_sq = t128 * (t128 + 1) * (2 * t128 + 1) / 6;
+    // Not a per-id set: nonzero when the ids seen are not exactly 1..=total.
+    let missing = usize::from(id_sum != want_sum || id_sq != want_sq);
     let ok =
         !capped && count == total && dups == 0 && missing == 0 && bad_order == 0 && revs.len() == 1;
     say(format!(
