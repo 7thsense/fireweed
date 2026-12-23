@@ -16,6 +16,11 @@ use crate::{Conn, Harness, TENANT, program, run as run_doc, space, try_run};
 
 const SCHEMA: &str = r#"
 version: 1
+queues:
+  work:
+    max_attempts: 3
+    fields:
+      n: {type: int}
 tables:
   items:
     key: [account, seq]
@@ -79,11 +84,76 @@ fn seed<C: Conn>(c: &mut C, sp: &str) {
             ),
         );
     }
+    let import = t.elapsed().as_secs_f64();
+    let f = Instant::now();
     c.analyze(TENANT, sp);
+    let finalize = f.elapsed().as_secs_f64();
+    let all = import + finalize;
     say(format!(
-        "seed rows={total} secs={:.1}",
-        t.elapsed().as_secs_f64()
+        "seed rows={total} secs={import:.1} import_rows_per_s={:.0} finalize_secs={finalize:.1} rows_per_s_incl_finalize={:.0}",
+        total as f64 / import,
+        total as f64 / all
     ));
+}
+
+/// The migration case: seeds a 1M-row space, then `pre_counter` turns it
+/// into one from before the revision counters (the engine's own step),
+/// `migrate` runs the upgrade, and the first page and the first write after
+/// it are timed. Reports `MIGRATE` lines.
+pub fn migration<E: Harness>(
+    e: &E,
+    pre_counter: impl FnOnce(&mut E::Conn, &str),
+    migrate: impl FnOnce(&mut E::Conn) -> Result<(), String>,
+) {
+    let mut c = e.connect();
+    let sp = space("accept-migrate");
+    let s: Schema = from_yaml(SCHEMA).unwrap();
+    c.apply_schema(TENANT, &sp, &s, None).unwrap();
+    seed(&mut c, &sp);
+    pre_counter(&mut c, &sp);
+    let head = "from: items, where: {eq: [account, a0001]}, fields: [account, seq], order_by: [{field: account}, {field: seq}]";
+    let before = try_run(&mut c, &sp, &page_doc(head, &None, 10));
+    say(format!(
+        "MIGRATE before the upgrade a page fails={} a write fails={}",
+        before.is_err(),
+        try_run(
+            &mut c,
+            &sp,
+            "request_id: mig-pre\nstatements:\n  - update: {target: items, where: {eq: [account, nobody]}, set: {kind: z}}\n"
+        )
+        .is_err()
+    ));
+    let t = Instant::now();
+    let r = migrate(&mut c);
+    say(format!(
+        "MIGRATE upgrade secs={:.3} ok={}",
+        t.elapsed().as_secs_f64(),
+        r.is_ok()
+    ));
+    r.unwrap();
+    let t = Instant::now();
+    let (rows, r0) = page(&mut c, &sp, &page_doc(head, &None, 10));
+    say(format!(
+        "MIGRATE first page ms={:.2} rows={} revision={r0}",
+        t.elapsed().as_secs_f64() * 1000.0,
+        rows.len()
+    ));
+    let t = Instant::now();
+    run_doc(
+        &mut c,
+        &sp,
+        "request_id: mig-first-write\nstatements:\n  - insert: {into: items, rows: [{account: a0001, seq: 5000000, kind: c0, tag: g0, val: 1, note: new}]}\n",
+    );
+    say(format!(
+        "MIGRATE first write ms={:.2}",
+        t.elapsed().as_secs_f64() * 1000.0
+    ));
+    let (_, r1) = page(&mut c, &sp, &page_doc(head, &None, 10));
+    say(format!(
+        "MIGRATE {} revision after the first write: {r0} then {r1}",
+        if r1 == r0 + 1 { "PASS" } else { "FAIL" }
+    ));
+    assert_eq!(r1, r0 + 1);
 }
 
 fn page_doc(head: &str, after: &Option<Vec<Value>>, size: usize) -> String {
@@ -407,22 +477,24 @@ fn a3<C: Conn>(c: &mut C, sp: &str) -> bool {
         let (sig, r1) = next(c, r0);
         check(what, expect, sig, r0, r1);
     };
+    // The revision is that of the paged table (`items`): a committed write to
+    // it moves it, whether or not it matched a row, and nothing else does.
     step(c, "no write between pages", "", false);
     step(
         c,
-        "write that matches no row (update where account=none)",
+        "write to the table that matches no row (update where account=none)",
         "request_id: a3-noop-update\nstatements:\n  - update: {target: items, where: {eq: [account, nobody]}, set: {kind: z}}\n",
-        false,
+        true,
     );
     step(
         c,
-        "write that matches no row (delete where account=none)",
+        "write to the table that matches no row (delete where account=none)",
         "request_id: a3-noop-delete\nstatements:\n  - delete: {target: items, where: {eq: [account, nobody]}}\n",
-        false,
+        true,
     );
     step(
         c,
-        "idempotent replay of an earlier write (same request id and body)",
+        "idempotent replay of an earlier write (same request id and body): nothing is written",
         "request_id: a3-noop-update\nstatements:\n  - update: {target: items, where: {eq: [account, nobody]}, set: {kind: z}}\n",
         false,
     );
@@ -430,13 +502,13 @@ fn a3<C: Conn>(c: &mut C, sp: &str) -> bool {
         c,
         "update of a non-order field (kind) of a row in the paged range",
         "request_id: a3-edit-kind\nstatements:\n  - update: {target: items, where: {and: [{eq: [account, a0001]}, {eq: [seq, 3]}]}, set: {kind: edited}}\n",
-        false,
+        true,
     );
     step(
         c,
-        "write to an unrelated row (other account, non-order field)",
+        "write to an unrelated row of the table (other account, non-order field)",
         "request_id: a3-edit-other\nstatements:\n  - update: {target: items, where: {and: [{eq: [account, a0002]}, {eq: [seq, 3]}]}, set: {kind: edited}}\n",
-        false,
+        true,
     );
     step(
         c,
@@ -450,6 +522,61 @@ fn a3<C: Conn>(c: &mut C, sp: &str) -> bool {
         "request_id: a3-delete\nstatements:\n  - delete: {target: items, where: {and: [{eq: [account, a0001]}, {eq: [seq, 5000000]}]}}\n",
         true,
     );
+    // Writes that are not to the paged table move nothing of its revision,
+    // whatever else they touch in the same space.
+    step(
+        c,
+        "write to another table of the space (log)",
+        "request_id: a3-log\nstatements:\n  - insert: {into: log, rows: [{src: 1, n: 1}, {src: 1, n: 2}]}\n",
+        false,
+    );
+    step(
+        c,
+        "queue enqueue in the same space",
+        "request_id: a3-q-enq\nstatements:\n  - insert: {into: work, rows: [{key: w1, n: 1}, {key: w2, n: 2}, {key: w3, n: 3}]}\n",
+        false,
+    );
+    step(
+        c,
+        "queue claim in the same space",
+        "request_id: a3-q-claim\nstatements:\n  - claim: {from: work, limit: 2, lease: 5m, worker: w}\n",
+        false,
+    );
+    step(
+        c,
+        "queue update of a pending item (delivery state) in the same space",
+        "request_id: a3-q-upd\nstatements:\n  - update: {target: work, keys: [w3], set: {n: 4}}\n",
+        false,
+    );
+    step(
+        c,
+        "rolled-back write (the program is rejected after an insert into the paged table)",
+        "request_id: a3-rolled-back\nstatements:\n  - insert: {into: items, rows: [{account: a0001, seq: 5000002, kind: c0, tag: g0, val: 3, note: rb}]}\n  - insert: {into: items, rows: [{account: a0001, seq: 3, kind: c0, tag: g0, val: 3, note: dup}], on_conflict: reject}\n",
+        false,
+    );
+    // A queue claim and settle between pages of a walk: the walk is not stale.
+    let (_, r0) = first(c);
+    let claimed = run_doc(
+        c,
+        sp,
+        "request_id: a3-q-claim2\nstatements:\n  - claim: {from: work, limit: 1, lease: 5m, worker: w}\n",
+    );
+    let item = &claimed.results[0].as_array().unwrap()[0];
+    run_doc(
+        c,
+        sp,
+        &format!(
+            "request_id: a3-q-settle\nstatements:\n  - settle: {{queue: work, outcome: complete, items: [{{id: {}, token: \"{}\"}}]}}\n",
+            item["id"],
+            item["token"].as_str().unwrap()
+        ),
+    );
+    let (sig, r1) = next(c, r0);
+    say(format!(
+        "A3 {} queue claim and settle between pages of a walk: signalled={sig} (expect false) first_rev={r0} next_rev={r1}",
+        if !sig { "PASS" } else { "FAIL" }
+    ));
+    ok &= !sig;
     // The caller rule, end to end: keep the first revision, refuse a changed one.
     let (_, r0) = first(c);
     run_doc(
@@ -621,10 +748,6 @@ fn a6<C: Conn>(c: &mut C, sp: &str) -> bool {
             "key suffix without its leading column bound (seq alone)",
             "from: items, fields: [id, account, seq], order_by: [{field: seq}], limit: 5",
         ),
-        (
-            "key suffix with the leading column equated (seq under eq account: the total order is seq,id, which no index serves)",
-            "from: items, where: {eq: [account, a0001]}, fields: [id, seq], order_by: [{field: seq}], limit: 5",
-        ),
     ] {
         let t = Instant::now();
         let r = try_run(c, sp, &format!("statements:\n  - page: {{{page}}}\n"));
@@ -650,6 +773,35 @@ fn a6<C: Conn>(c: &mut C, sp: &str) -> bool {
         "A6 {} table_scans_during_refusals={scans} index_reads_during_refusals={reads:?}",
         if clean { "PASS" } else { "FAIL" }
     ));
+    // Case 7: the order by seq under an equality on account is the key's tail
+    // after its leading column, so it is served by the key index, not refused.
+    {
+        let t = Instant::now();
+        let r = try_run(
+            c,
+            sp,
+            "statements:\n  - page: {from: items, where: {eq: [account, a0001]}, fields: [id, seq], order_by: [{field: seq}], limit: 5}\n",
+        );
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        let seqs: Vec<i64> = r
+            .as_ref()
+            .ok()
+            .map(|r| {
+                r.results[0]["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|x| x["seq"].as_i64().unwrap())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let pass = r.is_ok() && seqs.len() == 5 && seqs.windows(2).all(|w| w[0] < w[1]);
+        ok &= pass;
+        say(format!(
+            "A6 {} case 7 order by seq under an equality on account is served (key tail after an equated leading column): seqs={seqs:?} in {ms:.2} ms",
+            if pass { "PASS" } else { "FAIL" }
+        ));
+    }
     ok
 }
 

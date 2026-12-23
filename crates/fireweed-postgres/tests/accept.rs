@@ -266,3 +266,32 @@ fn page_cost_is_independent_of_depth_at_one_million_rows() {
     let pg = Pg::require();
     fireweed_conformance::accept::depth_independence(&pg);
 }
+
+/// A 1,000,000-row space from before the revision counters: its first page
+/// and first write fail until `upgrade_revision` runs. Times the upgrade, the
+/// first page and the first write after it.
+#[test]
+#[ignore = "1,000,000 rows: set FIREWEED_PG_TEST_URL, run with --ignored --release"]
+fn upgrade_revision_on_a_pre_counter_million_row_space() {
+    let pg = Pg::require();
+    fireweed_conformance::accept::migration(
+        &pg,
+        |c: &mut PgConn, sp: &str| {
+            let schema = c.schema_name("t", sp);
+            c.rt.block_on(
+                c.c()
+                    .batch_execute(&format!("DROP TABLE \"{schema}\".fw_revision")),
+            )
+            .unwrap();
+        },
+        |c: &mut PgConn| {
+            c.rt.block_on(async {
+                let mut cl = c.c();
+                fireweed_postgres::upgrade_revision(&mut cl, &[])
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            })
+        },
+    );
+}
