@@ -1177,7 +1177,7 @@ impl SpaceShipper {
         (st.captured, st.shipped)
     }
 
-    /// `Durable` waits registered now (for tests).
+    /// `Durable` waits registered now, including a flush in progress (it waits at `DurabilityLevel::Tracked`) (for tests).
     #[cfg(feature = "probe")]
     pub fn waiters(&self) -> u32 {
         self.lock().waiters

@@ -241,7 +241,7 @@ pub async fn apply_schema(
 pub struct RevisionUpgrade {
     /// Spaces looked at.
     pub spaces: u64,
-    /// Counters that were missing and got created, at 0.
+    /// Counters that were missing and got created: at 0, or, for a space-wide counter carried from before, at its old value.
     pub created: u64,
 }
 

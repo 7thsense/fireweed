@@ -24,6 +24,14 @@ class PublicDocs(unittest.TestCase):
     def test_line_comment_is_rejected_on_pub_item(self):
         self.assertEqual(rejected('// Docs.\npub fn a() {}\n'), {1})
 
+    def test_doc_on_spaced_restricted_pub_is_rejected(self):
+        for item in ('pub (crate) fn b() {}', 'pub  (super) fn b() {}', 'pub (in crate::a) fn b() {}'):
+            self.assertEqual(rejected(f'/// Docs.\n{item}\n'), {1}, item)
+
+    def test_multiline_attribute_with_bracket_in_string(self):
+        self.assertEqual(rejected('/// Docs.\n#[cfg_attr(\n    a,\n    doc = "x]"\n)]\npub fn a() {}\n'), set())
+        self.assertEqual(rejected('/// Docs.\n#[cfg_attr(\n    doc = "x]"\n)]\npub (crate) fn a() {}\n'), {1})
+
 
 class StringContent(unittest.TestCase):
     def test_hash_inside_triple_quoted_string_is_content(self):
@@ -31,6 +39,12 @@ class StringContent(unittest.TestCase):
 
     def test_hash_after_triple_quoted_string_is_rejected(self):
         self.assertEqual(rejected('deps = """a"""  # note\n', 'py'), {1})
+
+    def test_triple_quote_in_a_trailing_comment_is_not_a_string(self):
+        self.assertEqual(rejected('x = 1  # say \"\"\"\ny = 2  # note\n', 'py'), {1, 2})
+
+    def test_triple_quote_after_a_string_with_hash_opens(self):
+        self.assertEqual(rejected('x = "#" + \"\"\"a\n# b\n\"\"\"\n', 'py'), set())
 
 
 if __name__ == '__main__':

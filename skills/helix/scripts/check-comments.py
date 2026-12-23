@@ -140,7 +140,10 @@ def outside_triple(line: str, quote: str | None) -> tuple[str, str | None]:
     kept, position = [], 0
     for match in TRIPLE.finditer(line):
         if quote is None:
-            kept.append(line[position:match.start()])
+            before = line[position:match.start()]
+            if '#' in re.sub(STRINGS, '', before):
+                break
+            kept.append(before)
             quote = match.group()
         elif match.group() == quote:
             quote, position = None, match.end()
@@ -149,7 +152,7 @@ def outside_triple(line: str, quote: str | None) -> tuple[str, str | None]:
     return ''.join(kept), quote
 
 
-PUB_ITEM = re.compile(r'^pub\s')
+PUB_ITEM = re.compile(r'^pub(?=\s)(?!\s*\()')
 
 
 def documents_pub(lines: list[str], index: int) -> bool:
@@ -157,12 +160,11 @@ def documents_pub(lines: list[str], index: int) -> bool:
         return True
     if not lines[index].lstrip().startswith('///'):
         return False
-    attribute = False
+    depth = 0
     for line in map(str.strip, lines[index + 1:]):
-        if attribute:
-            attribute = not line.endswith(']')
-        elif line.startswith('#['):
-            attribute = not line.endswith(']')
+        if depth or line.startswith('#['):
+            bare = re.sub(STRINGS, '', line)
+            depth += bare.count('[') - bare.count(']')
         elif line and not line.startswith('//'):
             return bool(PUB_ITEM.match(line))
     return False
