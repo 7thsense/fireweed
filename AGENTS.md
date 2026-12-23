@@ -87,3 +87,10 @@ bash scripts/ci/microsite-gate.sh
 
 That is the same check the pages build job runs. Do not ship docs/site edits
 that fail this gate.
+
+## Comment and suppression contract
+
+- Comments are only for URL-backed external quirks, Rust `// SAFETY:`, `@covers`/ADR/CONTRACT/TD references where non-obvious, public API docs for externally consumed libraries, license headers, and build directives.
+- Every suppression carries a reason.
+- Never write history, bead IDs, review findings, or dividers.
+- Never write commented-out code or unlinked TODOs.

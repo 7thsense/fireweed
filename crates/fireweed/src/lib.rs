@@ -1,58 +1,3 @@
-//! Opens a Fireweed executor from a config: PostgreSQL, or Turso with its
-//! log optionally shipped to S3 (ADR-027 D67, D70). Application code takes
-//! an `Arc<dyn fireweed_dsl::Executor>` and names no backend; the binary
-//! that starts it, such as a CLI or a server, reads a [`Config`] and calls
-//! [`open`].
-//!
-//! ```yaml
-//! backend: turso            # turso | postgres
-//! dir: /var/lib/fireweed    # turso: where each space's database goes
-//! ship:                     # turso, optional: ship the log
-//!   dir: /var/lib/fw-log    # a directory standing in for object storage,
-//!   s3:                     # or S3 (feature `s3`)
-//!     bucket: fireweed-log
-//!     region: us-east-1     # the default
-//!     endpoint: http://…    # optional: MinIO or another S3 API
-//!     access_key_id: …      # optional, with secret_access_key; otherwise
-//!     secret_access_key: …  #   the default AWS credential chain
-//!     path_style: false     # the default
-//!   prefix: fireweed        # the default: key prefix for every space
-//!   epoch: 1                # optional: own every space at this epoch;
-//!                           #   without it, call `Backend::acquire` for
-//!                           #   each space the control plane grants
-//!   interval_ms: 10         # the default: how long commits gather per put
-//!   durable_wait_ms: 10000  # the default: how long `durable` waits
-//!   checkpoint_bytes: 16777216  # the default (16 MiB): log size that starts a
-//!                           #   shipped checkpoint generation
-//!   upload_threads: 8       # default: max(8, CPU count); threads storing logs
-//!   put_delay_ms: 0         # the default: added before each put, to model
-//!                           #   object-storage latency in tests
-//! ```
-//!
-//! ```yaml
-//! backend: postgres
-//! url: postgres://user:pass@host/db
-//! max_idle: 16              # the default: idle connections kept
-//! tls:                      # optional; omit or mode: disable for plaintext
-//!   mode: verify            # disable | require | verify (default: verify)
-//!   ca_cert: /etc/ssl/ca.pem  # optional PEM CA bundle (verify mode); defaults to system roots
-//! ```
-//!
-//! ```no_run
-//! # async fn f() -> Result<(), Box<dyn std::error::Error>> {
-//! let config = fireweed::Config::from_yaml(&std::fs::read_to_string("fireweed.yaml")?)?;
-//! let backend = fireweed::open(&config)?;
-//! let exec = backend.executor();
-//! let schema = exec.get_schema("tenant", "space").await?;
-//! backend.close()?;
-//! # Ok(())
-//! # }
-//! ```
-//!
-//! Features: `turso` and `postgres` (both default) enable those backends;
-//! `s3` enables `ship.s3`. A config naming a backend or store whose feature
-//! is off fails to open.
-
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
@@ -66,21 +11,15 @@ use serde::Deserialize;
 /// Which backend to open, and its settings.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "backend", rename_all = "lowercase")]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "read once at startup; unboxed variants match plainly"
-)]
 pub enum Config {
-    Turso(TursoConfig),
+    Turso(Box<TursoConfig>),
     Postgres(PostgresConfig),
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TursoConfig {
-    /// Where each space's database goes.
     pub dir: PathBuf,
-    /// Ships the log; without it `durable` programs reach `tracked`.
     #[serde(default)]
     pub ship: Option<ShipConfig>,
 }
@@ -88,33 +27,22 @@ pub struct TursoConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShipConfig {
-    /// A directory standing in for object storage. Exactly one of `dir`
-    /// and `s3`.
     #[serde(default)]
     pub dir: Option<PathBuf>,
     #[serde(default)]
     pub s3: Option<S3Config>,
     #[serde(default = "default_prefix")]
     pub prefix: String,
-    /// Own every space at this epoch, for a single engine with no control
-    /// plane. Without it, the engine serves only the spaces granted with
-    /// [`Backend::acquire`] (ADR-027 §10);
-    /// a request for any other space fails with `NotOwner`.
     #[serde(default)]
     pub epoch: Option<u64>,
     #[serde(default)]
     pub interval_ms: Option<u64>,
     #[serde(default)]
     pub durable_wait_ms: Option<u64>,
-    /// The local log size that starts a shipped checkpoint generation
-    /// (default 16 MiB). Background passive checkpoints keep MVCC memory
-    /// flushed every 4 MiB without blocking commits.
     #[serde(default)]
     pub checkpoint_bytes: Option<u64>,
-    /// Threads storing the spaces' logs (default: max(8, CPU count)).
     #[serde(default)]
     pub upload_threads: Option<usize>,
-    /// Added before each put, to model object-storage latency in tests.
     #[serde(default)]
     pub put_delay_ms: u64,
 }
@@ -139,13 +67,9 @@ pub struct S3Config {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PostgresTlsMode {
-    /// Plaintext connections (`NoTls`).
     #[default]
     Disable,
-    /// Require encrypted TLS without verifying the server certificate (libpq `require`).
     Require,
-    /// Require TLS and verify the server certificate and hostname against `ca_cert`
-    /// or the system root store (libpq `verify-full`).
     Verify,
 }
 
@@ -153,15 +77,11 @@ fn default_tls_mode() -> PostgresTlsMode {
     PostgresTlsMode::Verify
 }
 
-/// TLS settings for [`PostgresConfig`].
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PostgresTlsConfig {
-    /// Defaults to `verify` when a `tls` block is present.
     #[serde(default = "default_tls_mode")]
     pub mode: PostgresTlsMode,
-    /// Optional PEM file of trusted root CA certificates (valid only with `mode: verify`).
-    /// When omitted, the operating system's root certificate store is loaded.
     #[serde(default)]
     pub ca_cert: Option<PathBuf>,
 }
@@ -169,11 +89,9 @@ pub struct PostgresTlsConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PostgresConfig {
-    /// A libpq-style URL or key=value string.
     pub url: String,
     #[serde(default)]
     pub max_idle: Option<usize>,
-    /// Optional TLS configuration. Omit (or set `mode: disable`) for plaintext.
     #[serde(default)]
     pub tls: Option<PostgresTlsConfig>,
 }
@@ -187,7 +105,6 @@ fn default_region() -> String {
 }
 
 impl Config {
-    /// Reads a config from YAML (or JSON).
     pub fn from_yaml(text: &str) -> Result<Self, Error> {
         fireweed_dsl::from_yaml(text).map_err(|e| Error(e.to_string()))
     }
@@ -222,14 +139,6 @@ impl Backend {
         self.executor.clone()
     }
 
-    /// Grants this engine `tenant`/`space` at `epoch`, as the control
-    /// plane decided, and opens the space if it exists, restoring it from
-    /// the log and taking it over. A space that doesn't exist yet is
-    /// created at this epoch by its first `apply_schema`. Only a Turso
-    /// executor whose log ships has grants; PostgreSQL has nothing to do.
-    /// Every backend refuses an empty `tenant` or `space` id (API-008
-    /// §Names) before any backend work. Blocks on object storage; call it
-    /// from a blocking thread.
     pub fn acquire(&self, tenant: &str, space: &str, epoch: u64) -> Result<(), Error> {
         fireweed_dsl::check::space_ids(tenant, space).map_err(err)?;
         #[cfg(feature = "turso")]
@@ -241,12 +150,6 @@ impl Backend {
         Ok(())
     }
 
-    /// Ends this engine's grant of `tenant`/`space`: ships what it
-    /// committed, then closes the space so later requests fail with
-    /// `NotOwner`. Other spaces keep serving. PostgreSQL has nothing to do.
-    /// Every backend refuses an empty `tenant` or `space` id (API-008
-    /// §Names) before any backend work. Blocks on object storage; call it
-    /// from a blocking thread.
     pub fn release(&self, tenant: &str, space: &str) -> Result<(), Error> {
         fireweed_dsl::check::space_ids(tenant, space).map_err(err)?;
         #[cfg(feature = "turso")]
@@ -258,8 +161,6 @@ impl Backend {
         Ok(())
     }
 
-    /// Ships every open space's unshipped log (Turso) and closes them.
-    /// PostgreSQL has nothing to do.
     pub fn close(self) -> Result<(), Error> {
         #[cfg(feature = "turso")]
         if let Some(t) = self.turso {
@@ -276,28 +177,6 @@ pub fn open(config: &Config) -> Result<Backend, Error> {
 }
 
 /// Opens either backend with a custom executor clock.
-///
-/// Pass an `Arc` wrapping a thread-safe callback that returns an RFC 3339
-/// timestamp. Program and sweep transactions use one sample for claim
-/// eligibility, default timestamps, lease timing, and request age checks.
-/// Stamp program `issued_at` values from the same clock.
-///
-/// ```
-/// # fn example(config: &fireweed::Config) -> Result<(), fireweed::Error> {
-/// use std::sync::{Arc, atomic::{AtomicI64, Ordering}};
-///
-/// let now = Arc::new(AtomicI64::new(1_893_456_000_000_000));
-/// let clock = {
-///     let now = now.clone();
-///     Arc::new(move || fireweed::fireweed_dsl::time::format(now.load(Ordering::Relaxed)))
-/// };
-/// let backend = fireweed::open_with_clock(config, clock)?;
-/// let executor = backend.executor();
-/// // Submit a program, advance one hour, then submit the next program.
-/// now.fetch_add(3_600_000_000, Ordering::Relaxed);
-/// # Ok(())
-/// # }
-/// ```
 pub fn open_with_clock(config: &Config, clock: Clock) -> Result<Backend, Error> {
     open_backend(config, Some(clock))
 }
@@ -435,9 +314,6 @@ mod pg_tls {
     }
     impl<T> Pipe for T {}
 
-    /// Accepts any server certificate for libpq `sslmode=require` (encryption
-    /// without CA/hostname verification), while still verifying TLS handshake
-    /// signatures.
     #[derive(Debug)]
     struct AcceptAnyServerCert(Arc<CryptoProvider>);
 
@@ -568,9 +444,6 @@ fn s3_store(c: &S3Config) -> Result<Arc<dyn fireweed_turso::ship::LogStore>, Err
         credentials,
         force_path_style: c.path_style,
     };
-    // The store runs its own Tokio runtime, which can be neither built nor
-    // dropped inside another's async context: build it on a plain thread,
-    // and drop it on one (`turso::OffRuntime`).
     let store = std::thread::spawn(move || fireweed_turso::s3::S3LogStore::new(cfg))
         .join()
         .map_err(|_| err("ship.s3: opening the store panicked"))?
@@ -585,7 +458,6 @@ mod turso {
 
     use fireweed_turso::ship::LogStore;
 
-    /// A log store with a delay before each put.
     pub(crate) struct Delayed(pub Arc<dyn LogStore>, pub Duration);
 
     impl LogStore for Delayed {
@@ -609,7 +481,6 @@ mod turso {
         }
     }
 
-    /// A log store dropped on a plain thread.
     #[cfg(feature = "s3")]
     pub(crate) struct OffRuntime<S: LogStore + 'static>(pub Option<S>);
 

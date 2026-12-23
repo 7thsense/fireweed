@@ -1,29 +1,5 @@
-//! DDL: a space's database, and the tables and indexes its schema needs.
-//!
-//! Each space is its own database file. It holds the catalog row
-//! (`fw_space`), the request records, paused flags, sequenced-table
-//! counters, the counters for ids and versions, and one table per queue
-//! (`q_<name>`) and per table (`t_<name>`), with declared fields as columns
-//! `f_<name>`. The layout follows the PostgreSQL executor's (API-008 §The
-//! PostgreSQL executor), with these differences:
-//!
-//! - Timestamps are integers: microseconds since the epoch, UTC.
-//! - `json` and `text_set` values are JSON text; a set is kept sorted and
-//!   without duplicates, in code-point order.
-//! - A queue's claim index is `(due_at, priority, id) WHERE state IN
-//!   ('pending', 'leased')`, a partial index like PostgreSQL's. Turso's
-//!   planner uses it when the statement repeats the predicate and names the
-//!   index, as a claim does. Earlier layouts kept a `claim_at` column (`due_at`
-//!   while active, null otherwise) under a full index, and a full index on
-//!   `finished_at`; [`layout_upgrade`] moves an existing space off them.
-//!   The retention index `(finished_at) WHERE finished_at IS NOT NULL` holds
-//!   finished items only, so inserts, claims and renewals don't touch it.
-//! - An indexed `text_set` field gets a side table `x_<object>_<field>` of
-//!   `(value, id)` pairs instead of a GIN index; writes keep it current.
-
 use fireweed_dsl::{FieldDecl, FieldType, PriorityOrder, QueueDecl, Schema, TableDecl};
 
-/// The catalog and bookkeeping tables of a space.
 pub const CATALOG: &[&str] = &[
     "CREATE TABLE fw_space (id INTEGER PRIMARY KEY, tenant TEXT NOT NULL, space TEXT NOT NULL, \
      version INTEGER NOT NULL, schema_doc TEXT NOT NULL, horizon INTEGER)",
@@ -32,7 +8,6 @@ pub const CATALOG: &[&str] = &[
     "CREATE INDEX fw_requests_issued ON fw_requests (issued_at)",
     "CREATE TABLE fw_queue_state (queue TEXT PRIMARY KEY, paused INTEGER NOT NULL)",
     "CREATE TABLE fw_sequences (tbl TEXT PRIMARY KEY, last INTEGER NOT NULL)",
-    // Ids (never reused in an object) and the space's version sequence.
     "CREATE TABLE fw_counters (name TEXT PRIMARY KEY, last INTEGER NOT NULL)",
 ];
 
@@ -44,27 +19,22 @@ pub fn table_table(name: &str) -> String {
     format!("t_{name}")
 }
 
-/// The side table indexing a `text_set` field.
 pub fn set_table(object_table: &str, field: &str) -> String {
     format!("x_{object_table}_{field}")
 }
 
-/// The btree index on an indexed field.
 pub fn field_index(object_table: &str, field: &str) -> String {
     format!("{object_table}_f_{field}")
 }
 
-/// The partial claim index of a queue.
 pub fn claim_index(queue: &str) -> String {
     format!("{}_due", queue_table(queue))
 }
 
-/// The partial retention index of a queue, over `finished_at`.
 pub fn done_index(queue: &str) -> String {
     format!("{}_done", queue_table(queue))
 }
 
-/// The statements that create the claim and retention indexes.
 fn queue_indexes(name: &str, q: &QueueDecl) -> Vec<String> {
     let t = queue_table(name);
     let desc = if q.priority == PriorityOrder::Desc {
@@ -85,11 +55,6 @@ fn queue_indexes(name: &str, q: &QueueDecl) -> Vec<String> {
     ]
 }
 
-/// Moves a queue table made by an earlier layout to the current indexes.
-/// Returns the name of the claim index, which a table in the current layout
-/// has, and the statements to run, in one transaction, when it doesn't. They
-/// are idempotent. The old `claim_at` column stays, unused and null for new
-/// rows.
 pub fn layout_upgrade(name: &str, q: &QueueDecl) -> (String, Vec<String>) {
     let t = queue_table(name);
     let mut out: Vec<String> = queue_indexes(name, q)
@@ -186,7 +151,6 @@ fn table(name: &str, d: &TableDecl, out: &mut Vec<String>) {
     }
 }
 
-/// DDL for a new space's objects (after [`CATALOG`]).
 pub fn create(s: &Schema) -> Vec<String> {
     let mut out = vec![];
     for (n, q) in &s.queues {
@@ -198,9 +162,6 @@ pub fn create(s: &Schema) -> Vec<String> {
     out
 }
 
-/// DDL that takes a space from `old` to `new`, which only adds (checked by
-/// `fireweed_dsl::check::change`). New fields on existing objects are
-/// unindexed, so adding one is a catalog-only `ALTER TABLE`.
 pub fn change(old: &Schema, new: &Schema) -> Vec<String> {
     let mut out = vec![];
     for (n, q) in &new.queues {

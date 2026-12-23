@@ -1,9 +1,3 @@
-//! Opening each backend from a config and running a program through the
-//! `Executor` it returns. PostgreSQL tests are `#[ignore]` and require
-//! `FIREWEED_PG_TEST_URL` (or `FIREWEED_PG_TLS_TEST_URL`); S3 needs
-//! `--features s3` and `FIREWEED_S3_TEST_ENDPOINT` (a MinIO/RustFS with user
-//! `spike` / password `spikespike`).
-
 #[cfg(any(feature = "turso", feature = "postgres"))]
 use std::path::PathBuf;
 #[cfg(any(feature = "turso", feature = "postgres"))]
@@ -41,7 +35,6 @@ fn schema() -> Schema {
     serde_json::from_value(json!({"version": 1, "queues": {"work": {"fields": {}}}})).unwrap()
 }
 
-/// Now as RFC 3339 UTC.
 #[cfg(any(feature = "turso", feature = "postgres"))]
 fn now() -> String {
     let t = std::time::SystemTime::now()
@@ -63,8 +56,6 @@ fn enqueue(durability: Option<&str>) -> Program {
     serde_json::from_value(p).unwrap()
 }
 
-/// Grants the space, applies the schema, enqueues, and returns the
-/// durability reached.
 #[cfg(any(feature = "turso", feature = "postgres"))]
 async fn roundtrip(config: &Config, tenant: &str) -> Durability {
     let backend = open(config).unwrap();
@@ -111,7 +102,6 @@ fn reads_each_backend() {
         Some(std::path::Path::new("/etc/ssl/ca.pem"))
     );
 
-    // Default mode inside a `tls` block is `verify`.
     let c = Config::from_yaml("backend: postgres\nurl: postgres://h/db\ntls: {}\n").unwrap();
     let Config::Postgres(p) = c else { panic!() };
     assert_eq!(p.tls.unwrap().mode, PostgresTlsMode::Verify);
@@ -164,7 +154,6 @@ fn postgres_tls_validation() {
         assert!(e.to_string().contains(needle), "got: {e}");
     }
 
-    // Empty PEM file is rejected at open().
     let empty_pem = tmp("empty-ca.pem");
     std::fs::write(&empty_pem, "").unwrap();
     let c = Config::from_yaml(&format!(
@@ -176,7 +165,6 @@ fn postgres_tls_validation() {
     assert!(e.to_string().contains("no certificates"), "got: {e}");
     let _ = std::fs::remove_file(&empty_pem);
 
-    // Valid require mode opens cleanly (connects lazily on first call).
     let c = Config::from_yaml("backend: postgres\nurl: postgres://h/db\ntls: {mode: require}\n")
         .unwrap();
     let b = open(&c).unwrap();
@@ -226,8 +214,6 @@ async fn turso_ships_to_a_directory() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Without `ship.epoch` the engine serves only the spaces it is granted;
-/// a released space refuses requests again.
 #[cfg(feature = "turso")]
 #[tokio::test(flavor = "multi_thread")]
 async fn turso_serves_only_granted_spaces() {
@@ -280,8 +266,6 @@ async fn clock_roundtrip(config: &Config) {
     let (tenant, space) = (unique("clock"), unique("space"));
     let exec = backend.executor();
     let default_exec = standard.executor();
-    // Test the standard clock on a separate space so Turso's file locks are
-    // independent and both backends exercise the same test.
     let default_space = unique("default");
     exec.apply_schema(&tenant, &space, &schema(), None)
         .await
@@ -317,9 +301,6 @@ async fn clock_roundtrip(config: &Config) {
 
     let later = start + HOUR;
     let future_claim = request(later, claim);
-    // The injected clock refuses a request issued more than five minutes
-    // ahead of itself, leaving no record behind: the same request runs
-    // once the clock moves forward, below.
     let err = exec
         .execute(&tenant, &space, &future_claim)
         .await
@@ -396,9 +377,6 @@ async fn clock_roundtrip(config: &Config) {
         exec.execute(&tenant, &space, &old).await,
         Err(Error::RequestExpired)
     ));
-    // Sweep reads the injected clock: the lease claimed at `later` is live
-    // until its due time, and expires when the clock alone passes it — no
-    // real wait between the two sweeps.
     let live = exec.sweep(&tenant, &space, 10).await.unwrap();
     assert_eq!(live.expired_leases, 0, "{live:?}");
     at.store(later + 60_000_000, Ordering::Relaxed);
@@ -459,11 +437,6 @@ async fn postgres_tls() {
     }
 }
 
-/// API-008 §Names: `Backend::acquire` and `release` refuse an empty tenant
-/// or space id on every backend with the refusal the executors give, so
-/// both paths answer identically. On the PostgreSQL path this refusal is
-/// all that stands between an empty id and `Ok(())`; removing it fails
-/// these tests.
 #[cfg(any(feature = "turso", feature = "postgres"))]
 fn assert_empty_ids_refused(backend: &fireweed::Backend) {
     for (tenant, space) in [("", "acme"), ("acme", ""), ("", "")] {
@@ -483,8 +456,6 @@ fn assert_empty_ids_refused(backend: &fireweed::Backend) {
 #[cfg(feature = "postgres")]
 #[test]
 fn postgres_refuses_empty_ids_at_the_backend() {
-    // The URL never connects: PostgreSQL opens on first use, and the
-    // refusal comes before any connection could be taken.
     let c = Config::from_yaml("backend: postgres\nurl: postgres://h/db\n").unwrap();
     let backend = open(&c).unwrap();
     assert_empty_ids_refused(&backend);
@@ -514,7 +485,6 @@ async fn turso_ships_to_s3() {
         return;
     };
     let dir = tmp("fw-open");
-    // Opened, used and dropped inside the test's runtime.
     let c = Config::from_yaml(&format!(
         "backend: turso\ndir: {}\nship:\n  prefix: {}\n  s3: {{bucket: fireweed-local-test, \
          endpoint: '{ep}', access_key_id: spike, secret_access_key: spikespike, path_style: true}}\n",

@@ -1,12 +1,4 @@
 #!/usr/bin/env python3
-"""Render the Fireweed microsite under docs/site/.
-
-Example pages are built from the documents listed in
-docs/site/_meta/example-manifest.yaml, shown unchanged.
-check_example_provenance.py renders every page in memory and compares it
-with the committed file.
-"""
-
 from __future__ import annotations
 
 import html
@@ -82,12 +74,10 @@ def load_perf() -> dict:
 
 
 def gh(meta: dict, key: str) -> str:
-    """A repository file on GitHub's main branch."""
     return f"{meta['repository']}/blob/main/{DOC_PATHS[key]}"
 
 
 def rel_to(page: str, target: str) -> str:
-    """Relative path from page to target, both under docs/site/."""
     return os.path.relpath(
         str(Path("docs/site") / target),
         str(Path("docs/site") / Path(page).parent),
@@ -99,7 +89,6 @@ def asset(page: str, name: str) -> str:
 
 
 def inline(text: str) -> str:
-    """Escape prose and turn `code` spans into <code>."""
     escaped = html.escape(" ".join(text.split()))
     return re.sub(r"`([^`]+)`", r"<code>\1</code>", escaped)
 
@@ -113,7 +102,6 @@ def nav_html(page: str, active: str) -> str:
 
 
 def wrap_tables(body: str) -> str:
-    """Let data tables scroll inside a wrapper on narrow viewports."""
     return re.sub(
         r"(<table class=\"data\">.*?</table>)",
         r'<div class="table-wrap">\1</div>',
@@ -2299,7 +2287,6 @@ python3 scripts/perf/dsl_patterns.py --items 5000 --batch 100"""
 
 
 def render_all() -> dict[str, str]:
-    """Every page, keyed by its path under docs/site/."""
     meta = load_meta()
     manifest = load_manifest()
     contract = load_contract()

@@ -1,9 +1,3 @@
-//! Runs the shared DSL conformance suite (API-008 §Conformance) against the
-//! local executor, on two arms: Turso MVCC, and Turso MVCC with its log
-//! shipped to a directory standing in for object storage. Every
-//! statement's plan is checked: a statement that reads a whole object table
-//! counts as a table scan.
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;

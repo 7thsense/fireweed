@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""Validate local href targets for the product microsite."""
-
 from __future__ import annotations
 
 import sys
@@ -42,7 +40,6 @@ def check_html(path: Path) -> list[str]:
         except ValueError:
             errors.append(f"{path.relative_to(ROOT)} escapes repo: {href}")
             continue
-        # Accept files or directories (directory links often use a trailing slash).
         if target.is_file():
             continue
         if target.is_dir() and (

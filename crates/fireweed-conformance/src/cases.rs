@@ -106,7 +106,6 @@ pub fn schema_changes_only_add<E: Harness>(e: &E) {
         c.apply_schema(TENANT, &sp, &s, Some(5)),
         Err(Error::SchemaConflict { current: Some(1) })
     );
-    // An index on a live object would block its writes while it builds.
     assert!(matches!(
         c.apply_schema(TENANT, &sp, &s, Some(1)),
         Err(Error::Invalid(_))
@@ -116,14 +115,12 @@ pub fn schema_changes_only_add<E: Harness>(e: &E) {
         .unwrap()
         .fields
         .insert("region".into(), from_yaml("{type: text}").unwrap());
-    // A new queue may come with indexes.
     s.queues.insert(
         "later".into(),
         from_yaml("{fields: {tag: {type: text, index: true}}}").unwrap(),
     );
     assert!(c.apply_schema(TENANT, &sp, &s, Some(1)).unwrap().changed);
     assert_eq!(c.get_schema(TENANT, &sp).unwrap().unwrap().version, 2);
-    // The new field and queue are usable.
     let r = run(
         &mut c,
         &sp,
@@ -138,14 +135,12 @@ statements:
     );
     assert_eq!(rows(&r, 2), vec![json!({"region": "eu"})]);
     assert_eq!(rows(&r, 3), vec![json!({"key": "l1"})]);
-    // Removing a field is refused.
     s.version = 3;
     s.queues.get_mut("work").unwrap().fields.remove("step");
     assert!(matches!(
         c.apply_schema(TENANT, &sp, &s, Some(2)),
         Err(Error::Invalid(_))
     ));
-    // A new space with an expected version conflicts; an unknown one has no schema.
     let other = space("ddl-new");
     assert_eq!(
         c.apply_schema(TENANT, &other, &s, Some(1)),
@@ -187,7 +182,6 @@ statements:
         "request_id: c1\nstatements:\n  - claim: {from: work, limit: 5, lease: 30s, worker: w1}\n",
     );
     let got = rows(&r, 0);
-    // c is not due; b (priority 1) before a (priority 2).
     assert_eq!(keys(&r, 0), ["b", "a"]);
     assert_eq!(got[1]["body"], json!({"n": 1}));
     assert_eq!(got[0]["attempts"], json!(1));
@@ -239,8 +233,6 @@ statements:
             json!({"state": "pending", "n": 1}),
         ]
     );
-    // Inserted, claimed, then settled: each write takes a new version from
-    // the space's sequence, so the version is past the insert's.
     let row = &rows(&r, 1)[0];
     assert_eq!(
         (&row["state"], &row["step"]),
@@ -248,7 +240,6 @@ statements:
     );
     assert!(row["version"].as_i64().unwrap() >= 3, "{row}");
 
-    // A paused queue claims nothing.
     run(
         &mut c,
         &sp,
@@ -265,7 +256,6 @@ statements:
         &sp,
         "request_id: p2\nstatements:\n  - resume: {queue: work}\n",
     );
-    // eligible_at makes the delayed item due; the leased one stays leased.
     let r = run(
         &mut c,
         &sp,
@@ -319,10 +309,8 @@ pub fn lease_expiry_reclaims_then_fails_at_max_attempts<E: Harness>(e: &E) {
     };
     let r = run(&mut c, &sp, &claim(1));
     let first = rows(&r, 0)[0].clone();
-    // Still leased: nothing to claim.
     assert!(rows(&run(&mut c, &sp, &claim(2)), 0).is_empty());
     c.set_now(Some("2030-01-01T00:00:11Z"));
-    // The renew comes too late: the lease expired.
     let r = run(
         &mut c,
         &sp,
@@ -336,7 +324,6 @@ pub fn lease_expiry_reclaims_then_fails_at_max_attempts<E: Harness>(e: &E) {
     let r = run(&mut c, &sp, &claim(3));
     assert_eq!(rows(&r, 0)[0]["attempts"], json!(2));
     c.set_now(Some("2030-01-01T00:00:30Z"));
-    // Attempts used up: the item counts as failed and is not claimed.
     assert!(rows(&run(&mut c, &sp, &claim(4)), 0).is_empty());
     let state =
         "statements:\n  - select: {from: work, where: {eq: [key, x]}, fields: [state], limit: 1}\n";
@@ -362,7 +349,6 @@ pub fn replay_conflict_and_recorded_rejection<E: Harness>(e: &E) {
     let other = "request_id: r1\nstatements:\n  - insert: {into: work, rows: [{key: b}]}\n";
     assert_eq!(try_run(&mut c, &sp, other), Err(Error::RequestIdConflict));
 
-    // A rejection rolls back the inserts before it, and is recorded.
     let rej = r#"
 request_id: r2
 statements:
@@ -408,7 +394,6 @@ statements:
     let third = run(&mut c, &sp, &bump(3));
     assert_eq!(third.rejected.unwrap().reason, RejectReason::ExpectUnmet);
 
-    // non_decreasing: lowering the count rejects unless overridden.
     let lower = |id: &str, ov: bool| {
         format!(
             r#"
@@ -430,7 +415,6 @@ statements:
         Status::Committed
     );
 
-    // add_only sets: set_add works; set_remove rejects.
     let r = run(
         &mut c,
         &sp,
@@ -449,7 +433,6 @@ statements:
         "request_id: s2\nstatements:\n  - update: {target: supp, keys: [{address: x}], set: {reasons: {set_remove: [stop]}}}\n",
     );
     assert_eq!(r.rejected.unwrap().reason, RejectReason::MergeViolation);
-    // on_conflict update under merge rules: adding passes, lowering rejects.
     let r = run(
         &mut c,
         &sp,
@@ -466,7 +449,6 @@ statements:
         "request_id: s4\nstatements:\n  - insert: {into: supp, rows: [{address: x, reasons: [spam]}], on_conflict: update}\n",
     );
     assert_eq!(r.rejected.unwrap().reason, RejectReason::MergeViolation);
-    // A send's guard: the address is suppressed, so the program rejects.
     let r = run(
         &mut c,
         &sp,
@@ -479,7 +461,6 @@ statements:
     );
     assert_eq!(r.rejected.unwrap().reason, RejectReason::ExpectUnmet);
 
-    // Stepped bulk update over 25 items, 10 at a time.
     fill(
         &mut c,
         &sp,
@@ -507,14 +488,12 @@ statements:
         after = out["last"].as_i64();
     }
     assert_eq!((steps, total), (3, 25));
-    // Without step, the same update rejects at the limit.
     let r = run(
         &mut c,
         &sp,
         "request_id: big\nstatements:\n  - update: {target: work, where: {eq: [campaign, bulk]}, set: {step: 2}, limit: 10}\n",
     );
     assert_eq!(r.rejected.unwrap().reason, RejectReason::LimitExceeded);
-    // A delete is bounded the same way, and counts what it removes.
     let r = run(
         &mut c,
         &sp,
@@ -603,33 +582,19 @@ statements:
 pub fn programs_that_break_the_rules_are_refused<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "refuse");
     let bad = [
-        // No index on step.
         "statements:\n  - select: {from: work, where: {eq: [step, 1]}, fields: [id], limit: 1}\n",
-        // A write without a request id.
         "statements:\n  - insert: {into: work, rows: [{key: a}]}\n",
-        // A system column can't be set.
         "request_id: x\nstatements:\n  - update: {target: work, ids: [1], set: {version: 3}}\n",
-        // A queue item has no such state.
         "request_id: x\nstatements:\n  - update: {target: work, ids: [1], set: {state: done}}\n",
-        // Type mismatch.
         "statements:\n  - select: {from: work, where: {eq: [campaign, 3]}, fields: [id], limit: 1}\n",
-        // Unknown field.
         "statements:\n  - select: {from: work, where: {eq: [nope, a]}, fields: [id], limit: 1}\n",
-        // due_at's only index is the claim index, so it isn't an access term.
         "statements:\n  - select: {from: work, where: {lt: [due_at, {now: {}}]}, fields: [id], limit: 1}\n",
-        // A range alone can match everything.
         "statements:\n  - select: {from: work, where: {ge: [id, 0]}, fields: [id], limit: 1}\n",
-        // Comparing a column with itself isn't an access term.
         "statements:\n  - select: {from: work, where: {eq: [campaign, {field: campaign}]}, fields: [id], limit: 1}\n",
-        // A claim filter without an access term.
         "request_id: x\nstatements:\n  - claim: {from: work, limit: 1, lease: 30s, worker: w, where: {eq: [step, 1]}}\n",
-        // A lookup must use an index of the other object (email isn't indexed).
         "statements:\n  - select: {from: work, where: {and: [{eq: [campaign, c]}, {exists: {in: work, match: {email: x}}}]}, fields: [id], limit: 1}\n",
-        // A key twice in one insert.
         "request_id: x\nstatements:\n  - insert: {into: work, rows: [{key: a}, {key: a}]}\n",
-        // A write after a sequenced insert.
         "request_id: x\nstatements:\n  - insert: {into: timeline, rows: [{instance: 1, event: a}]}\n  - insert: {into: work, rows: [{key: a}]}\n",
-        // A timestamp that isn't one.
         "request_id: y\nstatements:\n  - insert: {into: slots, rows: [{contact: c, hour: \"not a time\"}]}\n",
     ];
     for doc in bad {
@@ -648,9 +613,7 @@ pub fn programs_that_break_the_rules_are_refused<E: Harness>(e: &E) {
     );
 }
 
-/// Claims, indexed selects and keyed updates never scan a whole table
-/// (ADR-027 D41): the count of statements that read the queue table whole
-/// doesn't move while they run over 5,000 items.
+/// Claims, indexed selects and keyed updates never scan the queue table whole (ADR-027 D41).
 pub fn statements_use_indexes_not_table_scans<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "index");
     fill(
@@ -683,7 +646,6 @@ statements:
   - select: {from: work, where: {eq: [key, k3-3]}, fields: [id, state], limit: 1}
 "#,
     );
-    // Leases expire; the sweep writes them back through the state index.
     c.set_now(Some("2100-01-01T00:00:00Z"));
     let swept = c.sweep(TENANT, &sp, 100).unwrap();
     assert_eq!(swept.expired_leases, 15);
@@ -695,12 +657,8 @@ statements:
     );
 }
 
-/// A claim reads only a handful of claim-index entries, whether the queue is
-/// mostly sleeping or mostly due: the scan stops after `limit` claimable
-/// items.
 pub fn claims_read_few_index_entries<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "sleepy");
-    // 5,000 sleeping items, then 3 due ones.
     fill(
         &mut c,
         &sp,
@@ -734,8 +692,6 @@ pub fn claims_read_few_index_entries<E: Harness>(e: &E) {
     }
 }
 
-/// Settling or renewing one item reads that item, not every lease in the
-/// queue, even when the planner's statistics predate the leases.
 pub fn lease_writes_read_only_their_items<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "leases");
     fill(
@@ -744,7 +700,6 @@ pub fn lease_writes_read_only_their_items<E: Harness>(e: &E) {
         "f",
         (0..5000).map(|i| format!("{{key: k{i}}}")),
     );
-    // Statistics from before the claims say that nothing is leased.
     c.analyze(TENANT, &sp);
     let mut held = vec![];
     for i in 0..5 {
@@ -780,7 +735,6 @@ pub fn lease_writes_read_only_their_items<E: Harness>(e: &E) {
     }
 }
 
-/// An update reschedules and reprioritises unleased items in bulk.
 pub fn update_reschedules_unleased_items<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "resched");
     run(
@@ -808,7 +762,6 @@ statements:
             json!({"key": "b", "priority": 7, "state": "pending", "due_at": "2100-01-01T00:00:00+00:00"}),
         ]
     );
-    // Cancelling: state complete; finished items are not claimed.
     let r = run(
         &mut c,
         &sp,
@@ -822,7 +775,6 @@ statements:
     );
     assert_eq!(rows(&r, 1), vec![json!({"state": "complete"})]);
     assert!(rows(&r, 2).is_empty());
-    // Back to pending and due: claimable again.
     let r = run(
         &mut c,
         &sp,
@@ -836,8 +788,7 @@ statements:
     assert_eq!(keys(&r, 1), ["a"]);
 }
 
-/// An update never leaves a matched item holding a lapsed lease: the old
-/// token can't settle afterwards (ADR-027 D6).
+/// An update retires lapsed leases: the old token can't settle afterwards (ADR-027 D6).
 pub fn update_retires_lapsed_leases<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "lapsed");
     c.set_now(Some("2030-01-01T00:00:00Z"));
@@ -877,8 +828,6 @@ statements:
     assert_eq!(rows(&r, 0)[0]["status"], "stale");
 }
 
-/// A replayed claim returns the items with the tokens it granted, re-read:
-/// the record keeps only ids and tokens.
 pub fn replayed_claims_reread_their_items<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "replay-claim");
     run(
@@ -896,8 +845,6 @@ pub fn replayed_claims_reread_their_items<E: Harness>(e: &E) {
     assert!(!stored.contains("\"body\""), "{stored}");
 }
 
-/// `on_unmet: report`: an unmet expectation changes nothing for that
-/// statement and reports `met: false`; the rest of the program commits.
 pub fn unmet_expectations_can_report_instead_of_rejecting<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "report");
     let r = run(
@@ -936,9 +883,6 @@ statements:
     );
 }
 
-/// Guards read other objects of the space through indexed lookups:
-/// a claim skips suppressed contacts and contacts whose resolved entity
-/// already has a completed item, and an assert checks one address.
 pub fn guards_look_up_other_objects_in_the_space<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "lookups");
     run(
@@ -957,7 +901,6 @@ statements:
         - {key: d, email: d2@x, entity: e1}
 "#,
     );
-    // Complete the first e1 item, so e1 is already served.
     let r = run(
         &mut c,
         &sp,
@@ -992,12 +935,10 @@ statements:
   - assert: {target: supp, keys: [{address: b@x}], expect: {max: 0, on_unmet: report}}
 "#,
     );
-    // b is suppressed; d's entity e1 already has a completed item.
     assert_eq!(keys(&r, 0), ["a"]);
     assert_eq!(r.results[1], json!({"matched": 1, "met": false}));
 }
 
-/// Negation includes unknown comparisons, even in a correlated lookup.
 pub fn negation_includes_null_comparisons<E: Harness>(e: &E) {
     let lookup =
         "{exists: {in: work, match: {key: {field: email}}, where: {not: {eq: [step, 1]}}}}";
@@ -1060,8 +1001,6 @@ statements:
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Counts need no equality term when one index holds every column they read,
-/// and they count every row: no cap. Expired leases count as pending.
 pub fn counts_read_an_index<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "counts");
     fill(
@@ -1091,7 +1030,6 @@ statements:
     assert_eq!(rows(&r, 1).len(), 4);
     assert_eq!(rows(&r, 1)[0], json!({"campaign": "c0", "n": 1250}));
     assert_eq!(rows(&r, 2), vec![json!({"n": 2500})]);
-    // Once the leases lapse they count as pending, with nothing written.
     c.set_now(Some("2100-01-01T00:00:00Z"));
     let r = run(&mut c, &sp, &format!("request_id: n2{count}"));
     assert_eq!(rows(&r, 0), vec![json!({"state": "pending", "n": 5000})]);
@@ -1101,7 +1039,6 @@ statements:
         before,
         "a count scanned the whole queue table"
     );
-    // A column outside the index needs an equality term.
     let e = try_run(
         &mut c,
         &sp,
@@ -1111,9 +1048,8 @@ statements:
     assert!(matches!(e, Error::Invalid(_)), "{e}");
 }
 
-/// A request issued before the horizon is refused, not run again, even
-/// after its record is swept and the clock goes back; one issued far ahead
-/// of the clock is invalid (ADR-027 D61).
+/// Requests past the horizon are refused, not rerun, even after their record is swept
+/// and the clock goes back; one issued far ahead of the clock is invalid (ADR-027 D61).
 pub fn expired_requests_are_refused_not_rerun<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "expiry");
     c.set_now(Some("2030-01-01T00:00:00Z"));
@@ -1130,7 +1066,6 @@ pub fn expired_requests_are_refused_not_rerun<E: Harness>(e: &E) {
     let doc = insert("once", "2030-01-01T00:00:00Z");
     assert!(!run(&mut c, &sp, &doc).replayed);
     assert!(run(&mut c, &sp, &doc).replayed);
-    // Past retention the record may be gone, so the id is refused.
     c.set_now(Some("2030-01-03T00:00:00Z"));
     assert_eq!(
         try_run(&mut c, &sp, &doc).unwrap_err(),
@@ -1138,7 +1073,6 @@ pub fn expired_requests_are_refused_not_rerun<E: Harness>(e: &E) {
     );
     let swept = c.sweep(TENANT, &sp, 100).unwrap();
     assert!(swept.deleted >= 1, "{swept:?}");
-    // The horizon is stored, so a clock that goes back can't let it run again.
     c.set_now(Some("2030-01-01T00:00:01Z"));
     assert_eq!(
         try_run(&mut c, &sp, &doc).unwrap_err(),
@@ -1152,10 +1086,8 @@ pub fn expired_requests_are_refused_not_rerun<E: Harness>(e: &E) {
     assert_eq!(rows(&r, 0), vec![json!({"n": 1})]);
 }
 
-/// A timestamp is RFC 3339 and means the same instant on every backend
-/// (API-008 §Documents). A word the database would read as a time of its own,
-/// such as `now`, would give a retry a new `issued_at` and let it past the
-/// horizon (ADR-027 D61).
+/// A timestamp means the same instant on every backend (API-008 §Documents); a backend-local
+/// word such as `now` would give a retry a new `issued_at` and slip past the horizon (ADR-027 D61).
 pub fn timestamps_are_rfc3339<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "times");
     c.set_now(Some("2030-01-01T00:00:00Z"));
@@ -1189,8 +1121,6 @@ pub fn timestamps_are_rfc3339<E: Harness>(e: &E) {
             }
         }
     }
-    // Retrying can't help a request id without issued_at, so it is invalid,
-    // not unavailable.
     let mut p = insert("none", at, at);
     p.issued_at = None;
     let r = c.execute(TENANT, &sp, &p);
@@ -1199,7 +1129,6 @@ pub fn timestamps_are_rfc3339<E: Harness>(e: &E) {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 
-    // In a batch, only the program with the bad time fails.
     let batch = [
         insert("b1", at, at),
         insert("b2", "now", at),
@@ -1209,8 +1138,6 @@ pub fn timestamps_are_rfc3339<E: Harness>(e: &E) {
     assert!(out[0].is_ok() && out[2].is_ok(), "{out:?}");
     assert!(matches!(out[1], Err(Error::Invalid(_))), "{out:?}");
 
-    // Digits past the microsecond are dropped, and any offset names the same
-    // instant.
     run(
         &mut c,
         &sp,
@@ -1227,8 +1154,7 @@ pub fn timestamps_are_rfc3339<E: Harness>(e: &E) {
     );
 }
 
-/// Versions never repeat for a key, even after a delete and a reinsert, so a
-/// stale compare-and-set can't match the new row (ADR-027 D61).
+/// Versions never repeat for a key, so a stale compare-and-set can't match a reinserted row (ADR-027 D61).
 pub fn versions_never_repeat_after_reinsert<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "versions");
     let version = |r: &Response| rows(r, 1)[0]["version"].as_i64().unwrap();
@@ -1254,7 +1180,6 @@ pub fn versions_never_repeat_after_reinsert<E: Harness>(e: &E) {
         ),
     );
     assert!(version(&r) > first, "{} after {first}", version(&r));
-    // A compare-and-set holding the old version matches nothing.
     let r = run(
         &mut c,
         &sp,
@@ -1265,8 +1190,7 @@ pub fn versions_never_repeat_after_reinsert<E: Harness>(e: &E) {
     assert_eq!(r.rejected.unwrap().reason, RejectReason::ExpectUnmet);
 }
 
-/// A batch commits once; each program succeeds, rejects or fails on its own
-/// (ADR-027 D62).
+/// A batch commits once; each program succeeds, rejects or fails on its own (ADR-027 D62).
 pub fn batch_programs_are_independent<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "batch");
     let docs = [
@@ -1290,15 +1214,12 @@ pub fn batch_programs_are_independent<E: Harness>(e: &E) {
         "statements:\n  - select: {from: work, where: {in: [key, [k1, k2, k3]]}, aggregate: {n: count}, limit: 1}\n",
     );
     assert_eq!(rows(&r, 0), vec![json!({"n": 2})]);
-    // Sent again, every recorded program replays; the rejection too.
     let again = c.execute_batch(TENANT, &sp, &programs).unwrap();
     assert!(again[0].as_ref().unwrap().replayed);
     assert!(again[1].as_ref().unwrap().replayed);
     assert!(again[3].as_ref().unwrap().replayed);
 }
 
-/// Every type comes back as written: text, ints, floats, sets (sorted and
-/// without duplicates), JSON bodies, and timestamps in UTC.
 pub fn values_round_trip_by_type<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "types");
     let r = run(
@@ -1331,7 +1252,6 @@ statements:
     assert_eq!(rows(&r, 5), vec![json!({"n": 1})]);
 }
 
-/// Aggregates by group: count, sum, min, max, avg and exact percentiles.
 pub fn aggregates_and_percentiles<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "aggs");
     run(
@@ -1384,7 +1304,6 @@ statements:
     }
 }
 
-/// Body paths read values by type, and patches build what they address.
 pub fn body_paths_and_patches<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "paths");
     let r = run(
@@ -1421,13 +1340,8 @@ statements:
     assert_eq!(rows(&r, 5), vec![json!({"body": {"only": true}})]);
 }
 
-/// A timestamp stored in a body compares as the exact instant it spells:
-/// offsets, lower-case markers, sub-millisecond digits, and instants before
-/// the epoch all land on the same microsecond `time::parse` reads.
 pub fn body_timestamp_paths_are_exact<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "exactpaths");
-    // Each case: how `at` is stored, that instant in UTC, and one microsecond
-    // later than it.
     let cases = [
         (
             "2030-01-01T00:00:05Z",
@@ -1512,7 +1426,6 @@ pub fn body_timestamp_paths_are_exact<E: Harness>(e: &E) {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Body timestamps use the same grammar and instant as timestamp literals.
 pub fn body_timestamp_paths_follow_literal_grammar<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "timestampgrammar");
     let shapes = [
@@ -1599,7 +1512,6 @@ pub fn body_timestamp_paths_follow_literal_grammar<E: Harness>(e: &E) {
     );
 }
 
-/// An invalid body timestamp must never let a claim lease the row.
 pub fn invalid_body_timestamps_cannot_match_claims<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "invalidpaths");
     let mut matched = vec![];
@@ -1635,9 +1547,6 @@ pub fn invalid_body_timestamps_cannot_match_claims<E: Harness>(e: &E) {
     );
 }
 
-/// A patch whose value is null writes a JSON null at its path and keeps the
-/// rest of the body, whether the null is a literal, a param or a path that
-/// isn't there.
 pub fn null_patches_keep_the_body<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "nulls");
     let r = run(
@@ -1670,7 +1579,6 @@ statements:
         ]
     );
     assert_eq!(rows(&r, 5), vec![json!({"body": null})]);
-    // A settle patches the same way.
     let r = run(
         &mut c,
         &sp,
@@ -1699,7 +1607,6 @@ pub fn patches_apply_in_order<E: Harness>(e: &E) {
     c.apply_schema(TENANT, &sp, &s, Some(1)).unwrap();
     let path = |p: &str| json!({"path": p, "type": "json"});
     let cases = [
-        // A value set, appended or removed by an earlier patch.
         (
             json!({"a": 1}),
             json!([{"set": "/a", "value": 2}, {"set": "/b", "value": path("/a")}]),
@@ -1716,7 +1623,6 @@ pub fn patches_apply_in_order<E: Harness>(e: &E) {
             json!([{"remove": "/a"}, {"set": "/b", "value": path("/a")}]),
             json!({"b": null}),
         ),
-        // The whole body, and a body replaced by part of itself.
         (
             json!({"a": 1}),
             json!([{"set": "/a", "value": 2}, {"set": "/was", "value": {"field": "body"}}]),
@@ -1727,7 +1633,6 @@ pub fn patches_apply_in_order<E: Harness>(e: &E) {
             json!([{"set": "/in/y", "value": 2}, {"replace": path("/in")}, {"set": "/z", "value": path("/y")}]),
             json!({"x": 1, "y": 2, "z": 2}),
         ),
-        // A patch that replaces the value it reads with a parent.
         (
             json!({"s": 5}),
             json!([{"set": "/s/t/u", "value": path("/s")}]),
@@ -1738,13 +1643,11 @@ pub fn patches_apply_in_order<E: Harness>(e: &E) {
             json!([{"append": "/s/t/u", "value": path("/s/t")}]),
             json!({"s": {"t": {"u": [5]}}}),
         ),
-        // A field the same statement sets.
         (
             json!({}),
             json!([{"set": "/m", "value": {"field": "meta"}}]),
             json!({"m": {"new": true}}),
         ),
-        // Many patches, each reading the one before.
         (
             json!({"v0": 1}),
             (0..40)
@@ -1761,7 +1664,6 @@ pub fn patches_apply_in_order<E: Harness>(e: &E) {
         )
     };
     for (i, (before, patches, after)) in cases.iter().enumerate() {
-        // By `update`, then by `settle`.
         for settle in [false, true] {
             let key = format!("k{i}{settle}");
             let set = json!({"meta": {"new": true}, "step": {"coalesce": [{"path": "/a", "type": "int"}, 0]}});
@@ -1795,8 +1697,7 @@ pub fn patches_apply_in_order<E: Harness>(e: &E) {
     }
 }
 
-/// The sweep deletes finished items past retention and expired table rows;
-/// before it runs, an insert already takes over such a key.
+/// An insert takes over a past-retention or expired key before any sweep runs.
 pub fn sweep_deletes_what_retention_expired<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "sweep");
     c.set_now(Some("2030-01-01T00:00:00Z"));
@@ -1831,7 +1732,6 @@ statements:
             refs.join(", ")
         ),
     );
-    // Eight days on: past the queue's 7d retention and the table's 7d expiry.
     c.set_now(Some("2030-01-09T00:00:00Z"));
     let r = run(
         &mut c,
@@ -1850,7 +1750,6 @@ statements:
     assert_eq!(rows(&r, 2), vec![json!({"count": 0})]);
     c.set_now(Some("2030-01-17T00:00:00Z"));
     let swept = c.sweep(TENANT, &sp, 100).unwrap();
-    // b finished past retention; the new slots row expired.
     assert!(swept.deleted >= 2, "{swept:?}");
     let r = run(
         &mut c,
@@ -1871,9 +1770,6 @@ statements:
     assert_eq!(rows(&r, 1), vec![json!({"n": 0})]);
 }
 
-/// A queue with `priority: desc` claims high priorities first among items
-/// due together; `eligible_at` may be relative to now; a renew in time
-/// extends the lease.
 pub fn priority_desc_and_eligible_at<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "desc");
     let mut s: Schema = from_yaml(SCHEMA).unwrap();
@@ -1915,7 +1811,6 @@ statements:
         ),
     );
     assert_eq!(rows(&r, 0)[0]["status"], "ok");
-    // Past the first lease, inside the renewed one: still leased.
     c.set_now(Some("2030-01-01T00:00:40Z"));
     let r = run(
         &mut c,
@@ -1925,11 +1820,6 @@ statements:
     assert_eq!(rows(&r, 0), vec![json!({"state": "leased", "attempts": 1})]);
 }
 
-/// A worker changes a leased item's fields and body only while it holds the
-/// lease: one program updates the item, keeping the lease, and renews it
-/// with `require_all: true`. A wrong token, an expired lease or a lease
-/// another worker now holds rejects the program with `stale_lease`, and the
-/// update rolls back with it.
 pub fn fenced_renew_updates_only_under_a_live_lease<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "fence");
     c.set_now(Some("2030-01-01T00:00:00Z"));
@@ -1959,24 +1849,20 @@ pub fn fenced_renew_updates_only_under_a_live_lease<E: Harness>(e: &E) {
         assert!(r.results.is_empty());
     };
 
-    // The lease is live: the update and the renew commit together.
     c.set_now(Some("2030-01-01T00:00:05Z"));
     let r = run(&mut c, &sp, &fenced("u1", 1, &token));
     assert_eq!(r.status, Status::Committed);
     assert_eq!(r.results[0]["matched"], json!(1));
     assert_eq!(rows(&r, 1)[0]["status"], "ok");
-    // Past the first lease, inside the renewed one: still leased, changed.
     c.set_now(Some("2030-01-01T00:00:20Z"));
     assert_eq!(
         rows(&run(&mut c, &sp, state), 0),
         vec![json!({"state": "leased", "step": 1, "body": {"n": 1}, "attempts": 1})]
     );
 
-    // A wrong token: rejected, and the update is rolled back.
     stale(&run(&mut c, &sp, &fenced("u2", 2, "not-the-token")));
     assert_eq!(rows(&run(&mut c, &sp, state), 0)[0]["step"], json!(1));
 
-    // The renewed lease has expired: the token no longer fences anything.
     c.set_now(Some("2030-01-01T00:00:40Z"));
     stale(&run(&mut c, &sp, &fenced("u3", 3, &token)));
     assert_eq!(
@@ -1984,8 +1870,6 @@ pub fn fenced_renew_updates_only_under_a_live_lease<E: Harness>(e: &E) {
         json!({"n": 1})
     );
 
-    // Another worker claims the item: the first worker's token is stale,
-    // and the new holder's token works.
     let it2 = rows(&run(&mut c, &sp, &claim(2, "w2")), 0)[0].clone();
     assert_eq!(it2["id"], id);
     let token2 = it2["token"].as_str().unwrap().to_owned();
@@ -1999,7 +1883,6 @@ pub fn fenced_renew_updates_only_under_a_live_lease<E: Harness>(e: &E) {
     );
 }
 
-/// The microsite's example documents run as their pages describe.
 pub fn site_examples_run_as_their_pages_describe<E: Harness>(e: &E) {
     use crate::site::*;
     use fireweed_dsl::Program;
@@ -2007,7 +1890,6 @@ pub fn site_examples_run_as_their_pages_describe<E: Harness>(e: &E) {
     fn doc(text: &str) -> Program {
         from_yaml(text).unwrap()
     }
-    // Runs `p` with the database clock at its `issued_at`, as if sent then.
     fn go<C: Conn>(c: &mut C, sp: &str, p: &Program) -> Response {
         let at = p.issued_at.as_deref().unwrap_or("2026-11-16T09:32:00Z");
         c.set_now(Some(at));
@@ -2027,7 +1909,6 @@ pub fn site_examples_run_as_their_pages_describe<E: Harness>(e: &E) {
     let schema: Schema = from_yaml(SCHEMA).unwrap();
     c.apply_schema("site", &sp, &schema, None).unwrap();
 
-    // Enqueue, claim, settle.
     let enqueue = doc(ENQUEUE);
     let r = go(&mut c, &sp, &enqueue);
     assert_eq!(r.status, Status::Committed);
@@ -2057,13 +1938,11 @@ pub fn site_examples_run_as_their_pages_describe<E: Harness>(e: &E) {
         assert!(rows(&r, i).iter().all(|x| x["status"] == "ok"), "{r:?}");
     }
 
-    // Guarded updates.
     let create = doc(CREATE_CHUNK);
     assert_eq!(go(&mut c, &sp, &create).status, Status::Committed);
     let r = go(&mut c, &sp, &again(create, "r1-chunk-3-second-admitter"));
     assert_eq!(rejected(&r), Some((0, RejectReason::KeyConflict)));
 
-    // The page's version is illustrative; read the row's real one.
     let r = c
         .execute(
             "site",
@@ -2076,7 +1955,6 @@ pub fn site_examples_run_as_their_pages_describe<E: Harness>(e: &E) {
     advance.params.insert("seen_version".into(), version);
     let r = go(&mut c, &sp, &advance);
     assert_eq!(r.results[0], json!({"matched": 1, "met": true}), "{r:?}");
-    // The version moved, so the same compare-and-set from another writer fails.
     let r = go(&mut c, &sp, &again(advance, "r1-chunk-3-advance-stale"));
     assert_eq!(rejected(&r), Some((0, RejectReason::ExpectUnmet)));
 
@@ -2092,16 +1970,12 @@ pub fn site_examples_run_as_their_pages_describe<E: Harness>(e: &E) {
     let r = go(&mut c, &sp, &again(send, "c7-enqueue-dee-again"));
     assert_eq!(rejected(&r), Some((0, RejectReason::ExpectUnmet)));
 
-    // Indexed counts after the examples above.
     let r = go(&mut c, &sp, &doc(COUNTS));
     let by_state = json!([{"state": "complete", "n": 1}, {"state": "pending", "n": 3}]);
     assert_eq!(r.results[0], by_state, "{r:?}");
     assert_eq!(r.results[1], json!([{"campaign": "c7", "n": 4}]));
     assert_eq!(r.results[2], by_state);
 }
-
-// The microsite's worked examples, each in its own space, run as their
-// pages describe (docs/site/_meta/example-manifest.yaml).
 
 const SITE: &str = "site";
 
@@ -2117,15 +1991,12 @@ fn site_doc(text: &str) -> fireweed_dsl::Program {
     from_yaml(text).unwrap()
 }
 
-/// Runs `p` with the database clock at its `issued_at`, as if sent then; a
-/// read-only program runs at `at`.
 fn site_run<C: Conn>(c: &mut C, sp: &str, p: &fireweed_dsl::Program, at: &str) -> Response {
     c.set_now(Some(p.issued_at.as_deref().unwrap_or(at)));
     c.execute(SITE, sp, p)
         .unwrap_or_else(|e| panic!("{e}\n{p:?}"))
 }
 
-/// The page's program with a new request id and, optionally, a new time.
 fn resent(mut p: fireweed_dsl::Program, id: &str, at: Option<&str>) -> fireweed_dsl::Program {
     p.request_id = Some(id.into());
     if let Some(at) = at {
@@ -2134,8 +2005,6 @@ fn resent(mut p: fireweed_dsl::Program, id: &str, at: Option<&str>) -> fireweed_
     p
 }
 
-/// Fills `<name>` and `<name>_token` from claimed items, as a caller does
-/// with the ids and tokens a claim returned.
 fn with_items(mut p: fireweed_dsl::Program, items: &[(&str, &Value)]) -> fireweed_dsl::Program {
     for (name, item) in items {
         p.params.insert((*name).into(), item["id"].clone());
@@ -2156,7 +2025,6 @@ fn site_rejected(r: &Response) -> Option<(usize, RejectReason)> {
     r.rejected.as_ref().map(|x| (x.statement, x.reason))
 }
 
-/// Create a queue: apply the schema, then insert and read back one item.
 pub fn site_create_queue<E: Harness>(e: &E) {
     use crate::site::*;
     let mut c = e.connect();
@@ -2178,7 +2046,6 @@ pub fn site_create_queue<E: Harness>(e: &E) {
     );
 }
 
-/// Enqueue exactly once: client keys and request ids.
 pub fn site_enqueue_once<E: Harness>(e: &E) {
     use crate::site::*;
     let (mut c, sp) = site_space(e, "site-once");
@@ -2188,7 +2055,6 @@ pub fn site_enqueue_once<E: Harness>(e: &E) {
     assert_eq!(statuses(&r, 0), ["inserted", "inserted"]);
     let bo = rows(&r, 0)[1]["id"].clone();
     assert!(site_run(&mut c, &sp, &first, "").replayed);
-    // The same request id with other rows is refused, and changes nothing.
     let other = site_doc(&ONCE_ENQUEUE.replace("bo@example.com", "bob@example.com"));
     c.set_now(first.issued_at.as_deref());
     assert_eq!(c.execute(SITE, &sp, &other), Err(Error::RequestIdConflict));
@@ -2221,7 +2087,6 @@ pub fn site_enqueue_once<E: Harness>(e: &E) {
     );
 }
 
-/// Schedule work for later: priority, `after` and `due`.
 pub fn site_schedule<E: Harness>(e: &E) {
     use crate::site::*;
     let (mut c, sp) = site_space(e, "site-schedule");
@@ -2232,7 +2097,6 @@ pub fn site_schedule<E: Harness>(e: &E) {
     assert_eq!(keys(&r, 0), ["c9-alert", "c9-digest"]);
     let r = site_run(&mut c, &sp, &site_doc(CLAIM_LATER), "");
     assert_eq!(keys(&r, 0), ["c9-followup"]);
-    // At noon the reminder is due.
     let noon = resent(
         site_doc(CLAIM_LATER),
         "w1-claim-c9-noon",
@@ -2242,8 +2106,6 @@ pub fn site_schedule<E: Harness>(e: &E) {
     assert!(keys(&r, 0).contains(&"c9-reminder".to_owned()), "{r:?}");
 }
 
-/// Keep a lease while working: renew, a checkpoint fenced by the lease,
-/// then complete.
 pub fn site_long_work<E: Harness>(e: &E) {
     use crate::site::*;
     let (mut c, sp) = site_space(e, "site-long");
@@ -2262,7 +2124,6 @@ pub fn site_long_work<E: Harness>(e: &E) {
     assert_eq!(statuses(&r, 0), ["ok"]);
     assert!(rows(&r, 0)[0]["version"].is_i64());
 
-    // With a wrong token the renew rejects with stale_lease and writes nothing.
     let mut forged = resent(
         checkpoint,
         "w3-checkpoint-forged",
@@ -2295,7 +2156,6 @@ pub fn site_long_work<E: Harness>(e: &E) {
     );
 }
 
-/// Retry, fail and release.
 pub fn site_retries<E: Harness>(e: &E) {
     use crate::site::*;
     let (mut c, sp) = site_space(e, "site-retries");
@@ -2326,7 +2186,6 @@ pub fn site_retries<E: Harness>(e: &E) {
             json!({"key": "c11-cy", "state": "pending", "attempts": 0}),
         ]
     );
-    // Five minutes on, Ana is due again; Cy waits for the hour.
     let later = resent(
         site_doc(RETRY_CLAIM),
         "w1-claim-c11-2",
@@ -2337,7 +2196,6 @@ pub fn site_retries<E: Harness>(e: &E) {
     assert_eq!(rows(&r, 0)[0]["attempts"], 2);
 }
 
-/// Claim one campaign, skipping suppressed addresses.
 pub fn site_filtered_claim<E: Harness>(e: &E) {
     use crate::site::*;
     let (mut c, sp) = site_space(e, "site-filter");
@@ -2348,7 +2206,6 @@ pub fn site_filtered_claim<E: Harness>(e: &E) {
     assert_eq!(keys(&r, 0), ["c12-ana"]);
 }
 
-/// Operate a queue: pause, reschedule and resume, then cancel in steps.
 pub fn site_operate<E: Harness>(e: &E) {
     use crate::site::*;
     let (mut c, sp) = site_space(e, "site-ops");
@@ -2398,7 +2255,6 @@ pub fn site_operate<E: Harness>(e: &E) {
     assert_eq!(rows(&r, 0), vec![json!({"state": "failed", "n": 3})]);
 }
 
-/// Add a field and a read, then use them.
 pub fn site_schema_change<E: Harness>(e: &E) {
     use crate::site::*;
     let (mut c, sp) = site_space(e, "site-v2");
@@ -2413,9 +2269,6 @@ pub fn site_schema_change<E: Harness>(e: &E) {
     );
 }
 
-/// At-most-once batch dispatch: durable ingress, unrecorded tracked claim,
-/// unified batch `renew` with per-item params and version check, unrecorded
-/// `settle`, and stepped `delete` skipping live leases.
 pub fn site_batch_dispatch<E: Harness>(e: &E) {
     use crate::site::*;
     let (mut c, sp) = site_space(e, "site-batch-dispatch");
@@ -2465,7 +2318,6 @@ pub fn site_batch_dispatch<E: Harness>(e: &E) {
     assert_eq!((a.matched, a.more), (1, Some(true)));
     assert!(a.last.is_some());
 
-    // c16-cy is still leased; c16-bo (the second finished row) remains until step 2.
     let rem = site_run(
         &mut c,
         &sp,
@@ -2483,10 +2335,7 @@ pub fn site_batch_dispatch<E: Harness>(e: &E) {
     );
 }
 
-/// Unified `renew` with `set`/`body` and optional `lease`, returning each
-/// applied item's new `version`; `version` checks in `renew` and `settle`
-/// under `require_all: false` and `true`; and a committed batch containing a
-/// `Stale` item alongside an `Applied` one (ADR-027 D71, D73).
+/// Version-checked fenced renew and mixed Applied/Stale batches (ADR-027 D71, D73).
 pub fn renew_patches_fenced_and_version_checked<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "renew-d71");
     c.set_now(Some("2030-01-01T00:00:00Z"));
@@ -2518,9 +2367,6 @@ pub fn renew_patches_fenced_and_version_checked<E: Harness>(e: &E) {
     );
     let a_due = rows(&due_sel, 0)[0]["due_at"].clone();
 
-    // 1. Token-fenced renew WITHOUT `lease`: updates `set` and `body`, keeps
-    //    `due_at`, `state`, `lease_owner`, `attempts`, advances `version` once,
-    //    and returns the new version.
     c.set_now(Some("2030-01-01T00:00:10Z"));
     let r = run(
         &mut c,
@@ -2558,8 +2404,6 @@ statements:
     assert_eq!(row_a["step"], 1);
     assert_eq!(row_a["body"], json!({"n": 1}));
 
-    // 2. Old claim version fails check (`stale` under require_all: false);
-    //    mixed batch with live `b` commits with Applied + Stale!
     let mixed_doc = format!(
         r#"
 request_id: rn2
@@ -2588,8 +2432,6 @@ statements:
     let b_ver2 = res[1].version.expect("applied renew returns version");
     assert!(b_ver2 > b_ver);
 
-    // 3. `require_all: true` rejects with `stale_lease` on version mismatch and
-    //    rolls back the live sibling too.
     let r = run(
         &mut c,
         &sp,
@@ -2620,10 +2462,8 @@ statements:
     );
     assert_eq!(rows(&check_b, 0)[0]["step"], 2, "rolled back");
     assert_eq!(rows(&check_b, 0)[0]["version"], b_ver2);
-    // `b`'s lease was extended by 60s at 00:00:10 -> 00:01:10; `a`'s was not (00:00:30).
     assert_ne!(rows(&check_b, 0)[0]["due_at"], a_due);
 
-    // 4. Returned `a_ver2` passes a `settle` version check; stale `b_ver` does not.
     let r = run(
         &mut c,
         &sp,
@@ -2648,10 +2488,7 @@ statements:
     );
 }
 
-/// One `renew` and one `settle` write distinct per-item `params` across all
-/// field types (`text`, `int`, `float`, `bool`, `timestamp`, `json`,
-/// `text_set`) and JSON `null` in body patches, and reindex `text_set` fields
-/// (ADR-027 D71).
+/// Distinct per-item params across every field type, and indexed set reindexing (ADR-027 D71).
 pub fn per_item_params_for_settle_and_renew<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "item-params");
     let mut s: Schema = from_yaml(SCHEMA).unwrap();
@@ -2683,7 +2520,6 @@ pub fn per_item_params_for_settle_and_renew<E: Harness>(e: &E) {
         items[1]["token"].as_str().unwrap(),
     );
 
-    // Batch `renew` with distinct per-item params for every field type + JSON null.
     let r = run(
         &mut c,
         &sp,
@@ -2749,7 +2585,6 @@ pub fn per_item_params_for_settle_and_renew<E: Harness>(e: &E) {
             .all(|x| x["status"] == "ok" && x["version"].is_i64())
     );
 
-    // Verify all written fields and indexed text_set lookup.
     let r = run(
         &mut c,
         &sp,
@@ -2803,7 +2638,6 @@ statements:
     );
     assert_eq!(rows(&r, 1), vec![json!({"key": "x"})]);
 
-    // Batch `settle` with per-item params (no request_id needed!).
     let r = run(
         &mut c,
         &sp,
@@ -2837,11 +2671,7 @@ statements:
     assert_eq!(rows(&r, 0)[1]["body"]["done"], Value::Null);
 }
 
-/// Omitting `request_id` on `claim`, `settle` and lease-only `renew` writes no
-/// `fw_requests` row; `renew` with `set`/`body` without `request_id` is
-/// `invalid`; a resent unrecorded `settle` reports `stale`; and a recorded
-/// `renew` with body `append` replays cleanly without double-appending when
-/// resent after a lost response (ADR-027 D72).
+/// Omitted request ids record nothing, and a lost-response replay applies once (ADR-027 D72).
 pub fn optional_request_id_and_lost_response_replay<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "opt-rid");
     c.set_now(Some("2030-01-01T00:00:00Z"));
@@ -2850,7 +2680,6 @@ pub fn optional_request_id_and_lost_response_replay<E: Harness>(e: &E) {
         &sp,
         "request_id: ins1\nstatements:\n  - insert: {into: work, rows: [{key: k1, body: {events: []}}]}\n",
     );
-    // `claim` without request_id commits with durability and writes no record.
     let cl = run(
         &mut c,
         &sp,
@@ -2862,7 +2691,6 @@ pub fn optional_request_id_and_lost_response_replay<E: Harness>(e: &E) {
     let id = rows(&cl, 0)[0]["id"].as_i64().unwrap();
     let tok = rows(&cl, 0)[0]["token"].as_str().unwrap().to_owned();
 
-    // Lease-only `renew` without request_id succeeds.
     let rn = run(
         &mut c,
         &sp,
@@ -2873,7 +2701,6 @@ pub fn optional_request_id_and_lost_response_replay<E: Harness>(e: &E) {
     assert_eq!(rn.status, Status::Committed);
     assert_eq!(rows(&rn, 0)[0]["status"], "ok");
 
-    // `renew` with `set` or `body` without request_id is refused as `invalid`.
     let bad = try_run(
         &mut c,
         &sp,
@@ -2883,8 +2710,6 @@ pub fn optional_request_id_and_lost_response_replay<E: Harness>(e: &E) {
     );
     assert!(matches!(bad, Err(Error::Invalid(_))), "{bad:?}");
 
-    // Lost response: recorded `renew` with body `append` resent identically
-    // replays and appends only once!
     let append_doc = format!(
         r#"
 request_id: rn-append
@@ -2908,7 +2733,6 @@ statements:
     );
     assert_eq!(rows(&body, 0)[0]["body"], json!({"events": ["sent"]}));
 
-    // Unrecorded `settle` succeeds; resending it reports `stale` and changes nothing.
     let settle_doc = format!(
         "statements:\n  - settle: {{queue: work, outcome: complete, items: [{{id: {id}, token: \"{tok}\"}}], set: {{step: 7}}}}\n"
     );
@@ -2919,16 +2743,11 @@ statements:
     assert_eq!(rows(&s2, 0), vec![json!({"id": id, "status": "stale"})]);
 }
 
-/// Unrecorded read-only programs report no durability (`committed_at_least` is
-/// `false`) unless they ask for `durable`, and `Response::statement_result`
-/// decodes every statement without changing the wire JSON, including fresh vs.
-/// replayed claims with surviving and deleted items (ADR-027 D73).
+/// Read-only durability reporting and typed statement_result decoding (ADR-027 D73).
 pub fn read_only_durability_and_statement_result<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "read-typed");
     c.set_now(Some("2030-01-01T00:00:00Z"));
 
-    // Unrecorded reads with omitted, fire_and_forget, or tracked durability
-    // report `durability: None` and `committed_at_least(_) == false`.
     for dur in [None, Some("fire_and_forget"), Some("tracked")] {
         let mut v = json!({
             "statements": [{"select": {"from": "work", "where": {"eq": ["key", "none"]}, "fields": ["id"], "limit": 5}}]
@@ -2945,7 +2764,6 @@ pub fn read_only_durability_and_statement_result<E: Harness>(e: &E) {
         assert!(!r.committed_at_least(Durability::Durable));
     }
 
-    // Explicit `durability: durable` read waits and reports achieved durability.
     let p_dur: Program = serde_json::from_value(json!({
         "durability": "durable",
         "statements": [{"select": {"from": "work", "where": {"eq": ["key", "none"]}, "fields": ["id"], "limit": 5}}]
@@ -2955,7 +2773,6 @@ pub fn read_only_durability_and_statement_result<E: Harness>(e: &E) {
     assert_eq!(r_dur.durability, Some(e.expected_durable()));
     assert!(r_dur.committed_at_least(e.expected_durable()));
 
-    // Typed `statement_result` across insert, claim, assert, select, pause, resume, delete.
     let setup_prog = program(
         &mut c,
         &sp,
@@ -2988,7 +2805,6 @@ statements:
         StatementResult::Empty
     ));
 
-    // Recorded claim: fresh vs. replayed with one mutated item and one deleted item.
     let claim_prog = program(
         &mut c,
         &sp,
@@ -3006,7 +2822,6 @@ statements:
     let a_id = fresh_items[0].id;
     let b_id = fresh_items[1].id;
 
-    // Mutate `a` and delete `b`, then replay `claim_prog`.
     run(
         &mut c,
         &sp,
@@ -3038,8 +2853,7 @@ statements:
     );
 }
 
-/// Symmetric `delete` supports `leased: skip` on queues and `on_limit: step`
-/// with `more: true` and `last` cursor (API-008 §delete).
+/// Stepped delete pages by cursor and skips leased items (API-008 §delete).
 pub fn delete_stepped_and_skip_leased<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "del-step");
     c.set_now(Some("2030-01-01T00:00:00Z"));
@@ -3061,7 +2875,6 @@ statements:
 "#,
     );
 
-    // Step 1: delete at most 2 unleased items in campaign c1 (`d2` is leased and skipped).
     let step1_prog = program(
         &mut c,
         &sp,
@@ -3083,7 +2896,6 @@ statements:
     assert_eq!((a1.matched, a1.more), (2, Some(true)));
     let last1 = a1.last.expect("stepped delete returns last");
 
-    // Step 2: continue past `last1`; remaining 2 unleased items deleted, `more` is None.
     let step2_prog = program(
         &mut c,
         &sp,
@@ -3106,7 +2918,6 @@ statements:
     };
     assert_eq!((a2.matched, a2.more), (2, None));
 
-    // Only the leased item `d2` remains!
     let rem = run(
         &mut c,
         &sp,
@@ -3115,15 +2926,12 @@ statements:
     assert_eq!(rows(&rem, 0), vec![json!({"key": "d2", "state": "leased"})]);
 }
 
-/// Every arm reports the durability it reached for omitted/`durable`,
-/// `tracked`, and `fire_and_forget` writes, and `fire_and_forget` commits
-/// and replays cleanly (API-008 §Durability).
+/// Every durability level commits and replays cleanly (API-008 §Durability).
 pub fn durability_levels_and_fire_and_forget<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "durability");
     c.set_now(Some("2030-01-01T00:00:00Z"));
     let expected = e.expected_durable();
 
-    // Omitted durability defaults to `durable` and reaches the arm's top level.
     let r_default = run(
         &mut c,
         &sp,
@@ -3133,7 +2941,6 @@ pub fn durability_levels_and_fire_and_forget<E: Harness>(e: &E) {
     assert_eq!(r_default.durability, Some(expected));
     assert!(r_default.committed_at_least(expected));
 
-    // Explicit `durable` reaches the same level.
     let r_durable = run(
         &mut c,
         &sp,
@@ -3141,7 +2948,6 @@ pub fn durability_levels_and_fire_and_forget<E: Harness>(e: &E) {
     );
     assert_eq!(r_durable.durability, Some(expected));
 
-    // `tracked` reaches at least `tracked`.
     let r_tracked = run(
         &mut c,
         &sp,
@@ -3149,7 +2955,6 @@ pub fn durability_levels_and_fire_and_forget<E: Harness>(e: &E) {
     );
     assert!(r_tracked.committed_at_least(Durability::Tracked));
 
-    // `fire_and_forget` commits, persists, reports `fire_and_forget`, and replays.
     let faf = "request_id: d-faf\ndurability: fire_and_forget\nstatements:\n  - insert: {into: work, rows: [{key: k-faf}]}\n";
     let r_faf = run(&mut c, &sp, faf);
     assert_eq!(r_faf.status, Status::Committed);
@@ -3161,7 +2966,6 @@ pub fn durability_levels_and_fire_and_forget<E: Harness>(e: &E) {
     assert!(r_faf_replay.replayed);
     assert_eq!(r_faf_replay.status, Status::Committed);
 
-    // Every inserted key is readable.
     let seen = run(
         &mut c,
         &sp,
@@ -3178,10 +2982,7 @@ pub fn durability_levels_and_fire_and_forget<E: Harness>(e: &E) {
     );
 }
 
-/// Every API-008 limit (`MAX_STATEMENTS`, `MAX_ROWS`, `MAX_CLAIM`,
-/// `MAX_UPDATE`, `MAX_SELECT`, `MAX_BATCH`) and schema-change refusal (field
-/// type change, `request_retention` decrease, queue `retention` decrease) is
-/// enforced on every executor (API-008 §Limits, §Changing a schema).
+/// Every API-008 limit and schema-change refusal is enforced (§Limits, §Changing a schema).
 pub fn contract_limits_and_schema_refusals<E: Harness>(e: &E) {
     use fireweed_dsl::check::{
         MAX_BATCH, MAX_CLAIM, MAX_ROWS, MAX_SELECT, MAX_STATEMENTS, MAX_UPDATE,
@@ -3190,7 +2991,6 @@ pub fn contract_limits_and_schema_refusals<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "limits");
     c.set_now(Some("2030-01-01T00:00:00Z"));
 
-    // > MAX_STATEMENTS statements.
     let too_many_stmts = Program {
         request_id: Some("lim-stmts".into()),
         issued_at: Some("2030-01-01T00:00:00Z".into()),
@@ -3208,7 +3008,6 @@ pub fn contract_limits_and_schema_refusals<E: Harness>(e: &E) {
         Err(Error::Invalid(_))
     ));
 
-    // > MAX_ROWS rows in one insert.
     let too_many_rows = Program {
         request_id: Some("lim-rows".into()),
         issued_at: Some("2030-01-01T00:00:00Z".into()),
@@ -3229,7 +3028,6 @@ pub fn contract_limits_and_schema_refusals<E: Harness>(e: &E) {
         Err(Error::Invalid(_))
     ));
 
-    // > MAX_CLAIM, > MAX_UPDATE, > MAX_SELECT.
     for (name, doc) in [
         (
             "claim",
@@ -3257,7 +3055,6 @@ pub fn contract_limits_and_schema_refusals<E: Harness>(e: &E) {
         assert!(matches!(err, Error::Invalid(_)), "{name}: {err}");
     }
 
-    // > MAX_BATCH programs in execute_batch.
     let batch: Vec<Program> = (0..=MAX_BATCH)
         .map(|_| {
             from_yaml(
@@ -3271,7 +3068,6 @@ pub fn contract_limits_and_schema_refusals<E: Harness>(e: &E) {
         Err(Error::Invalid(_))
     ));
 
-    // Schema refusals: field type change, request_retention decrease, queue retention decrease.
     let base = c.get_schema(TENANT, &sp).unwrap().unwrap();
     let mut bad_type = base.clone();
     bad_type.version += 1;
@@ -3306,16 +3102,10 @@ pub fn contract_limits_and_schema_refusals<E: Harness>(e: &E) {
     ));
 }
 
-/// Same `request_id` with a different `issued_at` fails with
-/// `RequestIdConflict`; a far-ahead `issued_at` is rejected as `Invalid`
-/// without recording so the same id is accepted once the clock catches up;
-/// concurrent calls with the same `request_id` converge on one commit; and
-/// batch members report `RequestExpired` / `RequestIdConflict` independently.
 pub fn request_id_issued_at_conflict_future_and_concurrent_replay<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "reqid-rules");
     c.set_now(Some("2030-01-01T12:00:00Z"));
 
-    // 1. Far-ahead issued_at (> 5 minutes) fails as Invalid and is NOT recorded.
     let future_prog: Program = from_yaml(
         r#"
 request_id: future-id
@@ -3329,13 +3119,11 @@ statements:
         c.execute(TENANT, &sp, &future_prog),
         Err(Error::Invalid(_))
     ));
-    // Once the clock catches up, the same request_id is accepted cleanly.
     c.set_now(Some("2030-01-01T12:08:00Z"));
     let r_ok = c.execute(TENANT, &sp, &future_prog).unwrap();
     assert_eq!(r_ok.status, Status::Committed);
     assert!(!r_ok.replayed);
 
-    // 2. Reusing the same request_id with a different issued_at returns RequestIdConflict.
     let shifted_prog: Program = from_yaml(
         r#"
 request_id: future-id
@@ -3350,7 +3138,6 @@ statements:
         Err(Error::RequestIdConflict)
     );
 
-    // 3. Concurrent calls with the same request_id execute once and both see Committed.
     let same_prog: Program = from_yaml(
         r#"
 request_id: conc-id
@@ -3388,7 +3175,6 @@ statements:
     );
     assert_eq!(rows(&tl, 0).len(), 1, "concurrent duplicate inserted once");
 
-    // 4. execute_batch reports RequestExpired and RequestIdConflict per member without aborting siblings.
     let expired: Program = from_yaml(
         r#"
 request_id: batch-old
@@ -3416,9 +3202,6 @@ statements:
     assert_eq!(out[2].as_ref().unwrap().status, Status::Committed);
 }
 
-/// `update` with `leased: break` breaks active leases, `max_attempts: unlimited`
-/// never fails items across repeated expiries, and `sweep` drains large backlogs
-/// across multiple bounded calls.
 pub fn leased_break_unlimited_attempts_and_multi_call_sweep<E: Harness>(e: &E) {
     let mut c = e.connect();
     let sp = space("break-unlim");
@@ -3436,7 +3219,6 @@ queues:
     c.apply_schema(TENANT, &sp, &schema, None).unwrap();
     c.set_now(Some("2030-01-01T00:00:00Z"));
 
-    // 1. `leased: break` breaks an active lease; old token becomes stale and item can be reclaimed.
     run(
         &mut c,
         &sp,
@@ -3471,7 +3253,6 @@ queues:
     assert_eq!(rows(&cl2, 0).len(), 1);
     assert_eq!(rows(&cl2, 0)[0]["tag"], "b");
 
-    // 2. `max_attempts: unlimited` never transitions to `failed` across 5 lease expiries.
     for round in 1..=5 {
         c.set_now(Some(&format!("2030-01-01T00:{:02}:00Z", round * 5)));
         let r = run(
@@ -3485,7 +3266,6 @@ queues:
         assert!(rows(&r, 0)[0]["attempts"].as_i64().unwrap() >= round + 2);
     }
 
-    // 3. `sweep` with batch=3 drains 10 expired leases across 4 calls (3+3+3+1, then 0).
     c.set_now(Some("2030-01-02T00:00:00Z"));
     let batch_rows: Vec<Value> = (0..10)
         .map(|i| json!({"key": format!("sw-{i}"), "tag": "sw"}))
@@ -3497,7 +3277,6 @@ queues:
     }))
     .unwrap();
     c.execute(TENANT, &sp, &ins).unwrap();
-    // Claim all 10 (plus k1 which expired) -> 11 leased items, then let them expire.
     let cl_all = run(
         &mut c,
         &sp,
@@ -3526,11 +3305,7 @@ queues:
     );
 }
 
-/// ADR-027 §14 suppression propagation: `insert ... on_conflict: merge`
-/// propagates a batch of suppression events and a cursor update in one program
-/// within API-008 limits, unions `add_only` `text_set` fields, takes the max
-/// of `non_decreasing` fields, updates plain fields only when `non_decreasing`
-/// fields advance, and converges identically regardless of event arrival order.
+/// Suppression merges converge regardless of event arrival order (ADR-027 §14).
 pub fn suppression_propagation_converges_out_of_order<E: Harness>(e: &E) {
     let schema: Schema = from_yaml(
         r#"
@@ -3556,14 +3331,12 @@ tables:
     )
     .unwrap();
 
-    // Run two spaces receiving the same events in opposite order (in-order vs out-of-order).
     let run_order = |tag: &str, forward: bool| -> (Value, Value, Vec<Value>) {
         let mut c = e.connect();
         let sp = space(tag);
         c.apply_schema(TENANT, &sp, &schema, None).unwrap();
         c.set_now(Some("2030-01-01T00:00:00Z"));
 
-        // Event A (seq 10): bounce, not lifted.
         let batch_a = json!({
             "request_id": "prop-a",
             "issued_at": "2030-01-01T00:00:00Z",
@@ -3587,7 +3360,6 @@ tables:
                 }
             ]
         });
-        // Event B (seq 20): complaint + lifted_at set on alice, plus 150 more contacts in one batch.
         let mut rows_b = vec![json!({
             "address": "alice@x",
             "reasons": ["complaint"],
@@ -3644,7 +3416,6 @@ tables:
             &sp,
             "statements:\n  - select: {from: host_cursors, where: {eq: [source, suppression]}, fields: [source, seq], limit: 1}\n",
         );
-        // Indexed `contains` on merged `reasons` sees both "bounce" and "complaint".
         let by_bounce = run(
             &mut c,
             &sp,
@@ -3658,7 +3429,6 @@ tables:
         );
         assert_eq!(rows(&by_complaint, 0).len(), 1);
 
-        // Send guard excludes suppressed bob@x and allows unsuppressed carol@x.
         run(
             &mut c,
             &sp,
@@ -3709,9 +3479,7 @@ statements:
     assert_eq!(cl_rev[0]["key"], "s-carol");
 }
 
-/// Keyed tables may declare a user field named `id`, and stepped `update` /
-/// `delete` with `step_by: key` pages strictly in declared key order even when
-/// rows were inserted out of key order (API-008 §Tables, §update, §delete).
+/// Key-ordered stepping and user `id` fields on keyed tables (API-008 §Tables).
 pub fn keyed_table_user_id_and_key_ordered_stepping<E: Harness>(e: &E) {
     let mut c = e.connect();
     let sp = space("key-step");
@@ -3736,7 +3504,6 @@ tables:
     .unwrap();
     c.apply_schema(TENANT, &sp, &schema, None).unwrap();
 
-    // Insert intentionally out of key order so row id order != key order.
     run(
         &mut c,
         &sp,
@@ -3759,7 +3526,6 @@ statements:
 "#,
     );
 
-    // Step 1: lock first 2 entries in key order -> must lock e-1, e-2 (not e-3, e-1!).
     let p1 = program(
         &mut c,
         &sp,
@@ -3803,7 +3569,6 @@ statements:
         .collect();
     assert_eq!(ids1, vec!["e-1", "e-2"]);
 
-    // Step 2: resume with {gt: [id, "e-2"]} -> locks e-3, e-4 with more: None, last_key: "e-4".
     let p2 = program(
         &mut c,
         &sp,
@@ -3827,7 +3592,6 @@ statements:
     assert_eq!(a2.more, None);
     assert_eq!(a2.last_key, Some(json!("e-4")));
 
-    // Stepped delete in key order on entries: first page deletes e-1, e-2.
     let d1 = program(
         &mut c,
         &sp,
@@ -3867,7 +3631,6 @@ statements:
     let rem_ids: Vec<&str> = rem_rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
     assert_eq!(rem_ids, vec!["e-3", "e-4"]);
 
-    // Composite key step_by: key returns last_key as an object in declared key order.
     let cp1 = program(
         &mut c,
         &sp,
@@ -3892,9 +3655,6 @@ statements:
     assert_eq!(acp1.last_key, Some(json!({"grp": "g1", "seq": 20})));
 }
 
-/// `update.patches` atomically patches any declared `json` column on a keyed
-/// table (or queue), including `set` (top-level and nested), `append` with
-/// `keep_last`, `remove`, and `replace`, starting from `NULL` or existing JSON.
 pub fn table_json_column_patches<E: Harness>(e: &E) {
     let mut c = e.connect();
     let sp = space("json-patches");
@@ -3936,8 +3696,6 @@ statements:
 "#,
     );
 
-    // 1. Patch initially-NULL `prefs` on u1 (top-level set, nested set, deep nested set,
-    //    append with keep_last, JSON null) alongside `set` on `label` and `meta`.
     let r1 = run(
         &mut c,
         &sp,
@@ -3983,8 +3741,6 @@ statements:
         })]
     );
 
-    // 2. Patch existing `prefs` on u2 (overwrite, nested merge, append with keep_last,
-    //    remove, and self-read in order).
     let r2 = run(
         &mut c,
         &sp,
@@ -4024,7 +3780,6 @@ statements:
         })]
     );
 
-    // 3. Replace with an object, then replace with null, then remove on NULL.
     let r3 = run(
         &mut c,
         &sp,
@@ -4070,7 +3825,6 @@ statements:
     assert_eq!(rows(&r3, 3), vec![json!({"prefs": null})]);
     assert_eq!(rows(&r3, 5), vec![json!({"prefs": {}})]);
 
-    // 4. Patch a declared `json` field on a queue alongside `body`.
     let r4 = run(
         &mut c,
         &sp,
@@ -4102,9 +3856,6 @@ statements:
     );
 }
 
-/// An empty selection addresses no rows: update, delete and assert over
-/// `keys: []` or `ids: []` match nothing and change nothing, on every
-/// executor.
 pub fn empty_selections_match_no_rows<E: Harness>(e: &E) {
     let schema: Schema = from_yaml(
         r#"
@@ -4136,8 +3887,6 @@ statements:
 "#,
     );
 
-    // Empty table keys address no slot row: nothing updates or deletes, an
-    // assertion over them sees zero rows, and the stored row is untouched.
     let r = run(
         &mut c,
         &sp,
@@ -4159,7 +3908,6 @@ statements:
     assert_eq!(r.results[1]["matched"], json!(0));
     assert_eq!(rows(&r, 3), vec![json!({"count": 0})]);
 
-    // The same holds for empty id lists on a queue.
     let r = run(
         &mut c,
         &sp,
@@ -4182,9 +3930,7 @@ statements:
     assert_eq!(rows(&r, 3), vec![json!({"step": 1})]);
 }
 
-/// Space and tenant ids are any non-empty UTF-8 string (API-008 §Names):
-/// every executor entry point refuses an empty one with `Error::Invalid`,
-/// before it touches storage, so an empty id can never alias a real space.
+/// Empty space and tenant ids are refused before storage is touched (API-008 §Names).
 pub fn empty_ids_are_refused<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "empty-ids");
     c.set_now(Some("2030-01-01T00:00:00Z"));
@@ -4224,7 +3970,6 @@ pub fn empty_ids_are_refused<E: Harness>(e: &E) {
         );
     }
 
-    // A well-formed pair still runs.
     let r = c.execute(TENANT, &sp, &read).unwrap();
     assert_eq!(r.status, Status::Committed);
 }

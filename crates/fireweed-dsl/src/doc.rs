@@ -5,10 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
-// ------------------------------------------------------------------ basics
-
-/// A duration: `250ms`, `30s`, `5m`, `2h`, `7d`, or an integer of
-/// milliseconds. Serialized as milliseconds.
+/// A duration, serialized as milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Duration(pub i64);
 
@@ -53,7 +50,6 @@ impl<'de> Deserialize<'de> for Duration {
     }
 }
 
-/// A field's type (API-008 §Documents).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FieldType {
@@ -66,9 +62,6 @@ pub enum FieldType {
     TextSet,
 }
 
-// ------------------------------------------------------------------ schema
-
-/// A space's schema document.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Schema {
@@ -180,7 +173,6 @@ pub enum MergeRule {
     NonDecreasing,
 }
 
-/// A named, versioned `select` stored in the schema.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReadDecl {
@@ -191,16 +183,12 @@ pub struct ReadDecl {
     pub select: Select,
 }
 
-// ----------------------------------------------------------------- program
-
-/// A program: statements run in order as one transaction.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Program {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
-    /// When the caller created the request id, as RFC 3339. Taken once and
-    /// resent unchanged on every retry; required with a request id.
+    /// RFC 3339; taken once, resent unchanged on every retry, and required with a request id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issued_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -236,7 +224,6 @@ pub enum Statement {
 }
 
 impl Statement {
-    /// True if the statement changes rows.
     pub fn writes(&self) -> bool {
         !matches!(
             self,
@@ -244,9 +231,7 @@ impl Statement {
         )
     }
 
-    /// True if this statement may appear in a program without a `request_id`
-    /// (ADR-027 D72): reads, `claim`, `settle`, or a `renew` with neither
-    /// `set` nor `body`.
+    /// May appear without a `request_id` (ADR-027 D72): reads, `claim`, `settle`, or a `renew` with neither `set` nor `body`.
     pub fn allows_no_request_id(&self) -> bool {
         match self {
             Statement::Select(_)
@@ -292,9 +277,6 @@ pub struct Claim {
     pub eligible_at: Option<Value>,
 }
 
-/// An item addressed by id, lease token, optional expected version, and
-/// optional per-item `params` (API-008 §Items of settle and renew).
-/// `id`, `token` and `version` may be literals or program `{param: …}`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ItemRef {
@@ -306,21 +288,17 @@ pub struct ItemRef {
     pub params: BTreeMap<String, Value>,
 }
 
-/// How a `settle` ends a lease.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
-    /// Done: `complete`.
     Complete,
-    /// Given up: `failed`.
     Fail,
-    /// Back to pending after `after`; failed if attempts are used up.
+    /// Pending after `after`; failed if attempts are used up.
     Retry,
-    /// Back to pending after `after`, with the claim's attempt given back.
+    /// Pending after `after`, with the claim's attempt given back.
     Release,
 }
 
-/// Ends leases: `complete`, `fail`, `retry` or `release`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settle {
@@ -377,18 +355,12 @@ pub enum OnLimit {
     Step,
 }
 
-/// How `on_limit: step` orders matched rows when paging through an `update` or
-/// `delete` (API-008 §update, §delete).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StepOrder {
-    /// Order by internal row `id` ascending (default); returns `last: <i64>`.
     #[default]
     Id,
-    /// Order by a keyed table's declared `key` columns ascending (canonical
-    /// UTF-8 byte / `COLLATE "C"` order for text); returns `last_key` (scalar
-    /// for a single-column key, JSON object for a composite key) alongside
-    /// `last`.
+    /// Canonical UTF-8 byte order over the table's `key` columns; returns `last_key` alongside `last`.
     Key,
 }
 
@@ -396,14 +368,11 @@ fn is_default_step_order(o: &StepOrder) -> bool {
     *o == StepOrder::Id
 }
 
-/// What an unmet `expect` does (API-008 §update).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OnUnmet {
-    /// Reject the whole program with `expect_unmet`.
     #[default]
     Reject,
-    /// Change nothing for this statement, report `met: false`, and go on.
     Report,
 }
 
@@ -547,9 +516,6 @@ pub struct QueueRef {
     pub queue: String,
 }
 
-/// A predicate. Comparison operands are raw values: the first is a column
-/// name or an operand object, the second a literal or an operand object
-/// (API-008 §Operands).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Pred {
@@ -566,13 +532,9 @@ pub enum Pred {
     Contains(Vec<Value>),
     IsNull(Value),
     NotNull(Value),
-    /// A row exists in another object of the same space (API-008 §Lookups).
     Exists(Lookup),
 }
 
-/// `{exists: {in: suppression, match: {address: {field: email}}, where: …}}`:
-/// rows of `in` whose `match` fields equal the given operands, where the
-/// operands are literals, params or the outer row's fields.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Lookup {
@@ -584,7 +546,6 @@ pub struct Lookup {
     pub filter: Option<Box<Pred>>,
 }
 
-/// A body patch (API-008 §Body patches).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Patch {
@@ -622,8 +583,6 @@ pub struct PatchReplace {
     pub replace: Value,
 }
 
-// ---------------------------------------------------------------- response
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
@@ -643,13 +602,10 @@ pub enum RejectReason {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rejection {
-    /// Index of the statement that rejected.
     pub statement: usize,
     pub reason: RejectReason,
 }
 
-/// A program's response. Each result is the JSON API-008 gives for its
-/// statement; use [`Response::statement_result`] for typed decoding.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Response {
     pub request_id: Option<String>,
@@ -657,8 +613,7 @@ pub struct Response {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rejected: Option<Rejection>,
     pub results: Vec<Value>,
-    /// Achieved durability. Absent (`None`) for an unrecorded read-only program
-    /// that did not ask for `durable` (ADR-027 D73).
+    /// Absent (`None`) for an unrecorded read-only program (ADR-027 D73).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durability: Option<Durability>,
     #[serde(default)]
@@ -711,7 +666,6 @@ pub enum LeaseStatus {
 pub struct LeaseItemResult {
     pub id: i64,
     pub status: LeaseStatus,
-    /// Present for items that `renew` applied to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<i64>,
 }
@@ -746,14 +700,10 @@ pub enum StatementResult {
 }
 
 impl Response {
-    /// True iff `status` is `Committed` and `durability` is present and at
-    /// least `minimum` (API-008 §Durability).
     pub fn committed_at_least(&self, minimum: Durability) -> bool {
         self.status == Status::Committed && self.durability.is_some_and(|d| d >= minimum)
     }
 
-    /// Decodes `self.results[statement_index]` using the corresponding
-    /// statement in `program` (API-008 §Typed results).
     pub fn statement_result(
         &self,
         program: &Program,
@@ -911,7 +861,6 @@ impl Response {
     }
 }
 
-/// The result of `apply_schema`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Applied {
     pub version: i64,

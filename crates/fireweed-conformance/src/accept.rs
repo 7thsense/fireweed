@@ -431,7 +431,10 @@ mod tests {
     fn walk(rows: &[(i64, i64)], total: usize) -> bool {
         let mut w = Walk::new(Order::Val, total, total);
         for p in rows.chunks(3) {
-            let page: Vec<Value> = p.iter().map(|&(v, id)| json!({"id": id, "val": v})).collect();
+            let page: Vec<Value> = p
+                .iter()
+                .map(|&(v, id)| json!({"id": id, "val": v}))
+                .collect();
             w.page(&page, 7);
         }
         w.ok()
@@ -471,7 +474,10 @@ mod tests {
         let good = seeded(8);
         let mut w = Walk::new(Order::Val, 8, 8);
         for (n, p) in good.chunks(3).enumerate() {
-            let page: Vec<Value> = p.iter().map(|&(v, id)| json!({"id": id, "val": v})).collect();
+            let page: Vec<Value> = p
+                .iter()
+                .map(|&(v, id)| json!({"id": id, "val": v}))
+                .collect();
             w.page(&page, 7 + n as i64);
         }
         assert!(!w.ok());
