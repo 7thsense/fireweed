@@ -48,6 +48,8 @@ jobs:
           --health-retries 30
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Install Rust 1.99.0
         run: rustup toolchain install 1.99.0 --profile minimal --component rustfmt,clippy
@@ -63,6 +65,14 @@ jobs:
 
       - name: Lint
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Check comments
+        env:
+          COMMENTS_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: make check-comments
 
       - name: Test against PostgreSQL 18
         run: |
