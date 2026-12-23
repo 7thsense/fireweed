@@ -208,11 +208,8 @@ impl Run<'_> {
                 let done = self.lease_update(&ob, q, sets, &st.set, &st.items)?;
                 self.leased(
                     &ob,
-                    &st.body,
-                    &st.set,
-                    &st.items,
-                    st.require_all,
-                    false,
+                    (&st.body, &st.set, &st.items),
+                    (st.require_all, false),
                     done,
                 )
             }
@@ -226,7 +223,12 @@ impl Run<'_> {
                     sets.push(format!("due_at = {until}"));
                 }
                 let done = self.lease_update(&ob, q, sets, &r.set, &r.items)?;
-                self.leased(&ob, &r.body, &r.set, &r.items, r.require_all, true, done)
+                self.leased(
+                    &ob,
+                    (&r.body, &r.set, &r.items),
+                    (r.require_all, true),
+                    done,
+                )
             }
             RStatement::Update(u) => self.update(u),
             RStatement::Delete(d) => {
@@ -715,15 +717,11 @@ impl Run<'_> {
             .collect()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn leased(
         &mut self,
         ob: &Obj<'_>,
-        body: &[RPatch],
-        set: &[(Column, Expr)],
-        items: &[RLeaseItem],
-        require_all: bool,
-        include_version: bool,
+        (body, set, items): (&[RPatch], &[(Column, Expr)], &[RLeaseItem]),
+        (require_all, include_version): (bool, bool),
         done: BTreeMap<i64, i64>,
     ) -> Result<Outcome> {
         if require_all && items.iter().any(|it| !done.contains_key(&it.id)) {

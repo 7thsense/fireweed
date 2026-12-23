@@ -13,9 +13,9 @@ use tokio_postgres::{Client, NoTls};
 /// would also be sound; the `Send`/`Sync` impls exist only because the bare
 /// `MutexGuard` carries those bounds conservatively, and `Harness` requires
 /// `Send + Sync`.
-struct Exclusive(
-    #[expect(dead_code, reason = "held only for its Drop")] std::sync::MutexGuard<'static, ()>,
-);
+struct Exclusive {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
 unsafe impl Send for Exclusive {}
 unsafe impl Sync for Exclusive {}
 
@@ -40,11 +40,11 @@ impl Pg {
 }
 
 fn exclusive() -> Exclusive {
-    Exclusive(
-        SERVER_EXCLUSIVE
+    Exclusive {
+        _guard: SERVER_EXCLUSIVE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()),
-    )
+    }
 }
 
 struct OneConn(Mutex<Client>);

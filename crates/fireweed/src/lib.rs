@@ -11,12 +11,8 @@ use serde::Deserialize;
 /// Which backend to open, and its settings.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "backend", rename_all = "lowercase")]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "read once at startup; unboxed variants match plainly"
-)]
 pub enum Config {
-    Turso(TursoConfig),
+    Turso(Box<TursoConfig>),
     Postgres(PostgresConfig),
 }
 

@@ -85,11 +85,8 @@ pub async fn statement(tx: &Transaction<'_>, sp: &Space, st: &RStatement) -> R {
                 &ob,
                 q,
                 sets,
-                &st.items,
-                &st.set,
-                &st.body,
-                st.require_all,
-                false,
+                (&st.items, &st.set, &st.body),
+                (st.require_all, false),
             )
             .await
         }
@@ -106,11 +103,8 @@ pub async fn statement(tx: &Transaction<'_>, sp: &Space, st: &RStatement) -> R {
                 &ob,
                 q,
                 sets,
-                &r.items,
-                &r.set,
-                &r.body,
-                r.require_all,
-                true,
+                (&r.items, &r.set, &r.body),
+                (r.require_all, true),
             )
             .await
         }
@@ -289,17 +283,13 @@ fn timestamp_item_params(set: &[(Column, Expr)], body: &[RPatch]) -> BTreeSet<St
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn lease_update(
     tx: &Transaction<'_>,
     ob: &Obj,
     mut q: Q,
     sets: Vec<String>,
-    items: &[RLeaseItem],
-    set: &[(Column, Expr)],
-    body: &[RPatch],
-    require_all: bool,
-    include_version: bool,
+    (items, set, body): (&[RLeaseItem], &[(Column, Expr)], &[RPatch]),
+    (require_all, include_version): (bool, bool),
 ) -> R {
     let ts_params = timestamp_item_params(set, body);
     let list = Value::Array(
