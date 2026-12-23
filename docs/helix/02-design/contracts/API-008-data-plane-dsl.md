@@ -743,9 +743,11 @@ offset; a `page` with an `offset` is refused by the parser.
   binds a cursor to it, such as a 409 `audience_changed` on a changed
   revision, will fire on any write to the table it pages; to tell "my audience
   changed" from "the table changed" it must compare the rows or a digest, not
-  the revision. It does not fire on queue work or on writes to objects the page
-  does not read (the page's table and any object its `where` looks into are
-  the ones it reads).
+  the revision. It does not fire on writes to objects the page does not read
+  (the page's object and any object its `where` looks into are the ones it
+  reads). Queue work is a write to its queue: claims, settles, renewals,
+  inserts and pause changes move the revision of a page that reads that
+  queue, and leave alone a page that does not.
   **Faults outside the checker.** A page whose wire form is malformed in type
   (`limit: 'bad'`, a scalar `after`) fails at deserialization, before any
   order is judged, and is outside the order-first rule.
