@@ -195,19 +195,66 @@ fn a_pre_counter_space_starts_its_revision_on_reopen() {
 
 /// A store made before the per-object counters holds one space-wide
 /// `revision` row. Opened by the new build, each object starts from it: a
-/// page reports that value, not zero, so a cursor an old build issued at
-/// revision 3 does not match the first changed page, and a write moves it by
-/// one.
+/// page of any object reports that value, not zero, so a cursor an old build
+/// issued at revision 3 does not match the first changed page; a write moves
+/// only its own object by one; and opening again changes no counter.
 #[test]
 fn an_old_shape_store_carries_its_revision_into_each_object() {
     let dir = scratch("revision-oldshape");
+    let two = || -> Schema {
+        from_yaml(
+            "version: 1\nrequest_retention: 10m\nqueues:\n  jobs:\n    max_attempts: 2\n    fields:\n      rank: {type: int, index: true}\n  mail:\n    max_attempts: 2\n    fields:\n      rank: {type: int, index: true}\n",
+        )
+        .unwrap()
+    };
+    let page_of = |s: &Session, from: &str| -> (usize, i64) {
+        let r = s
+            .blocking_execute(
+                "t",
+                "s",
+                &program(json!({"statements": [{"page": {
+                    "from": from, "fields": ["id", "rank"],
+                    "order_by": [{"field": "rank"}], "limit": 100,
+                }}]})),
+            )
+            .unwrap();
+        (
+            r.results[0]["rows"].as_array().unwrap().len(),
+            r.results[0]["revision"].as_i64().unwrap(),
+        )
+    };
+    let put = |s: &Session, into: &str, id: &str| {
+        s.blocking_execute(
+            "t",
+            "s",
+            &program(json!({
+                "request_id": id, "issued_at": T0,
+                "statements": [{"insert": {"into": into, "rows": [{"key": id, "rank": 1}]}}],
+            })),
+        )
+        .unwrap();
+    };
+    let counters = || -> Vec<(String, i64)> {
+        let mut db = Db::open(
+            &space_db(&dir),
+            #[cfg(feature = "probe")]
+            None,
+        )
+        .unwrap();
+        let mut v: Vec<(String, i64)> = db
+            .query("SELECT name, last FROM fw_counters WHERE name LIKE 'revision%'", &[])
+            .unwrap()
+            .iter()
+            .map(|r| (r[0].text().unwrap().to_owned(), r[1].int().unwrap()))
+            .collect();
+        v.sort();
+        v
+    };
     {
         let (_engine, s) = open(&dir);
-        s.blocking_apply_schema("t", "s", &schema(), None).unwrap();
-        for (i, id) in ["a", "b", "c"].into_iter().enumerate() {
-            s.blocking_execute("t", "s", &insert(id, i as i64 + 1))
-                .unwrap();
-        }
+        s.blocking_apply_schema("t", "s", &two(), None).unwrap();
+        put(&s, "jobs", "a");
+        put(&s, "mail", "m");
     }
     {
         let mut db = Db::open(
@@ -222,10 +269,22 @@ fn an_old_shape_store_carries_its_revision_into_each_object() {
         )
         .unwrap();
     }
+    let after_first = {
+        let (_engine, s) = open(&dir);
+        // The old cursor's revision, 3, is each object's, not 0.
+        assert_eq!(page_of(&s, "jobs"), (1, 3));
+        assert_eq!(page_of(&s, "mail"), (1, 3));
+        // A write moves its own object by one and leaves the other.
+        put(&s, "jobs", "b");
+        assert_eq!(page_of(&s, "jobs"), (2, 4));
+        assert_eq!(page_of(&s, "mail"), (1, 3));
+        counters()
+    };
+    // A second open carries the same values: nothing is seeded again.
     let (_engine, s) = open(&dir);
-    // The old cursor's revision, 3, is the page's, not 0.
-    assert_eq!(page(&s), (vec![1, 2, 3], 3));
-    s.blocking_execute("t", "s", &insert("d", 4)).unwrap();
-    assert_eq!(page(&s), (vec![1, 2, 3, 4], 4));
+    assert_eq!(counters(), after_first);
+    assert_eq!(page_of(&s, "jobs"), (2, 4));
+    assert_eq!(page_of(&s, "mail"), (1, 3));
+    assert_eq!(counters(), after_first);
     let _ = std::fs::remove_dir_all(&dir);
 }
