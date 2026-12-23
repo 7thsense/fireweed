@@ -1949,6 +1949,35 @@ async fn read_page(c: &mut Client, sp: &str, page: &Program) -> (usize, i64) {
     )
 }
 
+/// A database of its own for a test that runs `upgrade_revision`, which
+/// converts every space of its database: no other test's fixture is in it.
+/// Returns its connection config; [`drop_own_db`] removes it.
+async fn own_db(base: &str, tag: &str) -> tokio_postgres::Config {
+    let name = format!("fw_own_{tag}");
+    let (c, conn) = tokio_postgres::connect(base, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    // One statement at a time: neither may run inside a transaction block.
+    c.simple_query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+        .await
+        .unwrap();
+    c.simple_query(&format!("CREATE DATABASE {name}"))
+        .await
+        .unwrap();
+    let mut cfg: tokio_postgres::Config = base.parse().unwrap();
+    cfg.dbname(&name);
+    cfg
+}
+
+async fn drop_own_db(base: &str, tag: &str) {
+    let (c, conn) = tokio_postgres::connect(base, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    c.batch_execute(&format!(
+        "DROP DATABASE IF EXISTS fw_own_{tag} WITH (FORCE)"
+    ))
+    .await
+    .unwrap();
+}
+
 async fn run_doc(c: &mut Client, sp: &str, doc: String) -> Response {
     let p: Program = from_yaml(&doc).unwrap();
     fireweed_postgres::execute(c, "t", sp, &p).await.unwrap()
@@ -2084,11 +2113,11 @@ async fn the_revision_moves_once_and_after_the_request_records() {
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn upgrade_revision_serves_a_pre_counter_space_under_a_restricted_role() {
     let pg = Pg::require();
-    let url = pg.url.clone();
-    let (mut admin, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    let cfg = own_db(&pg.url, "restricted").await;
+    let (mut admin, conn) = cfg.connect(NoTls).await.unwrap();
     tokio::spawn(conn);
     // Reads the migration's effects without borrowing the owner's connection.
-    let (obs, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    let (obs, conn) = cfg.connect(NoTls).await.unwrap();
     tokio::spawn(conn);
     let s: Schema = from_yaml(
         "version: 1\nqueues:\n  jobs:\n    max_attempts: 2\n    fields:\n      rank: {type: int, index: true}\n",
@@ -2164,7 +2193,7 @@ async fn upgrade_revision_serves_a_pre_counter_space_under_a_restricted_role() {
                 .get::<_, i64>(0)
         }
     };
-    let mut cfg: tokio_postgres::Config = url.parse().unwrap();
+    let mut cfg = cfg.clone();
     cfg.user(&role).password(&password);
     let (mut c, conn) = cfg.connect(NoTls).await.expect("connect as the role");
     tokio::spawn(conn);
@@ -2316,6 +2345,8 @@ async fn upgrade_revision_serves_a_pre_counter_space_under_a_restricted_role() {
         .batch_execute(&format!("DROP OWNED BY {role}; DROP ROLE {role}"))
         .await
         .unwrap();
+    drop((admin, obs));
+    drop_own_db(&pg.url, "restricted").await;
 }
 
 /// A space whose counter row is not visible (a pre-counter snapshot with no
@@ -2326,8 +2357,8 @@ async fn upgrade_revision_serves_a_pre_counter_space_under_a_restricted_role() {
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn an_unseeded_counter_refuses_pages_and_rolls_back_writes() {
     let pg = Pg::require();
-    let url = pg.url.clone();
-    let (mut c, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    let cfg = own_db(&pg.url, "unseeded").await;
+    let (mut c, conn) = cfg.connect(NoTls).await.unwrap();
     tokio::spawn(conn);
     let s: Schema = from_yaml(
         "version: 1\nqueues:\n  jobs:\n    max_attempts: 2\n    fields:\n      rank: {type: int, index: true}\n",
@@ -2405,7 +2436,7 @@ async fn an_unseeded_counter_refuses_pages_and_rolls_back_writes() {
     c.batch_execute(&format!("CREATE DATABASE {db}"))
         .await
         .unwrap();
-    let mut cfg: tokio_postgres::Config = url.parse().unwrap();
+    let mut cfg = cfg.clone();
     cfg.dbname(&db);
     let (mut fresh, conn) = cfg.connect(NoTls).await.unwrap();
     tokio::spawn(conn);
@@ -2422,6 +2453,8 @@ async fn an_unseeded_counter_refuses_pages_and_rolls_back_writes() {
     c.batch_execute(&format!("DROP DATABASE {db}"))
         .await
         .unwrap();
+    drop(c);
+    drop_own_db(&pg.url, "unseeded").await;
 }
 
 /// A write that commits between a page's revision read and its row read does
@@ -2563,7 +2596,8 @@ async fn log_order(c: &Client, log: &str) -> Vec<String> {
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn upgrade_revision_carries_a_space_wide_counter_forward() {
     let pg = Pg::require();
-    let (mut c, conn) = tokio_postgres::connect(&pg.url, NoTls).await.unwrap();
+    let cfg = own_db(&pg.url, "spacewide").await;
+    let (mut c, conn) = cfg.connect(NoTls).await.unwrap();
     tokio::spawn(conn);
     let s: Schema = from_yaml(
         "version: 1\nqueues:\n  jobs:\n    max_attempts: 2\n    fields:\n      rank: {type: int, index: true}\ntables:\n  members:\n    key: [email]\n    fields:\n      email: {type: text}\n",
@@ -2628,4 +2662,7 @@ async fn upgrade_revision_carries_a_space_wide_counter_forward() {
         .await
         .unwrap();
     assert_eq!(again.created, 0, "{again:?}");
+
+    drop(c);
+    drop_own_db(&pg.url, "spacewide").await;
 }
