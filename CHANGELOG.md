@@ -15,22 +15,27 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
   order is judged before every other fault of the page. There is no offset. A page whose
   `where` reads `now`, a queue's `state`, or an expiring table through a lookup is refused
   (`Error::Invalid`): its rows would change with the clock while the revision stood still.
-- Release gate, `page` revision. The revision is one counter for the whole space: every
-  committing transaction that writes moves it once, last, whatever it wrote (claims and settles
-  too), so unrelated writes bump it. A page inside a writing transaction reports the pending
-  revision (committed plus one); a write after such a page is refused. On PostgreSQL a page
-  runs at REPEATABLE READ and reads the counter with its rows in one snapshot.
+- Release gate, `page` revision. The revision is per object: a counter for each queue and table,
+  moved once, last, by each committing transaction that writes that object (a bulk load moves it
+  once per transaction, not per row). A page reports the revision of the objects it reads, summed
+  (its table, and any object its `where` looks into). Queue claims, settles and writes to other
+  tables of the space do not move a table's revision, so a workflow queue kept in the space of an
+  audience table does not make the audience's pages stale; a committed write to the table does,
+  whether or not it matched a row. A page inside a writing transaction reports the pending
+  revision (committed plus one for each object it reads that the transaction wrote); a write to
+  an object after a page that read its pending revision is refused. On PostgreSQL a page runs at
+  REPEATABLE READ and reads the counters with its rows in one snapshot.
   **Upgrading PostgreSQL:** before the new build takes traffic, run
   `fireweed_postgres::upgrade_revision(client, runtime_roles)` as the schema owner. It creates
-  and seeds the counter (`fw_revision`) of every existing space and grants `SELECT` and
-  `UPDATE` on it to the runtime roles; it is idempotent and changes no schema version. Without
-  it, an untouched existing space fails its first page or write. A Turso space needs nothing.
-  Writers of the old build must be drained before new cursors are served: they move no
-  revision. A page on a space with no visible counter row, and a write whose bump does not
-  update exactly one row, now fail (the write rolls back) instead of reading or skipping it;
-  a committed write statement moves the revision by one even when it matches no row (an
-  update with no match, an update of a field no order reads) on both engines;
-  `upgrade_revision` validates role names before it looks for a catalog.
+  `fw_revision` and seeds a counter for every queue and table of every existing space, and grants
+  `SELECT` and `UPDATE` on it to the runtime roles; it is idempotent and changes no schema
+  version. Without it, an untouched existing space fails its first page or write. A Turso space
+  needs nothing. Writers of the old build must be drained before new cursors are served: they
+  move no revision. A page on a space with no visible counter row for an object it reads, and a
+  write whose bump does not update exactly one row, fail (the write rolls back) instead of
+  reading or skipping it; a committed write statement moves the object's revision by one even
+  when it matches no row on both engines; `upgrade_revision` validates role names before it
+  looks for a catalog.
 - `fireweed-turso`: a `page` seek is a real index range (PostgreSQL keeps its tuple
   comparison, which it seeks as a range). The position `(a, b) > (x, y)` is
   read as `a = x AND b > y`, then `a > x`, not a tuple filter from the start of the index, and
