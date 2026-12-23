@@ -1,6 +1,4 @@
-//! A consumer's view: the same programs through `Arc<dyn
-//! fireweed_dsl::Executor>`, with nothing backend-specific. Each executor's
-//! tests call [`through_executor`] from a multi-threaded Tokio runtime.
+//! The consumer's view: the same programs through `Arc<dyn fireweed_dsl::Executor>`.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -14,8 +12,6 @@ fn doc(text: &str) -> Program {
     from_yaml(text).unwrap_or_else(|e| panic!("{e}\n{text}"))
 }
 
-/// The system clock as RFC 3339 UTC, the `issued_at` a consumer stamps on
-/// a request when it first sends it.
 fn now() -> String {
     let t = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -23,7 +19,6 @@ fn now() -> String {
     fireweed_dsl::time::format(t.as_micros() as i64)
 }
 
-/// A program with a fresh request id.
 fn request(text: &str) -> Program {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut p = doc(text);
@@ -48,8 +43,7 @@ async fn go(e: &dyn Executor, sp: &str, text: &str) -> Response {
     r
 }
 
-/// Creates a space, enqueues, claims from concurrent tasks, settles,
-/// batches and sweeps, all through the trait object.
+/// Schema, enqueue, concurrent claims, settle, batch and sweep, through the trait object.
 pub async fn through_executor(e: Arc<dyn Executor>) {
     let sp = space("dyn");
     let schema: Schema = from_yaml(SCHEMA).unwrap();
@@ -61,7 +55,6 @@ pub async fn through_executor(e: Arc<dyn Executor>) {
         .unwrap()
         .expect("stored schema");
     assert_eq!(stored.queues.keys().collect::<Vec<_>>(), ["work"]);
-    // Applying again with the stored version is accepted.
     e.apply_schema(TENANT, &sp, &schema, Some(applied.version))
         .await
         .unwrap();
@@ -80,7 +73,6 @@ pub async fn through_executor(e: Arc<dyn Executor>) {
     .await;
     assert_eq!(rows(&r, 0).len(), 60);
 
-    // Four workers claim concurrently; no item is leased twice.
     let workers: Vec<_> = (0..4)
         .map(|w| {
             let e = e.clone();
@@ -114,7 +106,6 @@ pub async fn through_executor(e: Arc<dyn Executor>) {
         "an item was leased twice"
     );
 
-    // Settle every lease in one statement.
     let refs: Vec<String> = claimed
         .iter()
         .map(|i| {
@@ -136,7 +127,6 @@ pub async fn through_executor(e: Arc<dyn Executor>) {
     .await;
     assert!(rows(&r, 0).iter().all(|s| s["status"] == "ok"), "{r:?}");
 
-    // A batch: each program gets its own result.
     let batch = [
         doc(
             "statements:\n  - select: {from: work, where: {eq: [campaign, c0]}, aggregate: {n: count}, limit: 1}\n",
@@ -147,11 +137,9 @@ pub async fn through_executor(e: Arc<dyn Executor>) {
     assert_eq!(rows(out[0].as_ref().unwrap(), 0), vec![json!({"n": 30})]);
     assert!(out[1].is_err(), "a program naming no object is refused");
 
-    // Nothing has expired yet.
     let swept = e.sweep(TENANT, &sp, 100).await.unwrap();
     assert_eq!(swept.expired_leases, 0);
 
-    // A missing space is reported, not created.
     let missing = e
         .execute(
             TENANT,
