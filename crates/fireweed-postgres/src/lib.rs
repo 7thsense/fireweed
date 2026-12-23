@@ -785,6 +785,10 @@ impl From<Error> for Attempt {
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the program run takes the transaction, the space, the request and the page state as separate values"
+)]
 async fn program(
     tx: &Transaction<'_>,
     (tenant, space): (&str, &str),

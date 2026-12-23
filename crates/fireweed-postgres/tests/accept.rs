@@ -3,7 +3,6 @@ use fireweed_dsl::{Applied, BoxFuture, Program, Response, Result, Schema};
 use tokio::sync::Mutex;
 use tokio_postgres::{Client, NoTls};
 
-///
 /// SAFETY: unlocking a `std` mutex from the dropping thread is well-defined,
 /// and every test here takes and drops its guard on the thread that ran it
 /// (each `#[tokio::test]` gets its own current-thread runtime, and the plain

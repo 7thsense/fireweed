@@ -1,8 +1,3 @@
-//!
-//!
-//!
-//!
-
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Instant;
