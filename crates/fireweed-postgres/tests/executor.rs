@@ -2553,3 +2553,79 @@ async fn log_order(c: &Client, log: &str) -> Vec<String> {
     c.batch_execute(&format!("TRUNCATE {log}")).await.unwrap();
     rows.iter().map(|r| r.get::<_, String>(0)).collect()
 }
+
+/// A space whose counter is the space-wide one of a build before the
+/// per-object counters (`fw_revision (k, n)`, one row): `upgrade_revision`
+/// carries its value into every object's counter, so no revision a cursor
+/// holds is reported again for a different state, and a page and a write
+/// work on the new shape.
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn upgrade_revision_carries_a_space_wide_counter_forward() {
+    let pg = Pg::require();
+    let (mut c, conn) = tokio_postgres::connect(&pg.url, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let s: Schema = from_yaml(
+        "version: 1\nqueues:\n  jobs:\n    max_attempts: 2\n    fields:\n      rank: {type: int, index: true}\ntables:\n  members:\n    key: [email]\n    fields:\n      email: {type: text}\n",
+    )
+    .unwrap();
+    let sp = space("upgrade-spacewide");
+    fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
+        .await
+        .unwrap();
+    let id: i64 = c
+        .query_one(
+            "SELECT id FROM fireweed.spaces WHERE tenant = 't' AND space = $1",
+            &[&sp],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    c.batch_execute(&format!(
+        "DROP TABLE fws_{id}.fw_revision; \
+         CREATE TABLE fws_{id}.fw_revision (k boolean PRIMARY KEY DEFAULT true CHECK (k), n bigint NOT NULL); \
+         INSERT INTO fws_{id}.fw_revision (k, n) VALUES (true, 7)"
+    ))
+    .await
+    .unwrap();
+    let up = fireweed_postgres::upgrade_revision(&mut c, &[])
+        .await
+        .unwrap();
+    assert!(up.created >= 2, "{up:?}");
+    let rows = c
+        .query(
+            &format!("SELECT obj, n FROM fws_{id}.fw_revision ORDER BY obj"),
+            &[],
+        )
+        .await
+        .unwrap();
+    let got: Vec<(String, i64)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+    assert_eq!(got, [("jobs".into(), 7), ("members".into(), 7)]);
+    let page: Program = from_yaml(
+        "statements:\n  - page: {from: members, fields: [email], order_by: [{field: email}], limit: 10}\n",
+    )
+    .unwrap();
+    let r = fireweed_postgres::execute(&mut c, "t", &sp, &page)
+        .await
+        .unwrap();
+    assert_eq!(r.results[0]["revision"].as_i64(), Some(7));
+    let at: String = c
+        .query_one("SELECT to_json(now()) #>> '{}'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    run_doc(
+        &mut c,
+        &sp,
+        format!("request_id: sw1\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: members, rows: [{{email: a}}]}}\n"),
+    )
+    .await;
+    let r = fireweed_postgres::execute(&mut c, "t", &sp, &page)
+        .await
+        .unwrap();
+    assert_eq!(r.results[0]["revision"].as_i64(), Some(8));
+    let again = fireweed_postgres::upgrade_revision(&mut c, &[])
+        .await
+        .unwrap();
+    assert_eq!(again.created, 0, "{again:?}");
+}

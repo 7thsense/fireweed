@@ -361,13 +361,47 @@ pub async fn upgrade_revision(c: &mut Client, runtime_roles: &[&str]) -> Result<
         let schema = ddl::schema_name(id);
         let stored: Schema = serde_json::from_str(&doc)
             .map_err(|e| Error::Unavailable(format!("stored schema of space {id}: {e}")))?;
+        // The space-wide counter of a build before the per-object ones
+        // (`fw_revision (k, n)`, one row) is carried forward: each object
+        // starts at its value, so no revision a cursor holds is repeated.
+        let spacewide = tx
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM information_schema.columns \
+                 WHERE table_schema = $1 AND table_name = 'fw_revision' AND column_name = 'k')",
+                &[&schema],
+            )
+            .await
+            .map_err(db)?
+            .get::<_, bool>(0);
+        let mut carried = 0;
+        if spacewide {
+            tx.batch_execute(&format!(
+                "ALTER TABLE \"{schema}\".fw_revision RENAME TO fw_revision_spacewide"
+            ))
+            .await
+            .map_err(db)?;
+            tx.batch_execute(&ddl::revision_table(&schema))
+                .await
+                .map_err(db)?;
+            if let Some(sql) = ddl::revision_rows(&schema, &stored) {
+                let sql = sql.replace(
+                    ", 0)",
+                    &format!(", (SELECT n FROM \"{schema}\".fw_revision_spacewide))"),
+                );
+                carried = tx.execute(sql.as_str(), &[]).await.map_err(db)?;
+            }
+            tx.batch_execute(&format!("DROP TABLE \"{schema}\".fw_revision_spacewide"))
+                .await
+                .map_err(db)?;
+        }
         tx.batch_execute(&ddl::revision_table(&schema))
             .await
             .map_err(db)?;
-        let seeded = match ddl::revision_rows(&schema, &stored) {
-            Some(sql) => tx.execute(sql.as_str(), &[]).await.map_err(db)?,
-            None => 0,
-        };
+        let seeded = carried
+            + match ddl::revision_rows(&schema, &stored) {
+                Some(sql) => tx.execute(sql.as_str(), &[]).await.map_err(db)?,
+                None => 0,
+            };
         if !grantees.is_empty() {
             tx.batch_execute(&format!(
                 "GRANT SELECT, UPDATE ON \"{schema}\".fw_revision TO {grantees}"
