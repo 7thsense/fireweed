@@ -1,6 +1,8 @@
 //! Scratch 1M-row acceptance for `page` on Turso. See
 //! `fireweed_conformance::accept`. Run: `FIREWEED_ACCEPT=a1 cargo test
-//! --release -p fireweed-turso --test accept -- --ignored --nocapture`.
+//! --release -p fireweed-turso --test accept -- --ignored --nocapture`; the
+//! walk alone in its own process (seed first, then `FIREWEED_ACCEPT_WALK_ONLY=1`)
+//! is described there.
 
 use std::sync::Arc;
 
@@ -59,7 +61,9 @@ impl Conn for TConn {
 fn accept() {
     let dir =
         std::env::var("FIREWEED_ACCEPT_DIR").unwrap_or_else(|_| "/var/tmp/fw-accept-turso".into());
-    let _ = std::fs::remove_dir_all(&dir);
+    if !fireweed_conformance::accept::walk_only() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     let probe = Arc::new(ScanProbe::default());
     let mut cfg = Config::new(dir);
     cfg.probe = Some(probe.clone());

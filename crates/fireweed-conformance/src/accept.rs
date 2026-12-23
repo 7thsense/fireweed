@@ -1,9 +1,21 @@
 //! Scratch acceptance harness for seek paging (`page`) at 1M rows: cases
 //! A1 to A6 plus selective-filter cost. Not part of the suite. Each backend's
 //! `tests/accept.rs` calls [`run`], which reads `FIREWEED_ACCEPT` (a comma
-//! list of: `seed`, `a1`, `a2`, `rest`) so that every phase can run in its own
-//! process and `/usr/bin/time -v` gives that phase's peak RSS. Lines that
-//! start `ACCEPT` are the report.
+//! list of: `seed`, `a1`, `a2`, `rest`). Lines that start `ACCEPT` are the
+//! report.
+//!
+//! The walk can run in its own process, so `/usr/bin/time -v` gives its peak
+//! RSS without the seeding (Turso; the same two commands, with
+//! `FIREWEED_ACCEPT_DIR` set to a directory that outlives the process):
+//!
+//! ```text
+//! FIREWEED_ACCEPT=seed cargo test --release -p fireweed-turso --test accept -- --ignored --nocapture
+//! FIREWEED_ACCEPT=a1 FIREWEED_ACCEPT_WALK_ONLY=1 /usr/bin/time -v cargo test --release -p fireweed-turso --test accept -- --ignored --nocapture
+//! ```
+//!
+//! `seed` alone seeds and stops. With `FIREWEED_ACCEPT_WALK_ONLY=1` the
+//! process neither clears the directory nor seeds: it opens the seeded space
+//! and runs the listed cases. Without it, every run seeds first, as before.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -894,6 +906,11 @@ pub fn depth_independence<E: Harness>(e: &E) {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// The walk-only process: the space was seeded by an earlier `seed` run.
+pub fn walk_only() -> bool {
+    std::env::var_os("FIREWEED_ACCEPT_WALK_ONLY").is_some()
+}
+
 pub fn run<E: Harness>(e: &E) {
     let cases: Vec<String> = std::env::var("FIREWEED_ACCEPT")
         .unwrap_or_else(|_| "a1".into())
@@ -902,10 +919,18 @@ pub fn run<E: Harness>(e: &E) {
         .collect();
     let want = |k: &str| cases.iter().any(|c| c == k);
     let mut c = e.connect();
-    let sp = space("accept");
-    let s: Schema = from_yaml(SCHEMA).unwrap();
-    c.apply_schema(TENANT, &sp, &s, None).unwrap();
-    seed(&mut c, &sp);
+    let split = walk_only() || cases == ["seed"];
+    // A split run finds the space by a fixed name.
+    let sp = if split {
+        "accept-split".to_owned()
+    } else {
+        space("accept")
+    };
+    if !walk_only() {
+        let s: Schema = from_yaml(SCHEMA).unwrap();
+        c.apply_schema(TENANT, &sp, &s, None).unwrap();
+        seed(&mut c, &sp);
+    }
     let mut ok = true;
     if want("a1") {
         ok &= a1(&mut c, &sp);
