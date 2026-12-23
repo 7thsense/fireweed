@@ -1177,11 +1177,13 @@ impl SpaceShipper {
         (st.captured, st.shipped)
     }
 
+    /// `Durable` waits registered now (for tests).
     #[cfg(feature = "probe")]
     pub fn waiters(&self) -> u32 {
         self.lock().waiters
     }
 
+    /// The pauses chosen for all failed puts queued to retry (for tests).
     #[cfg(feature = "probe")]
     pub fn retry_pauses(&self) -> Vec<Duration> {
         self.lock().retry_pauses.clone()

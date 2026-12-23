@@ -395,6 +395,7 @@ pub struct RSelect {
     pub limit: u32,
 }
 
+/// The index an ordered seek reads.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SeekIndex {
     Id,
@@ -409,22 +410,30 @@ struct SeekOrder {
     tied: bool,
 }
 
+/// A checked `seek`: the total order, the index that serves it, and the position to continue after.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RSeek {
+    /// The order's columns, ending in the unique tiebreak.
     pub cols: Vec<Column>,
     pub desc: bool,
+    /// One value per column; none for the first page.
     pub after: Option<Vec<Value>>,
+    /// The first column is a declared field that may be null.
     pub nullable_first: bool,
     pub index: SeekIndex,
 }
 
+/// One ordered range of a seek page, read in order until the page has `limit` rows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SeekSegment {
+    /// `Some(true)`: only rows where the first column is null; `Some(false)`: only rows where it is not.
     pub nulls: Option<bool>,
+    /// The tuple the rows must follow.
     pub after: Option<Vec<Value>>,
 }
 
 impl RSeek {
+    /// The ranges to read, in order; a nullable first column splits the order into a null range and a non-null range.
     pub fn segments(&self) -> Vec<SeekSegment> {
         if !self.nullable_first {
             return vec![SeekSegment {
@@ -452,6 +461,7 @@ impl RSeek {
     }
 }
 
+/// A queue row to insert. Values are literals.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct QueueRow {
     pub key: Option<String>,
@@ -571,6 +581,7 @@ pub enum RStatement {
 }
 
 impl RStatement {
+    /// The object a write statement changes, whose revision it moves; none for a read or an assert.
     pub fn written(&self) -> Option<&str> {
         match self {
             RStatement::InsertQueue(s) => Some(&s.queue.name),
@@ -586,6 +597,7 @@ impl RStatement {
     }
 }
 
+/// The objects a select or page reads: its own, and every object its `where` looks into.
 pub fn read_objects(s: &RSelect) -> BTreeSet<String> {
     fn pred(p: &RPred, out: &mut BTreeSet<String>) {
         match p {
@@ -607,6 +619,7 @@ pub fn read_objects(s: &RSelect) -> BTreeSet<String> {
     out
 }
 
+/// A checked program.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Resolved {
     pub statements: Vec<RStatement>,

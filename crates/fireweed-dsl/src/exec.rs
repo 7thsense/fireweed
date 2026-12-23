@@ -126,18 +126,25 @@ pub fn rehydrate_claim(result: &mut Value, mut current: BTreeMap<i64, Value>) {
     }
 }
 
+/// What one transaction has done so far, as far as its pages are concerned.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TxPages {
+    /// The objects written so far; the commit moves each one's revision by one.
     pub written: BTreeSet<String>,
+    /// The objects read by pages that already reported a pending revision.
     pub pending_pages: BTreeSet<String>,
 }
 
 impl TxPages {
+    /// True if the transaction has written anything.
     pub fn wrote(&self) -> bool {
         !self.written.is_empty()
     }
 }
 
+/// Plans the pages of a program that runs in a transaction in state `before`.
+/// Returns how far each `page` moves its revision, and the state once the program has run.
+/// A write to an object that a pending page read is refused.
 pub fn plan_pages(p: &Program, r: &Resolved, before: TxPages) -> Result<(Vec<i64>, TxPages)> {
     let mut state = before;
     let mut pending = Vec::with_capacity(p.statements.len());
@@ -167,6 +174,7 @@ pub fn plan_pages(p: &Program, r: &Resolved, before: TxPages) -> Result<(Vec<i64
     Ok((pending, state))
 }
 
+/// A page's result with its revision moved to the pending one, `by` more.
 pub fn pending_revision(outcome: StatementOutcome, by: i64) -> StatementOutcome {
     if by == 0 {
         return outcome;

@@ -236,12 +236,17 @@ pub async fn apply_schema(
     Ok(applied)
 }
 
+/// What [`upgrade_revision`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RevisionUpgrade {
+    /// Spaces looked at.
     pub spaces: u64,
+    /// Counters that were missing and got created, at 0.
     pub created: u64,
 }
 
+/// Gives every existing space the per-object revision counters a `page` reads, and the runtime roles the access they need.
+/// Idempotent: run it once before the new build takes traffic.
 pub async fn upgrade_revision(c: &mut Client, runtime_roles: &[&str]) -> Result<RevisionUpgrade> {
     for r in runtime_roles {
         if r.is_empty() || r.contains('\0') {
