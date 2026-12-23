@@ -261,7 +261,7 @@ async fn execute_inner(
     for _attempt in 0..RETRIES {
         let settings = setup(sync, clock)?;
         let tx = c.transaction().await.map_err(db)?;
-        match program(&tx, tenant, space, None, p, &request, &settings, achieved).await {
+        match program(&tx, (tenant, space), None, p, &request, &settings, achieved).await {
             Ok(r) => {
                 if achieved == Some(Durability::Durable) {
                     match tx.batch_execute(FLUSH_RECORD).await {
@@ -398,7 +398,7 @@ async fn execute_batch_inner(
             let Ok(request) = &requests[i] else { continue };
             let p = &programs[i];
             let achieved = achieved_durability(p);
-            let mut r = program(&tx, tenant, space, Some(&sp), p, request, "", achieved).await;
+            let mut r = program(&tx, (tenant, space), Some(&sp), p, request, "", achieved).await;
             if r.is_ok()
                 && achieved == Some(Durability::Durable)
                 && let Err(e) = tx.batch_execute(FLUSH_RECORD).await
@@ -625,11 +625,9 @@ impl From<Error> for Attempt {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn program(
     tx: &Transaction<'_>,
-    tenant: &str,
-    space: &str,
+    (tenant, space): (&str, &str),
     loaded: Option<&Space>,
     p: &Program,
     request: &check::Request,

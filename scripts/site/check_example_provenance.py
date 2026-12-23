@@ -200,7 +200,7 @@ def check_program(path: str, p: dict, objects: dict[str, str], reads) -> list[st
 
 def main() -> int:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import render_site  # noqa: E402
+    import render_site
 
     manifest = load_manifest()
     errors: list[str] = []
