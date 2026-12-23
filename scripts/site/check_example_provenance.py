@@ -1,21 +1,4 @@
 #!/usr/bin/env python3
-"""Check the microsite's example documents and the pages that show them.
-
-Every example is a set of YAML documents under docs/site/examples/src/,
-listed in docs/site/_meta/example-manifest.yaml. This check fails when:
-
-- a listed file is missing, or a file under examples/src/ is not listed;
-- a document doesn't parse, or breaks API-008's grammar: unknown keys,
-  unknown statements, objects or reads the shared schema (or a schema
-  document earlier on the same page) doesn't declare,
-  a write without request_id and issued_at, names that aren't valid;
-- a committed page differs from what render_site.py renders from the
-  sources, so every page shows each document unchanged.
-
-It doesn't run documents. The conformance suite (crates/fireweed-conformance,
-the site_* cases) runs every one on PostgreSQL 18 and Turso.
-"""
-
 from __future__ import annotations
 
 import re
@@ -41,7 +24,6 @@ PROGRAM_KEYS = {"request_id", "issued_at", "durability", "params", "statements"}
 EXPECT_KEYS = {"on_unmet", "min", "max"}
 DOC_KEYS = {"path", "kind", "note"}
 
-# Statement name -> (allowed keys, key naming its object, object kind).
 STATEMENTS: dict[str, tuple[set[str], str | None, str | None]] = {
     "insert": ({"into", "rows", "on_conflict"}, "into", None),
     "claim": ({"from", "limit", "lease", "worker", "where", "eligible_at"}, "from", "queue"),
@@ -223,7 +205,6 @@ def main() -> int:
     errors += schema_errors
     documents = 1
     for example in manifest["examples"]:
-        # A schema document replaces the schema for the documents after it.
         objs, rds = objects, reads
         for doc in example["documents"]:
             documents += 1
