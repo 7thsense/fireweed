@@ -5505,6 +5505,42 @@ pub fn page_refuses_a_where_that_turns_on_the_clock<E: Harness>(e: &E) {
         let r = page(&mut c, page_doc);
         assert!(r.is_ok(), "{page_doc}: {r:?}");
     }
+    // A lookup page reports the sum of the counters of the objects it reads
+    // (here `members` and `mailbox`), and a writing program that wrote both
+    // reports the committed sum plus two.
+    let lookup = "statements:\n  - page: {from: members, where: {and: [{eq: [domain, x]}, {exists: {in: mailbox, match: {domain: {field: domain}}}}]}, fields: [id, domain], order_by: [{field: domain}], limit: 5}\n";
+    let sum = |c: &mut E::Conn| page_of(&run(c, &sp, lookup), 0).1;
+    assert_eq!(sum(&mut c), 0);
+    run(
+        &mut c,
+        &sp,
+        "request_id: lk-m\nstatements:\n  - insert: {into: members, rows: [{tenant: a, email: a, domain: x}]}\n",
+    );
+    run(
+        &mut c,
+        &sp,
+        "request_id: lk-b1\nstatements:\n  - insert: {into: mailbox, rows: [{domain: x, email: a}]}\n",
+    );
+    run(
+        &mut c,
+        &sp,
+        "request_id: lk-b2\nstatements:\n  - insert: {into: mailbox, rows: [{domain: x, email: b}]}\n",
+    );
+    assert_eq!(sum(&mut c), 3, "one move for members, two for mailbox");
+    let pending = run(
+        &mut c,
+        &sp,
+        &format!(
+            "request_id: lk-both\nstatements:\n  - insert: {{into: members, rows: [{{tenant: a, email: b, domain: x}}]}}\n  - insert: {{into: mailbox, rows: [{{domain: x, email: c}}]}}\n{}",
+            lookup.split_once('\n').unwrap().1
+        ),
+    );
+    assert_eq!(
+        page_of(&pending, 2).1,
+        5,
+        "committed 3 plus one for each object written"
+    );
+    assert_eq!(sum(&mut c), 5);
     // The same clock-driven predicates are fine where nothing is paged.
     for select in [
         "from: jobs, where: {and: [{eq: [rank, 1]}, {eq: [state, pending]}]}, fields: [id], limit: 5",
