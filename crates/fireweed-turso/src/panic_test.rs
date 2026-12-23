@@ -1,7 +1,3 @@
-//! A panic inside a space's transaction leaves nothing of it behind, and the
-//! space keeps serving: with and without shipping, and when the transaction
-//! can't be rolled back, so the database has to be opened again.
-
 use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -59,7 +55,6 @@ fn execute(s: &Session, id: &str) -> Response {
     s.blocking_execute("t", "s", &insert(id)).unwrap()
 }
 
-/// The stored items' keys and the recorded requests, read from the tables.
 fn stored(s: &Session) -> (BTreeSet<String>, BTreeSet<String>) {
     let read = |db: &mut crate::sql::Db, sql| -> BTreeSet<String> {
         let rows = db.query(sql, &[]).unwrap();
@@ -86,7 +81,6 @@ fn set(ids: &[&str]) -> (BTreeSet<String>, BTreeSet<String>) {
 }
 
 impl Space {
-    /// A space holding the item `before`.
     fn new(tag: &str, ship: bool) -> Self {
         let root = std::env::temp_dir().join(format!(
             "fireweed-turso-panic-{tag}-{ship}-{}",
@@ -121,7 +115,6 @@ impl Space {
         self.engine.shipper(&key()).map(|sh| sh.watermarks().0)
     }
 
-    /// Runs the insert of `id` and panics before it commits.
     fn panic_in_program(&self, id: &str) {
         let p = insert(id);
         let request = check::request(&p).unwrap();
@@ -144,9 +137,6 @@ impl Space {
         assert_eq!(p.downcast_ref(), Some(&"injected: in the program"));
     }
 
-    /// The space commits again, holds exactly `ids` and `after`, and so does
-    /// the space restored from its local files or, with shipping, from the
-    /// log alone.
     fn serves(self, ids: &[&str]) {
         let r = execute(&self.s, "after");
         let want = if self.ship {
@@ -198,7 +188,6 @@ fn a_panicked_schema_change_is_rolled_back() {
         }));
         assert!(r.is_err());
         assert!(sp.db_is_open(), "a rollback is enough");
-        // The same change then applies: its tables were not left behind.
         let a = sp.s.blocking_apply_schema("t", "s", &v2, Some(1)).unwrap();
         assert!(a.changed);
         sp.serves(&["before"]);
@@ -214,7 +203,6 @@ fn a_failed_rollback_reopens_the_space() {
         assert!(!sp.db_is_open());
         sp.serves(&["before"]);
 
-        // The same after an error rather than a panic.
         let sp = Space::new("rollback-err", ship);
         sp.fault(Fault::RollbackFails);
         let p = insert("lost");
@@ -232,15 +220,12 @@ fn a_failed_rollback_reopens_the_space() {
         );
         assert_eq!(r.err(), Some(Error::Invalid("injected".into())));
         assert!(!sp.db_is_open());
-        // A read opens it too.
         assert!(sp.s.blocking_get_schema("t", "s").unwrap().is_some());
         assert!(sp.db_is_open());
         sp.serves(&["before"]);
     }
 }
 
-/// A panic in `COMMIT` leaves the outcome to the local files: all of the
-/// program or none of it, and its retry is answered accordingly.
 #[test]
 fn a_panicked_commit_reopens_the_space() {
     for ship in [false, true] {
