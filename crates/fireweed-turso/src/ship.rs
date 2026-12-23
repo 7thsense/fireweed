@@ -243,6 +243,12 @@ impl DirLogStore {
         let path = self.root.join(key);
         let parent = path.parent().ok_or("key has no parent")?;
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        // A taken key is answered without writing and syncing a body that
+        // cannot be linked: a fenced writer learns it at once, not after a
+        // slow disk's sync.
+        if path.exists() {
+            return Ok(false);
+        }
         let tmp = parent.join(format!(
             ".tmp-{}-{}",
             std::process::id(),
@@ -1515,7 +1521,13 @@ impl SpaceShipper {
                     for j in jobs.into_iter().rev() {
                         st.pending.push_front(j);
                     }
-                    let due = Instant::now() + Duration::from_millis(100);
+                    // A `Durable` wait that began while this put ran could
+                    // not queue a round (one was running), so it retries
+                    // soon: waiting out the full pause could outlast its
+                    // `durable_wait` and report a fenced or recovered
+                    // space as merely `Tracked`.
+                    let pause = if st.waiters > 0 { 10 } else { 100 };
+                    let due = Instant::now() + Duration::from_millis(pause);
                     st.running = false;
                     st.queued = Some(due);
                     drop(st);
