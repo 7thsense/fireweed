@@ -17,9 +17,6 @@ pub use executor::{BoxFuture, Executor, Swept};
 pub enum Error {
     /// The document doesn't parse, or the program doesn't check against the schema.
     Invalid(String),
-    /// A `select` with `seek` whose order no stored index serves as an
-    /// ordered seek. It is refused rather than read by scanning or sorting
-    /// (API-008 §Seek paging).
     UnservableOrder(String),
     SpaceNotFound,
     /// `apply_schema` with an expected version that isn't the stored one.

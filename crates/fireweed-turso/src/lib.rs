@@ -901,7 +901,6 @@ impl Session {
                 move |db, now, counters| {
                     let mut out = vec![];
                     let mut replays = true;
-                    // What the transaction has done so far, for its pages.
                     let mut state = TxPages::default();
                     for p in &owned {
                         let p_asked = asked_durability(p);
@@ -924,8 +923,6 @@ impl Session {
                         }
                         out.push(r.map(|(resp, ..)| resp));
                     }
-                    // The revision moves once, last: after every program and
-                    // request record, and only if a program's writes survived.
                     publish_revision(db, now, counters, &state.written)?;
                     Ok((out, replays))
                 },
@@ -1111,15 +1108,10 @@ fn program(
 ) -> Result<(Response, bool)> {
     let (resp, replay, after) =
         program_in(db, now, p, request, asked, counters, TxPages::default())?;
-    // The program is the whole transaction: the revision moves once, last.
     publish_revision(db, now, counters, &after.written)?;
     Ok((resp, replay))
 }
 
-/// Moves the revision of each object the transaction wrote. A committing
-/// transaction that wrote calls it once, after every program and request
-/// record, so a rollback of anything earlier leaves the counters as they were
-/// and no page of the transaction reads one moved (API-008 §Seek paging).
 fn publish_revision(
     db: &mut Db,
     now: i64,
@@ -1139,9 +1131,6 @@ fn publish_revision(
     .bump_revision(written)
 }
 
-/// Runs one program of a transaction that is in state `before`. Returns its
-/// response, whether it was a replay, and the transaction's state after it.
-/// The caller moves the revision when the whole transaction is done.
 fn program_in(
     db: &mut Db,
     now: i64,
@@ -1192,7 +1181,6 @@ fn program_in(
         resp.replayed = true;
         return Ok((resp, true, before));
     }
-    // Where the pages stand in this transaction, judged before anything runs.
     let (pending, mut after) = plan_pages(p, &r, before.clone())?;
     db.batch("SAVEPOINT program")?;
     let mut results = fireweed_dsl::exec::Results::default();

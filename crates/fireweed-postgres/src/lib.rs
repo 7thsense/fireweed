@@ -53,16 +53,12 @@ fn retryable(e: &tokio_postgres::Error) -> bool {
         .is_some_and(|c| matches!(c.code(), "40001" | "40P01"))
 }
 
-/// True if the program has a `page`, which reads under one snapshot.
 fn reads_a_page(p: &Program) -> bool {
     p.statements
         .iter()
         .any(|s| matches!(s, fireweed_dsl::Statement::Page(_)))
 }
 
-/// Starts a transaction. One that reads a page runs at REPEATABLE READ: the
-/// revision of the objects it reads and every row range of the page come from one snapshot
-/// (API-008 §Seek paging). Everything else keeps READ COMMITTED.
 async fn begin(c: &mut Client, page: bool) -> Result<tokio_postgres::Transaction<'_>> {
     let mut b = c.build_transaction();
     if page {
@@ -71,7 +67,6 @@ async fn begin(c: &mut Client, page: bool) -> Result<tokio_postgres::Transaction
     b.start().await.map_err(db)
 }
 
-/// Runs `q` unprepared, every parameter typed `text`.
 pub(crate) async fn rows(
     tx: &Transaction<'_>,
     q: &Q,
@@ -241,32 +236,13 @@ pub async fn apply_schema(
     Ok(applied)
 }
 
-/// What [`upgrade_revision`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RevisionUpgrade {
-    /// Spaces looked at.
     pub spaces: u64,
-    /// Counters that were missing and got created, at 0: one per queue and
-    /// table of a space that had none.
     pub created: u64,
 }
 
-/// Gives every existing space the per-object revision counters a `page`
-/// reads (API-008 §Seek paging), and the runtime roles the access they need.
 ///
-/// A space made before the counters existed has no `fw_revision` table, so
-/// its first `page` and its first write would fail; a space whose runtime
-/// roles were granted its tables one by one has no grant on a table made
-/// later. Run this once, as the role that owns the space schemas, before the
-/// new build takes traffic, and again after any `apply_schema` that adds a
-/// space or changes a pre-counter one. It is idempotent: a counter that
-/// exists is left as it is, so a repeat never moves a revision back, and the
-/// grants are the same each time. For each space it creates `fw_revision` if
-/// it is missing and seeds one counter, at 0, for each queue and table in the
-/// space's stored schema that has none. It grants `SELECT` and `UPDATE` on
-/// `fw_revision` to each of `runtime_roles` (no `INSERT`: the rows are seeded
-/// here, and a program only reads them and adds one), and changes no space's
-/// schema version.
 pub async fn upgrade_revision(c: &mut Client, runtime_roles: &[&str]) -> Result<RevisionUpgrade> {
     for r in runtime_roles {
         if r.is_empty() || r.contains('\0') {
@@ -274,12 +250,9 @@ pub async fn upgrade_revision(c: &mut Client, runtime_roles: &[&str]) -> Result<
         }
     }
     let tx = c.transaction().await.map_err(db)?;
-    // The same lock as `apply_schema`: one catalog change at a time.
     tx.batch_execute("SELECT pg_advisory_xact_lock(7342651001)")
         .await
         .map_err(db)?;
-    // Roles first: a database with no catalog yet refuses an unknown role
-    // like any other.
     for r in runtime_roles {
         let known: bool = tx
             .query_one(
@@ -304,7 +277,6 @@ pub async fn upgrade_revision(c: &mut Client, runtime_roles: &[&str]) -> Result<
             .iter()
             .map(|r| (r.get::<_, i64>(0), r.get::<_, String>(1)))
             .collect::<Vec<_>>(),
-        // No catalog yet: no space exists.
         Err(e)
             if e.code()
                 .is_some_and(|c| c.code() == "42P01" || c.code() == "3F000") =>
@@ -323,9 +295,6 @@ pub async fn upgrade_revision(c: &mut Client, runtime_roles: &[&str]) -> Result<
         let schema = ddl::schema_name(id);
         let stored: Schema = serde_json::from_str(&doc)
             .map_err(|e| Error::Unavailable(format!("stored schema of space {id}: {e}")))?;
-        // The space-wide counter of a build before the per-object ones
-        // (`fw_revision (k, n)`, one row) is carried forward: each object
-        // starts at its value, so no revision a cursor holds is repeated.
         let spacewide = tx
             .query_one(
                 "SELECT EXISTS (SELECT 1 FROM information_schema.columns \
@@ -431,9 +400,6 @@ async fn execute_inner(
         .await
         {
             Ok(ran) => {
-                // The revision moves last: once per committing transaction,
-                // after every statement and the request record, so no page
-                // of the transaction can read it moved (API-008 §Seek paging).
                 if let Err(a) = run::bump_revision(&tx, &ran.schema, &ran.after.written).await {
                     settle_attempt(a, "execute", _attempt + 2)?;
                     continue;
@@ -569,7 +535,6 @@ async fn execute_batch_inner(
             Err(Attempt::Failed(e)) => return Err(e),
         };
         let mut done = vec![];
-        // What the transaction has done so far, for its pages.
         let mut state = TxPages::default();
         #[cfg(feature = "telemetry")]
         let mut retry_details = Vec::new();
@@ -588,8 +553,6 @@ async fn execute_batch_inner(
                 state.clone(),
             )
             .await;
-            // Keep the record inside the savepoint so a failed emit rolls back
-            // only its program.
             if r.is_ok()
                 && achieved == Some(Durability::Durable)
                 && let Err(e) = tx.batch_execute(FLUSH_RECORD).await
@@ -621,8 +584,6 @@ async fn execute_batch_inner(
                 }
             }
         }
-        // The revision moves once, last: after every program and request
-        // record of the batch, only if a program's writes survived.
         if let Err(a) = run::bump_revision(&tx, &sp.schema_name, &state.written).await {
             settle_attempt(a, "execute_batch", _attempt + 2)?;
             continue;
@@ -909,7 +870,6 @@ async fn program(
             schema: sp.schema_name.clone(),
         });
     }
-    // Where the pages stand in this transaction, judged before anything runs.
     let (pending, mut after) = plan_pages(p, &r, before.clone())?;
     let mut results = fireweed_dsl::exec::Results::default();
     for (st, pending) in r.statements.iter().zip(pending) {
@@ -920,8 +880,6 @@ async fn program(
     }
     let is_rejected = results.is_rejected();
     let resp = results.response(p.request_id.clone(), durability);
-    // A rejection undoes the statements but keeps the request record, and
-    // moves nothing of the transaction's state.
     if is_rejected {
         tx.batch_execute("ROLLBACK TO SAVEPOINT program").await?;
         after = before;
@@ -950,17 +908,12 @@ async fn program(
     Ok(ran(resp))
 }
 
-/// What a program leaves of its transaction.
 struct Ran {
     resp: Response,
-    /// The transaction's state once the program has run; unchanged by a
-    /// replay or a rejection.
     after: TxPages,
-    /// The space's schema, for the revision the transaction moves.
     schema: String,
 }
 
-/// Ends a failed attempt: `Ok` if it is to be run again, the error if not.
 fn settle_attempt(a: Attempt, _operation: &'static str, _next_attempt: usize) -> Result<()> {
     match a {
         Attempt::Retry {

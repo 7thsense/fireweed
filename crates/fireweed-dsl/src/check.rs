@@ -395,57 +395,36 @@ pub struct RSelect {
     pub limit: u32,
 }
 
-/// The index an ordered seek reads.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SeekIndex {
-    /// The row id.
     Id,
-    /// A table's unique key.
     Key,
-    /// An `index: true` field, with the row id.
     Field(String),
 }
 
-/// A seek order that an index serves.
 struct SeekOrder {
-    /// The order's columns, ending in the unique tiebreak.
     cols: Vec<Column>,
     desc: bool,
     index: SeekIndex,
-    /// The row id was added as the tiebreak.
     tied: bool,
 }
 
-/// A checked `seek`: the total order, the index that serves it, and the
-/// position to continue after (API-008 §Seek paging).
 #[derive(Clone, Debug, PartialEq)]
 pub struct RSeek {
-    /// The order's columns, ending in the unique tiebreak.
     pub cols: Vec<Column>,
     pub desc: bool,
-    /// One value per column; none for the first page.
     pub after: Option<Vec<Value>>,
-    /// The first column is a declared field that may be null.
     pub nullable_first: bool,
     pub index: SeekIndex,
 }
 
-/// One ordered range of a seek page. A page reads its segments in order
-/// until it has `limit` rows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SeekSegment {
-    /// `Some(true)`: only rows where the first column is null; `Some(false)`:
-    /// only rows where it is not; `None`: the column is not nullable.
     pub nulls: Option<bool>,
-    /// The tuple the rows must follow: all columns, or in a null segment
-    /// only the last (the tiebreak).
     pub after: Option<Vec<Value>>,
 }
 
 impl RSeek {
-    /// The ranges to read, in order. Nulls sort last in ascending order and
-    /// first in descending order, so a nullable first column splits the
-    /// order into a null range and a non-null range, each an index seek.
     pub fn segments(&self) -> Vec<SeekSegment> {
         if !self.nullable_first {
             return vec![SeekSegment {
@@ -473,7 +452,6 @@ impl RSeek {
     }
 }
 
-/// A queue row to insert. Values are literals.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct QueueRow {
     pub key: Option<String>,
@@ -593,8 +571,6 @@ pub enum RStatement {
 }
 
 impl RStatement {
-    /// The object a write statement changes, whose revision it moves; none
-    /// for a read or an assert.
     pub fn written(&self) -> Option<&str> {
         match self {
             RStatement::InsertQueue(s) => Some(&s.queue.name),
@@ -610,8 +586,6 @@ impl RStatement {
     }
 }
 
-/// The objects a select or page reads: its own, and every object its `where`
-/// looks into. A page's revision is the sum of these objects' revisions.
 pub fn read_objects(s: &RSelect) -> BTreeSet<String> {
     fn pred(p: &RPred, out: &mut BTreeSet<String>) {
         match p {
@@ -633,7 +607,6 @@ pub fn read_objects(s: &RSelect) -> BTreeSet<String> {
     out
 }
 
-/// A checked program.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Resolved {
     pub statements: Vec<RStatement>,
@@ -1290,9 +1263,6 @@ impl Ctx<'_> {
 }
 
 impl Ctx<'_> {
-    /// The ordered indexes a seek can read: the columns of each, whether it
-    /// is unique, and how a backend names it. Expiring tables have none:
-    /// every read also tests `expires_at`.
     fn seek_indexes(&self) -> Vec<(Vec<String>, bool, SeekIndex)> {
         let mut out = vec![(vec!["id".to_string()], true, SeekIndex::Id)];
         let (declared_skip, key) = match &self.obj {
@@ -1321,11 +1291,6 @@ impl Ctx<'_> {
         out
     }
 
-    /// Judges the order of a `seek`: one total order whose columns an index
-    /// serves from its first unbound column, in one direction. `bound` holds
-    /// the stored columns the `where` equates. This is the first thing a page
-    /// is judged on, before its fields, filter or position are looked at
-    /// (API-008 §Seek paging), so it reads none of them.
     fn seek_order(
         &self,
         order_by: &[(String, bool)],
@@ -1359,8 +1324,6 @@ impl Ctx<'_> {
         };
         let names = |cols: &[Column]| cols.iter().map(&physical).collect::<Vec<_>>();
         let indexes = self.seek_indexes();
-        // An index serves an order when the order is its tail and the
-        // columns before the tail are all equated by the filter.
         let tail_of = |ix: &[String], want: &[String]| {
             ix.len() >= want.len()
                 && ix[ix.len() - want.len()..] == *want
@@ -1384,9 +1347,6 @@ impl Ctx<'_> {
             cols.push(tie);
         }
         let want = names(&cols);
-        // A filter equality on a column that leads a stored index must be
-        // held by the index that serves the order, or the read would walk
-        // that index and discard rows.
         let leading: BTreeSet<String> = self
             .btree_indexes()
             .into_iter()
@@ -1423,8 +1383,6 @@ impl Ctx<'_> {
         })
     }
 
-    /// Checks the rest of a `seek` once its order is judged: the shape of the
-    /// request.
     fn seek(
         &self,
         judged: SeekOrder,
@@ -1494,8 +1452,6 @@ impl Ctx<'_> {
     }
 }
 
-/// Columns, by stored name, that the top-level conjunction of `p` equates to
-/// a non-null value.
 fn eq_bound(p: &RPred, out: &mut BTreeSet<String>) {
     let value = |o: &Operand| {
         !matches!(
@@ -1516,13 +1472,6 @@ fn eq_bound(p: &RPred, out: &mut BTreeSet<String>) {
     }
 }
 
-/// Like [`eq_bound`], over a `where` that does not resolve. The rule is per
-/// top-level conjunct: a conjunct `eq [column, operand]` binds the column when
-/// the column resolves and the operand resolves to a non-null value (neither a
-/// column, a path nor null). A conjunct whose operand is null (bare, wrapped
-/// as `{value: null}` or from a parameter) or fails to resolve binds nothing.
-/// Another conjunct's fault does not unbind a valid one. A best reading, used
-/// only to judge a page's order before the `where`'s own fault is reported.
 fn raw_eq_bound(c: &Ctx<'_>, p: &Pred, out: &mut BTreeSet<String>) {
     match p {
         Pred::And(ps) => ps.iter().for_each(|p| raw_eq_bound(c, p, out)),
@@ -1536,8 +1485,6 @@ fn raw_eq_bound(c: &Ctx<'_>, p: &Pred, out: &mut BTreeSet<String>) {
                 },
                 _ => return,
             };
-            // Read this conjunct's other side as the checker would: only an
-            // operand that resolves to a non-null value binds the column.
             let Ok(col) = c.column(name) else { return };
             let other_is_value = match c.operand(b, col.ty) {
                 Ok(o) => !matches!(
@@ -1558,10 +1505,6 @@ fn raw_eq_bound(c: &Ctx<'_>, p: &Pred, out: &mut BTreeSet<String>) {
     }
 }
 
-/// What in a page's `where` makes its rows change with the clock, if
-/// anything: `now`, a queue's `state` (its effective state turns on lease
-/// expiry), or a lookup into a table whose rows expire. Each can change what
-/// a page holds without any write, so the revision of what it reads would not move.
 fn time_driven(p: &RPred, obj: &Obj) -> Option<&'static str> {
     fn operand(o: &Operand, obj: &Obj) -> Option<&'static str> {
         match o {
@@ -1596,8 +1539,6 @@ fn time_driven(p: &RPred, obj: &Obj) -> Option<&'static str> {
     }
 }
 
-/// Adds the columns `p` reads to `out`. False if it reads something no index
-/// can hold: a body path or another object.
 fn pred_columns<'p>(p: &'p RPred, out: &mut Vec<&'p Column>) -> bool {
     fn op<'p>(o: &'p Operand, out: &mut Vec<&'p Column>) -> bool {
         match o {
@@ -2021,7 +1962,6 @@ pub fn resolve_select(s: &Schema, sel: &Select, params: &Params) -> Result<RSele
     resolve_select_after(s, sel, None, params)
 }
 
-/// Resolves a `page`: a select of fields read as an ordered seek.
 fn resolve_page(s: &Schema, p: &Page, params: &Params) -> Result<RSelect> {
     let sel = Select {
         from: p.from.clone(),
@@ -2043,10 +1983,6 @@ fn resolve_select_after(
 ) -> Result<RSelect> {
     let c = ctx(s, &sel.from, params)?;
     let filter = sel.filter.as_ref().map(|p| c.pred(p));
-    // A page's order is judged first, before its filter, fields and position
-    // are looked at: an order no index serves is `unservable_order` however
-    // else the page is wrong (API-008 §Seek paging). The filter matters to
-    // it only through the columns it equates.
     let judged = after
         .map(|_| {
             let mut bound = BTreeSet::new();
@@ -2107,7 +2043,6 @@ fn resolve_select_after(
         .order_by
         .iter()
         .map(|o| {
-            // A page's order is already judged, with its columns.
             if after.is_some() {
                 return Ok((o.field.clone(), o.desc));
             }
@@ -2141,9 +2076,6 @@ fn resolve_select_after(
              revision stood still (API-008 §Seek paging)"
         ));
     }
-    // An access term bounds the rows read. Without one, an aggregate may
-    // still run if a single index holds every column it reads. A seek with
-    // no `where` reads one index range.
     let access = filter.as_ref().is_some_and(|p| c.has_access(p));
     if !access && !(seek.is_some() && filter.is_none()) {
         let mut cols = vec![];

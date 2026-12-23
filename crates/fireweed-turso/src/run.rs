@@ -25,9 +25,6 @@ pub struct Counters {
     pub schema: Option<(i64, std::sync::Arc<Schema>)>,
 }
 
-/// A counter's stored value. An object's `revision:` counter that has no row
-/// yet starts from the space-wide `revision` row of a store made before the
-/// per-object ones, so no revision an old cursor holds is repeated.
 fn stored(db: &mut Db, name: &str) -> Result<i64> {
     let get = |db: &mut Db, n: &str| -> Result<Option<i64>> {
         db.query_opt(
@@ -56,7 +53,6 @@ impl Counters {
         Ok(cur + 1)
     }
 
-    /// The last value taken, without taking one.
     pub fn current(&mut self, db: &mut Db, name: &str) -> Result<i64> {
         if let Some(v) = self.last.get(name) {
             return Ok(*v);
@@ -188,16 +184,11 @@ fn row_json(cols: &[(String, String, FieldType)], row: &[V]) -> Result<Value> {
     Ok(Value::Object(m))
 }
 
-/// The counter that holds an object's revision. Its own namespace in
-/// `fw_counters`, beside `version` and the table sequences.
 fn revision_counter(object: &str) -> String {
     format!("revision:{object}")
 }
 
 impl Run<'_> {
-    /// Moves the revision of each object in `objects`, once per committed
-    /// transaction that wrote it (a rejected program is rolled back and never
-    /// gets here). A page reports the sum of those of the objects it reads.
     pub fn bump_revision<'o>(
         &mut self,
         objects: impl IntoIterator<Item = &'o String>,
@@ -1046,9 +1037,6 @@ impl Run<'_> {
         Ok(Outcome::Done(Value::Array(out)))
     }
 
-    /// A seek page: the revision of the objects it reads, then the rows after
-    /// the position, one ordered index range per segment. The revision is read
-    /// first.
     fn seek_select(&mut self, ob: &Obj<'_>, s: &RSelect, k: &RSeek) -> Result<Outcome> {
         let Output::Fields(fields) = &s.output else {
             unreachable!("checked")
@@ -1064,18 +1052,8 @@ impl Run<'_> {
                 format!(" INDEXED BY \"{}\"", crate::ddl::field_index(&ob.table, f))
             }
         };
-        // Every range is of one kind: no nulls (a null segment holds only
-        // nulls in its first column, or the column cannot be null), so the
-        // order needs no `NULLS` clause. `NULLS LAST` is not the index's own
-        // order in Turso, which sorts the whole range before it takes the
-        // first rows; the plain direction is the index order.
         let (dir, cmp) = if k.desc { ("DESC", "<") } else { ("ASC", ">") };
         let mut out = vec![];
-        // The tuple comparison `(a, b) > (x, y)` is not a range the planner
-        // can bound: it reads the index from its start and filters. Split it
-        // into the disjoint ranges `a = x AND b > y`, then `a > x`, each a
-        // prefix-equality range with one bound, read in order.
-        // (nulls, (position length, bounded column), position)
         type Range<'a> = (Option<bool>, Option<(usize, usize)>, Option<&'a Vec<Value>>);
         let mut ranges: Vec<Range<'_>> = vec![];
         let segments = k.segments();
@@ -1137,8 +1115,6 @@ impl Run<'_> {
         Ok(Outcome::Done(json!({"rows": out, "revision": revision})))
     }
 
-    /// `percentile_disc`: the first value, in order, whose position reaches
-    /// `p` of the group's non-null values. A correlated subquery per group.
     fn percentile(
         &self,
         q: &mut Q,
@@ -1676,9 +1652,6 @@ impl Run<'_> {
     pub fn sweep(&mut self, batch: i64, request_retention_ms: i64) -> Result<Swept> {
         let mut out = Swept::default();
         let schema = self.schema;
-        // A page reads queue rows, so a lease written back or a retention
-        // removal moves that queue's revision. Expiring tables never page: no
-        // sweep of one can change a page.
         for (name, decl) in &schema.queues {
             let mut moved = false;
             let o = DslObj::Queue(QueueObj {

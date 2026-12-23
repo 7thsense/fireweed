@@ -126,42 +126,19 @@ pub fn rehydrate_claim(result: &mut Value, mut current: BTreeMap<i64, Value>) {
     }
 }
 
-/// What one transaction has done so far, as far as its pages are concerned
-/// (API-008 §Seek paging). A page's revision is that of the objects it reads;
-/// a transaction moves the revision of each object it writes once, last, when
-/// it commits. A page that runs inside the transaction reads the revisions
-/// that were committed before it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TxPages {
-    /// The objects written so far (a program of a batch that committed its
-    /// statements, or an earlier statement of this program): the transaction's
-    /// commit will move each one's revision by one, however many statements
-    /// wrote it.
     pub written: BTreeSet<String>,
-    /// The objects read by pages that already reported a pending revision.
     pub pending_pages: BTreeSet<String>,
 }
 
 impl TxPages {
-    /// True if the transaction has written anything.
     pub fn wrote(&self) -> bool {
         !self.written.is_empty()
     }
 }
 
-/// Plans the pages of a program `p`, resolved to `r`, that runs in a
-/// transaction in state `before`. The first value holds, for each statement,
-/// how far a `page` must move the revision it reads to report the pending one:
-/// the number of objects the page reads that the transaction has written,
-/// because the page reads rows the transaction itself wrote and each such
-/// object publishes one more at commit. It is 0 for every other statement.
-/// The second is the transaction's state once `p` has run.
 ///
-/// A write to an object that a pending page read is refused: the page's rows
-/// would miss it while the revision it carries would already stand for it. A
-/// page that comes before every write to what it reads reports the committed
-/// revision, so the commit makes it stale rather than wrong. A write to an
-/// object the page did not read is not affected.
 pub fn plan_pages(p: &Program, r: &Resolved, before: TxPages) -> Result<(Vec<i64>, TxPages)> {
     let mut state = before;
     let mut pending = Vec::with_capacity(p.statements.len());
@@ -191,7 +168,6 @@ pub fn plan_pages(p: &Program, r: &Resolved, before: TxPages) -> Result<(Vec<i64
     Ok((pending, state))
 }
 
-/// A page's result with its revision moved to the pending one, `by` more.
 pub fn pending_revision(outcome: StatementOutcome, by: i64) -> StatementOutcome {
     if by == 0 {
         return outcome;

@@ -675,20 +675,7 @@ async fn select(tx: &Transaction<'_>, sp: &Space, s: &RSelect) -> R {
     Ok(Outcome::Done(Value::Array(out)))
 }
 
-/// Moves the revision of each object a transaction wrote, by one. A writing
-/// transaction calls it once, last: a counter is a row, so its new value is
-/// visible only with the writer's commit, and writers of one object take its
-/// lock in commit order. A page reads the counters of what it reads with its
-/// rows in one snapshot, so a page that reads revision N holds exactly what
-/// committed up to N, and any later commit to those objects shows as a larger
-/// revision. The rows are updated in name order, so two transactions that
-/// write the same objects never wait on each other crosswise. A write to an
-/// object no page reads, such as a queue, moves only that object's counter.
 ///
-/// Each counter row must exist and be visible: a bump that updates no row, or
-/// more than one, fails the transaction (it rolls back) instead of writing
-/// without moving the revision. A space made before the counters whose seed a
-/// writer cannot see is such a case; see [`upgrade_revision`](crate::upgrade_revision).
 pub(crate) async fn bump_revision(
     tx: &Transaction<'_>,
     schema_name: &str,
@@ -709,15 +696,10 @@ pub(crate) async fn bump_revision(
     Ok(())
 }
 
-/// A seek page: the revision of the objects it reads, then the rows after the
-/// position, one ordered index range per segment, all in the page's one
-/// snapshot (the transaction runs at REPEATABLE READ).
 async fn seek_select(tx: &Transaction<'_>, sp: &Space, ob: &Obj, s: &RSelect, k: &RSeek) -> R {
     let Output::Fields(fields) = &s.output else {
         unreachable!("checked")
     };
-    // The sum of the counters of every object the page reads: each only
-    // grows, so the sum changes exactly when one of them does.
     let read: Vec<String> = fireweed_dsl::check::read_objects(s).into_iter().collect();
     let mut rq = Q::default();
     let names = rq.bind_json(&json!(read));
@@ -790,7 +772,6 @@ async fn seek_select(tx: &Transaction<'_>, sp: &Space, ob: &Obj, s: &RSelect, k:
     Ok(Outcome::Done(json!({"rows": out, "revision": revision})))
 }
 
-/// How a field travels through `jsonb_to_recordset`.
 fn record_type(t: FieldType) -> &'static str {
     match t {
         FieldType::TextSet => "jsonb",
@@ -1166,11 +1147,7 @@ pub async fn sweep(
 ) -> std::result::Result<Swept, Attempt> {
     let mut out = Swept::default();
     let mut work: Vec<(bool, String, String, Option<i64>)> = vec![];
-    // The queue each of the first `queue_work` entries changes, whose
-    // revision the sweep moves when it changed a row.
     let mut owners: Vec<&str> = vec![];
-    // How many of the first `work` entries change queue rows, which a page
-    // can read. Expiring tables never page, and request records are not rows.
     let mut queue_work = 0;
     let pick = |t: &str, cond: &str, id: &str| {
         format!("SELECT {id} FROM {t} o WHERE {cond} LIMIT $1::text::bigint FOR UPDATE SKIP LOCKED")
@@ -1260,8 +1237,6 @@ pub async fn sweep(
         } else {
             out.deleted += n;
         }
-        // Table entries follow the queues in `work`, so the queue ones
-        // are the first `queue_work`.
         if n > 0 && i < queue_work {
             moved.insert(owners[i].to_owned());
         }

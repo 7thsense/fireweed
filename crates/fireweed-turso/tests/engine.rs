@@ -986,9 +986,6 @@ fn read_only_durability_and_stale_batch_with_shipping() {
     assert_eq!(res[1].status, fireweed_dsl::LeaseStatus::Stale);
 }
 
-/// A store that passes puts through until armed; then its first put is held
-/// inside the store until released, and every put fails until `fail_until`
-/// armed attempts have been made.
 struct Retrying {
     armed: AtomicBool,
     inner: DirLogStore,
@@ -1021,12 +1018,6 @@ impl LogStore for Retrying {
     }
 }
 
-/// A `durable` request that arrives while a put is in flight, and whose put
-/// then fails, is retried after the short pause (10 ms), not the idle one
-/// (100 ms), and is answered `durable` once a retry lands. The order is fixed
-/// by observation, not by timing: the first put is held in the store until
-/// the shipper reports the waiter registered. Every retry pause is read back
-/// from the shipper once the durable request completes.
 #[test]
 fn a_durable_waiter_arriving_during_failing_puts_is_served_by_a_retry() {
     let store = Arc::new(Retrying {
@@ -1040,7 +1031,6 @@ fn a_durable_waiter_arriving_during_failing_puts_is_served_by_a_retry() {
     let (a, sa) = local(&scratch("a"), Some(shipping(&dynstore, 1)));
     create(&sa);
     a.shipper(&key()).unwrap().flush().unwrap();
-    // A tracked write whose put is the held one.
     store.armed.store(true, Ordering::SeqCst);
     enqueue(&sa, "t0", keys("w", 1), Some(Durability::Tracked)).unwrap();
     let wait_for = |what: &str, ok: &dyn Fn() -> bool| {
@@ -1057,8 +1047,6 @@ fn a_durable_waiter_arriving_during_failing_puts_is_served_by_a_retry() {
     assert!(sh.retry_pauses().is_empty(), "no put has failed yet");
     let r = std::thread::scope(|sc| {
         let w = sc.spawn(|| enqueue(&sa, "d1", keys("d", 1), Some(Durability::Durable)));
-        // The waiter is registered (it could not queue a round: one runs)
-        // while the first put is still held.
         wait_for("the durable waiter is registered", &|| sh.waiters() == 1);
         assert_eq!(store.attempts.load(Ordering::SeqCst), 1);
         store.release_first.store(true, Ordering::SeqCst);
@@ -1078,10 +1066,6 @@ fn a_durable_waiter_arriving_during_failing_puts_is_served_by_a_retry() {
     assert!(shipped >= captured, "{shipped} < {captured}");
 }
 
-/// A `durable` write that timed out at `tracked` replays at `durable` once the
-/// log as of the replay ships (even if a later commit is still held); and a
-/// write whose space is fenced during its wait returns `NotOwner`, after which
-/// resending to the new owner runs or replays cleanly (API-008 §Durability).
 #[test]
 fn replay_recheck_and_fenced_after_commit() {
     let store_dir = scratch("store");

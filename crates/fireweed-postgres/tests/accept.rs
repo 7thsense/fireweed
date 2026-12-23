@@ -1,11 +1,8 @@
-//! Scratch 1M-row acceptance for `page` on PostgreSQL (FIREWEED_PG_TEST_URL).
-
 use fireweed_conformance::{Conn, Harness, runtime};
 use fireweed_dsl::{Applied, BoxFuture, Program, Response, Result, Schema};
 use tokio::sync::Mutex;
 use tokio_postgres::{Client, NoTls};
 
-/// The exclusive server lock, held for a test's lifetime.
 ///
 /// SAFETY: unlocking a `std` mutex from the dropping thread is well-defined,
 /// and every test here takes and drops its guard on the thread that ran it
@@ -23,22 +20,10 @@ unsafe impl Sync for Exclusive {}
 
 struct Pg {
     url: String,
-    /// Session settings run on every fresh connection before use; empty
-    /// unless a test pins a setting the emitted SQL must not depend on.
     session: Vec<String>,
-    /// Serializes the whole binary; held until the `Pg` drops, that is until
-    /// the test ends.
     _exclusive: Exclusive,
 }
 
-/// Every ignored test of this binary shares one server and measures things —
-/// WAL flush positions, server-wide settings, replay state — that only hold
-/// when no other test writes concurrently, so each test holds this lock for
-/// its lifetime. [`Pg::require`] takes it, and the generated conformance
-/// tests evaluate their `$make` expression (and thus call `require`) once per
-/// test. Each `#[tokio::test]` runs on its own current-thread runtime, so a
-/// test waiting here parks its own thread rather than a shared worker. A
-/// panicking test poisons the lock; the next one recovers it.
 static SERVER_EXCLUSIVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl Pg {
@@ -61,8 +46,6 @@ fn exclusive() -> Exclusive {
     )
 }
 
-/// One connection as an executor, over the crate's functions, so a
-/// connection setting such as `fireweed.now` holds for every call.
 struct OneConn(Mutex<Client>);
 
 impl fireweed_dsl::Executor for OneConn {
@@ -123,8 +106,6 @@ impl fireweed_dsl::Executor for OneConn {
     }
 }
 
-/// A connection with its own single-threaded runtime: every call runs inside
-/// `block_on`, which also drives the connection task.
 struct PgConn {
     rt: tokio::runtime::Runtime,
     pg: OneConn,
@@ -152,7 +133,6 @@ impl Harness for Pg {
 }
 
 impl PgConn {
-    /// The connection, for a probe's own query. Calls run one at a time.
     fn c(&self) -> tokio::sync::MutexGuard<'_, Client> {
         self.pg.0.try_lock().expect("no call in flight")
     }
@@ -195,7 +175,6 @@ impl Conn for PgConn {
                 .await
             {
                 Ok(r) => r.get(0),
-                // No catalog yet: the server's clock.
                 Err(_) => c
                     .query_one("SELECT to_json(now()) #>> '{}'", &[])
                     .await
@@ -258,8 +237,6 @@ fn accept() {
     fireweed_conformance::accept::run(&pg);
 }
 
-/// Depth independence at 1,000,000 rows, ascending and descending, in every
-/// order and under a leading equality. Slow, so it is ignored by default.
 #[test]
 #[ignore = "1,000,000 rows: set FIREWEED_PG_TEST_URL, run with --ignored --release"]
 fn page_cost_is_independent_of_depth_at_one_million_rows() {
@@ -267,9 +244,6 @@ fn page_cost_is_independent_of_depth_at_one_million_rows() {
     fireweed_conformance::accept::depth_independence(&pg);
 }
 
-/// A 1,000,000-row space from before the revision counters: its first page
-/// and first write fail until `upgrade_revision` runs. Times the upgrade, the
-/// first page and the first write after it.
 #[test]
 #[ignore = "1,000,000 rows: set FIREWEED_PG_TEST_URL, run with --ignored --release"]
 fn upgrade_revision_on_a_pre_counter_million_row_space() {

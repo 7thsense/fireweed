@@ -1,11 +1,3 @@
-//! Scratch 1M-row acceptance for `page` on Turso. See
-//! `fireweed_conformance::accept`. Run: `FIREWEED_ACCEPT=a1 cargo test
-//! --release -p fireweed-turso --test accept -- --ignored --exact accept
-//! --nocapture`. Always pass `--exact accept` (or `--exact
-//! page_cost_is_independent_of_depth_at_one_million_rows`): each test uses its
-//! own subdirectory of `FIREWEED_ACCEPT_DIR`. The walk alone in its own
-//! process, measured on the prebuilt binary, is described there.
-
 use std::sync::Arc;
 
 use fireweed_conformance::{Conn, Harness, runtime};
@@ -58,8 +50,6 @@ impl Conn for TConn {
     }
 }
 
-/// Each test owns `<FIREWEED_ACCEPT_DIR or /var/tmp/fw-accept-turso>/<name>`,
-/// so no test seeds or deletes another's data.
 fn test_dir(name: &str) -> String {
     let base =
         std::env::var("FIREWEED_ACCEPT_DIR").unwrap_or_else(|_| "/var/tmp/fw-accept-turso".into());
@@ -85,9 +75,6 @@ fn accept() {
     fireweed_conformance::accept::run(&e);
 }
 
-/// Depth independence at 1,000,000 rows, ascending and descending, in every
-/// order and under a leading equality: `FIREWEED_ACCEPT_ROWS` sets another
-/// size. Slow, so it is ignored by default.
 #[test]
 #[ignore = "1,000,000 rows: run with --ignored --release"]
 fn page_cost_is_independent_of_depth_at_one_million_rows() {

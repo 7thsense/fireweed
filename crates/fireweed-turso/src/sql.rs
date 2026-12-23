@@ -376,7 +376,6 @@ pub enum Fault {
     RollbackFails,
     PanicBeforeCommit,
     PanicAfterCommit,
-    /// The insert of the request record of request `boom` fails.
     FailRequestRecord,
 }
 

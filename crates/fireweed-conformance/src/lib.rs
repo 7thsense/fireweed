@@ -15,8 +15,6 @@ use serde_json::Value;
 
 pub use fireweed_dsl::Swept;
 
-/// The acceptance harness: for dev and test use only, behind the `accept`
-/// feature so a normal workspace build leaves it out.
 #[cfg(feature = "accept")]
 pub mod accept;
 pub mod cases;

@@ -241,25 +241,18 @@ CREATE INDEX ON {t} (expires_at) WHERE NOT (expires_at IS NULL);
     sql
 }
 
-/// DDL for the revision counters of `s`: the `fw_revision` table if it is
-/// missing, and a row at 0 for each queue and table that has none. A page's
-/// revision is the sum of the rows of the objects it reads, and a committing
-/// transaction moves the row of each object it writes (API-008 §Seek paging).
 pub fn revision(schema: &str, s: &Schema) -> String {
     let mut sql = revision_table(schema);
     sql.push_str(&revision_rows(schema, s).unwrap_or_default());
     sql
 }
 
-/// DDL for the `fw_revision` table, if it is missing.
 pub fn revision_table(schema: &str) -> String {
     format!(
         "CREATE TABLE IF NOT EXISTS \"{schema}\".fw_revision (obj text COLLATE \"C\" PRIMARY KEY, n bigint NOT NULL);\n"
     )
 }
 
-/// The statement that seeds a counter at 0 for each object of `s` that has
-/// none; none if `s` has no object.
 pub fn revision_rows(schema: &str, s: &Schema) -> Option<String> {
     let names: Vec<String> = s
         .queues
@@ -275,7 +268,6 @@ pub fn revision_rows(schema: &str, s: &Schema) -> Option<String> {
     })
 }
 
-/// DDL for a new space.
 pub fn create(schema: &str, s: &Schema) -> String {
     let revision_table = revision(schema, s);
     let mut sql = format!(
@@ -302,7 +294,6 @@ CREATE TABLE \"{schema}\".fw_sequences (tbl text PRIMARY KEY, last bigint NOT NU
 }
 
 pub fn change(schema: &str, old: &Schema, new: &Schema) -> String {
-    // A space made before the revision counters gets them on its next change.
     let mut sql = revision(schema, new);
     for (n, q) in &new.queues {
         match old.queues.get(n) {

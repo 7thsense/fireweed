@@ -182,9 +182,6 @@ impl DirLogStore {
         let path = self.root.join(key);
         let parent = path.parent().ok_or("key has no parent")?;
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        // A taken key is answered without writing and syncing a body that
-        // cannot be linked: a fenced writer learns it at once, not after a
-        // slow disk's sync.
         if path.exists() {
             return Ok(false);
         }
@@ -624,10 +621,8 @@ struct ShipState {
     running: bool,
     queued: Option<Instant>,
     waiters: u32,
-    /// Pauses chosen for failed puts, in the order their retries were queued.
     #[cfg(feature = "probe")]
     retry_pauses: Vec<Duration>,
-    /// When the last put started: puts start at least `interval` apart.
     last_put: Option<Instant>,
     imaging: bool,
     pages: Vec<u64>,
@@ -1182,24 +1177,16 @@ impl SpaceShipper {
         (st.captured, st.shipped)
     }
 
-    /// `Durable` waits registered now (for tests).
     #[cfg(feature = "probe")]
     pub fn waiters(&self) -> u32 {
         self.lock().waiters
     }
 
-    /// The pauses chosen for all failed puts queued to retry (for tests).
     #[cfg(feature = "probe")]
     pub fn retry_pauses(&self) -> Vec<Duration> {
         self.lock().retry_pauses.clone()
     }
 
-    /// Stores what is queued, in order, one object per put: consecutive
-    /// frames of a generation together (and with the image reference that
-    /// starts it), each streamed from the local log. Jobs are taken off the
-    /// queue under the lock and the put runs outside it; only this space's
-    /// round takes jobs, so a failed put puts them back at the front. Runs
-    /// on an uploader thread; another space's slow put does not delay it.
     fn run_round(self: &Arc<Self>) {
         {
             let mut st = self.lock();
@@ -1323,11 +1310,6 @@ impl SpaceShipper {
                     for j in jobs.into_iter().rev() {
                         st.pending.push_front(j);
                     }
-                    // A `Durable` wait that began while this put ran could
-                    // not queue a round (one was running), so it retries
-                    // soon: waiting out the full pause could outlast its
-                    // `durable_wait` and report a fenced or recovered
-                    // space as merely `Tracked`.
                     let pause = Duration::from_millis(if st.waiters > 0 { 10 } else { 100 });
                     #[cfg(feature = "probe")]
                     st.retry_pauses.push(pause);

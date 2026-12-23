@@ -1,8 +1,3 @@
-//! The revision of the objects a page reads (API-008 §Seek paging): it moves once per
-//! committing transaction, last, so an error after a program's statements
-//! cannot leave it moved; and a space made before the counter existed starts
-//! it on first use.
-
 use std::path::{Path, PathBuf};
 
 use fireweed_dsl::{Error, Program, Schema, Status, from_yaml};
@@ -44,7 +39,6 @@ fn insert(id: &str, rank: i64) -> Program {
     }))
 }
 
-/// Rows of the page, as ranks, and its revision.
 fn page(s: &Session) -> (Vec<i64>, i64) {
     let r = s
         .blocking_execute(
@@ -79,11 +73,6 @@ fn space_db(dir: &Path) -> PathBuf {
     panic!("no space.db under {dir:?}");
 }
 
-/// A program of a batch that fails after its statements ran, here when its
-/// request record cannot be written, is rolled back with its savepoint. The
-/// revision, which a rolled-back program must not have moved, is moved once
-/// by the programs that did commit, and not at all when none did: the
-/// in-memory counter cannot carry a failed program's move into the commit.
 #[test]
 fn a_program_that_fails_after_its_statements_does_not_move_the_revision() {
     let dir = scratch("revision-batch");
@@ -96,7 +85,6 @@ fn a_program_that_fails_after_its_statements_does_not_move_the_revision() {
     let key = SpaceKey::new("t", "s");
     let h = s.space(&key, false).unwrap().unwrap();
     lock(&h).db().fault = Some(Fault::FailRequestRecord);
-    // The failing program sits between two that commit.
     let out = s
         .blocking_execute_batch(
             "t",
@@ -111,7 +99,6 @@ fn a_program_that_fails_after_its_statements_does_not_move_the_revision() {
     assert_eq!(rows, [1, 2, 4], "the failed program left no row");
     assert_eq!(r1, r0 + 1, "two committed programs moved it once");
 
-    // A batch whose only program fails changes nothing, the revision included.
     lock(&h).db().fault = Some(Fault::FailRequestRecord);
     let out = s
         .blocking_execute_batch("t", "s", &[insert("boom", 9)])
@@ -120,16 +107,11 @@ fn a_program_that_fails_after_its_statements_does_not_move_the_revision() {
     lock(&h).db().fault = None;
     assert_eq!(page(&s), (vec![1, 2, 4], r1));
 
-    // And it still moves once the next write commits.
     s.blocking_execute("t", "s", &insert("c", 5)).unwrap();
     assert_eq!(page(&s).1, r1 + 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A space made before the revision counter has no counter row. Opened by
-/// the new build, its first read reports 0, a rejected program leaves rows
-/// and revision alone, a committed write moves it by one, and the move lasts
-/// across a reopen.
 #[test]
 fn a_pre_counter_space_starts_its_revision_on_reopen() {
     let dir = scratch("revision-reopen");
@@ -142,7 +124,6 @@ fn a_pre_counter_space_starts_its_revision_on_reopen() {
         }
         assert_eq!(page(&s), (vec![1, 2, 3], 3));
     }
-    // Make it a pre-counter space: the counters it had, without the per-object `revision:` ones.
     {
         let mut db = Db::open(
             &space_db(&dir),
@@ -163,9 +144,7 @@ fn a_pre_counter_space_starts_its_revision_on_reopen() {
     }
     {
         let (_engine, s) = open(&dir);
-        // The first read.
         assert_eq!(page(&s), (vec![1, 2, 3], 0));
-        // A rejection leaves rows and revision.
         let rej = s
             .blocking_execute(
                 "t",
@@ -181,11 +160,9 @@ fn a_pre_counter_space_starts_its_revision_on_reopen() {
             .unwrap();
         assert_eq!(rej.status, Status::Rejected);
         assert_eq!(page(&s), (vec![1, 2, 3], 0));
-        // A committed write moves it by one.
         s.blocking_execute("t", "s", &insert("d", 4)).unwrap();
         assert_eq!(page(&s), (vec![1, 2, 3, 4], 1));
     }
-    // The move persists.
     let (_engine, s) = open(&dir);
     assert_eq!(page(&s), (vec![1, 2, 3, 4], 1));
     s.blocking_execute("t", "s", &insert("e", 5)).unwrap();
@@ -193,11 +170,6 @@ fn a_pre_counter_space_starts_its_revision_on_reopen() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A store made before the per-object counters holds one space-wide
-/// `revision` row. Opened by the new build, each object starts from it: a
-/// page of any object reports that value, not zero, so a cursor an old build
-/// issued at revision 3 does not match the first changed page; a write moves
-/// only its own object by one; and opening again changes no counter.
 #[test]
 fn an_old_shape_store_carries_its_revision_into_each_object() {
     let dir = scratch("revision-oldshape");
@@ -279,16 +251,13 @@ fn an_old_shape_store_carries_its_revision_into_each_object() {
     }
     let after_first = {
         let (_engine, s) = open(&dir);
-        // The old cursor's revision, 3, is each object's, not 0.
         assert_eq!(page_of(&s, "jobs"), (vec![1], 3));
         assert_eq!(page_of(&s, "mail"), (vec![2], 3));
-        // A write moves its own object by one and leaves the other.
         put(&s, "jobs", "b", 3);
         assert_eq!(page_of(&s, "jobs"), (vec![1, 3], 4));
         assert_eq!(page_of(&s, "mail"), (vec![2], 3));
         counters()
     };
-    // A second open carries the same values: nothing is seeded again.
     let (_engine, s) = open(&dir);
     assert_eq!(counters(), after_first);
     assert_eq!(page_of(&s, "jobs"), (vec![1, 3], 4));

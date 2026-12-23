@@ -1444,12 +1444,6 @@ fn lsn(s: &str) -> u64 {
 #[cfg(feature = "telemetry")]
 mod telemetry;
 
-/// The revision a page reports advances only when a writer commits, never
-/// while it is in flight. A writer that has taken a row version and bumped
-/// the revision but not committed is invisible to a page; once it commits, the
-/// next page reports a larger revision and the new row. (A sequence would
-/// have shown the in-flight value, so page one and page two could have
-/// reported the same revision over different rows.)
 #[tokio::test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn page_revision_advances_only_at_commit_visibility() {
@@ -1497,7 +1491,6 @@ async fn page_revision_advances_only_at_commit_visibility() {
     let (n0, r0) = read_page(&mut c, &sp, &page).await;
     assert_eq!(n0, 2);
 
-    // A writer in flight: version taken, revision bumped, not committed.
     let mut writer = connect().await;
     let tx = writer.transaction().await.unwrap();
     tx.batch_execute(&format!(
@@ -1514,17 +1507,12 @@ async fn page_revision_advances_only_at_commit_visibility() {
     assert_eq!(r2, r0 + 1, "and the revision moved with it");
 }
 
-/// A page reads its revision and every row range in one snapshot: the
-/// transaction runs at REPEATABLE READ, where a plain program runs READ
-/// COMMITTED. Observed from inside, with a statement that reports the level.
 #[tokio::test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn page_reads_in_one_repeatable_read_snapshot() {
     let pg = Pg::require();
     let (mut c, conn) = tokio_postgres::connect(&pg.url, NoTls).await.unwrap();
     tokio::spawn(conn);
-    // Seen from the server: the level of the transaction the library opens
-    // for a page, and for a program with none.
     let sp = space("page-level");
     let s: Schema = from_yaml(
         "version: 1\nqueues:\n  jobs:\n    max_attempts: 2\n    fields:\n      rank: {type: int, index: true}\n",
@@ -1538,8 +1526,6 @@ async fn page_reads_in_one_repeatable_read_snapshot() {
     )
     .await
     .unwrap();
-    // The page's statements run in the library's transaction; observe it
-    // through a log of isolation levels the revision UPDATE trigger records.
     let schema: String = c
         .query_one(
             "SELECT 'fws_' || id FROM fireweed.spaces WHERE tenant = 't' AND space = $1",
@@ -1561,7 +1547,6 @@ async fn page_reads_in_one_repeatable_read_snapshot() {
         .await
         .unwrap()
         .get(0);
-    // A write and a page in one program: the page forces REPEATABLE READ.
     let both: Program = from_yaml(&format!(
         "request_id: lvl\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: jobs, rows: [{{key: a, rank: 1}}]}}\n  - page: {{from: jobs, fields: [id, rank], order_by: [{{field: rank}}], limit: 5}}\n"
     ))
@@ -1594,16 +1579,6 @@ async fn page_reads_in_one_repeatable_read_snapshot() {
     .unwrap();
 }
 
-/// The planner reads an ordered index scan with no sort for statements of
-/// the shape the page executor emits, at a size where it could have chosen
-/// otherwise: 20,000 rows, in every segment of the seek (rows after the key
-/// among the non-null values, and the null rows). The statements here are
-/// written by hand with literal values, and not the executor's own
-/// parameterized text, and run under `enable_seqscan = off`, which the
-/// executor's transaction also sets but which only discourages a sequential
-/// scan. So this shows the planner can and does take the index in order for
-/// that shape; it does not prove the plan of every statement the executor
-/// emits, which the planner chooses (API-008 §Seek paging says so).
 #[tokio::test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn page_plan_is_an_ordered_index_scan_without_a_sort() {
@@ -1636,8 +1611,6 @@ async fn page_plan_is_an_ordered_index_scan_without_a_sort() {
     .await
     .unwrap();
     let t = format!("\"{schema}\".t_members");
-    // The statements the page executor emits, one per segment, under the
-    // settings its transaction runs with.
     let plans = [
         (
             "tier after a key",
@@ -1690,9 +1663,6 @@ async fn page_plan_is_an_ordered_index_scan_without_a_sort() {
     }
 }
 
-/// A write open on a second connection while page one is read: when it rolls
-/// back, no rows are lost and the revision is unchanged on the next page;
-/// when it commits, the next page reports a different revision.
 #[tokio::test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn pending_write_rolled_back_or_committed_between_pages() {
@@ -1732,7 +1702,6 @@ async fn pending_write_rolled_back_or_committed_between_pages() {
     let last = rows.last().unwrap();
     let after = format!(", after: [{}, {}]", last["rank"], last["id"]);
 
-    // A real write held open on a second connection, then rolled back.
     let mut writer = connect().await;
     let sp_w = sp.clone();
     let hold = format!(
@@ -1746,8 +1715,6 @@ async fn pending_write_rolled_back_or_committed_between_pages() {
     assert_eq!(next.results[0]["revision"].as_i64().unwrap(), r1);
     assert_eq!(next.results[0]["rows"].as_array().unwrap().len(), 1);
 
-    // A raw open transaction rolled back: nothing it did is visible, and the
-    // revision stays.
     let tx = writer.transaction().await.unwrap();
     let schema: String = c
         .query_one(
@@ -1771,7 +1738,6 @@ async fn pending_write_rolled_back_or_committed_between_pages() {
     assert_eq!(after_rb.results[0]["revision"].as_i64().unwrap(), r1);
     assert_eq!(after_rb.results[0]["rows"], first.results[0]["rows"]);
 
-    // A commit between the pages is detectable.
     run_doc(&mut writer, &sp,
         format!("request_id: pend-ok\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: jobs, rows: [{{key: e, rank: 5}}]}}\n"),
     )
@@ -1788,17 +1754,12 @@ async fn read_page(c: &mut Client, sp: &str, page: &Program) -> (usize, i64) {
     )
 }
 
-/// A database name no other run or test shares: process id and a counter.
 fn unique_db(tag: &str) -> String {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     format!("fw_{tag}_{}_{n}", std::process::id())
 }
 
-/// A database of its own for a test that runs `upgrade_revision`, which
-/// converts every space of its database: no other test's fixture is in it.
-/// Returns its name and connection config; [`drop_own_db`] removes it. The
-/// name is unique to this run, so nothing else is ever dropped.
 async fn own_db(base: &str, tag: &str) -> (String, tokio_postgres::Config) {
     let name = unique_db(tag);
     let (c, conn) = tokio_postgres::connect(base, NoTls).await.unwrap();
@@ -1824,10 +1785,6 @@ async fn run_doc(c: &mut Client, sp: &str, doc: String) -> Response {
     fireweed_postgres::execute(c, "t", sp, &p).await.unwrap()
 }
 
-/// The revision moves once per committing transaction, and last: after every
-/// program of a batch and after every request record it writes, so no page
-/// of the transaction and no later program can read it moved. Observed
-/// through row triggers that log the order of the updates.
 #[tokio::test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn the_revision_moves_once_and_after_the_request_records() {
@@ -1880,13 +1837,11 @@ async fn the_revision_moves_once_and_after_the_request_records() {
     )
     .unwrap();
 
-    // One program, one request record: rows, record, then the revision.
     fireweed_postgres::execute(&mut c, "t", &sp, &write("one", 1))
         .await
         .unwrap();
     assert_eq!(log_order(&c, &log).await, ["rows", "request", "revision"]);
 
-    // A batch of two writers and a page: the revision moves once, at the end.
     let out = fireweed_postgres::execute_batch(
         &mut c,
         "t",
@@ -1909,7 +1864,6 @@ async fn the_revision_moves_once_and_after_the_request_records() {
         "the page in the batch reported the revision the batch published"
     );
 
-    // A batch where one program fails after its statements: still one move.
     let bad = write("bad", 4);
     let clash: Program = from_yaml(&format!(
         "request_id: clash\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: jobs, rows: [{{key: one, rank: 1}}], on_conflict: reject}}\n"
@@ -1927,7 +1881,6 @@ async fn the_revision_moves_once_and_after_the_request_records() {
         .count();
     assert_eq!(moves, 1);
 
-    // Only rejected programs: no move at all.
     let clash2: Program = from_yaml(&format!(
         "request_id: clash2\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: jobs, rows: [{{key: one, rank: 1}}], on_conflict: reject}}\n"
     ))
@@ -1943,13 +1896,6 @@ async fn the_revision_moves_once_and_after_the_request_records() {
     .ok();
 }
 
-/// A space made before the revision counter, under a runtime role granted its
-/// tables one by one. Before the migration its first page and its first write
-/// fail; `upgrade_revision` creates and seeds the counter and grants the role
-/// `SELECT` and `UPDATE` on it (not `INSERT`), changes no schema version,
-/// leaves rows and the counter as they are on a repeat, and from then on a
-/// rejected program changes neither rows nor revision and a commit moves the
-/// revision by one.
 #[tokio::test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn upgrade_revision_serves_a_pre_counter_space_under_a_restricted_role() {
@@ -1957,7 +1903,6 @@ async fn upgrade_revision_serves_a_pre_counter_space_under_a_restricted_role() {
     let (db_name, cfg) = own_db(&pg.url, "restricted").await;
     let (mut admin, conn) = cfg.connect(NoTls).await.unwrap();
     tokio::spawn(conn);
-    // Reads the migration's effects without borrowing the owner's connection.
     let (obs, conn) = cfg.connect(NoTls).await.unwrap();
     tokio::spawn(conn);
     let s: Schema = from_yaml(
@@ -1979,7 +1924,6 @@ async fn upgrade_revision_serves_a_pre_counter_space_under_a_restricted_role() {
         .await
         .unwrap();
 
-    // Two pre-counter spaces with data: one met by a page, one by a write.
     let mut spaces = vec![];
     for tag in ["upgrade-page-first", "upgrade-write-first"] {
         let sp = space(tag);
@@ -2003,7 +1947,6 @@ async fn upgrade_revision_serves_a_pre_counter_space_under_a_restricted_role() {
             .await
             .unwrap()
             .get(0);
-        // The old layout: no counter, and grants as the old build needed.
         admin
             .batch_execute(&format!(
                 "DROP TABLE fws_{id}.fw_revision; \
@@ -2043,7 +1986,6 @@ async fn upgrade_revision_serves_a_pre_counter_space_under_a_restricted_role() {
     )
     .unwrap();
 
-    // Before the migration, a page and a write both fail.
     let (sp_page, id_page, at_page) = spaces[0].clone();
     let (sp_write, id_write, at_write) = spaces[1].clone();
     assert!(
@@ -2067,7 +2009,6 @@ async fn upgrade_revision_serves_a_pre_counter_space_under_a_restricted_role() {
         version_of(sp_write.clone()).await,
     ];
 
-    // The migration, as the owner, before traffic.
     let first = fireweed_postgres::upgrade_revision(&mut admin, &[role.as_str()])
         .await
         .unwrap();
@@ -2113,13 +2054,11 @@ async fn upgrade_revision_serves_a_pre_counter_space_under_a_restricted_role() {
     };
     assert_eq!(counter(format!("fws_{id_page}")).await, 0);
 
-    // Page first: the rows are as they were, at revision 0.
     let r = fireweed_postgres::execute(&mut c, "t", &sp_page, &page)
         .await
         .unwrap();
     assert_eq!(r.results[0]["rows"].as_array().unwrap().len(), 2);
     assert_eq!(r.results[0]["revision"].as_i64(), Some(0));
-    // A rejection changes neither rows nor revision.
     let reject: Program = from_yaml(&format!(
         "request_id: rej\nissued_at: \"{at_page}\"\nstatements:\n  - insert: {{into: jobs, rows: [{{key: n, rank: 0}}]}}\n  - insert: {{into: jobs, rows: [{{key: a, rank: 1}}], on_conflict: reject}}\n"
     ))
@@ -2133,7 +2072,6 @@ async fn upgrade_revision_serves_a_pre_counter_space_under_a_restricted_role() {
         .unwrap();
     assert_eq!(r.results[0]["rows"].as_array().unwrap().len(), 2);
     assert_eq!(r.results[0]["revision"].as_i64(), Some(0));
-    // A commit moves it by one.
     fireweed_postgres::execute(&mut c, "t", &sp_page, &write(&at_page, "w1", 3))
         .await
         .unwrap();
@@ -2143,7 +2081,6 @@ async fn upgrade_revision_serves_a_pre_counter_space_under_a_restricted_role() {
     assert_eq!(r.results[0]["rows"].as_array().unwrap().len(), 3);
     assert_eq!(r.results[0]["revision"].as_i64(), Some(1));
 
-    // Write first, on the other space: the commit is the first thing met.
     let wf = fireweed_postgres::execute(&mut c, "t", &sp_write, &write(&at_write, "w0", 3))
         .await
         .unwrap();
@@ -2162,7 +2099,6 @@ async fn upgrade_revision_serves_a_pre_counter_space_under_a_restricted_role() {
     );
     assert_eq!(counter(format!("fws_{id_write}")).await, 1);
 
-    // A repeat preserves the counter and the grants, and creates nothing.
     let again = fireweed_postgres::upgrade_revision(&mut admin, &[role.as_str()])
         .await
         .unwrap();
@@ -2174,7 +2110,6 @@ async fn upgrade_revision_serves_a_pre_counter_space_under_a_restricted_role() {
         .unwrap();
     assert_eq!(r.results[0]["revision"].as_i64(), Some(1));
 
-    // A role that is not there is refused, and nothing is changed.
     let nobody = fireweed_postgres::upgrade_revision(&mut admin, &["fw_no_such_role"]).await;
     assert!(
         matches!(nobody, Err(fireweed_dsl::Error::Invalid(_))),
@@ -2190,10 +2125,6 @@ async fn upgrade_revision_serves_a_pre_counter_space_under_a_restricted_role() {
     drop_own_db(&pg.url, &db_name).await;
 }
 
-/// A space whose counter row is not visible (a pre-counter snapshot with no
-/// seed): a page refuses, instead of reading row zero blindly, and a write
-/// that would bump an absent counter fails and rolls back, leaving its rows
-/// out. A fresh database refuses an unknown role like any other.
 #[tokio::test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn an_unseeded_counter_refuses_pages_and_rolls_back_writes() {
@@ -2238,7 +2169,6 @@ async fn an_unseeded_counter_refuses_pages_and_rolls_back_writes() {
         matches!(&r, Err(fireweed_dsl::Error::Unavailable(m)) if m.contains("upgrade_revision")),
         "{r:?}"
     );
-    // The bump finds no row to move: the write errors and rolls back.
     let write: Program = from_yaml(&format!(
         "request_id: w1\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: jobs, rows: [{{key: b, rank: 2}}]}}\n"
     ))
@@ -2260,7 +2190,6 @@ async fn an_unseeded_counter_refuses_pages_and_rolls_back_writes() {
         .unwrap()
         .get(0);
     assert_eq!(n, 1, "and no request record");
-    // The migration seeds it again.
     fireweed_postgres::upgrade_revision(&mut c, &[])
         .await
         .unwrap();
@@ -2269,7 +2198,6 @@ async fn an_unseeded_counter_refuses_pages_and_rolls_back_writes() {
         .unwrap();
     assert_eq!(r.results[0]["revision"].as_i64(), Some(0));
 
-    // A fresh database has no catalog; an unknown role is still refused.
     let db = unique_db("fresh");
     c.batch_execute(&format!("CREATE DATABASE {db}"))
         .await
@@ -2295,11 +2223,6 @@ async fn an_unseeded_counter_refuses_pages_and_rolls_back_writes() {
     drop_own_db(&pg.url, &db_name).await;
 }
 
-/// A write that commits between a page's revision read and its row read does
-/// not tear the page: the page holds the rows and the revision of one
-/// snapshot, and the next page shows the larger revision. The second
-/// connection holds the table lock, so the row read waits after the revision
-/// was read, and commits its update and its bump while the page waits.
 #[tokio::test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn a_write_committed_mid_page_leaves_the_page_in_one_snapshot() {
@@ -2347,7 +2270,6 @@ async fn a_write_committed_mid_page_leaves_the_page_in_one_snapshot() {
         .await
         .unwrap()
         .get(0);
-    // B locks the rows' table, so the page's row read waits.
     let tx = b.transaction().await.unwrap();
     tx.batch_execute(&format!(
         "LOCK TABLE fws_{id}.q_jobs IN ACCESS EXCLUSIVE MODE"
@@ -2360,8 +2282,6 @@ async fn a_write_committed_mid_page_leaves_the_page_in_one_snapshot() {
         let r = fireweed_postgres::execute(&mut a, "t", &sp2, &p2).await;
         (a, r)
     });
-    // Wait until the page's own connection waits on the q_jobs relation lock, past
-    // its revision read.
     let (obs, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
     tokio::spawn(conn);
     let mut blocked = false;
@@ -2401,7 +2321,6 @@ async fn a_write_committed_mid_page_leaves_the_page_in_one_snapshot() {
             .map(|x| x["rank"].as_i64().unwrap())
             .collect()
     };
-    // Either the page retried and saw the write whole, or it saw none of it.
     let rev = mid.results[0]["revision"].as_i64().unwrap();
     match rev {
         r if r == rev0 => assert_eq!(ranks(&mid), [1, 2], "old revision, old rows"),
@@ -2415,7 +2334,6 @@ async fn a_write_committed_mid_page_leaves_the_page_in_one_snapshot() {
     assert_eq!(ranks(&after), [2, 11]);
 }
 
-/// The updates the order triggers logged since the last call, in order.
 async fn log_order(c: &Client, log: &str) -> Vec<String> {
     let rows = c
         .query(&format!("SELECT what FROM {log} ORDER BY seq"), &[])
@@ -2425,11 +2343,6 @@ async fn log_order(c: &Client, log: &str) -> Vec<String> {
     rows.iter().map(|r| r.get::<_, String>(0)).collect()
 }
 
-/// A space whose counter is the space-wide one of a build before the
-/// per-object counters (`fw_revision (k, n)`, one row): `upgrade_revision`
-/// carries its value into every object's counter, so no revision a cursor
-/// holds is reported again for a different state, and a page and a write
-/// work on the new shape.
 #[tokio::test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn upgrade_revision_carries_a_space_wide_counter_forward() {
@@ -2501,9 +2414,6 @@ async fn upgrade_revision_carries_a_space_wide_counter_forward() {
         .unwrap();
     assert_eq!(again.created, 0, "{again:?}");
 
-    // A legacy writer that slips through after the swap runs the old
-    // unqualified bump and its exactly-one-row check: it moves every counter
-    // of the space, sees two rows, and rolls back, so no counter changes.
     let before: Vec<i64> = c
         .query(
             &format!("SELECT n FROM fws_{id}.fw_revision ORDER BY obj"),
@@ -2520,7 +2430,7 @@ async fn upgrade_revision_carries_a_space_wide_counter_forward() {
         .await
         .unwrap();
     assert_eq!(moved, 2, "the old bump reaches every object's counter");
-    tx.rollback().await.unwrap(); // the old writer's check fails: not exactly one row
+    tx.rollback().await.unwrap();
     let after: Vec<i64> = c
         .query(
             &format!("SELECT n FROM fws_{id}.fw_revision ORDER BY obj"),

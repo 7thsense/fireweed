@@ -1,32 +1,7 @@
-//! Scratch acceptance harness for seek paging (`page`) at 1M rows: cases
-//! A1 to A6 plus selective-filter cost. Not part of the suite. Each backend's
-//! `tests/accept.rs` calls [`run`], which reads `FIREWEED_ACCEPT` (a comma
-//! list of: `seed`, `a1`, `a2`, `rest`). Lines that start `ACCEPT` are the
-//! report.
 //!
-//! The walk can run in its own process, so its peak RSS (`VmHWM` in
-//! `/proc/<pid>/status`) is free of the seeding. Measure the prebuilt test
-//! binary directly, not under `cargo` (its process tree inflates RSS).
-//! Build once, find the binary, run exactly one test (`--exact accept`), and
-//! set `FIREWEED_ACCEPT_DIR` to a directory that outlives the process. Each
-//! test works in its own subdirectory of it (`accept/` here, `depth/` for
-//! the depth test), so one test never seeds or deletes another's data:
 //!
-//! ```text
-//! cargo test --release -p fireweed-turso --test accept --no-run   # prints the binary path
-//! BIN=$(ls -t target/release/deps/accept-* | grep -v '\.d$' | head -1)
-//! export FIREWEED_ACCEPT_DIR=/var/tmp/fw-accept FIREWEED_ACCEPT_ROWS=1000000
-//! FIREWEED_ACCEPT=seed $BIN --ignored --exact accept --nocapture
-//! FIREWEED_ACCEPT=a1 FIREWEED_ACCEPT_WALK_ONLY=1 $BIN --ignored --exact accept --nocapture
-//! ```
 //!
-//! (With `CARGO_TARGET_DIR` set, look there instead of `target/`.) The
-//! walk's verifier keeps O(1) state, so the walk's RSS does not grow with the
-//! row count.
 //!
-//! `seed` alone seeds and stops. With `FIREWEED_ACCEPT_WALK_ONLY=1` the
-//! process neither clears the directory nor seeds: it opens the seeded space
-//! and runs the listed cases. Without it, every run seeds first, as before.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -119,10 +94,6 @@ fn seed<C: Conn>(c: &mut C, sp: &str) {
     ));
 }
 
-/// The migration case: seeds a 1M-row space, then `pre_counter` turns it
-/// into one from before the revision counters (the engine's own step),
-/// `migrate` runs the upgrade, and the first page and the first write after
-/// it are timed. Reports `MIGRATE` lines.
 pub fn migration<E: Harness>(
     e: &E,
     pre_counter: impl FnOnce(&mut E::Conn, &str),
@@ -198,7 +169,6 @@ fn page<C: Conn>(c: &mut C, sp: &str, doc: &str) -> (Vec<Value>, i64) {
 
 const VAL_HEAD: &str = "from: items, fields: [id, val], order_by: [{field: val}]";
 
-/// The order a full-table walk uses: `FIREWEED_ACCEPT_ORDER` = key | id | val.
 #[derive(Clone, Copy)]
 enum Order {
     Key,
@@ -230,7 +200,6 @@ impl Order {
             Order::Val => VAL_HEAD,
         }
     }
-    /// The head of the A1 walk: the fields the verifier checks against the seed.
     fn walk_head(self) -> &'static str {
         match self {
             Order::Key => {
@@ -240,7 +209,6 @@ impl Order {
             Order::Val => VAL_HEAD,
         }
     }
-    /// The head of a page that walks the order downward.
     fn head_desc(self) -> &'static str {
         match self {
             Order::Key => {
@@ -250,7 +218,6 @@ impl Order {
             Order::Val => "from: items, fields: [id, val], order_by: [{field: val, desc: true}]",
         }
     }
-    /// The position after a returned row.
     fn after(self, r: &Value) -> Vec<Value> {
         match self {
             Order::Key => vec![r["account"].clone(), r["seq"].clone()],
@@ -258,7 +225,6 @@ impl Order {
             Order::Val => vec![r["val"].clone(), r["id"].clone()],
         }
     }
-    /// A comparable key of a row, to check the order.
     fn sort_key(self, r: &Value) -> (String, i64, i64) {
         let id = r["id"].as_i64().unwrap();
         match self {
@@ -271,7 +237,6 @@ impl Order {
             Order::Val => (String::new(), r["val"].as_i64().unwrap(), id),
         }
     }
-    /// The `(position tuple, id)` of every row in order, for depths.
     fn expected(self, total: usize) -> Vec<(Vec<Value>, i64)> {
         let n = per_account();
         let mut v: Vec<(Vec<Value>, i64, (i64, i64))> = (0..total)
@@ -302,12 +267,6 @@ fn size_env() -> usize {
         .unwrap_or(SIZE)
 }
 
-/// The walk verifier: O(1) state. Each returned row must be the row the seed
-/// wrote for its id (`val_of(id - 1)`, and for the key order the account and
-/// seq of that id), keys must be strictly increasing (so no id repeats), the
-/// count must be `total` and every id in `1..=total`: together exactly the
-/// ids 1..=total, each once, with the seeded values. The revision must be the
-/// first page's on every page.
 struct Walk {
     order: Order,
     total: usize,
@@ -366,7 +325,6 @@ impl Walk {
     }
 }
 
-/// A1: walk the whole table in one order.
 fn a1<C: Conn>(c: &mut C, sp: &str) -> bool {
     let total = rows_total();
     let order = Order::get();
@@ -420,8 +378,6 @@ fn a1<C: Conn>(c: &mut C, sp: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// The walk over the first eight seed values, in pages of three, as the
-    /// engine would serve it: `(val, id)` order.
     fn seeded(total: usize) -> Vec<(i64, i64)> {
         let mut v: Vec<(i64, i64)> = (0..total).map(|i| (val_of(i), i as i64 + 1)).collect();
         v.sort();
@@ -444,8 +400,6 @@ mod tests {
     fn a1_rejects_swapped_ids_keeping_values() {
         let good = seeded(8);
         assert!(walk(&good, 8));
-        // Replace ids {1,4,6,7} by {2,3,5,8} at their original value positions:
-        // range, count, both moments and strict order are all kept.
         let swap = |id: i64| match id {
             1 => 2,
             4 => 3,
@@ -490,7 +444,6 @@ struct Cost {
     returned: usize,
 }
 
-/// Median time of `reps` runs of a page, and the index entries one run reads.
 fn measure<C: Conn>(c: &mut C, sp: &str, doc: &str, reps: usize) -> (Cost, Vec<Value>) {
     let mut samples = vec![];
     let mut last = vec![];
@@ -551,9 +504,6 @@ fn a2<C: Conn>(c: &mut C, sp: &str) -> bool {
     let factor = mx / mn;
     let reads_factor = (rd.len() == 3)
         .then(|| *rd.iter().max().unwrap() as f64 / (*rd.iter().min().unwrap()).max(1) as f64);
-    // A page costs about its size at any depth. A depth-to-depth ratio of
-    // reads is no measure when a rowid range (the `id` order) reads no index
-    // entries past the seek, so bound the reads themselves.
     let bounded = rd.iter().all(|r| *r <= 3 * SIZE as i64);
     ok &= factor <= 5.0 && bounded;
     say(format!(
@@ -564,8 +514,6 @@ fn a2<C: Conn>(c: &mut C, sp: &str) -> bool {
     ok
 }
 
-/// Selective filters at depth 0 and deep. The account has `per_account()`
-/// rows; `after` is a key position inside it.
 fn selective<C: Conn>(c: &mut C, sp: &str) {
     let n = per_account();
     let deep = n - 1100;
@@ -629,8 +577,6 @@ fn a3<C: Conn>(c: &mut C, sp: &str) -> bool {
         let (sig, r1) = next(c, r0);
         check(what, expect, sig, r0, r1);
     };
-    // The revision is that of the paged table (`items`): a committed write to
-    // it moves it, whether or not it matched a row, and nothing else does.
     step(c, "no write between pages", "", false);
     step(
         c,
@@ -674,8 +620,6 @@ fn a3<C: Conn>(c: &mut C, sp: &str) -> bool {
         "request_id: a3-delete\nstatements:\n  - delete: {target: items, where: {and: [{eq: [account, a0001]}, {eq: [seq, 5000000]}]}}\n",
         true,
     );
-    // Writes that are not to the paged table move nothing of its revision,
-    // whatever else they touch in the same space.
     step(
         c,
         "write to another table of the space (log)",
@@ -706,7 +650,6 @@ fn a3<C: Conn>(c: &mut C, sp: &str) -> bool {
         "request_id: a3-rolled-back\nstatements:\n  - insert: {into: items, rows: [{account: a0001, seq: 5000002, kind: c0, tag: g0, val: 3, note: rb}]}\n  - insert: {into: items, rows: [{account: a0001, seq: 3, kind: c0, tag: g0, val: 3, note: dup}], on_conflict: reject}\n",
         false,
     );
-    // A queue claim and settle between pages of a walk: the walk is not stale.
     let (_, r0) = first(c);
     let claimed = run_doc(
         c,
@@ -729,7 +672,6 @@ fn a3<C: Conn>(c: &mut C, sp: &str) -> bool {
         if !sig { "PASS" } else { "FAIL" }
     ));
     ok &= !sig;
-    // The caller rule, end to end: keep the first revision, refuse a changed one.
     let (_, r0) = first(c);
     run_doc(
         c,
@@ -779,7 +721,6 @@ fn a4<C: Conn>(c: &mut C, sp: &str) -> bool {
     refused("object value", val_head, json!([{"a": 1}, 1]));
     refused("array value", val_head, json!([[1], 1]));
     refused("not an array", val_head, json!("tampered"));
-    // A position taken under another filter is a valid key tuple: report what happens.
     let r = try_run(
         c,
         sp,
@@ -925,8 +866,6 @@ fn a6<C: Conn>(c: &mut C, sp: &str) -> bool {
         "A6 {} table_scans_during_refusals={scans} index_reads_during_refusals={reads:?}",
         if clean { "PASS" } else { "FAIL" }
     ));
-    // Case 7: the order by seq under an equality on account is the key's tail
-    // after its leading column, so it is served by the key index, not refused.
     {
         let t = Instant::now();
         let r = try_run(
@@ -957,13 +896,6 @@ fn a6<C: Conn>(c: &mut C, sp: &str) -> bool {
     ok
 }
 
-/// Depth independence at the full size: for each order, upward and downward,
-/// and for a leading-equality prefix, a page at depth 0, in the middle and at
-/// the end returns the rows that follow the position and reads about a
-/// page's worth of index entries and takes a time that does not grow with the
-/// depth. Not asserted for engines that report no read counts beyond the
-/// rows and the time. Run through each backend's `#[ignore]` test
-/// `page_cost_is_independent_of_depth_at_one_million_rows`.
 pub fn depth_independence<E: Harness>(e: &E) {
     let mut c = e.connect();
     let sp = space("accept-depth");
@@ -1019,7 +951,6 @@ pub fn depth_independence<E: Harness>(e: &E) {
             check(format!("order={} desc={desc}", order.name()), costs, ok);
         }
     }
-    // A leading equality: one account's rows, ascending and descending.
     let n = per_account();
     for desc in [false, true] {
         let dir = if desc { ", desc: true" } else { "" };
@@ -1046,7 +977,6 @@ pub fn depth_independence<E: Harness>(e: &E) {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// The walk-only process: the space was seeded by an earlier `seed` run.
 pub fn walk_only() -> bool {
     std::env::var_os("FIREWEED_ACCEPT_WALK_ONLY").is_some()
 }
@@ -1060,7 +990,6 @@ pub fn run<E: Harness>(e: &E) {
     let want = |k: &str| cases.iter().any(|c| c == k);
     let mut c = e.connect();
     let split = walk_only() || cases == ["seed"];
-    // A split run finds the space by a fixed name.
     let sp = if split {
         "accept-split".to_owned()
     } else {

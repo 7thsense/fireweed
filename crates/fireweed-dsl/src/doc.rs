@@ -483,11 +483,6 @@ pub struct Select {
     pub limit: u32,
 }
 
-/// A page of rows in a total order, after a position (API-008 §`page`). It
-/// is a `select` of fields with an `order_by`, plus `after`: the key tuple of
-/// the last row of the previous page, one value per `order_by` field and then
-/// the row `id` unless the order is already unique. Without `after`, it
-/// returns the first page.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Page {
@@ -691,7 +686,6 @@ pub enum StatementResult {
     LeaseItems(Vec<LeaseItemResult>),
     Affected(AffectedResult),
     Rows(Vec<BTreeMap<String, Value>>),
-    /// A seek page: its rows and the revision of the objects it reads, read with them.
     Page {
         rows: Vec<BTreeMap<String, Value>>,
         revision: i64,
