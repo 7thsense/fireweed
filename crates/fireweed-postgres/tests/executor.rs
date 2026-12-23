@@ -2663,6 +2663,37 @@ async fn upgrade_revision_carries_a_space_wide_counter_forward() {
         .unwrap();
     assert_eq!(again.created, 0, "{again:?}");
 
+    // A legacy writer that slips through after the swap runs the old
+    // unqualified bump and its exactly-one-row check: it moves every counter
+    // of the space, sees two rows, and rolls back, so no counter changes.
+    let before: Vec<i64> = c
+        .query(
+            &format!("SELECT n FROM fws_{id}.fw_revision ORDER BY obj"),
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    let tx = c.transaction().await.unwrap();
+    let moved = tx
+        .execute(&format!("UPDATE fws_{id}.fw_revision SET n = n + 1"), &[])
+        .await
+        .unwrap();
+    assert_eq!(moved, 2, "the old bump reaches every object's counter");
+    tx.rollback().await.unwrap(); // the old writer's check fails: not exactly one row
+    let after: Vec<i64> = c
+        .query(
+            &format!("SELECT n FROM fws_{id}.fw_revision ORDER BY obj"),
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(after, before, "no counter changed");
     drop(c);
     drop_own_db(&pg.url, "spacewide").await;
 }

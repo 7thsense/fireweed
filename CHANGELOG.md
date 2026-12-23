@@ -25,8 +25,13 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
   revision (committed plus one for each object it reads that the transaction wrote); a write to
   an object after a page that read its pending revision is refused. On PostgreSQL a page runs at
   REPEATABLE READ and reads the counters with its rows in one snapshot.
-  **Upgrading PostgreSQL:** before the new build takes traffic, run
-  `fireweed_postgres::upgrade_revision(client, runtime_roles)` as the schema owner. It creates
+  **Upgrading PostgreSQL is a stop-the-world step, in this order:** drain or stop every
+  writer of the old build, run `fireweed_postgres::upgrade_revision(client, runtime_roles)` as
+  the schema owner, then start the new build. An old writer that slips through after the
+  upgrade fails closed: its unqualified bump reaches every counter of a multi-object space,
+  fails its exactly-one-row check and rolls back, so no counter changes. The upgrade waits out
+  an old writer's in-flight transaction on a space (the table rename takes an exclusive
+  lock). It creates
   `fw_revision` and seeds a counter for every queue and table of every existing space, and grants
   `SELECT` and `UPDATE` on it to the runtime roles; it is idempotent and changes no schema
   version. Without it, an untouched existing space fails its first page or write. A Turso space

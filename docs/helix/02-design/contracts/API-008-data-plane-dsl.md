@@ -766,10 +766,11 @@ offset; a `page` with an `offset` is refused by the parser.
   **Upgrading a PostgreSQL deployment.** A space made before the counters has
   no `fw_revision`, so its first `page` and its first write fail, and a role
   granted the space's tables one by one has no grant on a table made later.
-  Before the new build takes traffic, call
+  **The upgrade is a stop-the-world step, in this order:** (1) drain or stop
+  every writer of the old build; (2) call
   `fireweed_postgres::upgrade_revision(client, runtime_roles)` as the role
-  that owns the space schemas, and again after an `apply_schema` that adds a
-  space or changes a pre-counter one. For every space it creates the
+  that owns the space schemas; (3) start the new build. Call it again after an
+  `apply_schema` that adds a space or changes a pre-counter one. For every space it creates the
   `fw_revision` table if it is missing and seeds one counter at 0 for each
   queue and table of the space's stored schema that has none, and grants
   `SELECT` and `UPDATE` on it (not `INSERT`) to each runtime role; it changes
@@ -777,14 +778,22 @@ offset; a `page` with an `offset` is refused by the parser.
   are. `apply_schema` seeds the counter of an object it adds, so a space made
   by this build needs no upgrade.
   It validates the role names first, so a database with no catalog yet still
-  refuses an unknown role. **Drain writers that predate the counters before
-  new cursors are served.** A snapshot taken before the upgrade, or a writer
+  refuses an unknown role. A space with the old one-row counter is converted
+  with `ALTER TABLE ... RENAME`, which takes an exclusive lock and so waits
+  out any transaction of an old writer still holding the table; an old writer
+  that starts after it reaches the converted table and fails closed, as
+  below. **Drain writers that predate the counters before new cursors are
+  served.** A snapshot taken before the upgrade, or a writer
   of the old build, cannot see the seeds: a `page` that finds no counter row
   for an object it reads refuses (`Error::Unavailable`, naming
   `upgrade_revision`) instead of reading a row that is not there, and a write
   whose bump updates other than exactly one row fails and rolls back, leaving
-  its rows and request record out. The old build's writers move no revision,
-  so a cursor taken while one runs could be stale without a changed revision.
+  its rows and request record out. An old build's writer that slips through
+  after the swap runs its unqualified bump, which reaches every counter of a
+  multi-object space and not one row: it rolls back on its exactly-one-row
+  check, and no counter changes. An old writer moves no per-object revision
+  when it commits before the swap, so a cursor taken while one runs could be
+  stale without a changed revision.
   A Turso space needs nothing: opened after an upgrade, a space without the
   counters reads 0 and starts each on its first committed write.
   **What a consumer still has to build.** The revision is a fact about the
