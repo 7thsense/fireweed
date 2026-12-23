@@ -138,22 +138,21 @@ impl TxPages {
     }
 }
 
-///
 pub fn plan_pages(p: &Program, r: &Resolved, before: TxPages) -> Result<(Vec<i64>, TxPages)> {
     let mut state = before;
     let mut pending = Vec::with_capacity(p.statements.len());
     for (i, (st, rs)) in p.statements.iter().zip(&r.statements).enumerate() {
-        if st.writes() {
-            if let Some(name) = rs.written() {
-                if state.pending_pages.contains(name) {
-                    return Err(Error::Invalid(format!(
-                        "statement {i}: a write to {name} after a page that read its pending \
+        if st.writes()
+            && let Some(name) = rs.written()
+        {
+            if state.pending_pages.contains(name) {
+                return Err(Error::Invalid(format!(
+                    "statement {i}: a write to {name} after a page that read its pending \
                          revision; put the writes first, or page in another program \
                          (API-008 §Seek paging)"
-                    )));
-                }
-                state.written.insert(name.to_owned());
+                )));
             }
+            state.written.insert(name.to_owned());
         }
         let mut moved = 0;
         if let (Statement::Page(_), RStatement::Select(sel)) = (st, rs) {

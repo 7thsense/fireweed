@@ -242,7 +242,6 @@ pub struct RevisionUpgrade {
     pub created: u64,
 }
 
-///
 pub async fn upgrade_revision(c: &mut Client, runtime_roles: &[&str]) -> Result<RevisionUpgrade> {
     for r in runtime_roles {
         if r.is_empty() || r.contains('\0') {

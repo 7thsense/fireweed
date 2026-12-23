@@ -675,7 +675,6 @@ async fn select(tx: &Transaction<'_>, sp: &Space, s: &RSelect) -> R {
     Ok(Outcome::Done(Value::Array(out)))
 }
 
-///
 pub(crate) async fn bump_revision(
     tx: &Transaction<'_>,
     schema_name: &str,

@@ -374,70 +374,6 @@ fn a1<C: Conn>(c: &mut C, sp: &str) -> bool {
     ok
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn seeded(total: usize) -> Vec<(i64, i64)> {
-        let mut v: Vec<(i64, i64)> = (0..total).map(|i| (val_of(i), i as i64 + 1)).collect();
-        v.sort();
-        v
-    }
-
-    fn walk(rows: &[(i64, i64)], total: usize) -> bool {
-        let mut w = Walk::new(Order::Val, total, total);
-        for p in rows.chunks(3) {
-            let page: Vec<Value> = p
-                .iter()
-                .map(|&(v, id)| json!({"id": id, "val": v}))
-                .collect();
-            w.page(&page, 7);
-        }
-        w.ok()
-    }
-
-    #[test]
-    fn a1_rejects_swapped_ids_keeping_values() {
-        let good = seeded(8);
-        assert!(walk(&good, 8));
-        let swap = |id: i64| match id {
-            1 => 2,
-            4 => 3,
-            6 => 5,
-            7 => 8,
-            x => x,
-        };
-        let bad: Vec<(i64, i64)> = good.iter().map(|&(v, id)| (v, swap(id))).collect();
-        let ids: Vec<i64> = bad.iter().map(|x| x.1).collect();
-        let at: Vec<usize> = (0..8).filter(|&i| ids[i] == 3).collect();
-        assert_eq!(at.len(), 2, "id 3 repeats");
-        assert_ne!(at[0] / 3, at[1] / 3, "the repeat straddles a page boundary");
-        assert!(bad.windows(2).all(|w| w[0] < w[1]), "order stays strict");
-        assert!(!walk(&bad, 8));
-    }
-
-    #[test]
-    fn a1_rejects_id_offset_by_32_bits() {
-        let value = val_of(0);
-        assert!(walk(&[(value, 1)], 1));
-        assert!(!walk(&[(value, 1 + (1_i64 << 32))], 1));
-    }
-
-    #[test]
-    fn a1_rejects_a_changed_revision_without_keeping_them() {
-        let good = seeded(8);
-        let mut w = Walk::new(Order::Val, 8, 8);
-        for (n, p) in good.chunks(3).enumerate() {
-            let page: Vec<Value> = p
-                .iter()
-                .map(|&(v, id)| json!({"id": id, "val": v}))
-                .collect();
-            w.page(&page, 7 + n as i64);
-        }
-        assert!(!w.ok());
-    }
-}
-
 struct Cost {
     ms: f64,
     reads: Option<i64>,
@@ -1015,4 +951,68 @@ pub fn run<E: Harness>(e: &E) {
         ok &= a3(&mut c, &sp);
     }
     assert!(ok, "an acceptance case failed");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seeded(total: usize) -> Vec<(i64, i64)> {
+        let mut v: Vec<(i64, i64)> = (0..total).map(|i| (val_of(i), i as i64 + 1)).collect();
+        v.sort();
+        v
+    }
+
+    fn walk(rows: &[(i64, i64)], total: usize) -> bool {
+        let mut w = Walk::new(Order::Val, total, total);
+        for p in rows.chunks(3) {
+            let page: Vec<Value> = p
+                .iter()
+                .map(|&(v, id)| json!({"id": id, "val": v}))
+                .collect();
+            w.page(&page, 7);
+        }
+        w.ok()
+    }
+
+    #[test]
+    fn a1_rejects_swapped_ids_keeping_values() {
+        let good = seeded(8);
+        assert!(walk(&good, 8));
+        let swap = |id: i64| match id {
+            1 => 2,
+            4 => 3,
+            6 => 5,
+            7 => 8,
+            x => x,
+        };
+        let bad: Vec<(i64, i64)> = good.iter().map(|&(v, id)| (v, swap(id))).collect();
+        let ids: Vec<i64> = bad.iter().map(|x| x.1).collect();
+        let at: Vec<usize> = (0..8).filter(|&i| ids[i] == 3).collect();
+        assert_eq!(at.len(), 2, "id 3 repeats");
+        assert_ne!(at[0] / 3, at[1] / 3, "the repeat straddles a page boundary");
+        assert!(bad.windows(2).all(|w| w[0] < w[1]), "order stays strict");
+        assert!(!walk(&bad, 8));
+    }
+
+    #[test]
+    fn a1_rejects_id_offset_by_32_bits() {
+        let value = val_of(0);
+        assert!(walk(&[(value, 1)], 1));
+        assert!(!walk(&[(value, 1 + (1_i64 << 32))], 1));
+    }
+
+    #[test]
+    fn a1_rejects_a_changed_revision_without_keeping_them() {
+        let good = seeded(8);
+        let mut w = Walk::new(Order::Val, 8, 8);
+        for (n, p) in good.chunks(3).enumerate() {
+            let page: Vec<Value> = p
+                .iter()
+                .map(|&(v, id)| json!({"id": id, "val": v}))
+                .collect();
+            w.page(&page, 7 + n as i64);
+        }
+        assert!(!w.ok());
+    }
 }
