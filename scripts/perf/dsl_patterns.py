@@ -1,14 +1,5 @@
 #!/usr/bin/env python3
-"""Measure latency and throughput for the core API-008 DSL example patterns.
-
-Drives the `fireweed` CLI over stdin/stdout using the microsite's shared
-`schema.yaml` so every figure on the microsite's Performance and Examples
-pages is directly reproducible.
-
-Usage:
-    cargo build --release -p fireweed-cli
-    python3 scripts/perf/dsl_patterns.py
-"""
+"""Latency/throughput benchmarks for the microsite's API-008 DSL example patterns."""
 
 from __future__ import annotations
 
@@ -98,7 +89,6 @@ def run_arm(binary: Path, name: str, ship_put_delay_ms: int | None, items: int, 
         issued = now_rfc3339()
         results: dict[str, dict] = {}
 
-        # 1. Batched insert (durable, with request_id)
         insert_ms: list[float] = []
         t0 = time.perf_counter()
         batches = items // batch
@@ -134,7 +124,6 @@ def run_arm(binary: Path, name: str, ship_put_delay_ms: int | None, items: int, 
             "p99_ms": round(pct(insert_ms, 0.99), 2),
         }
 
-        # 2. Read-only indexed aggregate count over `items` rows (zero-wait, no request_id)
         read_ms: list[float] = []
         for _ in range(50):
             r, dt = cli.send(
@@ -157,8 +146,6 @@ def run_arm(binary: Path, name: str, ship_put_delay_ms: int | None, items: int, 
             "p99_ms": round(pct(read_ms, 0.99), 2),
         }
 
-        # 3. Unrecorded claim (tracked) + unified batch renew intent (durable, per-item params)
-        #    + unrecorded settle (tracked)
         claim_ms: list[float] = []
         renew_ms: list[float] = []
         settle_ms: list[float] = []
@@ -281,7 +268,6 @@ def run_arm(binary: Path, name: str, ship_put_delay_ms: int | None, items: int, 
             "p99_ms": round(pct(settle_ms, 0.99), 2),
         }
 
-        # 4. Stepped delete (limit=500, on_limit=step, leased=skip, tracked)
         del_ms: list[float] = []
         deleted = 0
         t_del = 0.0
