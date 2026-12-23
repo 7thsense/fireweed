@@ -1,5 +1,3 @@
-//! Each resolved statement as one SQL statement (API-008 §Statements).
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use fireweed_dsl::check::{
@@ -42,7 +40,6 @@ fn parse(text: &str) -> std::result::Result<Value, Attempt> {
         .map_err(|e| Attempt::Failed(fireweed_dsl::Error::Unavailable(e.to_string())))
 }
 
-/// `min <= count <= max` in SQL, for a count expression.
 fn expect_sql(q: &mut Q, count: &str, e: &Option<Expect>) -> String {
     let Some(e) = e else { return "true".into() };
     let mut parts = vec!["true".to_string()];
@@ -176,8 +173,6 @@ pub async fn statement(tx: &Transaction<'_>, sp: &Space, st: &RStatement) -> R {
             let ob = obj(sp, &a.obj);
             let mut q = Q::default();
             let cond = selection(&ob, &mut q, &a.sel);
-            // Count only as far as the expectation needs. Matched rows stay
-            // locked against change until commit.
             let cap =
                 q.bind_i64(expect.max.map_or(expect.min.unwrap_or(0), |m| m + 1).max(1) as i64);
             q.sql = format!(
@@ -207,7 +202,6 @@ pub async fn statement(tx: &Transaction<'_>, sp: &Space, st: &RStatement) -> R {
     }
 }
 
-/// A claim: lease up to `limit` claimable items in claim-index order.
 async fn claim(tx: &Transaction<'_>, sp: &Space, c: &RClaim) -> R {
     let ob = queue_obj(sp, &c.queue);
     let mut q = Q::default();
@@ -233,9 +227,6 @@ async fn claim(tx: &Transaction<'_>, sp: &Space, c: &RClaim) -> R {
     let lease = q.duration(c.lease_ms);
     let n = q.bind_i64(c.limit as i64);
     let item = item_json(&c.queue, &ob);
-    // Claim order is due time, then priority, then id: the claim
-    // index's order, so the scan stops after `limit` claimable items
-    // whether most items are due or most are sleeping.
     q.sql = format!(
         "WITH c AS (
            SELECT o.id, o.due_at AS prev_due, o.priority FROM {t} o
@@ -265,7 +256,6 @@ async fn claim(tx: &Transaction<'_>, sp: &Space, c: &RClaim) -> R {
     Ok(Outcome::Done(Value::Array(items)))
 }
 
-/// `set`, `body`, version and `updated_at` for rows aliased `o`.
 fn common_sets(ob: &Obj, q: &mut Q, set: &[(Column, Expr)], body: &[RPatch]) -> Vec<String> {
     let mut sets: Vec<String> = set.iter().map(|(c, e)| ob.assign(q, c, e)).collect();
     sets.extend(ob.patches(q, body, set));
@@ -274,8 +264,6 @@ fn common_sets(ob: &Obj, q: &mut Q, set: &[(Column, Expr)], body: &[RPatch]) -> 
     sets
 }
 
-/// Collects item param names used as `Timestamp`, so we normalize them to
-/// UTC microseconds (matching Turso's truncation past the microsecond).
 fn timestamp_item_params(set: &[(Column, Expr)], body: &[RPatch]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let mut add = |o: &Operand| {
@@ -301,14 +289,6 @@ fn timestamp_item_params(set: &[(Column, Expr)], body: &[RPatch]) -> BTreeSet<St
     out
 }
 
-/// Settle and renew: one `UPDATE` with `sets` over the items whose token (and
-/// optional version) matches an unexpired lease. Other items are reported
-/// `stale` (ADR-027 D6).
-///
-/// `IS TRUE` keeps the lease test out of the `(state, due_at, attempts)`
-/// index, so items are found by id. Statistics from before a burst of claims
-/// say few items are leased, and the planner would then read every lease in
-/// the queue to settle one.
 #[allow(clippy::too_many_arguments)]
 async fn lease_update(
     tx: &Transaction<'_>,
@@ -378,7 +358,6 @@ async fn lease_update(
     )))
 }
 
-/// The `WHERE` condition for a selection, over rows aliased `o`.
 fn selection(ob: &Obj, q: &mut Q, sel: &Selection) -> String {
     let mut conds = vec![ob.live()];
     if let Some(p) = &sel.filter {
@@ -395,7 +374,6 @@ fn selection(ob: &Obj, q: &mut Q, sel: &Selection) -> String {
     }
     if let Some(Keys::Table(keys)) = &sel.keys {
         if keys.is_empty() {
-            // An empty key list addresses no rows; `IN ()` is a syntax error.
             conds.push("false".into());
         } else {
             let tuples: Vec<String> = keys
@@ -417,8 +395,6 @@ fn selection(ob: &Obj, q: &mut Q, sel: &Selection) -> String {
     conds.join(" AND ")
 }
 
-/// SQL fragments for ordering `m` and `take` and projecting the final row's
-/// `id` and optional `last_key` in `update` and `delete`.
 fn step_order_sql(ob: &Obj, step_by: StepOrder) -> (String, String, String, String, String) {
     if step_by != StepOrder::Key {
         return (
@@ -465,8 +441,6 @@ fn step_order_sql(ob: &Obj, step_by: StepOrder) -> (String, String, String, Stri
     (key_cols, order_m, order_take, last_id_sql, last_key_sql)
 }
 
-/// One statement: lock up to `limit + 1` matching rows in `id` or `key` order,
-/// count them, and update the first `limit` if the count allows it.
 async fn update(tx: &Transaction<'_>, sp: &Space, u: &RUpdate) -> R {
     let RUpdate {
         obj: o,
@@ -491,7 +465,6 @@ async fn update(tx: &Transaction<'_>, sp: &Space, u: &RUpdate) -> R {
             " AND NOT (o.state = 'leased' AND o.due_at > {NOW})"
         ));
     }
-    // Fields with merge rules: their old values travel with the locked rows.
     let rules: Vec<(String, MergeRule)> = match (o.table(), override_merge) {
         (Some(TableObj { decl, .. }), false) => set
             .iter()
@@ -523,7 +496,6 @@ async fn update(tx: &Transaction<'_>, sp: &Space, u: &RUpdate) -> R {
     let sets_state = set.iter().any(|(c, _)| c.system && c.name == "state");
     let sets_due = set.iter().any(|(c, _)| c.system && c.name == "due_at");
     if sets_state {
-        // `o.state` here is the old value; the new one decides finished_at.
         let new_state = set
             .iter()
             .find(|(c, _)| c.system && c.name == "state")
@@ -539,9 +511,6 @@ async fn update(tx: &Transaction<'_>, sp: &Space, u: &RUpdate) -> R {
             sets.push(format!("finished_at = {fin}"));
         }
     }
-    // Unless leases are preserved, no matched row keeps a lease: a live
-    // lease is broken (`break`), and an expired one is written back as its
-    // effective state, so its old token can never settle (ADR-027 D6).
     if ob.kind == Kind::Queue && leased != LeasedPolicy::Preserve {
         let exhausted = ob.exhausted("o");
         let lapsed = format!("(o.state = 'leased' AND o.due_at <= {NOW})");
@@ -614,7 +583,6 @@ async fn update(tx: &Transaction<'_>, sp: &Space, u: &RUpdate) -> R {
     Ok(Outcome::Done(out))
 }
 
-/// A claimed item's columns (API-008 §claim), as (name, SQL) over `o`.
 fn item_columns(queue: &QueueObj) -> Vec<(String, String)> {
     let mut cols: Vec<(String, String)> = fireweed_dsl::exec::CLAIMED_COLUMNS
         .iter()
@@ -626,16 +594,12 @@ fn item_columns(queue: &QueueObj) -> Vec<(String, String)> {
     cols
 }
 
-/// The JSON a claim returns for a queue item, with its lease token.
 fn item_json(queue: &QueueObj, ob: &Obj) -> String {
     let mut cols = item_columns(queue);
     cols.push(("token".into(), "o.lease_token".into()));
     ob.json_of(&cols)
 }
 
-/// A select: one `SELECT`, with its grouping, order and limit. A sorted or
-/// aggregating select reads every row its `where` matches; the statement
-/// timeout bounds it.
 async fn select(tx: &Transaction<'_>, sp: &Space, s: &RSelect) -> R {
     let ob = obj(sp, &s.obj);
     let mut q = Q::default();
@@ -718,7 +682,6 @@ async fn select(tx: &Transaction<'_>, sp: &Space, s: &RSelect) -> R {
     Ok(Outcome::Done(Value::Array(out)))
 }
 
-/// How a field travels through `jsonb_to_recordset`.
 fn record_type(t: FieldType) -> &'static str {
     match t {
         FieldType::TextSet => "jsonb",
@@ -733,8 +696,6 @@ fn record_value(e: &str, t: FieldType) -> String {
     }
 }
 
-/// One statement: insert the rows; a key held by a finished item past
-/// retention is taken over; other conflicts are reported `exists`.
 async fn insert_queue(tx: &Transaction<'_>, sp: &Space, i: &RInsertQueue) -> R {
     let (o, rows, on_conflict) = (&i.queue, &i.rows, i.on_conflict);
     let ob = queue_obj(sp, o);
@@ -844,10 +805,6 @@ async fn insert_queue(tx: &Transaction<'_>, sp: &Space, i: &RInsertQueue) -> R {
     Ok(Outcome::Done(Value::Array(out)))
 }
 
-/// Ids of rows reported `exists` that the insert's own snapshot couldn't
-/// see: a concurrent insert of the same key committed while the insert
-/// waited on it. A second statement gets a fresh snapshot under READ
-/// COMMITTED. It runs only when that race happened.
 async fn refetch_ids(
     tx: &Transaction<'_>,
     table: &str,
@@ -878,8 +835,6 @@ async fn refetch_ids(
     Ok(())
 }
 
-/// One statement per insert. A row past its expiry gives up its key; with
-/// `update`, a conflicting row takes the given fields under merge rules.
 async fn insert_table(tx: &Transaction<'_>, sp: &Space, i: &RInsertTable) -> R {
     let (o, rows, on_conflict) = (&i.table, &i.rows, i.on_conflict);
     let ob = table_obj(sp, o);
@@ -914,8 +869,6 @@ async fn insert_table(tx: &Transaction<'_>, sp: &Space, i: &RInsertTable) -> R {
     }
     let defs = defs.join(", ");
     if decl.sequenced {
-        // The counter row is held to commit, so ids are gapless and in commit
-        // order; the checker puts these inserts last in a program.
         let name = q.bind(Some(o.name.clone()));
         let n = q.bind_i64(rows.len() as i64);
         q.sql = format!(
@@ -946,7 +899,6 @@ async fn insert_table(tx: &Transaction<'_>, sp: &Space, i: &RInsertTable) -> R {
                 .map(|g| format!("\"f_{g}\" = EXCLUDED.\"f_{g}\""))
                 .collect();
             if decl.expire_after_write.is_some() {
-                // An expired row starts over: fields this insert doesn't give are cleared.
                 for f in decl
                     .fields
                     .keys()
@@ -1098,16 +1050,12 @@ async fn insert_table(tx: &Transaction<'_>, sp: &Space, i: &RInsertTable) -> R {
     Ok(Outcome::Done(Value::Array(out)))
 }
 
-/// Writes back expired leases and deletes what retention expired, at most
-/// `batch` rows per object. Rows other transactions hold are skipped, and
-/// each row's condition is checked again under its lock.
 pub async fn sweep(
     tx: &Transaction<'_>,
     sp: &Space,
     batch: i64,
 ) -> std::result::Result<Swept, tokio_postgres::Error> {
     let mut out = Swept::default();
-    // (counts as expired leases, pick CTE, write SQL using `s`, retention bound as $2 if any)
     let mut work: Vec<(bool, String, String, Option<i64>)> = vec![];
     let pick = |t: &str, cond: &str, id: &str| {
         format!("SELECT {id} FROM {t} o WHERE {cond} LIMIT $1::text::bigint FOR UPDATE SKIP LOCKED")
@@ -1158,9 +1106,6 @@ pub async fn sweep(
             None,
         ));
     }
-    // Request records go once the space's horizon passes their issue time.
-    // The horizon only moves forward, and open_space refuses requests issued
-    // before it, so no request runs twice (ADR-027 D61).
     tx.execute_typed(
         "UPDATE fireweed.spaces SET horizon = greatest(horizon, fireweed.now() - $2::text::bigint * interval '1 millisecond') \
          WHERE id = $1::text::bigint",
@@ -1200,8 +1145,6 @@ pub async fn sweep(
     Ok(out)
 }
 
-/// On replay, claim results are re-read: each item's current fields, with
-/// the token the claim granted.
 pub async fn rehydrate_claims(
     tx: &Transaction<'_>,
     sp: &Space,
