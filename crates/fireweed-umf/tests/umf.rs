@@ -1,8 +1,3 @@
-//! Space schemas as UMF documents (API-009): export and load round-trip,
-//! UMF validation with the `fireweed.space` semantics, rejections, and, with
-//! `FIREWEED_PG_TEST_URL`, UMF's DDL creating the same PostgreSQL 18 catalog
-//! as the executor.
-
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
@@ -16,7 +11,6 @@ fn umf() -> &'static CodegenResources {
     R.get_or_init(|| resources().expect("UMF resources with fireweed.space"))
 }
 
-/// The schema example in API-008 §Schema documents.
 fn api_example() -> Schema {
     let doc = include_str!("../../../docs/helix/02-design/contracts/API-008-data-plane-dsl.md");
     let start = doc.find("## Schema documents").unwrap();
@@ -25,9 +19,6 @@ fn api_example() -> Schema {
     from_yaml(&yaml[..yaml.find("```").unwrap()]).unwrap()
 }
 
-/// Every field type, both priority orders, unlimited attempts, an indexed
-/// field of each indexable type, merge rules, a sequenced expiring table and
-/// a read with parameters.
 const EVERYTHING: &str = r#"
 version: 3
 request_retention: 2d
@@ -73,8 +64,6 @@ reads:
       limit: 100
 "#;
 
-/// A keyed table declaring a user field named `id`, which maps to `f_id` while
-/// the internal row identity column uses UMF element `fw_id` -> SQL `id`.
 const KEYED_USER_ID: &str = r#"
 version: 1
 tables:
@@ -98,8 +87,6 @@ fn schemas() -> Vec<(&'static str, Schema)> {
     ]
 }
 
-/// A schema as a document reports it: a table's first key field is indexed
-/// by the key's unique index, so it loads with `index: true`.
 fn as_loaded(mut s: Schema) -> Schema {
     for t in s.tables.values_mut() {
         if let Some(f) = t.key.first().and_then(|k| t.fields.get_mut(k)) {
@@ -121,9 +108,7 @@ fn export_then_load_returns_the_schema() {
         let loaded = load_value(umf(), doc.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(loaded.schema, as_loaded(s.clone()), "{name}");
         assert_eq!(loaded.names, Names::default());
-        // The loaded schema exports to the same document.
         assert_eq!(export(&loaded.schema, &loaded.names), doc, "{name}");
-        // YAML text of the same document loads too.
         let text = serde_json::to_string_pretty(&doc).unwrap();
         assert_eq!(load(umf(), &text).unwrap().schema, as_loaded(s), "{name}");
     }
@@ -208,22 +193,18 @@ fn schema_err(yaml: &str) -> Vec<String> {
 
 #[test]
 fn invalid_spaces_are_refused_by_the_extension_semantics() {
-    // A merge rule on a type it doesn't apply to.
     assert!(
         schema_err("version: 1\ntables:\n  t:\n    key: [k]\n    fields:\n      k: {type: text}\n      n: {type: text, merge: non_decreasing}\n")
             .contains(&"FIREWEED_SCHEMA".to_string())
     );
-    // A sequenced table with a key.
     assert!(
         schema_err("version: 1\ntables:\n  t:\n    sequenced: true\n    key: [k]\n    fields:\n      k: {type: int}\n")
             .contains(&"FIREWEED_SCHEMA".to_string())
     );
-    // A read that references an undeclared field.
     assert!(
         schema_err("version: 1\nqueues:\n  q:\n    fields: {}\nreads:\n  - name: r\n    version: 1\n    select: {from: q, where: {eq: [nope, 1]}, fields: [id], limit: 1}\n")
             .contains(&"FIREWEED_SCHEMA".to_string())
     );
-    // An authored field that shadows a system field.
     assert!(
         !schema_err("version: 1\nqueues:\n  q:\n    fields:\n      state: {type: text}\n")
             .is_empty()
@@ -235,7 +216,6 @@ fn a_document_that_isnt_the_canonical_form_is_refused() {
     let base = export(&api_example(), &Names::default());
     let tables = "/modules/0/extensions/umf.tables/tables";
 
-    // A missing claim index.
     let mut doc = base.clone();
     let instances = doc
         .pointer_mut(tables)
@@ -251,7 +231,6 @@ fn a_document_that_isnt_the_canonical_form_is_refused() {
         .retain(|i| i["id"] != "claim");
     assert!(load_err(doc).contains(&"FIREWEED_NOT_CANONICAL".to_string()));
 
-    // Another native type for a declared field.
     let mut doc = base.clone();
     for t in doc.pointer_mut(tables).unwrap().as_array_mut().unwrap() {
         for c in t["columns"].as_array_mut().unwrap() {
@@ -262,12 +241,10 @@ fn a_document_that_isnt_the_canonical_form_is_refused() {
     }
     assert!(load_err(doc).contains(&"FIREWEED_NOT_CANONICAL".to_string()));
 
-    // An unknown fireweed.space member is a structural error.
     let mut doc = base.clone();
     doc["modules"][0]["extensions"]["fireweed.space"]["cohorts"] = json!([]);
     assert!(load_err(doc).contains(&"EXTENSION_STRUCTURE".to_string()));
 
-    // Another extension on a space Field has no Fireweed meaning.
     let mut doc = base;
     doc["vocabularies"]["acme.audit"] = json!({"version": "1.0.0"});
     doc["modules"][0]["elements"][0]["extensions"]["acme.audit"] = json!({});
@@ -344,7 +321,6 @@ fn fireweed_actions_extension_registers_and_validates_payloads() {
     assert_eq!(pkg["version"], "0.1.0");
     assert_eq!(pkg["coreVersion"], "0.10.0");
 
-    // Valid payloads for every fireweed.actions kind across module and element scopes.
     let valid_cases = [
         (
             "program_options",
@@ -415,7 +391,6 @@ fn fireweed_actions_extension_registers_and_validates_payloads() {
         );
     }
 
-    // Invalid payloads must be refused with EXTENSION_STRUCTURE.
     let invalid_cases = [
         (
             "unknown_kind",
@@ -514,8 +489,6 @@ fn umf_compiles_the_space_ddl() {
     }
 }
 
-// -------------------------------------------------- PostgreSQL 18 catalogs
-
 mod pg {
     use super::*;
     use tokio_postgres::{Client, NoTls};
@@ -528,8 +501,6 @@ mod pg {
         c
     }
 
-    /// Columns, indexes and storage of a schema's `q_`/`t_` tables, without
-    /// object names.
     async fn catalog(c: &Client, schema: &str) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
         for r in c
@@ -595,7 +566,6 @@ mod pg {
         out
     }
 
-    /// The check constraints on a schema's tables.
     async fn checks(c: &Client, schema: &str) -> Vec<String> {
         c.query(
             "SELECT con.conname FROM pg_constraint con JOIN pg_class t ON t.oid = con.conrelid
@@ -638,7 +608,6 @@ mod pg {
     #[ignore = "requires FIREWEED_PG_TEST_URL"]
     async fn umf_ddl_creates_the_executor_catalog() {
         let (mut c, mut pg) = (connect().await, connect().await);
-        // The executor on its own connection; `c` reads the catalogs.
         for (i, (name, s)) in schemas().into_iter().enumerate() {
             let space = format!("umf-conformance-{name}-{}", std::process::id());
             fireweed_postgres::apply_schema(&mut pg, "umf", &space, &s, None)
@@ -667,7 +636,6 @@ mod pg {
                 only_executor.is_empty() && only_umf.is_empty(),
                 "{name}: catalogs differ\nexecutor only: {only_executor:#?}\nUMF only: {only_umf:#?}"
             );
-            // UMF adds only its domain checks; the executor declares none.
             assert!(checks(&c, &executor).await.is_empty(), "{name}");
             assert!(
                 checks(&c, &umf_schema)
@@ -677,7 +645,6 @@ mod pg {
                 "{name}"
             );
 
-            // The executor's claim shape uses UMF's claim index.
             for q in s.queues.keys() {
                 let desc = if s.queues[q].priority == fireweed_dsl::PriorityOrder::Desc {
                     " DESC"
@@ -708,8 +675,6 @@ mod pg {
                     "{name}.{q}: {plan:#?}"
                 );
             }
-            // Under UMF's row-level security the batch role inserts through
-            // the identity column with its table grant alone; people can't.
             for q in s.queues.keys() {
                 let insert = format!(
                     "INSERT INTO \"{umf_schema}\".\"q_{q}\"
