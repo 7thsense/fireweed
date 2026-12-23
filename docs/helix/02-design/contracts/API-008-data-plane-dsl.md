@@ -794,8 +794,10 @@ offset; a `page` with an `offset` is refused by the parser.
   check, and no counter changes. An old writer moves no per-object revision
   when it commits before the swap, so a cursor taken while one runs could be
   stale without a changed revision.
-  A Turso space needs nothing: opened after an upgrade, a space without the
-  counters reads 0 and starts each on its first committed write.
+  A Turso space needs nothing: a space without the counters reads 0 and
+  starts each on its first committed write, and a store of the space-wide
+  build carries its one `revision` row into each object's counter on first
+  use, so an old cursor's revision is not reused for a different state.
   **What a consumer still has to build.** The revision is a fact about the
   objects a page reads; it is not a cursor. Fireweed does not tie a revision
   to a query, a position, or the audience a caller means (the `where` and

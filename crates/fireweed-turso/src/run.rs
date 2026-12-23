@@ -43,19 +43,32 @@ pub struct Counters {
     pub schema: Option<(i64, std::sync::Arc<Schema>)>,
 }
 
+/// A counter's stored value. An object's `revision:` counter that has no row
+/// yet starts from the space-wide `revision` row of a store made before the
+/// per-object ones, so no revision an old cursor holds is repeated.
+fn stored(db: &mut Db, name: &str) -> Result<i64> {
+    let get = |db: &mut Db, n: &str| -> Result<Option<i64>> {
+        db.query_opt(
+            "SELECT last FROM fw_counters WHERE name = ?1",
+            &[Val::T(n.into())],
+        )?
+        .map(|r| r[0].int())
+        .transpose()
+        .map_err(Into::into)
+    };
+    match get(db, name)? {
+        Some(v) => Ok(v),
+        None if name.starts_with("revision:") => Ok(get(db, "revision")?.unwrap_or(0)),
+        None => Ok(0),
+    }
+}
+
 impl Counters {
     /// Takes `n` values; returns the first.
     pub fn take(&mut self, db: &mut Db, name: &str, n: i64) -> Result<i64> {
         let cur = match self.last.get(name) {
             Some(v) => *v,
-            None => db
-                .query_opt(
-                    "SELECT last FROM fw_counters WHERE name = ?1",
-                    &[Val::T(name.into())],
-                )?
-                .map(|r| r[0].int())
-                .transpose()?
-                .unwrap_or(0),
+            None => stored(db, name)?,
         };
         self.last.insert(name.into(), cur + n);
         self.dirty.insert(name.into());
@@ -67,14 +80,7 @@ impl Counters {
         if let Some(v) = self.last.get(name) {
             return Ok(*v);
         }
-        Ok(db
-            .query_opt(
-                "SELECT last FROM fw_counters WHERE name = ?1",
-                &[Val::T(name.into())],
-            )?
-            .map(|r| r[0].int())
-            .transpose()?
-            .unwrap_or(0))
+        stored(db, name)
     }
 
     pub fn flush(&mut self, db: &mut Db) -> Result<()> {

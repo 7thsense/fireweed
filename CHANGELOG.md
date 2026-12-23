@@ -35,8 +35,9 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
   `fw_revision` and seeds a counter for every queue and table of every existing space, and grants
   `SELECT` and `UPDATE` on it to the runtime roles; it is idempotent and changes no schema
   version. Without it, an untouched existing space fails its first page or write. A Turso space
-  needs nothing. Writers of the old build must be drained before new cursors are served: they
-  move no revision. A page on a space with no visible counter row for an object it reads, and a
+  needs nothing. A Turso store made before the per-object counters carries its one space-wide
+  revision into each object's counter on first use, so an old cursor's revision is not
+  reused for a different state. A page on a space with no visible counter row for an object it reads, and a
   write whose bump does not update exactly one row, fail (the write rolls back) instead of
   reading or skipping it; a committed write statement moves the object's revision by one even
   when it matches no row on both engines; `upgrade_revision` validates role names before it

@@ -192,3 +192,40 @@ fn a_pre_counter_space_starts_its_revision_on_reopen() {
     assert_eq!(page(&s), (vec![1, 2, 3, 4, 5], 2));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A store made before the per-object counters holds one space-wide
+/// `revision` row. Opened by the new build, each object starts from it: a
+/// page reports that value, not zero, so a cursor an old build issued at
+/// revision 3 does not match the first changed page, and a write moves it by
+/// one.
+#[test]
+fn an_old_shape_store_carries_its_revision_into_each_object() {
+    let dir = scratch("revision-oldshape");
+    {
+        let (_engine, s) = open(&dir);
+        s.blocking_apply_schema("t", "s", &schema(), None).unwrap();
+        for (i, id) in ["a", "b", "c"].into_iter().enumerate() {
+            s.blocking_execute("t", "s", &insert(id, i as i64 + 1))
+                .unwrap();
+        }
+    }
+    {
+        let mut db = Db::open(
+            &space_db(&dir),
+            #[cfg(feature = "probe")]
+            None,
+        )
+        .unwrap();
+        db.batch(
+            "DELETE FROM fw_counters WHERE name LIKE 'revision:%'; \
+             INSERT INTO fw_counters (name, last) VALUES ('revision', 3)",
+        )
+        .unwrap();
+    }
+    let (_engine, s) = open(&dir);
+    // The old cursor's revision, 3, is the page's, not 0.
+    assert_eq!(page(&s), (vec![1, 2, 3], 3));
+    s.blocking_execute("t", "s", &insert("d", 4)).unwrap();
+    assert_eq!(page(&s), (vec![1, 2, 3, 4], 4));
+    let _ = std::fs::remove_dir_all(&dir);
+}
