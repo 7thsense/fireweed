@@ -8,6 +8,8 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 ## [Unreleased]
 
+## [0.45.0] - 2026-12-23
+
 - `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`: added the `page` statement, a
   keyset page of rows after a key tuple in a total order (the `order_by` fields, then the row
   `id`), with a cost that does not grow with depth. A page returns `{rows, revision}`. An order
@@ -71,6 +73,13 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
   lock timeout. Every other `57014` or `55P03` reports `cancel_cause_unknown`
   with limit 0, including statement timeouts configured by Fireweed. See
   API-008 for the event schema and boundaries.
+- Measured evidence for the `page` statement, measured on 7ee9ab97 on bragi (a shared host,
+  load 13 to 20; one run each). The replay test passed 20 of 20 times. Turso, one million rows:
+  zero wrong rows and zero order violations across one million rows; the walk-only peak memory
+  was 59 MB against the 500 MB budget and the walk took 3.7 s. The seed peak, stated separately
+  because seeding is not the bounded measurement, was 782 MB. PostgreSQL 18.7, one million rows:
+  zero wrong rows and zero order violations across one million rows; the backend peak memory was
+  162 MB and the walk took 13.2 s.
 
 ## [0.44.0] - 2026-12-16
 
