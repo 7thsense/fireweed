@@ -340,13 +340,16 @@ impl Walk {
         }
         for r in rows {
             let id = r["id"].as_i64().unwrap();
-            let good = id >= 1 && id as usize <= self.total && {
-                let i = (id - 1) as usize;
-                r["val"].as_i64() == Some(val_of(i))
-                    && (!matches!(self.order, Order::Key)
-                        || (r["account"].as_str() == Some(&format!("a{:04}", i / self.per_account))
-                            && r["seq"].as_i64() == Some((i % self.per_account) as i64)))
-            };
+            let good = usize::try_from(id).is_ok_and(|id| {
+                (1..=self.total).contains(&id) && {
+                    let i = id - 1;
+                    r["val"].as_i64() == Some(val_of(i))
+                        && (!matches!(self.order, Order::Key)
+                            || (r["account"].as_str()
+                                == Some(&format!("a{:04}", i / self.per_account))
+                                && r["seq"].as_i64() == Some((i % self.per_account) as i64)))
+                }
+            });
             if !good {
                 self.bad_row += 1;
             }
@@ -454,6 +457,13 @@ mod tests {
         assert_ne!(at[0] / 3, at[1] / 3, "the repeat straddles a page boundary");
         assert!(bad.windows(2).all(|w| w[0] < w[1]), "order stays strict");
         assert!(!walk(&bad, 8));
+    }
+
+    #[test]
+    fn a1_rejects_id_offset_by_32_bits() {
+        let value = val_of(0);
+        assert!(walk(&[(value, 1)], 1));
+        assert!(!walk(&[(value, 1 + (1_i64 << 32))], 1));
     }
 
     #[test]

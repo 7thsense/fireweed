@@ -1125,8 +1125,8 @@ impl LogStore for Retrying {
 /// then fails, is retried after the short pause (10 ms), not the idle one
 /// (100 ms), and is answered `durable` once a retry lands. The order is fixed
 /// by observation, not by timing: the first put is held in the store until
-/// the shipper reports the waiter registered, and the pause the failed put
-/// chose is read back from the shipper, so no wall-clock race decides it.
+/// the shipper reports the waiter registered. Every retry pause is read back
+/// from the shipper once the durable request completes.
 #[test]
 fn a_durable_waiter_arriving_during_failing_puts_is_served_by_a_retry() {
     let store = Arc::new(Retrying {
@@ -1154,7 +1154,7 @@ fn a_durable_waiter_arriving_during_failing_puts_is_served_by_a_retry() {
         store.attempts.load(Ordering::SeqCst) >= 1
     });
     let sh = a.shipper(&key()).unwrap();
-    assert_eq!(sh.last_retry_pause(), None, "no put has failed yet");
+    assert!(sh.retry_pauses().is_empty(), "no put has failed yet");
     let r = std::thread::scope(|sc| {
         let w = sc.spawn(|| enqueue(&sa, "d1", keys("d", 1), Some(Durability::Durable)));
         // The waiter is registered (it could not queue a round: one runs)
@@ -1162,11 +1162,6 @@ fn a_durable_waiter_arriving_during_failing_puts_is_served_by_a_retry() {
         wait_for("the durable waiter is registered", &|| sh.waiters() == 1);
         assert_eq!(store.attempts.load(Ordering::SeqCst), 1);
         store.release_first.store(true, Ordering::SeqCst);
-        // The held put fails with the waiter registered: its retry is short.
-        wait_for("the first put has failed", &|| {
-            sh.last_retry_pause().is_some()
-        });
-        assert_eq!(sh.last_retry_pause(), Some(Duration::from_millis(10)));
         w.join().unwrap()
     })
     .unwrap();
@@ -1175,7 +1170,10 @@ fn a_durable_waiter_arriving_during_failing_puts_is_served_by_a_retry() {
         store.attempts.load(Ordering::SeqCst) > 3,
         "the waiter was answered without a retry landing"
     );
-    assert_eq!(sh.last_retry_pause(), Some(Duration::from_millis(10)));
+    assert_eq!(
+        sh.retry_pauses(),
+        vec![Duration::from_millis(10); store.fail_until]
+    );
     let (captured, shipped) = sh.watermarks();
     assert!(shipped >= captured, "{shipped} < {captured}");
 }

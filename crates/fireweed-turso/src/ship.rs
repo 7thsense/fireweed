@@ -751,9 +751,9 @@ struct ShipState {
     /// `Durable` waits (and flushes) in progress: while any, puts do not
     /// wait out `interval`.
     waiters: u32,
-    /// The pause chosen the last time a failed put was queued to retry (for
-    /// tests: it is the observable form of the retry's timing).
-    retry_pause: Option<Duration>,
+    /// Pauses chosen for failed puts, in the order their retries were queued.
+    #[cfg(feature = "probe")]
+    retry_pauses: Vec<Duration>,
     /// When the last put started: puts start at least `interval` apart.
     last_put: Option<Instant>,
     /// A checkpoint's image is being built or stored from the database
@@ -1392,13 +1392,15 @@ impl SpaceShipper {
     }
 
     /// `Durable` waits registered now (for tests).
+    #[cfg(feature = "probe")]
     pub fn waiters(&self) -> u32 {
         self.lock().waiters
     }
 
-    /// The pause the last failed put was queued to retry after (for tests).
-    pub fn last_retry_pause(&self) -> Option<Duration> {
-        self.lock().retry_pause
+    /// The pauses chosen for all failed puts queued to retry (for tests).
+    #[cfg(feature = "probe")]
+    pub fn retry_pauses(&self) -> Vec<Duration> {
+        self.lock().retry_pauses.clone()
     }
 
     /// Stores what is queued, in order, one object per put: consecutive
@@ -1540,7 +1542,8 @@ impl SpaceShipper {
                     // `durable_wait` and report a fenced or recovered
                     // space as merely `Tracked`.
                     let pause = Duration::from_millis(if st.waiters > 0 { 10 } else { 100 });
-                    st.retry_pause = Some(pause);
+                    #[cfg(feature = "probe")]
+                    st.retry_pauses.push(pause);
                     let due = Instant::now() + pause;
                     st.running = false;
                     st.queued = Some(due);

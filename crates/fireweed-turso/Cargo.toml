@@ -28,8 +28,7 @@ tracing = { version = "0.1", default-features = false, features = ["std"], optio
 telemetry = ["dep:tracing"]
 # The S3 log store (`s3::S3LogStore`).
 s3 = ["dep:aws-sdk-s3", "dep:aws-config", "dep:aws-credential-types", "dep:http-body", "dep:bytes", "tokio/rt-multi-thread"]
-# Counts statements that read a whole object table, and reads stored request
-# records: for this crate's tests, which turn it on.
+# Test probes for whole-table reads, stored request records, and shipping retries.
 probe = []
 
 [dev-dependencies]
