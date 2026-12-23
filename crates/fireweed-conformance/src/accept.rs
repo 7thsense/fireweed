@@ -230,6 +230,16 @@ impl Order {
             Order::Val => VAL_HEAD,
         }
     }
+    /// The head of the A1 walk: the fields the verifier checks against the seed.
+    fn walk_head(self) -> &'static str {
+        match self {
+            Order::Key => {
+                "from: items, fields: [id, account, seq, val], order_by: [{field: account}, {field: seq}]"
+            }
+            Order::Id => "from: items, fields: [id, val], order_by: [{field: id}]",
+            Order::Val => VAL_HEAD,
+        }
+    }
     /// The head of a page that walks the order downward.
     fn head_desc(self) -> &'static str {
         match self {
@@ -292,6 +302,67 @@ fn size_env() -> usize {
         .unwrap_or(SIZE)
 }
 
+/// The walk verifier: O(1) state. Each returned row must be the row the seed
+/// wrote for its id (`val_of(id - 1)`, and for the key order the account and
+/// seq of that id), keys must be strictly increasing (so no id repeats), the
+/// count must be `total` and every id in `1..=total`: together exactly the
+/// ids 1..=total, each once, with the seeded values. The revision must be the
+/// first page's on every page.
+struct Walk {
+    order: Order,
+    total: usize,
+    per_account: usize,
+    count: usize,
+    bad_row: usize,
+    bad_order: usize,
+    prev: Option<(String, i64, i64)>,
+    first_rev: Option<i64>,
+    rev_changed: bool,
+}
+
+impl Walk {
+    fn new(order: Order, total: usize, per_account: usize) -> Walk {
+        Walk {
+            order,
+            total,
+            per_account,
+            count: 0,
+            bad_row: 0,
+            bad_order: 0,
+            prev: None,
+            first_rev: None,
+            rev_changed: false,
+        }
+    }
+    fn page(&mut self, rows: &[Value], rev: i64) {
+        if *self.first_rev.get_or_insert(rev) != rev {
+            self.rev_changed = true;
+        }
+        for r in rows {
+            let id = r["id"].as_i64().unwrap();
+            let good = id >= 1 && id as usize <= self.total && {
+                let i = (id - 1) as usize;
+                r["val"].as_i64() == Some(val_of(i))
+                    && (!matches!(self.order, Order::Key)
+                        || (r["account"].as_str() == Some(&format!("a{:04}", i / self.per_account))
+                            && r["seq"].as_i64() == Some((i % self.per_account) as i64)))
+            };
+            if !good {
+                self.bad_row += 1;
+            }
+            let k = self.order.sort_key(r);
+            if self.prev.as_ref().is_some_and(|p| *p >= k) {
+                self.bad_order += 1;
+            }
+            self.prev = Some(k);
+            self.count += 1;
+        }
+    }
+    fn ok(&self) -> bool {
+        self.count == self.total && self.bad_row == 0 && self.bad_order == 0 && !self.rev_changed
+    }
+}
+
 /// A1: walk the whole table in one order.
 fn a1<C: Conn>(c: &mut C, sp: &str) -> bool {
     let total = rows_total();
@@ -301,36 +372,14 @@ fn a1<C: Conn>(c: &mut C, sp: &str) -> bool {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(f64::MAX);
-    // The verifier holds O(1) state, so peak RSS does not carry a per-row
-    // term: strict key order (no repeated position), a running count, every
-    // id in range, and the sum and sum of squares of the ids against the
-    // closed forms for 1..=total (so a repeated id with a missing one shows).
-    let (mut id_sum, mut id_sq) = (0u128, 0u128);
-    let (mut count, mut pages, mut dups, mut bad_order) = (0usize, 0usize, 0usize, 0usize);
-    let mut after = None;
-    let mut prev: Option<(String, i64, i64)> = None;
-    let mut revs = BTreeSet::new();
+    let mut w = Walk::new(order, total, per_account());
+    let (mut pages, mut after) = (0usize, None);
     let t = Instant::now();
     let mut capped = false;
     loop {
-        let (rows, rev) = page(c, sp, &page_doc(order.head(), &after, size));
-        revs.insert(rev);
+        let (rows, rev) = page(c, sp, &page_doc(order.walk_head(), &after, size));
+        w.page(&rows, rev);
         pages += 1;
-        for r in &rows {
-            let id = r["id"].as_i64().unwrap();
-            if id < 1 || id as usize > total {
-                dups += 1;
-            } else {
-                id_sum += id as u128;
-                id_sq += (id as u128) * (id as u128);
-            }
-            let k = order.sort_key(r);
-            if prev.as_ref().is_some_and(|p| *p >= k) {
-                bad_order += 1;
-            }
-            prev = Some(k);
-            count += 1;
-        }
         if let Some(l) = rows.last() {
             after = Some(order.after(l));
         }
@@ -339,7 +388,8 @@ fn a1<C: Conn>(c: &mut C, sp: &str) -> bool {
         }
         if pages % 1000 == 0 {
             say(format!(
-                "A1 progress pages={pages} rows={count} secs={:.0}",
+                "A1 progress pages={pages} rows={} secs={:.0}",
+                w.count,
                 t.elapsed().as_secs_f64()
             ));
         }
@@ -348,22 +398,74 @@ fn a1<C: Conn>(c: &mut C, sp: &str) -> bool {
             break;
         }
     }
-    let t128 = total as u128;
-    let want_sum = t128 * (t128 + 1) / 2;
-    let want_sq = t128 * (t128 + 1) * (2 * t128 + 1) / 6;
-    // Not a per-id set: nonzero when the ids seen are not exactly 1..=total.
-    let missing = usize::from(id_sum != want_sum || id_sq != want_sq);
-    let ok =
-        !capped && count == total && dups == 0 && missing == 0 && bad_order == 0 && revs.len() == 1;
+    let ok = !capped && w.ok();
     say(format!(
-        "A1 {} order=[{}] page_size={size} rows_seen={count} total={total} pages={pages} dup_or_out_of_range={dups} missing={missing} order_violations={bad_order} distinct_revisions={} walk_secs={:.1}{}",
+        "A1 {} order=[{}] page_size={size} rows_seen={} total={total} pages={pages} wrong_rows={} order_violations={} revision_changed={} walk_secs={:.1}{}",
         if ok { "PASS" } else { "FAIL" },
         order.name(),
-        revs.len(),
+        w.count,
+        w.bad_row,
+        w.bad_order,
+        w.rev_changed,
         t.elapsed().as_secs_f64(),
         if capped { " STOPPED_AT_TIME_CAP" } else { "" }
     ));
     ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The walk over the first eight seed values, in pages of three, as the
+    /// engine would serve it: `(val, id)` order.
+    fn seeded(total: usize) -> Vec<(i64, i64)> {
+        let mut v: Vec<(i64, i64)> = (0..total).map(|i| (val_of(i), i as i64 + 1)).collect();
+        v.sort();
+        v
+    }
+
+    fn walk(rows: &[(i64, i64)], total: usize) -> bool {
+        let mut w = Walk::new(Order::Val, total, total);
+        for p in rows.chunks(3) {
+            let page: Vec<Value> = p.iter().map(|&(v, id)| json!({"id": id, "val": v})).collect();
+            w.page(&page, 7);
+        }
+        w.ok()
+    }
+
+    #[test]
+    fn a1_rejects_swapped_ids_keeping_values() {
+        let good = seeded(8);
+        assert!(walk(&good, 8));
+        // Replace ids {1,4,6,7} by {2,3,5,8} at their original value positions:
+        // range, count, both moments and strict order are all kept.
+        let swap = |id: i64| match id {
+            1 => 2,
+            4 => 3,
+            6 => 5,
+            7 => 8,
+            x => x,
+        };
+        let bad: Vec<(i64, i64)> = good.iter().map(|&(v, id)| (v, swap(id))).collect();
+        let ids: Vec<i64> = bad.iter().map(|x| x.1).collect();
+        let at: Vec<usize> = (0..8).filter(|&i| ids[i] == 3).collect();
+        assert_eq!(at.len(), 2, "id 3 repeats");
+        assert_ne!(at[0] / 3, at[1] / 3, "the repeat straddles a page boundary");
+        assert!(bad.windows(2).all(|w| w[0] < w[1]), "order stays strict");
+        assert!(!walk(&bad, 8));
+    }
+
+    #[test]
+    fn a1_rejects_a_changed_revision_without_keeping_them() {
+        let good = seeded(8);
+        let mut w = Walk::new(Order::Val, 8, 8);
+        for (n, p) in good.chunks(3).enumerate() {
+            let page: Vec<Value> = p.iter().map(|&(v, id)| json!({"id": id, "val": v})).collect();
+            w.page(&page, 7 + n as i64);
+        }
+        assert!(!w.ok());
+    }
 }
 
 struct Cost {
