@@ -153,6 +153,11 @@ def outside_triple(line: str, quote: str | None) -> tuple[str, str | None]:
 
 
 PUB_ITEM = re.compile(r'^pub(?=\s)(?!\s*\()')
+RUST_TOKENS = re.compile(r'(?<!\w)b?r(#*)".*?"\1|b?"(?:\\.|[^"\\])*"|\'(?:\\[^\']+|[^\'\\])\'|//.*|([\[\]])')
+
+
+def bracket_delta(line: str) -> int:
+    return sum(1 if match[2] == '[' else -1 for match in RUST_TOKENS.finditer(line) if match[2])
 
 
 def documents_pub(lines: list[str], index: int) -> bool:
@@ -163,8 +168,7 @@ def documents_pub(lines: list[str], index: int) -> bool:
     depth = 0
     for line in map(str.strip, lines[index + 1:]):
         if depth or line.startswith('#['):
-            bare = re.sub(STRINGS, '', line)
-            depth += bare.count('[') - bare.count(']')
+            depth = max(0, depth + bracket_delta(line))
         elif line and not line.startswith('//'):
             return bool(PUB_ITEM.match(line))
     return False

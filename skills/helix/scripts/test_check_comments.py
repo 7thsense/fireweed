@@ -32,6 +32,13 @@ class PublicDocs(unittest.TestCase):
         self.assertEqual(rejected('/// Docs.\n#[cfg_attr(\n    a,\n    doc = "x]"\n)]\npub fn a() {}\n'), set())
         self.assertEqual(rejected('/// Docs.\n#[cfg_attr(\n    doc = "x]"\n)]\npub (crate) fn a() {}\n'), {1})
 
+    def test_bracket_in_line_comment_inside_multiline_attribute_is_ignored(self):
+        self.assertEqual(rejected('/// Docs.\n#[cfg_attr(\n    a, // https://example.com/a] more\n    b\n)]\npub fn a() {}\n'), set())
+
+    def test_bracket_in_raw_string_inside_attribute_is_ignored(self):
+        self.assertEqual(rejected('/// Docs.\n#[doc = r#" say " ] "#]\npub fn a() {}\n'), set())
+        self.assertEqual(rejected('/// Docs.\n#[cfg_attr(\n    a,\n    doc = br#"x]"#\n)]\npub fn a() {}\n'), set())
+
 
 class StringContent(unittest.TestCase):
     def test_hash_inside_triple_quoted_string_is_content(self):
