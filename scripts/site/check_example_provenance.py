@@ -53,14 +53,14 @@ STATEMENTS: dict[str, tuple[set[str], str | None, str | None]] = {
     "renew": ({"queue", "items", "lease", "set", "body", "require_all"}, "queue", "queue"),
     "update": (
         {
-            "target", "where", "ids", "keys", "set", "body", "leased",
-            "limit", "on_limit", "expect", "override_merge",
+            "target", "where", "ids", "keys", "set", "body", "patches", "leased",
+            "limit", "step_by", "on_limit", "expect", "override_merge",
         },
         "target",
         None,
     ),
     "delete": (
-        {"target", "where", "ids", "keys", "leased", "limit", "on_limit", "expect"},
+        {"target", "where", "ids", "keys", "leased", "limit", "step_by", "on_limit", "expect"},
         "target",
         None,
     ),
@@ -200,7 +200,7 @@ def check_program(path: str, p: dict, objects: dict[str, str], reads) -> list[st
 
 def main() -> int:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import render_site  # noqa: E402
+    import render_site
 
     manifest = load_manifest()
     errors: list[str] = []
@@ -238,6 +238,12 @@ def main() -> int:
             else:
                 errors.append(f"manifest: {doc['path']}: unknown kind {kind!r}")
 
+    for rel, raw in render_site.sync_files().items():
+        path = SITE / rel
+        if not path.is_file():
+            errors.append(f"missing synced asset: docs/site/{rel} (run python3 scripts/site/render_site.py)")
+        elif path.read_bytes() != raw:
+            errors.append(f"stale synced asset: docs/site/{rel} (run python3 scripts/site/render_site.py)")
     for page, content in render_site.render_all().items():
         path = SITE / page
         if not path.is_file():

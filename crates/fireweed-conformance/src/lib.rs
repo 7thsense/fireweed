@@ -1,16 +1,6 @@
-//! The shared conformance suite for Fireweed's DSL executors (API-008
-//! §Conformance). Every executor runs the same programs and must give the
-//! same results: PostgreSQL, and the local executor on Turso.
-//!
-//! An executor's test file implements [`Harness`] and [`Conn`] and expands
-//! [`suite!`] with an expression that makes the executor, or `None` to skip
-//! (as the PostgreSQL arm does without a database URL). Each case is its
-//! own `#[test]`, and each test uses its own space.
-//!
-//! The suite runs programs through the backend's [`fireweed_dsl::Executor`],
-//! the interface callers use. A few checks need a view into the backend,
-//! which [`Conn`] gives: the database clock, the stored request record, and
-//! how many statements read a queue's table whole.
+//! The shared conformance suite (API-008 §Conformance): every executor runs the
+//! same programs and must agree. An executor implements [`Harness`] and [`Conn`]
+//! and expands [`suite!`]; a `None` maker skips every case.
 
 #![forbid(unsafe_code)]
 
@@ -33,18 +23,15 @@ pub mod site;
 pub trait Harness: Send + Sync + 'static {
     type Conn: Conn;
     fn connect(&self) -> Self::Conn;
-    /// The durability level a writing program with `durability: durable` (or
-    /// omitted) reaches on this arm.
+    /// The durability a `durable` write — or an omitted one — reaches on this arm.
     fn expected_durable(&self) -> Durability {
         Durability::Durable
     }
 }
 
-/// A connection to an executor, with its own clock setting and its own
-/// single-threaded tokio runtime.
+/// A connection to an executor, with its own clock and single-threaded runtime.
 pub trait Conn: Send + 'static {
     type Executor: Executor;
-    /// The connection's runtime, and the executor its programs run through.
     fn executor(&self) -> (&tokio::runtime::Runtime, &Self::Executor);
 
     fn apply_schema(
@@ -84,20 +71,16 @@ pub trait Conn: Send + 'static {
     fn set_now(&mut self, at: Option<&str>);
     /// A request's stored record, as JSON text.
     fn stored_response(&mut self, tenant: &str, space: &str, request_id: &str) -> Option<String>;
-    /// Statements so far that read the space's queue `work` whole, without
-    /// an index. Only differences are compared.
+    /// Statements so far that read queue `work` whole without an index.
     fn table_scans(&mut self, tenant: &str, space: &str) -> i64;
-    /// Index entries read from queue `work`'s indexes so far, if the backend
-    /// counts them.
+    /// Index entries read from queue `work` so far, if the backend counts them.
     fn index_reads(&mut self, _tenant: &str, _space: &str) -> Option<i64> {
         None
     }
-    /// Refreshes planner statistics for queue `work` before a check of
-    /// index use.
+    /// Refresh planner statistics for queue `work`.
     fn analyze(&mut self, _tenant: &str, _space: &str) {}
 }
 
-/// A runtime for one connection.
 pub fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -107,7 +90,6 @@ pub fn runtime() -> tokio::runtime::Runtime {
 
 pub const TENANT: &str = "t";
 
-/// A fresh space id.
 pub fn space(tag: &str) -> String {
     static N: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
@@ -181,9 +163,8 @@ pub fn try_run<C: Conn>(c: &mut C, sp: &str, doc: &str) -> std::result::Result<R
     c.execute(TENANT, sp, &p)
 }
 
-/// Parses a program. A request id without `issued_at` gets one the first
-/// time it is seen, from the database clock, and the same one after: the
-/// retry rule a caller follows (API-008 §Request ids).
+/// Parses a program. A request id without `issued_at` is stamped with the database
+/// clock's time, remembered per id: the caller's retry rule (API-008 §Request ids).
 pub fn program<C: Conn>(c: &mut C, sp: &str, doc: &str) -> Program {
     static ISSUED: Mutex<BTreeMap<(String, String), String>> = Mutex::new(BTreeMap::new());
     let mut p: Program = from_yaml(doc).unwrap();
@@ -207,8 +188,8 @@ pub fn rows(r: &Response, i: usize) -> Vec<Value> {
     r.results[i].as_array().cloned().unwrap_or_default()
 }
 
-/// Expands to one `#[test]` per conformance case. `$make` is an expression
-/// of type `Option<E>` for a [`Harness`] `E`; `None` skips every case.
+/// One `#[test]` per conformance case. `$make` is an `Option<E>` of a [`Harness`]
+/// `E`; `None` skips every case.
 #[macro_export]
 macro_rules! suite {
     ($(#[$meta:meta])+ $make:expr) => {
@@ -235,14 +216,20 @@ macro_rules! suite {
             replayed_claims_reread_their_items,
             unmet_expectations_can_report_instead_of_rejecting,
             guards_look_up_other_objects_in_the_space,
+            negation_includes_null_comparisons,
             counts_read_an_index,
             expired_requests_are_refused_not_rerun,
             timestamps_are_rfc3339,
             versions_never_repeat_after_reinsert,
             batch_programs_are_independent,
             values_round_trip_by_type,
+            order_by_rejects_non_columns_and_text_sets,
+            order_by_places_nulls_consistently,
             aggregates_and_percentiles,
             body_paths_and_patches,
+            body_timestamp_paths_are_exact,
+            body_timestamp_paths_follow_literal_grammar,
+            invalid_body_timestamps_cannot_match_claims,
             null_patches_keep_the_body,
             patches_apply_in_order,
             sweep_deletes_what_retention_expired,
@@ -261,6 +248,7 @@ macro_rules! suite {
             keyed_table_user_id_and_key_ordered_stepping,
             table_json_column_patches,
             empty_selections_match_no_rows,
+            empty_ids_are_refused,
             site_examples_run_as_their_pages_describe,
             site_create_queue,
             site_enqueue_once,

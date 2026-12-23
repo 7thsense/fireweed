@@ -2,8 +2,8 @@
 id = "fireweed"
 name = "Fireweed"
 tagline = "Queues and tables for durable workflow data, changed by typed programs and UMF actions that run as plain SQL"
-repo = "telepathdata/fireweed"
-summary = "Fireweed is the headless Rust data-plane compiler and executor for Snorri and Cayce (v0.43.0, GitHub main ea0f7f09): space schemas (API-008 YAML/JSON or API-009 UMF umf.tables + fireweed.space) and atomic DSL programs or 7-profile UMF actions (API-010 / ADR-028, incl. PR #74 u32 limit bounds & outbox table) lower directly to index-bounded SQL on PostgreSQL 18 or local NVMe Turso MVCC with S3 conditional-put log shipping."
+repo = "7thsense/fireweed"
+summary = "Fireweed is the headless Rust data-plane compiler and executor for Snorri and Cayce (v0.44.0): space schemas (API-008 YAML/JSON or API-009 UMF umf.tables + fireweed.space) and atomic DSL programs or 7-profile UMF actions (API-010 / ADR-028, incl. PR #74 u32 limit bounds & outbox table) lower directly to index-bounded SQL on PostgreSQL 18 or local NVMe Turso MVCC with S3 conditional-put log shipping, injectable Clock (open_with_clock), and opt-in fireweed::runtime tracing telemetry."
 
 [theme]
 accent = "#0F766E"
@@ -493,19 +493,21 @@ evidence = [
 
 [[element]]
 id = "audit-response-telemetry"
-name = "Response & Telemetry Seam"
-detail = "StatementResult + tracing hook gap"
+name = "Response & Runtime Telemetry"
+detail = "StatementResult + opt-in telemetry"
 kind = "container"
 owner = "fireweed"
 provider = "rust"
-status = "decided"
+status = "built"
 tier = 4
 zone = "tier-sweep-telemetry"
-job = "Decodes typed StatementResult, ActionOutcome, and Durability; runtime tracing/metrics hooks are an identified gap to add."
+job = "Decodes typed StatementResult, ActionOutcome, and Durability; default-off telemetry feature emits anonymous fireweed::runtime tracing events on both executors."
 evidence = [
   { path = "crates/fireweed-dsl/src/doc.rs", contains = "pub fn committed_at_least(&self, minimum: Durability) -> bool" },
   { path = "crates/fireweed-dsl/src/doc.rs", contains = "pub fn statement_result(" },
   { path = "crates/fireweed-umf/src/actions.rs", contains = "pub fn decode_action_response(" },
+  { path = "crates/fireweed-postgres/src/telemetry.rs", contains = "fireweed::runtime" },
+  { path = "crates/fireweed-turso/src/telemetry.rs", contains = "fireweed::runtime" },
 ]
 
 # --- Relations: View 1 (fireweed-overview) ---

@@ -59,6 +59,7 @@ const VIEWPORTS = [
 const SCREENSHOT_ROUTES = [
   { id: "home", path: "/" },
   { id: "why", path: "/why.html" },
+  { id: "architecture", path: "/architecture.html" },
   { id: "concepts", path: "/concepts.html" },
   { id: "get-started", path: "/get-started.html" },
   { id: "performance", path: "/performance.html" },
@@ -70,6 +71,23 @@ const SCREENSHOT_ROUTES = [
   { id: "support", path: "/support.html" },
   { id: "contribute", path: "/contribute.html" },
 ];
+
+const REQUIRED_ANCHORS = {
+  "/architecture.html": [
+    "architecture",
+    "executors",
+    "data-design",
+    "durability-horizons",
+  ],
+  "/api/": [
+    "api-008",
+    "claim-renew-settle",
+    "merge-rules",
+    "api-009",
+    "api-010",
+    "umf-actions",
+  ],
+};
 
 function siteUrl(p) {
   const suffix = p === "/" ? "/" : p;
@@ -312,6 +330,20 @@ async function main() {
     const crawl = await crawlSite(crawlPage);
     report.linkCrawl = crawl;
     if (crawl.broken.length) report.ok = false;
+
+    for (const [routePath, anchors] of Object.entries(REQUIRED_ANCHORS)) {
+      const url = siteUrl(routePath);
+      await crawlPage.goto(url, { waitUntil: "domcontentloaded", timeout: 30_000 });
+      for (const anchorId of anchors) {
+        const count = await crawlPage.locator(`#${anchorId}`).count();
+        if (count !== 1) {
+          report.ok = false;
+          report.layoutIssues.push(
+            `anchor #${anchorId} on ${routePath}: expected 1 element, found ${count}`
+          );
+        }
+      }
+    }
     await crawlContext.close();
   } finally {
     await browser.close();

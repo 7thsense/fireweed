@@ -3,8 +3,8 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="description" content="Interactive Fireweed API-008 DSL contract: schemas, programs, statements, durability tiers, rejections and limits." />
-    <title>DSL reference — Fireweed</title>
+    <meta name="description" content="Interactive Fireweed API-008 DSL contract, claim/renew/settle fencing, monotonic merge rules, API-009 UMF space schemas, API-010 UMF actions, and JSON Schema viewer." />
+    <title>DSL &amp; UMF reference — Fireweed</title>
     <link rel="stylesheet" href="../assets/site.css" />
   </head>
   <body>
@@ -23,6 +23,7 @@
         <nav class="site-nav" aria-label="Primary">
         <a href="../index.html">Home</a>
         <a href="../why.html">Why</a>
+        <a href="../architecture.html">Architecture</a>
         <a href="../concepts.html">Concepts</a>
         <a href="../get-started.html">Get started</a>
         <a href="../examples/index.html">Examples</a>
@@ -33,34 +34,53 @@
       </header>
       <main>
 
-        <div class="page-intro">
-          <h2>Interactive DSL contract</h2>
+        <div class="page-intro" id="api-008">
+          <h2>Interactive DSL &amp; UMF contracts</h2>
           <p>
             Backend-agnostic reference for Fireweed schemas, programs, statements,
-            durability tiers and limits. The normative specification is
-            <a href="https://github.com/7thsense/fireweed/blob/main/docs/helix/02-design/contracts/API-008-data-plane-dsl.md">API-008 (v1)</a>;
-            for the Rust <code>Executor</code> trait and typed results, see
-            <a href="rust.html">Rust crates</a>.
+            lease fencing, merge rules, durability tiers, runtime telemetry, and
+            UMF contracts (<a href="https://github.com/7thsense/fireweed/blob/main/docs/helix/02-design/contracts/API-008-data-plane-dsl.md">API-008 v1</a>,
+            <a href="https://github.com/7thsense/fireweed/blob/main/docs/helix/02-design/contracts/API-009-umf-space-documents.md">API-009</a>, <a href="https://github.com/7thsense/fireweed/blob/main/docs/helix/02-design/contracts/API-010-umf-actions-qualification.md">API-010</a>,
+            <a href="https://github.com/7thsense/fireweed/blob/main/docs/helix/02-design/adr/ADR-028-umf-native-actions-dsl.md">ADR-028</a>). For the Rust <code>Executor</code>
+            trait, host facade, and <code>fireweed-umf</code> APIs, see
+            <a href="rust.html">Rust crates</a>; for physical layouts and scaling
+            envelopes, see <a href="../architecture.html">Architecture</a>.
           </p>
         </div>
 
         <div class="callout">
-          <p><strong>Contract revision (v0.43.0):</strong> Implemented across fireweed-dsl, fireweed-postgres, fireweed-turso, and fireweed-umf through v0.43.0 (see CHANGELOG.md): keyed tables may declare a user field named id (stored as f_id, shadowing the internal row id in DSL expressions); stepped update/delete supports step_by: id | key and returns last_key; Update.patches generalizes JSON patching to any declared json column on keyed tables and queues; and fireweed-umf qualifies the seven portable umf.actions.* profiles, lowering them to API-008 programs through fireweed_umf::actions (ADR-028, API-010).</p>
+          <p><strong>Contract revision (v0.44.0):</strong> Implemented across fireweed, fireweed-dsl, fireweed-postgres, fireweed-turso, and fireweed-umf through v0.44.0 (see CHANGELOG.md): keyed tables may declare a user field named id (stored as f_id, shadowing internal row id); stepped update/delete supports step_by: id | key returning last_key; Update.patches generalizes JSON patching to any declared json column; insert supports on_conflict: merge with CAP_MERGE_RULES; fireweed::open_with_clock injects a shared per-transaction Clock; default-off telemetry emits anonymous fireweed::runtime tracing events; and fireweed-umf qualifies all seven portable umf.actions.* profiles plus FireweedActionProgram (ADR-028, API-010), with strict 0..=u32::MAX limit validation and outbox staging.</p>
         </div>
 
         <nav class="api-jump" aria-label="Contract sections">
-          <a href="#lifecycle">Lifecycle</a>
+          <a href="#api-008">API-008</a>
+          <a href="#claim-renew-settle">Claim / Renew / Settle</a>
           <a href="#statements">Statements (11)</a>
-          <a href="#durability">NVMe &amp; S3 Durability</a>
+          <a href="#merge-rules">Merge Rules</a>
+          <a href="#durability">Durability</a>
           <a href="#expressions">Expressions</a>
           <a href="#schema">Schema &amp; Types</a>
-          <a href="#program">Program Envelope</a>
-          <a href="#errors">Rejections &amp; Errors</a>
+          <a href="#program">Program</a>
+          <a href="#errors">Errors</a>
+          <a href="#telemetry">Telemetry</a>
           <a href="#limits">Limits</a>
+          <a href="#api-009">API-009</a>
+          <a href="#api-010">API-010</a>
+          <a href="#umf-actions">UMF Schemas</a>
         </nav>
 
-        <section class="api-section" id="lifecycle">
-          <h2>Queue item lifecycle</h2>
+        <section class="api-section" id="claim-renew-settle">
+          <h2>Lease &amp; dispatch contract (<code>claim</code>, <code>renew</code>, <code>settle</code>)</h2>
+          <div class="prose">
+            <p>
+              Queue items are leased with token and version fencing rather than
+              wall-clock ordering. Every <code>claim</code> returns a fresh
+              random <code>token</code> and bumped <code>version</code>; only
+              <code>claim</code>, <code>renew</code>, and <code>settle</code>
+              modify lease columns.
+            </p>
+          </div>
+          <div id="lifecycle">
         <div class="lifecycle-wrap">
           <div class="diagram">
             <svg class="lifecycle-svg" viewBox="0 0 880 225" role="img" aria-label="Queue item lifecycle: pending, leased, complete, and failed states with clickable statement transitions">
@@ -143,7 +163,44 @@
             only materializes state and removes expired rows.
           </p>
         </div>
-
+</div>
+          <div class="grid-3">
+            <article class="card card-body">
+              <h3><code>claim</code> (<code>SKIP LOCKED</code>)</h3>
+              <p>
+                Leases up to <code>1,000</code> due items in
+                <code>(due_at, priority, id)</code> order from the partial claim
+                index, skipping locked rows without waiting and paused queues
+                via <code>fw_queue_state</code>. Supports <code>eligible_at</code>
+                and pure <code>not exists</code> suppression/dedupe exclusions.
+                May omit <code>request_id</code> at <code>tracked</code>.
+              </p>
+            </article>
+            <article class="card card-body">
+              <h3>Unified <code>renew</code> (D71)</h3>
+              <p>
+                Fences up to <code>1,000</code> items by <code>(id, token)</code>
+                and optional <code>version</code>, with per-item
+                <code>params</code>. Omitting <code>lease</code> preserves
+                <code>due_at</code> and avoids claim-index rewrites (PG HOT
+                update via <code>fillfactor = 80</code>). Returns each applied
+                item's new <code>version</code>. Requires <code>request_id</code>
+                when setting fields or patching <code>body</code>.
+              </p>
+            </article>
+            <article class="card card-body">
+              <h3><code>settle</code> &amp; at-most-once</h3>
+              <p>
+                Ends up to <code>1,000</code> leases as <code>complete</code>,
+                <code>fail</code>, <code>retry</code> (charges attempt; fails at
+                <code>max_attempts</code>), or <code>release</code> (refunds
+                attempt with optional <code>after</code>). Before side effects,
+                confirm all three: item is <code>Applied</code>,
+                <code>committed_at_least(Durability::Durable)</code> is true,
+                and the lease is still active (or set <code>require_all: true</code>).
+              </p>
+            </article>
+          </div>
         </section>
 
         <section class="api-section" id="statements" data-stmt-explorer>
@@ -850,6 +907,46 @@
           <p class="api-empty" data-stmt-empty hidden>No statements match that filter.</p>
         </section>
 
+        <section class="api-section" id="merge-rules">
+          <h2>Monotonic merge rules &amp; conflict convergence</h2>
+          <div class="prose">
+            <p>
+              Keyed table fields may declare monotonic merge rules so replicated
+              or out-of-order state (such as Cayce D54 suppression mirrors) never
+              regresses. Both executors register <code>CAP_MERGE_RULES</code>
+              (<code>"merge_rules"</code>) for <code>umf.actions.merge/1</code>
+              (<code>CONTRACT-917</code>).
+            </p>
+          </div>
+          <div class="table-wrap"><table class="data">
+            <thead>
+              <tr><th>Construct</th><th>Applies to</th><th>Semantics</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>merge: add_only</code></td>
+                <td>Table <code>text_set</code> fields</td>
+                <td>Existing elements cannot be removed; conflicting merges compute set union in code-point order.</td>
+              </tr>
+              <tr>
+                <td><code>merge: non_decreasing</code></td>
+                <td>Table <code>int</code>, <code>float</code>, <code>timestamp</code> fields</td>
+                <td>Values may stay equal or increase; conflicting merges compute <code>greatest(existing, incoming)</code>.</td>
+              </tr>
+              <tr>
+                <td><code>insert ... on_conflict: merge</code></td>
+                <td>Keyed tables (up to 1,000 rows/stmt)</td>
+                <td>Merges conflicting live rows monotonically (<code>add_only</code> union, <code>non_decreasing</code> max, plain fields updated only when monotonic rules hold) without raising <code>merge_violation</code>.</td>
+              </tr>
+              <tr>
+                <td><code>update</code> / <code>on_conflict: update</code></td>
+                <td>Keyed tables</td>
+                <td>Enforces declared merge rules strictly, rejecting the transaction with <code>merge_violation</code> unless <code>override_merge: true</code> is explicitly set (for example, lifting a suppression).</td>
+              </tr>
+            </tbody>
+          </table></div>
+        </section>
+
         <section class="api-section" id="durability">
           <h2>Durability &amp; throughput (NVMe vs. S3)</h2>
           <div class="prose">
@@ -1003,6 +1100,721 @@
             <thead><tr><th>Limit</th><th>Value</th></tr></thead>
             <tbody><tr><td>Statements per program</td><td><code>64</code></td></tr><tr><td>Rows per insert; items per settle or renew</td><td><code>1,000</code></td></tr><tr><td>Items per claim</td><td><code>1,000</code></td></tr><tr><td>update and delete limit</td><td><code>10,000 (default 1,000)</code></td></tr><tr><td>select limit</td><td><code>10,000</code></td></tr><tr><td>Values per in predicate</td><td><code>1,000</code></td></tr><tr><td>Program size (canonical JSON)</td><td><code>8 MiB</code></td></tr><tr><td>Programs per execute_batch</td><td><code>64</code></td></tr><tr><td>Statement timeout</td><td><code>5 s</code></td></tr></tbody>
           </table></div>
+        </section>
+
+        <section class="api-section" id="api-009">
+          <h2>API-009: UMF space documents (<code>fireweed.space</code>)</h2>
+          <div class="prose">
+            <p>
+              <a href="https://github.com/7thsense/fireweed/blob/main/docs/helix/02-design/contracts/API-009-umf-space-documents.md">API-009</a> represents a Fireweed space schema
+              as a canonical UMF core 0.10.0 document pairing
+              <code>umf.tables</code> (profile <code>postgresql18/0.1</code>)
+              with the Fireweed-owned <code>fireweed.space</code>
+              (<code>0.1.0</code>) host extension. Both
+              <code>fireweed-postgres</code> and UMF's DDL compiler emit
+              identical columns (<code>COLLATE "C"</code>), partial predicates,
+              and <code>fillfactor = 80</code> storage parameters.
+            </p>
+          </div>
+          <div class="table-wrap"><table class="data">
+            <thead><tr><th><code>fireweed_umf</code> item</th><th>Contract role</th></tr></thead>
+            <tbody>
+              <tr><td><code>resources()</code></td><td>Registers both <code>fireweed.space</code> (<code>0.1.0</code>) and <code>fireweed.actions</code> (<code>0.1.0</code>) on UMF 0.10.18 release resources (JSON-LD/RDF adapters disabled).</td></tr>
+              <tr><td><code>export(schema, names)</code></td><td>Exports an API-008 <code>Schema</code> to its canonical UMF document; keyed tables declaring user field <code>id</code> map internal row identity to <code>&lt;object&gt;.fw_id</code> (SQL <code>id</code>) and user <code>id</code> to SQL <code>f_id</code>.</td></tr>
+              <tr><td><code>load(resources, text)</code></td><td>Validates with <code>Semantics</code>, runs <code>fireweed_dsl::check::schema</code>, and refuses non-canonical physical overrides with <code>FIREWEED_NOT_CANONICAL</code>.</td></tr>
+              <tr><td><code>derive(document)</code></td><td>Derives an API-008 <code>Schema</code> from a UMF document without full canonicality checks.</td></tr>
+              <tr><td><code>deployment(resources, loaded, config)</code></td><td>Emits UMF's PostgreSQL 18 deployment bundle with <code>independentExtensions: [fireweed.space 0.1.0]</code>, domain checks, and batch-role RLS.</td></tr>
+            </tbody>
+          </table></div>
+        </section>
+
+        <section class="api-section" id="api-010">
+          <h2>API-010: UMF transactional actions qualification (<code>umf.actions.*</code>)</h2>
+          <div class="prose">
+            <p>
+              Under <a href="https://github.com/7thsense/fireweed/blob/main/docs/helix/02-design/adr/ADR-028-umf-native-actions-dsl.md">ADR-028</a> and
+              <a href="https://github.com/7thsense/fireweed/blob/main/docs/helix/02-design/contracts/API-010-umf-actions-qualification.md">API-010</a>, <code>fireweed_umf::actions</code>
+              deserializes UMF core action payloads directly into typed Rust IR
+              (<code>umf_codegen::actions::ir</code>) with zero UTF-16
+              <code>Value</code> traversal on the hot path, lowering all seven
+              portable profiles plus <code>FireweedActionProgram</code> into one
+              API-008 transaction.
+            </p>
+          </div>
+          <div class="table-wrap"><table class="data">
+            <thead><tr><th>Portable UMF profile</th><th>Contract</th><th>API-008 / executor mechanism</th></tr></thead>
+            <tbody><tr><td><code>umf.actions.tx/2</code></td><td><code>CONTRACT-911</code></td><td>Program.request_id + issued_at (SHA-256), +5m future-skew check, RequestIdConflict, monotonic horizon + RequestExpired, recorded rejection replay, Expect.on_unmet: Report</td></tr><tr><td><code>umf.actions.sets/1</code></td><td><code>CONTRACT-912</code></td><td>Indexed where predicates, Update/Delete with step_by: key, key-order cursor past last_key, limit 1..=1000 enforced by validate_sets_effect</td></tr><tr><td><code>umf.actions.emit/1</code></td><td><code>CONTRACT-913</code></td><td>Statement::Insert into OUTBOX_TABLE (&quot;outbox&quot;) keyed by derive_emit_message_id(caller_key, ordinal), rolled back atomically with writes on rejection</td></tr><tr><td><code>umf.actions.insert/1</code></td><td><code>CONTRACT-914</code></td><td>Statement::Insert with on_conflict: reject | skip | update | merge</td></tr><tr><td><code>umf.actions.read/1</code></td><td><code>CONTRACT-915</code></td><td>Statement::Select, versioned Statement::Read, and indexed Pred::Exists semi-join lookups</td></tr><tr><td><code>umf.actions.patch/1</code></td><td><code>CONTRACT-916</code></td><td>Statement::Update with Update.patches (set, remove, append + keep_last, replace) on declared json fields</td></tr><tr><td><code>umf.actions.merge/1</code></td><td><code>CONTRACT-917</code></td><td>Table field MergeRule (add_only, non_decreasing), OnConflict::Merge, override_merge, merge_violation, CAP_MERGE_RULES</td></tr></tbody>
+          </table></div>
+          <div class="prose"><h3>Executor capability profiles &amp; admission</h3></div>
+          <div class="table-wrap"><table class="data">
+            <thead><tr><th>Capability</th><th><code>pg_capabilities</code> (PostgreSQL 18)</th><th><code>turso_capabilities</code> (Turso MVCC)</th></tr></thead>
+            <tbody><tr><td><code>isolation</code></td><td>ReadCommitted</td><td>Serializable (single local writer per space)</td></tr><tr><td><code>evaluation</code></td><td>InDatabase</td><td>InDatabase</td></tr><tr><td><code>predicate_protection</code></td><td>MatchedRows</td><td>Predicate</td></tr><tr><td><code>profiles</code></td><td>All 7 portable umf.actions.* profiles</td><td>All 7 portable umf.actions.* profiles</td></tr><tr><td><code>capabilities</code></td><td>transactional_emit, on_limit_step, merge_rules</td><td>transactional_emit, on_limit_step, merge_rules</td></tr><tr><td><code>future_skew_ms</code></td><td>300000 (5 minutes)</td><td>300000 (5 minutes)</td></tr><tr><td><code>supports_step</code></td><td>true</td><td>true</td></tr></tbody>
+          </table></div>
+          <div class="prose"><h3>Public <code>fireweed_umf::actions</code> bridge</h3></div>
+          <div class="table-wrap"><table class="data">
+            <thead><tr><th>Function</th><th>Role</th></tr></thead>
+            <tbody><tr><td><code>schema_from_record_decls(records, reads, indexed_fields, retention_ms, include_outbox)</code></td><td>Compiles typed RecordDecl (merge rules, user id -&gt; f_id) and ReadDecl into an API-008 Schema with optional outbox table (JSON wrappers: schema_from_records_with_reads, schema_from_records).</td></tr><tr><td><code>action_requirements(doc) / action_requirements_for_docs(...)</code></td><td>Derives umf.actions.tx/2 ActionRequirements from JSON or typed ActionDoc inputs.</td></tr><tr><td><code>check_admission(capabilities, requirements)</code></td><td>Delegates to umf_codegen::actions::tx_v2::check_executor_admission; refuses Serializable/Predicate on PG and ExternalSnapshot on both.</td></tr><tr><td><code>lower_action_doc(schema, action, invoke)</code></td><td>Lowers typed ActionDoc + InvokeRequest directly into one API-008 Program (JSON wrapper lower_action enforces 0..=u32::MAX limits on bounded set/delete).</td></tr><tr><td><code>lower_fireweed_action(schema, program, invoke)</code></td><td>Lowers FireweedActionProgram combining portable umf.actions.* effects (FireweedEffect::Portable) with Fireweed queue effects (claim, settle, renew, pause, resume) and Durability.</td></tr><tr><td><code>decode_action_response(lowering, response)</code></td><td>Decodes executor Response into ActionOutcome (committed/rejected, replayed, per-effect StepOutcome from last_key, emitted_message_ids, met reports, rows).</td></tr></tbody>
+          </table></div>
+          <div class="callout warn">
+            <p>
+              <strong>Limit &amp; projection boundaries:</strong>
+              <code>lower_action</code> refuses non-integer or out-of-range
+              <code>limit</code> values outside <code>0..=u32::MAX</code>;
+              where-addressed <code>umf.actions.sets/1</code> <code>set</code> /
+              <code>delete</code> effects cap <code>limit</code> at
+              <code>1..=1000</code> (stricter than API-008's direct
+              <code>MAX_UPDATE = 10_000</code>). In
+              <code>fireweed.actions</code> (<code>0.1.0</code>),
+              <code>queue_policy</code> (<code>leased</code>,
+              <code>step_by</code>) is declared in the package schema but not
+              yet wired into <code>lower_fireweed_action</code>, and exact
+              <code>percentiles</code> aggregates remain a direct API-008
+              <code>select</code> feature.
+            </p>
+          </div>
+        </section>
+
+        <section class="api-section" id="umf-actions">
+          <h2>Machine-readable UMF JSON Schemas (<code>fireweed.actions</code> &amp; <code>fireweed.space</code>)</h2>
+          <div class="prose">
+            <p>
+              Fireweed is a headless Rust library and JSON-lines CLI with no
+              HTTP/OpenAPI server surface on <code>main</code>. Its
+              machine-readable wire and extension contracts are API-008
+              YAML/JSON and the two JSON Schema 2020-12 UMF extension packages
+              rendered live from <code>crates/fireweed-umf/schemas/</code>
+              below.
+            </p>
+          </div>
+          <div class="stmt-card" data-tabgroup>
+            <div class="api-tabs" role="tablist" aria-label="UMF JSON Schema viewer">
+              <button class="api-tab" type="button" role="tab" aria-selected="true" aria-controls="schema-actions-defs"><code>fireweed.actions</code> (0.1.0) definitions</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="schema-actions-raw"><code>fireweed.actions</code> JSON Schema</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="schema-space-defs"><code>fireweed.space</code> (0.1.0) definitions</button>
+              <button class="api-tab" type="button" role="tab" aria-selected="false" aria-controls="schema-space-raw"><code>fireweed.space</code> JSON Schema</button>
+            </div>
+            <div class="api-panel" id="schema-actions-defs" role="tabpanel">
+              <div class="schema-viewer-meta">
+                <span><code>$id: urn:fireweed:actions:0.1.0</code> · UMF core <code>0.10.0</code></span>
+                <a href="schemas/fireweed-actions-0.1.0.package.json">Download package JSON →</a>
+              </div>
+              <div class="table-wrap"><table class="data"><thead><tr><th><code>$defs</code> entry</th><th>Required</th><th>Properties / pattern</th><th>Constraints</th></tr></thead><tbody><tr><td><code>identifier</code></td><td>—</td><td><code>^[a-z][a-z0-9_]{0,47}$</code></td><td>—</td></tr><tr><td><code>duration</code></td><td>—</td><td>oneOf (integer, string)</td><td>—</td></tr><tr><td><code>paramRef</code></td><td><code>param</code></td><td><code>param</code></td><td>—</td></tr><tr><td><code>leaseItem</code></td><td><code>id</code>, <code>token</code></td><td><code>id</code>, <code>token</code>, <code>version</code>, <code>params</code></td><td>—</td></tr><tr><td><code>setMap</code></td><td>—</td><td><code>object</code></td><td>—</td></tr><tr><td><code>bodyPatches</code></td><td>—</td><td><code>array</code></td><td>—</td></tr><tr><td><code>program_options</code></td><td><code>kind</code></td><td><code>kind</code>, <code>durability</code></td><td>durability: fire_and_forget | tracked | durable</td></tr><tr><td><code>claim</code></td><td><code>kind</code>, <code>queue</code>, <code>limit</code>, <code>lease</code>, <code>worker</code></td><td><code>kind</code>, <code>queue</code>, <code>limit</code>, <code>lease</code>, <code>worker</code>, <code>where</code>, <code>eligible_at</code></td><td>limit: 1..=1000</td></tr><tr><td><code>settle</code></td><td><code>kind</code>, <code>queue</code>, <code>outcome</code>, <code>items</code></td><td><code>kind</code>, <code>queue</code>, <code>outcome</code>, <code>items</code>, <code>after</code>, <code>set</code>, <code>body</code>, <code>require_all</code></td><td>items: 1..=1000; outcomes: complete | fail | retry | release</td></tr><tr><td><code>renew</code></td><td><code>kind</code>, <code>queue</code>, <code>items</code></td><td><code>kind</code>, <code>queue</code>, <code>items</code>, <code>lease</code>, <code>set</code>, <code>body</code>, <code>require_all</code></td><td>at least one of: lease | set | body; items: 1..=1000</td></tr><tr><td><code>pause</code></td><td><code>kind</code>, <code>queue</code></td><td><code>kind</code>, <code>queue</code></td><td>—</td></tr><tr><td><code>resume</code></td><td><code>kind</code>, <code>queue</code></td><td><code>kind</code>, <code>queue</code></td><td>—</td></tr><tr><td><code>queue_policy</code></td><td><code>kind</code></td><td><code>kind</code>, <code>leased</code>, <code>step_by</code></td><td>leased: skip | preserve | break | any; step_by: id | key</td></tr></tbody></table></div>
+            </div>
+            <div class="api-panel schema-raw" id="schema-actions-raw" role="tabpanel">
+              <div class="schema-viewer-meta">
+                <span>Source: <code>crates/fireweed-umf/schemas/fireweed-actions-0.1.0.package.json</code></span>
+                <a href="schemas/fireweed-actions-0.1.0.package.json">Raw JSON →</a>
+              </div>
+              <div class="code-block">
+  <div class="label"><span>fireweed-actions-0.1.0.package.json</span><span>json</span></div>
+  <pre><code>{
+  &quot;id&quot;: &quot;fireweed.actions&quot;,
+  &quot;version&quot;: &quot;0.1.0&quot;,
+  &quot;coreVersion&quot;: &quot;0.10.0&quot;,
+  &quot;description&quot;: &quot;Fireweed-specific action declarations and options extending portable umf.actions.* profiles: queue lifecycle, leasing, durability tiers, and row-id stepping&quot;,
+  &quot;schema&quot;: {
+    &quot;$schema&quot;: &quot;https://json-schema.org/draft/2020-12/schema&quot;,
+    &quot;$id&quot;: &quot;urn:fireweed:actions:0.1.0&quot;,
+    &quot;title&quot;: &quot;Fireweed action extension payloads for a UMF core 0.10 document&quot;,
+    &quot;oneOf&quot;: [
+      {
+        &quot;$ref&quot;: &quot;#/$defs/program_options&quot;
+      },
+      {
+        &quot;$ref&quot;: &quot;#/$defs/claim&quot;
+      },
+      {
+        &quot;$ref&quot;: &quot;#/$defs/settle&quot;
+      },
+      {
+        &quot;$ref&quot;: &quot;#/$defs/renew&quot;
+      },
+      {
+        &quot;$ref&quot;: &quot;#/$defs/pause&quot;
+      },
+      {
+        &quot;$ref&quot;: &quot;#/$defs/resume&quot;
+      },
+      {
+        &quot;$ref&quot;: &quot;#/$defs/queue_policy&quot;
+      }
+    ],
+    &quot;$defs&quot;: {
+      &quot;identifier&quot;: {
+        &quot;type&quot;: &quot;string&quot;,
+        &quot;pattern&quot;: &quot;^[a-z][a-z0-9_]{0,47}$&quot;
+      },
+      &quot;duration&quot;: {
+        &quot;oneOf&quot;: [
+          {
+            &quot;type&quot;: &quot;integer&quot;,
+            &quot;minimum&quot;: 0
+          },
+          {
+            &quot;type&quot;: &quot;string&quot;,
+            &quot;pattern&quot;: &quot;^[0-9]+(ms|s|m|h|d)$&quot;
+          }
+        ]
+      },
+      &quot;paramRef&quot;: {
+        &quot;type&quot;: &quot;object&quot;,
+        &quot;additionalProperties&quot;: false,
+        &quot;required&quot;: [
+          &quot;param&quot;
+        ],
+        &quot;properties&quot;: {
+          &quot;param&quot;: {
+            &quot;$ref&quot;: &quot;#/$defs/identifier&quot;
+          }
+        }
+      },
+      &quot;leaseItem&quot;: {
+        &quot;type&quot;: &quot;object&quot;,
+        &quot;additionalProperties&quot;: false,
+        &quot;required&quot;: [
+          &quot;id&quot;,
+          &quot;token&quot;
+        ],
+        &quot;properties&quot;: {
+          &quot;id&quot;: {
+            &quot;oneOf&quot;: [
+              {
+                &quot;type&quot;: &quot;integer&quot;,
+                &quot;minimum&quot;: 1
+              },
+              {
+                &quot;$ref&quot;: &quot;#/$defs/paramRef&quot;
+              }
+            ]
+          },
+          &quot;token&quot;: {
+            &quot;oneOf&quot;: [
+              {
+                &quot;type&quot;: &quot;string&quot;,
+                &quot;minLength&quot;: 1
+              },
+              {
+                &quot;$ref&quot;: &quot;#/$defs/paramRef&quot;
+              }
+            ]
+          },
+          &quot;version&quot;: {
+            &quot;oneOf&quot;: [
+              {
+                &quot;type&quot;: &quot;integer&quot;,
+                &quot;minimum&quot;: 1
+              },
+              {
+                &quot;$ref&quot;: &quot;#/$defs/paramRef&quot;
+              }
+            ]
+          },
+          &quot;params&quot;: {
+            &quot;type&quot;: &quot;object&quot;,
+            &quot;propertyNames&quot;: {
+              &quot;$ref&quot;: &quot;#/$defs/identifier&quot;
+            }
+          }
+        }
+      },
+      &quot;setMap&quot;: {
+        &quot;type&quot;: &quot;object&quot;,
+        &quot;propertyNames&quot;: {
+          &quot;$ref&quot;: &quot;#/$defs/identifier&quot;
+        }
+      },
+      &quot;bodyPatches&quot;: {
+        &quot;type&quot;: &quot;array&quot;,
+        &quot;items&quot;: {
+          &quot;type&quot;: &quot;object&quot;,
+          &quot;description&quot;: &quot;A JSON body patch operation (umf.actions.patch/1); validated against the queue by the host&quot;
+        }
+      },
+      &quot;program_options&quot;: {
+        &quot;type&quot;: &quot;object&quot;,
+        &quot;additionalProperties&quot;: false,
+        &quot;required&quot;: [
+          &quot;kind&quot;
+        ],
+        &quot;properties&quot;: {
+          &quot;kind&quot;: {
+            &quot;const&quot;: &quot;program_options&quot;
+          },
+          &quot;durability&quot;: {
+            &quot;enum&quot;: [
+              &quot;fire_and_forget&quot;,
+              &quot;tracked&quot;,
+              &quot;durable&quot;
+            ]
+          }
+        }
+      },
+      &quot;claim&quot;: {
+        &quot;type&quot;: &quot;object&quot;,
+        &quot;additionalProperties&quot;: false,
+        &quot;required&quot;: [
+          &quot;kind&quot;,
+          &quot;queue&quot;,
+          &quot;limit&quot;,
+          &quot;lease&quot;,
+          &quot;worker&quot;
+        ],
+        &quot;properties&quot;: {
+          &quot;kind&quot;: {
+            &quot;const&quot;: &quot;claim&quot;
+          },
+          &quot;queue&quot;: {
+            &quot;$ref&quot;: &quot;#/$defs/identifier&quot;
+          },
+          &quot;limit&quot;: {
+            &quot;type&quot;: &quot;integer&quot;,
+            &quot;minimum&quot;: 1,
+            &quot;maximum&quot;: 1000
+          },
+          &quot;lease&quot;: {
+            &quot;$ref&quot;: &quot;#/$defs/duration&quot;
+          },
+          &quot;worker&quot;: {
+            &quot;oneOf&quot;: [
+              {
+                &quot;type&quot;: &quot;string&quot;,
+                &quot;minLength&quot;: 1
+              },
+              {
+                &quot;$ref&quot;: &quot;#/$defs/paramRef&quot;
+              }
+            ]
+          },
+          &quot;where&quot;: {
+            &quot;type&quot;: &quot;object&quot;,
+            &quot;description&quot;: &quot;An indexed predicate (umf.actions.sets/1) or pure not-exists exclusion; validated against the queue by the host&quot;
+          },
+          &quot;eligible_at&quot;: {
+            &quot;oneOf&quot;: [
+              {
+                &quot;type&quot;: &quot;string&quot;,
+                &quot;minLength&quot;: 1
+              },
+              {
+                &quot;$ref&quot;: &quot;#/$defs/paramRef&quot;
+              }
+            ]
+          }
+        }
+      },
+      &quot;settle&quot;: {
+        &quot;type&quot;: &quot;object&quot;,
+        &quot;additionalProperties&quot;: false,
+        &quot;required&quot;: [
+          &quot;kind&quot;,
+          &quot;queue&quot;,
+          &quot;outcome&quot;,
+          &quot;items&quot;
+        ],
+        &quot;properties&quot;: {
+          &quot;kind&quot;: {
+            &quot;const&quot;: &quot;settle&quot;
+          },
+          &quot;queue&quot;: {
+            &quot;$ref&quot;: &quot;#/$defs/identifier&quot;
+          },
+          &quot;outcome&quot;: {
+            &quot;enum&quot;: [
+              &quot;complete&quot;,
+              &quot;fail&quot;,
+              &quot;retry&quot;,
+              &quot;release&quot;
+            ]
+          },
+          &quot;items&quot;: {
+            &quot;type&quot;: &quot;array&quot;,
+            &quot;minItems&quot;: 1,
+            &quot;maxItems&quot;: 1000,
+            &quot;items&quot;: {
+              &quot;$ref&quot;: &quot;#/$defs/leaseItem&quot;
+            }
+          },
+          &quot;after&quot;: {
+            &quot;$ref&quot;: &quot;#/$defs/duration&quot;
+          },
+          &quot;set&quot;: {
+            &quot;$ref&quot;: &quot;#/$defs/setMap&quot;
+          },
+          &quot;body&quot;: {
+            &quot;$ref&quot;: &quot;#/$defs/bodyPatches&quot;
+          },
+          &quot;require_all&quot;: {
+            &quot;type&quot;: &quot;boolean&quot;
+          }
+        }
+      },
+      &quot;renew&quot;: {
+        &quot;type&quot;: &quot;object&quot;,
+        &quot;additionalProperties&quot;: false,
+        &quot;required&quot;: [
+          &quot;kind&quot;,
+          &quot;queue&quot;,
+          &quot;items&quot;
+        ],
+        &quot;anyOf&quot;: [
+          {
+            &quot;required&quot;: [
+              &quot;lease&quot;
+            ]
+          },
+          {
+            &quot;required&quot;: [
+              &quot;set&quot;
+            ]
+          },
+          {
+            &quot;required&quot;: [
+              &quot;body&quot;
+            ]
+          }
+        ],
+        &quot;properties&quot;: {
+          &quot;kind&quot;: {
+            &quot;const&quot;: &quot;renew&quot;
+          },
+          &quot;queue&quot;: {
+            &quot;$ref&quot;: &quot;#/$defs/identifier&quot;
+          },
+          &quot;items&quot;: {
+            &quot;type&quot;: &quot;array&quot;,
+            &quot;minItems&quot;: 1,
+            &quot;maxItems&quot;: 1000,
+            &quot;items&quot;: {
+              &quot;$ref&quot;: &quot;#/$defs/leaseItem&quot;
+            }
+          },
+          &quot;lease&quot;: {
+            &quot;$ref&quot;: &quot;#/$defs/duration&quot;
+          },
+          &quot;set&quot;: {
+            &quot;$ref&quot;: &quot;#/$defs/setMap&quot;
+          },
+          &quot;body&quot;: {
+            &quot;$ref&quot;: &quot;#/$defs/bodyPatches&quot;
+          },
+          &quot;require_all&quot;: {
+            &quot;type&quot;: &quot;boolean&quot;
+          }
+        }
+      },
+      &quot;pause&quot;: {
+        &quot;type&quot;: &quot;object&quot;,
+        &quot;additionalProperties&quot;: false,
+        &quot;required&quot;: [
+          &quot;kind&quot;,
+          &quot;queue&quot;
+        ],
+        &quot;properties&quot;: {
+          &quot;kind&quot;: {
+            &quot;const&quot;: &quot;pause&quot;
+          },
+          &quot;queue&quot;: {
+            &quot;$ref&quot;: &quot;#/$defs/identifier&quot;
+          }
+        }
+      },
+      &quot;resume&quot;: {
+        &quot;type&quot;: &quot;object&quot;,
+        &quot;additionalProperties&quot;: false,
+        &quot;required&quot;: [
+          &quot;kind&quot;,
+          &quot;queue&quot;
+        ],
+        &quot;properties&quot;: {
+          &quot;kind&quot;: {
+            &quot;const&quot;: &quot;resume&quot;
+          },
+          &quot;queue&quot;: {
+            &quot;$ref&quot;: &quot;#/$defs/identifier&quot;
+          }
+        }
+      },
+      &quot;queue_policy&quot;: {
+        &quot;type&quot;: &quot;object&quot;,
+        &quot;additionalProperties&quot;: false,
+        &quot;required&quot;: [
+          &quot;kind&quot;
+        ],
+        &quot;properties&quot;: {
+          &quot;kind&quot;: {
+            &quot;const&quot;: &quot;queue_policy&quot;
+          },
+          &quot;leased&quot;: {
+            &quot;enum&quot;: [
+              &quot;skip&quot;,
+              &quot;preserve&quot;,
+              &quot;break&quot;,
+              &quot;any&quot;
+            ]
+          },
+          &quot;step_by&quot;: {
+            &quot;enum&quot;: [
+              &quot;id&quot;,
+              &quot;key&quot;
+            ]
+          }
+        }
+      }
+    }
+  },
+  &quot;semantics&quot;: &quot;Fireweed ADR-028. Validated by fireweed-umf&#x27;s host capabilities and typed IR checker against the target space schema.&quot;,
+  &quot;scopes&quot;: [
+    &quot;module&quot;,
+    &quot;element&quot;
+  ],
+  &quot;capabilities&quot;: {
+    &quot;validation&quot;: &quot;semantic&quot;,
+    &quot;directions&quot;: [],
+    &quot;evidence&quot;: [
+      &quot;crates/fireweed-umf/tests/umf.rs&quot;
+    ]
+  }
+}</code></pre>
+</div>
+            </div>
+            <div class="api-panel" id="schema-space-defs" role="tabpanel">
+              <div class="schema-viewer-meta">
+                <span><code>$id: urn:fireweed:space:0.1.0</code> · UMF core <code>0.10.0</code></span>
+                <a href="schemas/fireweed-space-0.1.0.package.json">Download package JSON →</a>
+              </div>
+              <div class="table-wrap"><table class="data"><thead><tr><th><code>$defs</code> entry</th><th>Required</th><th>Properties / pattern</th><th>Constraints</th></tr></thead><tbody><tr><td><code>ref</code></td><td><code>module</code>, <code>element</code></td><td><code>module</code>, <code>element</code></td><td>—</td></tr><tr><td><code>space</code></td><td><code>kind</code>, <code>version</code>, <code>requestRetention</code>, <code>queues</code>, <code>tables</code>, <code>reads</code></td><td><code>kind</code>, <code>version</code>, <code>requestRetention</code>, <code>queues</code>, <code>tables</code>, <code>reads</code></td><td>—</td></tr><tr><td><code>queue</code></td><td><code>record</code>, <code>maxAttempts</code>, <code>retention</code>, <code>priority</code></td><td><code>record</code>, <code>maxAttempts</code>, <code>retention</code>, <code>priority</code></td><td>—</td></tr><tr><td><code>table</code></td><td><code>record</code>, <code>sequenced</code></td><td><code>record</code>, <code>sequenced</code>, <code>expireAfterWrite</code></td><td>—</td></tr><tr><td><code>read</code></td><td><code>name</code>, <code>version</code>, <code>params</code>, <code>select</code></td><td><code>name</code>, <code>version</code>, <code>params</code>, <code>select</code></td><td>—</td></tr><tr><td><code>field</code></td><td><code>kind</code>, <code>merge</code></td><td><code>kind</code>, <code>merge</code></td><td>—</td></tr></tbody></table></div>
+            </div>
+            <div class="api-panel schema-raw" id="schema-space-raw" role="tabpanel">
+              <div class="schema-viewer-meta">
+                <span>Source: <code>crates/fireweed-umf/schemas/fireweed-space-0.1.0.package.json</code></span>
+                <a href="schemas/fireweed-space-0.1.0.package.json">Raw JSON →</a>
+              </div>
+              <div class="code-block">
+  <div class="label"><span>fireweed-space-0.1.0.package.json</span><span>json</span></div>
+  <pre><code>{
+  &quot;id&quot;: &quot;fireweed.space&quot;,
+  &quot;version&quot;: &quot;0.1.0&quot;,
+  &quot;coreVersion&quot;: &quot;0.10.0&quot;,
+  &quot;description&quot;: &quot;Fireweed queue, table and read semantics for a space schema whose physical tables are umf.tables declarations&quot;,
+  &quot;schema&quot;: {
+    &quot;$schema&quot;: &quot;https://json-schema.org/draft/2020-12/schema&quot;,
+    &quot;$id&quot;: &quot;urn:fireweed:space:0.1.0&quot;,
+    &quot;title&quot;: &quot;Fireweed space semantics for a UMF core 0.10 document&quot;,
+    &quot;oneOf&quot;: [
+      {
+        &quot;$ref&quot;: &quot;#/$defs/space&quot;
+      },
+      {
+        &quot;$ref&quot;: &quot;#/$defs/field&quot;
+      }
+    ],
+    &quot;$defs&quot;: {
+      &quot;ref&quot;: {
+        &quot;type&quot;: &quot;object&quot;,
+        &quot;properties&quot;: {
+          &quot;module&quot;: {
+            &quot;type&quot;: &quot;string&quot;,
+            &quot;minLength&quot;: 1
+          },
+          &quot;element&quot;: {
+            &quot;type&quot;: &quot;string&quot;,
+            &quot;minLength&quot;: 1
+          }
+        },
+        &quot;required&quot;: [
+          &quot;module&quot;,
+          &quot;element&quot;
+        ],
+        &quot;additionalProperties&quot;: false
+      },
+      &quot;space&quot;: {
+        &quot;type&quot;: &quot;object&quot;,
+        &quot;additionalProperties&quot;: false,
+        &quot;required&quot;: [
+          &quot;kind&quot;,
+          &quot;version&quot;,
+          &quot;requestRetention&quot;,
+          &quot;queues&quot;,
+          &quot;tables&quot;,
+          &quot;reads&quot;
+        ],
+        &quot;properties&quot;: {
+          &quot;kind&quot;: {
+            &quot;const&quot;: &quot;space&quot;
+          },
+          &quot;version&quot;: {
+            &quot;type&quot;: &quot;integer&quot;,
+            &quot;minimum&quot;: 1
+          },
+          &quot;requestRetention&quot;: {
+            &quot;type&quot;: &quot;integer&quot;,
+            &quot;minimum&quot;: 0
+          },
+          &quot;queues&quot;: {
+            &quot;type&quot;: &quot;object&quot;,
+            &quot;propertyNames&quot;: {
+              &quot;type&quot;: &quot;string&quot;,
+              &quot;pattern&quot;: &quot;^[a-z][a-z0-9_]{0,47}$&quot;
+            },
+            &quot;additionalProperties&quot;: {
+              &quot;$ref&quot;: &quot;#/$defs/queue&quot;
+            }
+          },
+          &quot;tables&quot;: {
+            &quot;type&quot;: &quot;object&quot;,
+            &quot;propertyNames&quot;: {
+              &quot;type&quot;: &quot;string&quot;,
+              &quot;pattern&quot;: &quot;^[a-z][a-z0-9_]{0,47}$&quot;
+            },
+            &quot;additionalProperties&quot;: {
+              &quot;$ref&quot;: &quot;#/$defs/table&quot;
+            }
+          },
+          &quot;reads&quot;: {
+            &quot;type&quot;: &quot;array&quot;,
+            &quot;items&quot;: {
+              &quot;$ref&quot;: &quot;#/$defs/read&quot;
+            }
+          }
+        }
+      },
+      &quot;queue&quot;: {
+        &quot;type&quot;: &quot;object&quot;,
+        &quot;additionalProperties&quot;: false,
+        &quot;required&quot;: [
+          &quot;record&quot;,
+          &quot;maxAttempts&quot;,
+          &quot;retention&quot;,
+          &quot;priority&quot;
+        ],
+        &quot;properties&quot;: {
+          &quot;record&quot;: {
+            &quot;$ref&quot;: &quot;#/$defs/ref&quot;
+          },
+          &quot;maxAttempts&quot;: {
+            &quot;oneOf&quot;: [
+              {
+                &quot;type&quot;: &quot;integer&quot;,
+                &quot;minimum&quot;: 1,
+                &quot;maximum&quot;: 4294967295
+              },
+              {
+                &quot;const&quot;: &quot;unlimited&quot;
+              }
+            ]
+          },
+          &quot;retention&quot;: {
+            &quot;type&quot;: &quot;integer&quot;,
+            &quot;minimum&quot;: 0
+          },
+          &quot;priority&quot;: {
+            &quot;enum&quot;: [
+              &quot;asc&quot;,
+              &quot;desc&quot;
+            ]
+          }
+        }
+      },
+      &quot;table&quot;: {
+        &quot;type&quot;: &quot;object&quot;,
+        &quot;additionalProperties&quot;: false,
+        &quot;required&quot;: [
+          &quot;record&quot;,
+          &quot;sequenced&quot;
+        ],
+        &quot;properties&quot;: {
+          &quot;record&quot;: {
+            &quot;$ref&quot;: &quot;#/$defs/ref&quot;
+          },
+          &quot;sequenced&quot;: {
+            &quot;type&quot;: &quot;boolean&quot;
+          },
+          &quot;expireAfterWrite&quot;: {
+            &quot;type&quot;: &quot;integer&quot;,
+            &quot;minimum&quot;: 0
+          }
+        }
+      },
+      &quot;read&quot;: {
+        &quot;type&quot;: &quot;object&quot;,
+        &quot;additionalProperties&quot;: false,
+        &quot;required&quot;: [
+          &quot;name&quot;,
+          &quot;version&quot;,
+          &quot;params&quot;,
+          &quot;select&quot;
+        ],
+        &quot;properties&quot;: {
+          &quot;name&quot;: {
+            &quot;type&quot;: &quot;string&quot;,
+            &quot;pattern&quot;: &quot;^[a-z][a-z0-9_]{0,47}$&quot;
+          },
+          &quot;version&quot;: {
+            &quot;type&quot;: &quot;integer&quot;,
+            &quot;minimum&quot;: 0,
+            &quot;maximum&quot;: 4294967295
+          },
+          &quot;params&quot;: {
+            &quot;type&quot;: &quot;object&quot;,
+            &quot;propertyNames&quot;: {
+              &quot;type&quot;: &quot;string&quot;,
+              &quot;pattern&quot;: &quot;^[a-z][a-z0-9_]{0,47}$&quot;
+            },
+            &quot;additionalProperties&quot;: {
+              &quot;enum&quot;: [
+                &quot;text&quot;,
+                &quot;int&quot;,
+                &quot;float&quot;,
+                &quot;bool&quot;,
+                &quot;timestamp&quot;,
+                &quot;json&quot;,
+                &quot;text_set&quot;
+              ]
+            }
+          },
+          &quot;select&quot;: {
+            &quot;type&quot;: &quot;object&quot;,
+            &quot;description&quot;: &quot;An API-008 select document; checked against the space by the host&quot;
+          }
+        }
+      },
+      &quot;field&quot;: {
+        &quot;type&quot;: &quot;object&quot;,
+        &quot;additionalProperties&quot;: false,
+        &quot;required&quot;: [
+          &quot;kind&quot;,
+          &quot;merge&quot;
+        ],
+        &quot;properties&quot;: {
+          &quot;kind&quot;: {
+            &quot;const&quot;: &quot;field&quot;
+          },
+          &quot;merge&quot;: {
+            &quot;enum&quot;: [
+              &quot;add_only&quot;,
+              &quot;non_decreasing&quot;
+            ]
+          }
+        }
+      }
+    }
+  },
+  &quot;semantics&quot;: &quot;Fireweed API-009. Validated by fireweed-umf&#x27;s host capabilities, which derive the API-008 schema and run its checks.&quot;,
+  &quot;scopes&quot;: [
+    &quot;module&quot;,
+    &quot;element&quot;
+  ],
+  &quot;capabilities&quot;: {
+    &quot;validation&quot;: &quot;semantic&quot;,
+    &quot;directions&quot;: [],
+    &quot;evidence&quot;: [
+      &quot;crates/fireweed-umf/tests/umf.rs&quot;
+    ]
+  }
+}</code></pre>
+</div>
+            </div>
+          </div>
         </section>
 
       </main>

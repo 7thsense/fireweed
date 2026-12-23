@@ -1,14 +1,12 @@
-//! DDL: the catalog, and the tables and indexes a space schema needs
-//! (API-008 §The PostgreSQL executor).
-//!
-//! Queue and table DDL is written as UMF's `umf.tables` compiler renders the
-//! same objects (API-009), so the two produce identical catalogs: text columns
-//! use `COLLATE "C"`, and partial-index predicates use UMF's spelling.
-
 use fireweed_dsl::{FieldDecl, FieldType, QueueDecl, Schema, TableDecl};
 
-/// Objects shared by every space. Idempotent; run under the catalog lock.
-pub const CATALOG: &str = r#"
+pub(crate) const CATALOG_REVISION: &str = "fireweed-catalog-revision-2";
+
+#[cfg(test)]
+pub(crate) const CATALOG_SQL_SHA256: &str =
+    "086ba3406fa817e73eef42be2fe7bcb217415e2fcfadb5ae4fbc2989dffb9cbb";
+
+const CATALOG_HEAD: &str = r#"
 CREATE SCHEMA IF NOT EXISTS fireweed;
 CREATE TABLE IF NOT EXISTS fireweed.spaces (
   id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -75,15 +73,48 @@ $$ SELECT coalesce(nullif(current_setting('fireweed.now', true), '')::timestampt
 CREATE OR REPLACE FUNCTION fireweed.text_set(j jsonb) RETURNS text[] LANGUAGE sql IMMUTABLE AS
 $$ SELECT CASE WHEN j IS NULL OR jsonb_typeof(j) = 'null' THEN NULL
   ELSE coalesce((SELECT array_agg(DISTINCT x COLLATE "C" ORDER BY x COLLATE "C") FROM jsonb_array_elements_text(j) x), '{}') END $$;
+CREATE OR REPLACE FUNCTION fireweed.json_check_index(seg text, alen int) RETURNS void LANGUAGE plpgsql IMMUTABLE AS $$
+-- Refuses a path segment that cannot address a slot of an array parent:
+-- jsonb_set would otherwise append placeholders or drop the value below.
+BEGIN
+  IF seg IS NULL OR seg !~ '^(0|[1-9][0-9]*)$' THEN
+    RAISE EXCEPTION 'fireweed.json_set: % is not an array index', coalesce(seg, '(null)') USING ERRCODE = '22023';
+  END IF;
+  IF seg::numeric > alen THEN
+    RAISE EXCEPTION 'fireweed.json_set: array index % is past the end of an array with % elements', seg, alen USING ERRCODE = '22023';
+  END IF;
+END $$;
 CREATE OR REPLACE FUNCTION fireweed.json_set(j jsonb, p text[], v jsonb) RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $$
-DECLARE i int;
+"#;
+
+const CATALOG_TAIL: &str = r#"DECLARE i int; n int; cont jsonb; seg text;
 BEGIN
   j := coalesce(j, '{}'::jsonb);
-  FOR i IN 1 .. coalesce(array_length(p, 1), 0) - 1 LOOP
-    IF jsonb_typeof(j #> p[1:i]) IS DISTINCT FROM 'object' THEN
+  n := coalesce(array_length(p, 1), 0);
+  IF n = 0 THEN
+    RETURN v;
+  END IF;
+  FOR i IN 1 .. n - 1 LOOP
+    -- An array parent holds exactly the elements a path may address: a
+    -- segment past its end would push jsonb_set into appending placeholders
+    -- and losing the value below, so refuse the path instead.
+    cont := j #> p[1:i-1];
+    IF jsonb_typeof(cont) = 'array' THEN
+      PERFORM fireweed.json_check_index(p[i], jsonb_array_length(cont));
+    END IF;
+    -- A parent that is already an object or an array is kept as it is, so a
+    -- path can reach through an array element without destroying the array.
+    IF coalesce(jsonb_typeof(j #> p[1:i]), '') NOT IN ('object', 'array') THEN
       j := jsonb_set(j, p[1:i], '{}'::jsonb, true);
     END IF;
   END LOOP;
+  -- Indices run from 0: the index equal to the length appends at the next
+  -- slot, like jsonb_set(create_missing); further out the value cannot be
+  -- stored, so the path raises rather than landing somewhere surprising.
+  cont := j #> p[1:n-1];
+  IF jsonb_typeof(cont) = 'array' THEN
+    PERFORM fireweed.json_check_index(p[n], jsonb_array_length(cont));
+  END IF;
   RETURN jsonb_set(j, p, v, true);
 END $$;
 CREATE OR REPLACE FUNCTION fireweed.json_append(j jsonb, p text[], v jsonb, keep int) RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$
@@ -92,6 +123,12 @@ CREATE OR REPLACE FUNCTION fireweed.json_append(j jsonb, p text[], v jsonb, keep
   FROM (SELECT CASE WHEN jsonb_typeof(j #> p) = 'array' THEN j #> p ELSE '[]'::jsonb END || jsonb_build_array(v) AS a) x
 $$;
 "#;
+
+pub fn catalog() -> String {
+    format!(
+        "{CATALOG_HEAD}-- {CATALOG_REVISION}: catalog revision; apply_schema reinstalls the catalog whenever the\n-- installed json_set body lacks this tag.\n{CATALOG_TAIL}"
+    )
+}
 
 pub fn schema_name(space_id: i64) -> String {
     format!("fws_{space_id}")
@@ -117,8 +154,6 @@ pub fn column_type(t: FieldType) -> &'static str {
     }
 }
 
-/// A field's index. A btree index carries `id`, so a selection on the field
-/// steps through it in id order (API-008 §update).
 fn index(table: &str, field: &str, f: &FieldDecl) -> String {
     if f.ty == FieldType::TextSet {
         format!("CREATE INDEX ON {table} USING gin (\"f_{field}\");\n")
@@ -206,7 +241,6 @@ CREATE INDEX ON {t} (expires_at) WHERE NOT (expires_at IS NULL);
     sql
 }
 
-/// DDL for a new space.
 pub fn create(schema: &str, s: &Schema) -> String {
     let mut sql = format!(
         "CREATE SCHEMA \"{schema}\";
@@ -230,8 +264,6 @@ CREATE TABLE \"{schema}\".fw_sequences (tbl text PRIMARY KEY, last bigint NOT NU
     sql
 }
 
-/// DDL that takes a space from `old` to `new`, which only adds (checked by
-/// `fireweed_dsl::check::change`).
 pub fn change(schema: &str, old: &Schema, new: &Schema) -> String {
     let mut sql = String::new();
     for (n, q) in &new.queues {
@@ -254,8 +286,6 @@ fn fields(
     old: &std::collections::BTreeMap<String, FieldDecl>,
     new: &std::collections::BTreeMap<String, FieldDecl>,
 ) -> String {
-    // New fields on an existing object are unindexed (checked), so adding one
-    // is a catalog-only ALTER that doesn't rewrite or scan the table.
     new.iter()
         .filter(|(f, _)| !old.contains_key(*f))
         .map(|(f, d)| {
@@ -265,4 +295,25 @@ fn fields(
             )
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_sql_hash_pins_the_revision() {
+        use sha2::Digest;
+        let sql = catalog();
+        let digest: String = sha2::Sha256::digest(sql.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            digest, CATALOG_SQL_SHA256,
+            "the catalog SQL changed but CATALOG_REVISION did not: \
+             bump CATALOG_REVISION in ddl.rs and set CATALOG_SQL_SHA256 to \
+             the new digest ({digest})"
+        );
+    }
 }

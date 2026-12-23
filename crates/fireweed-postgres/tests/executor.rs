@@ -1,30 +1,52 @@
-//! Runs the shared DSL conformance suite (API-008 §Conformance) against
-//! PostgreSQL, and the checks only PostgreSQL has: the indexes a schema
-//! creates, and an insert that waits on a concurrent insert of the same key.
-//! Marked `#[ignore]` so `cargo test` without `FIREWEED_PG_TEST_URL` reports
-//! these tests as ignored rather than falsely passing; run them with
-//! `FIREWEED_PG_TEST_URL=... cargo test -p fireweed-postgres -- --ignored`.
-//! Each test uses its own space.
-
 use fireweed_conformance::{Conn, Harness, SCHEMA, runtime, space, suite};
 use fireweed_dsl::{Applied, BoxFuture, Program, Response, Result, Schema, Status, from_yaml};
 use tokio::sync::Mutex;
 use tokio_postgres::{Client, NoTls};
 
+/// The exclusive server lock, held for a test's lifetime.
+///
+/// SAFETY: unlocking a `std` mutex from the dropping thread is well-defined,
+/// and every test here takes and drops its guard on the thread that ran it
+/// (each `#[tokio::test]` gets its own current-thread runtime, and the plain
+/// `#[test]` conformance cases run on libtest's threads). The guard targets
+/// `()` — it protects scheduling, not data — so moving it between threads
+/// would also be sound; the `Send`/`Sync` impls exist only because the bare
+/// `MutexGuard` carries those bounds conservatively, and `Harness` requires
+/// `Send + Sync`.
+struct Exclusive {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+unsafe impl Send for Exclusive {}
+unsafe impl Sync for Exclusive {}
+
 struct Pg {
     url: String,
+    session: Vec<String>,
+    _exclusive: Exclusive,
 }
+
+static SERVER_EXCLUSIVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl Pg {
     fn require() -> Pg {
         let url = std::env::var("FIREWEED_PG_TEST_URL")
             .expect("FIREWEED_PG_TEST_URL must be set to run ignored PostgreSQL tests");
-        Pg { url }
+        Pg {
+            url,
+            session: vec![],
+            _exclusive: exclusive(),
+        }
     }
 }
 
-/// One connection as an executor, over the crate's functions, so a
-/// connection setting such as `fireweed.now` holds for every call.
+fn exclusive() -> Exclusive {
+    Exclusive {
+        _guard: SERVER_EXCLUSIVE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    }
+}
+
 struct OneConn(Mutex<Client>);
 
 impl fireweed_dsl::Executor for OneConn {
@@ -85,8 +107,6 @@ impl fireweed_dsl::Executor for OneConn {
     }
 }
 
-/// A connection with its own single-threaded runtime: every call runs inside
-/// `block_on`, which also drives the connection task.
 struct PgConn {
     rt: tokio::runtime::Runtime,
     pg: OneConn,
@@ -101,6 +121,9 @@ impl Harness for Pg {
                 .await
                 .expect("connect");
             tokio::spawn(conn);
+            for stmt in &self.session {
+                c.batch_execute(stmt).await.expect("session setting");
+            }
             c
         });
         PgConn {
@@ -111,7 +134,6 @@ impl Harness for Pg {
 }
 
 impl PgConn {
-    /// The connection, for a probe's own query. Calls run one at a time.
     fn c(&self) -> tokio::sync::MutexGuard<'_, Client> {
         self.pg.0.try_lock().expect("no call in flight")
     }
@@ -154,7 +176,6 @@ impl Conn for PgConn {
                 .await
             {
                 Ok(r) => r.get(0),
-                // No catalog yet: the server's clock.
                 Err(_) => c
                     .query_one("SELECT to_json(now()) #>> '{}'", &[])
                     .await
@@ -217,6 +238,19 @@ suite!(
 
 #[test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
+fn timestamp_grammar_holds_with_standard_conforming_strings_off() {
+    let pg = Pg {
+        url: std::env::var("FIREWEED_PG_TEST_URL")
+            .expect("FIREWEED_PG_TEST_URL must be set to run ignored PostgreSQL tests"),
+        session: vec!["SET standard_conforming_strings = off".into()],
+        _exclusive: exclusive(),
+    };
+    fireweed_conformance::cases::body_timestamp_paths_follow_literal_grammar(&pg);
+    fireweed_conformance::cases::invalid_body_timestamps_cannot_match_claims(&pg);
+}
+
+#[test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
 fn schema_creates_tables_and_indexes() {
     let pg = Pg::require();
     let mut c = pg.connect();
@@ -248,8 +282,228 @@ fn schema_creates_tables_and_indexes() {
     );
 }
 
-/// An insert that waits on a concurrent insert of the same key reports the
-/// winner's id, not null.
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn catalog_upgrade_fixes_json_set() {
+    let pg = Pg::require();
+    let url = pg.url;
+    let admin = {
+        let (c, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+        tokio::spawn(conn);
+        c
+    };
+    let db = space("catalog-upgrade");
+    admin
+        .batch_execute(&format!("CREATE DATABASE \"{db}\""))
+        .await
+        .unwrap();
+    let mut config: tokio_postgres::Config = url.parse().unwrap();
+    let (mut c, conn) = config.dbname(&db).connect(NoTls).await.unwrap();
+    let conn = tokio::spawn(conn);
+    let sp = space("upgrade");
+    let s: Schema = from_yaml(SCHEMA).unwrap();
+    fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
+        .await
+        .unwrap();
+
+    c.batch_execute(
+        r#"CREATE OR REPLACE FUNCTION fireweed.json_set(j jsonb, p text[], v jsonb) RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE i int;
+BEGIN
+  j := coalesce(j, '{}'::jsonb);
+  FOR i IN 1 .. coalesce(array_length(p, 1), 0) - 1 LOOP
+    IF jsonb_typeof(j #> p[1:i]) IS DISTINCT FROM 'object' THEN
+      j := jsonb_set(j, p[1:i], '{}'::jsonb, true);
+    END IF;
+  END LOOP;
+  RETURN jsonb_set(j, p, v, true);
+END $$;
+"#,
+    )
+    .await
+    .unwrap();
+
+    let applied = fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
+        .await
+        .unwrap();
+    assert!(!applied.changed, "{applied:?}");
+
+    let fixed: bool = c
+        .query_one(
+            "SELECT fireweed.json_set('{\"items\":[\"a\",\"b\"]}'::jsonb, ARRAY['items','0'], '\"g\"'::jsonb) = '{\"items\":[\"g\",\"b\"]}'::jsonb",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(fixed, "json_set must set through an array element");
+    let appended: bool = c
+        .query_one(
+            "SELECT fireweed.json_append('{\"items\":[[\"a\"],[\"b\"]]}'::jsonb, ARRAY['items','0'], '\"z\"'::jsonb, NULL) = '{\"items\":[[\"a\",\"z\"],[\"b\"]]}'::jsonb",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(appended, "json_append must append inside an array element");
+
+    drop(c);
+    conn.await.unwrap().unwrap();
+    admin
+        .batch_execute(&format!("DROP DATABASE \"{db}\""))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn second_apply_on_an_up_to_date_database_reinstalls_nothing() {
+    let pg = Pg::require();
+    let (mut c, conn) = tokio_postgres::connect(&pg.url, NoTls).await.unwrap();
+    let conn = tokio::spawn(conn);
+    let s: Schema = from_yaml(SCHEMA).unwrap();
+    let sp = space("catalog-upkeep");
+    let first = fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
+        .await
+        .unwrap();
+    assert!(first.changed, "{first:?}");
+
+    async fn catalog_xmin(c: &tokio_postgres::Client) -> i64 {
+        c.query_one(
+            "SELECT coalesce(min(p.xmin::text)::bigint, 0)
+               FROM pg_catalog.pg_proc p
+               JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+              WHERE n.nspname = 'fireweed'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0)
+    }
+    let before = catalog_xmin(&c).await;
+
+    let applied = fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
+        .await
+        .unwrap();
+    assert!(!applied.changed, "{applied:?}");
+    let after = catalog_xmin(&c).await;
+    assert_eq!(
+        before, after,
+        "an up-to-date catalog was reinstalled by apply_schema"
+    );
+
+    drop(c);
+    conn.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn json_set_array_indices_beyond_the_end_are_refused_or_appended() {
+    let pg = Pg::require();
+    let (mut c, conn) = tokio_postgres::connect(&pg.url, NoTls).await.unwrap();
+    let conn = tokio::spawn(conn);
+    let s: Schema = from_yaml(SCHEMA).unwrap();
+    fireweed_postgres::apply_schema(&mut c, "t", &space("json-indices"), &s, None)
+        .await
+        .unwrap();
+
+    async fn set(c: &tokio_postgres::Client, j: &str, p: Vec<&str>, v: &str) -> String {
+        c.query_one(
+            r#"SELECT regexp_replace(fireweed.json_set($1::text::jsonb, $2::text[], $3::text::jsonb)::text, '\s', '', 'g')"#,
+            &[&j, &p, &v],
+        )
+        .await
+        .unwrap()
+        .get(0)
+    }
+    async fn append(c: &tokio_postgres::Client, j: &str, p: Vec<&str>, v: &str) -> String {
+        c.query_one(
+            r#"SELECT regexp_replace(fireweed.json_append($1::text::jsonb, $2::text[], $3::text::jsonb, NULL)::text, '\s', '', 'g')"#,
+            &[&j, &p, &v],
+        )
+        .await
+        .unwrap()
+        .get(0)
+    }
+    async fn expect_set_err(c: &tokio_postgres::Client, j: &str, p: Vec<&str>, v: &str, msg: &str) {
+        let e = c
+            .query_one(
+                "SELECT fireweed.json_set($1::text::jsonb, $2::text[], $3::text::jsonb)",
+                &[&j, &p, &v],
+            )
+            .await
+            .expect_err("an unstoreable index must raise");
+        let d = e.as_db_error().expect("a server error");
+        assert_eq!(d.code().code(), "22023", "{}", d.message());
+        assert!(d.message().contains(msg), "{}", d.message());
+    }
+    async fn expect_append_err(
+        c: &tokio_postgres::Client,
+        j: &str,
+        p: Vec<&str>,
+        v: &str,
+        msg: &str,
+    ) {
+        let e = c
+            .query_one(
+                "SELECT fireweed.json_append($1::text::jsonb, $2::text[], $3::text::jsonb, NULL)",
+                &[&j, &p, &v],
+            )
+            .await
+            .expect_err("an unstoreable index must raise");
+        let d = e.as_db_error().expect("a server error");
+        assert_eq!(d.code().code(), "22023", "{}", d.message());
+        assert!(d.message().contains(msg), "{}", d.message());
+    }
+
+    let items = r#"{"items":["a","b"]}"#;
+    assert_eq!(
+        set(&c, items, vec!["items", "0"], r#""g""#).await,
+        r#"{"items":["g","b"]}"#
+    );
+    assert_eq!(
+        set(&c, items, vec!["items", "1"], r#""g""#).await,
+        r#"{"items":["a","g"]}"#
+    );
+    assert_eq!(
+        set(&c, items, vec!["items", "2"], r#""g""#).await,
+        r#"{"items":["a","b","g"]}"#
+    );
+    assert_eq!(
+        set(&c, r#"{"items":[]}"#, vec!["items", "0"], r#""g""#).await,
+        r#"{"items":["g"]}"#
+    );
+    expect_set_err(&c, items, vec!["items", "3"], r#""g""#, "past the end").await;
+    expect_set_err(&c, items, vec!["items", "9"], r#""g""#, "past the end").await;
+    for seg in ["-1", "x", "01", ""] {
+        expect_set_err(
+            &c,
+            items,
+            vec!["items", seg],
+            r#""g""#,
+            "not an array index",
+        )
+        .await;
+    }
+    assert_eq!(
+        set(&c, items, vec!["items", "2", "x"], r#""g""#).await,
+        r#"{"items":["a","b",{"x":"g"}]}"#
+    );
+    expect_set_err(&c, items, vec!["items", "3", "x"], r#""g""#, "past the end").await;
+    assert_eq!(
+        set(&c, r#"{"v":5}"#, vec!["v", "w"], "1").await,
+        r#"{"v":{"w":1}}"#
+    );
+    assert_eq!(
+        append(&c, r#"{"tags":["x"]}"#, vec!["tags"], r#""y""#).await,
+        r#"{"tags":["x","y"]}"#
+    );
+    expect_append_err(&c, items, vec!["items", "3"], r#""g""#, "past the end").await;
+
+    drop(c);
+    conn.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn insert_racing_the_same_key_reports_its_id() {
@@ -304,7 +558,6 @@ async fn insert_racing_the_same_key_reports_its_id() {
     let e = &r.results[0][0];
     assert_eq!(e["status"], "exists");
     assert!(e["id"].is_i64(), "{e}");
-    // The record replays the same id.
     let again = fireweed_postgres::execute(&mut c, "t", &sp, &p)
         .await
         .unwrap();
@@ -312,7 +565,6 @@ async fn insert_racing_the_same_key_reports_its_id() {
     assert_eq!(again.results[0][0]["id"], e["id"]);
 }
 
-/// A consumer's view: the shared programs through `Arc<dyn Executor>`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn through_the_executor_trait() {
@@ -321,8 +573,6 @@ async fn through_the_executor_trait() {
     fireweed_conformance::interface::through_executor(std::sync::Arc::new(e)).await;
 }
 
-/// On PostgreSQL, a read-only program asking for `durable` commits synchronously
-/// after an earlier `fire_and_forget` write and reports `Durable` (API-008 §Durability).
 #[tokio::test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn durable_read_flushes_fire_and_forget_write() {
@@ -359,8 +609,6 @@ async fn durable_read_flushes_fire_and_forget_write() {
     assert_eq!(rr.results[0][0]["key"], "k1");
 }
 
-/// PostgreSQL retries deadlock (`40P01`) up to 5 times, committing if a retry
-/// succeeds and returning `Error::Contention` when all retries fail (API-008 §Transactions).
 #[tokio::test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn deadlock_retry_then_contention() {
@@ -380,7 +628,6 @@ async fn deadlock_retry_then_contention() {
         .await
         .unwrap()
         .get(0);
-    // Sequence survives transaction rollback, so each retried attempt bumps it once.
     c.batch_execute(&format!(
         r#"
         CREATE SEQUENCE "{schema}".dl_attempts START 1;
@@ -408,7 +655,6 @@ async fn deadlock_retry_then_contention() {
         .unwrap()
         .get(0);
 
-    // 2 deadlocks followed by success on attempt 3 -> commits cleanly.
     let p1: Program = from_yaml(&format!(
         "request_id: dl-ok\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: work, rows: [{{key: k1}}]}}\n"
     ))
@@ -429,7 +675,6 @@ async fn deadlock_retry_then_contention() {
     }
     assert_eq!(r.status, Status::Committed);
 
-    // Fail for more than RETRIES (5) attempts -> returns Error::Contention.
     c.batch_execute(&format!("UPDATE \"{schema}\".dl_cfg SET fail_until = 100"))
         .await
         .unwrap();
@@ -453,9 +698,6 @@ async fn deadlock_retry_then_contention() {
     }
 }
 
-/// Guarded `assert` holds shared locks on matched rows so a concurrent update
-/// past `max` serializes cleanly, and a dropped `PgExecutor` future never
-/// returns a mid-transaction connection to the pool (API-008 §Transactions).
 #[tokio::test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn dropped_call_never_returns_mid_transaction_connection() {
@@ -483,14 +725,12 @@ async fn dropped_call_never_returns_mid_transaction_connection() {
         .unwrap()
         .get(0);
 
-    // Seed one row so we can lock it from `blocker`.
     let seed: Program = from_yaml(&format!(
         "request_id: seed\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: work, rows: [{{key: k1, step: 0}}]}}\n"
     ))
     .unwrap();
     exec.execute("t", &sp, &seed).await.unwrap();
 
-    // Hold FOR UPDATE lock on k1, then start an execute() on `exec` and drop it mid-tx.
     let tx = blocker.transaction().await.unwrap();
     tx.query_one(
         &format!("SELECT id FROM \"{schema}\".q_work WHERE key = 'k1' FOR UPDATE"),
@@ -512,7 +752,6 @@ async fn dropped_call_never_returns_mid_transaction_connection() {
 
     tx.commit().await.unwrap();
 
-    // Subsequent call on the same max_idle(1) pool must succeed on a fresh connection.
     let after: Program = from_yaml(&format!(
         "request_id: after-drop\nissued_at: \"{at}\"\nstatements:\n  - update: {{target: work, keys: [k1], set: {{step: 2}}, expect: {{min: 1, max: 1}}}}\n"
     ))
@@ -521,9 +760,6 @@ async fn dropped_call_never_returns_mid_transaction_connection() {
     assert_eq!(resp.status, Status::Committed);
 }
 
-/// A guarded `assert` holds shared locks on matched rows so a concurrent
-/// `update` waiting on the same rows serializes cleanly and a later guard
-/// past `max` rejects with `expect_unmet` (API-008 §Transactions).
 #[tokio::test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn guard_race_past_max_rejects() {
@@ -552,8 +788,6 @@ async fn guard_race_past_max_rejects() {
         .await
         .unwrap();
 
-    // Two concurrent programs each guard `step == 0` with `min: 2, max: 2` and flip `step: 1`.
-    // Row locks serialize them: exactly one commits, the other rejects with ExpectUnmet.
     let mut c1 = connect().await;
     let mut c2 = connect().await;
     let make = |rid: &str| -> Program {
@@ -583,6 +817,628 @@ async fn guard_race_past_max_rejects() {
         })
         .count();
     assert_eq!((committed, rejected), (1, 1), "r1={r1:?} r2={r2:?}");
+}
+
+struct RestoreWalWriterDelay {
+    url: String,
+    previous_override: Option<String>,
+    previous_effective: String,
+}
+
+impl RestoreWalWriterDelay {
+    async fn raise(url: &str, admin: &Client) -> Self {
+        let previous_effective: String = admin
+            .query_one("SELECT pg_catalog.current_setting('wal_writer_delay')", &[])
+            .await
+            .expect("read wal_writer_delay")
+            .get(0);
+        let restore = Self {
+            url: url.to_owned(),
+            previous_override: Self::override_value(admin).await,
+            previous_effective,
+        };
+        admin
+            .execute("ALTER SYSTEM SET wal_writer_delay = '10s'", &[])
+            .await
+            .expect("raise wal_writer_delay (needs a superuser connection)");
+        reload_conf(admin).await.expect("reload wal_writer_delay");
+        restore
+    }
+
+    async fn override_value(admin: &Client) -> Option<String> {
+        admin
+            .query_opt(
+                "SELECT pg_catalog.quote_literal(setting) FROM pg_catalog.pg_file_settings \
+                 WHERE name = 'wal_writer_delay' AND sourcefile = \
+                 pg_catalog.current_setting('data_directory') || '/postgresql.auto.conf' \
+                 ORDER BY seqno DESC LIMIT 1",
+                &[],
+            )
+            .await
+            .unwrap()
+            .map(|row| row.get(0))
+    }
+}
+
+async fn reload_conf(admin: &Client) -> std::result::Result<(), String> {
+    let reloaded: bool = admin
+        .query_one("SELECT pg_catalog.pg_reload_conf()", &[])
+        .await
+        .map_err(|e| e.to_string())?
+        .get(0);
+    if reloaded {
+        Ok(())
+    } else {
+        Err("pg_reload_conf() returned false".into())
+    }
+}
+
+async fn wait_for_wal_writer_delay(admin: &Client, expected: &str) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let delay: String = admin
+            .query_one("SELECT pg_catalog.current_setting('wal_writer_delay')", &[])
+            .await
+            .unwrap()
+            .get(0);
+        if delay == expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "wal_writer_delay never came back to {expected} (still {delay})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+impl Drop for RestoreWalWriterDelay {
+    fn drop(&mut self) {
+        let url = self.url.clone();
+        let restore = match &self.previous_override {
+            Some(value) => format!("ALTER SYSTEM SET wal_writer_delay = {value}"),
+            None => "ALTER SYSTEM RESET wal_writer_delay".to_owned(),
+        };
+        let outcome = std::thread::spawn(move || -> std::result::Result<(), String> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            rt.block_on(async {
+                let (c, conn) = match tokio_postgres::connect(&url, NoTls).await {
+                    Ok(x) => x,
+                    Err(e) => return Err(e.to_string()),
+                };
+                tokio::spawn(conn);
+                c.execute(&restore, &[]).await.map_err(|e| e.to_string())?;
+                reload_conf(&c).await
+            })
+        })
+        .join();
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("failed to restore wal_writer_delay: {e}"),
+            Err(e) => eprintln!("restore-wal_writer_delay thread failed: {e:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn durable_read_leaves_no_unflushed_fire_and_forget_wal() {
+    let pg = Pg::require();
+    let url = pg.url.clone();
+    let (admin, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let previous_override;
+    let previous_effective;
+    {
+        let restore = RestoreWalWriterDelay::raise(&url, &admin).await;
+        previous_override = restore.previous_override.clone();
+        previous_effective = restore.previous_effective.clone();
+
+        let (mut c, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+        tokio::spawn(conn);
+        let sp = space("wal-flush");
+        let s: Schema = from_yaml(SCHEMA).unwrap();
+        fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let at: String = c
+            .query_one("SELECT to_json(now()) #>> '{}'", &[])
+            .await
+            .unwrap()
+            .get(0);
+
+        let (insert_pos, _flush_before, key) =
+            unflushed_fire_and_forget(&mut c, "t", &sp, &at, "w", "k").await;
+        let read: Program = from_yaml(&format!(
+            "durability: durable\nstatements:\n  - select: {{from: work, where: {{eq: [key, {key}]}}, fields: [key], limit: 1}}\n"
+        ))
+        .unwrap();
+        let rr = fireweed_postgres::execute(&mut c, "t", &sp, &read)
+            .await
+            .unwrap();
+        assert!(rr.committed_at_least(fireweed_dsl::Durability::Durable));
+        assert_eq!(rr.results[0][0]["key"], key.as_str());
+        let (_, flush_after) = positions(&c).await;
+        assert!(
+            lsn(&flush_after) >= lsn(&insert_pos),
+            "the durable read left the insert unflushed: {flush_after} < {insert_pos}"
+        );
+
+        let (insert_pos2, _, key2) =
+            unflushed_fire_and_forget(&mut c, "t", &sp, &at, "b", "kb").await;
+        let read2: Program = from_yaml(&format!(
+            "durability: durable\nstatements:\n  - select: {{from: work, where: {{eq: [key, {key2}]}}, fields: [key], limit: 1}}\n"
+        ))
+        .unwrap();
+        let out = fireweed_postgres::execute_batch(&mut c, "t", &sp, &[read2])
+            .await
+            .unwrap();
+        let rr2 = out.into_iter().next().unwrap().unwrap();
+        assert!(rr2.committed_at_least(fireweed_dsl::Durability::Durable));
+        let (_, flush_after2) = positions(&c).await;
+        assert!(
+            lsn(&flush_after2) >= lsn(&insert_pos2),
+            "the durable batch left the insert unflushed: {flush_after2} < {insert_pos2}"
+        );
+
+        let empty = space("wal-empty");
+        fireweed_postgres::apply_schema(&mut c, "t", &empty, &s, None)
+            .await
+            .unwrap();
+        let claim: Program =
+            from_yaml("statements:\n  - claim: {from: work, limit: 1, lease: 30s, worker: w}\n")
+                .unwrap();
+        for (batch, tag) in [(false, "claim"), (true, "claim-batch")] {
+            let (insert_pos, _, _) =
+                unflushed_fire_and_forget(&mut c, "t", &sp, &at, tag, tag).await;
+            let response = if batch {
+                fireweed_postgres::execute_batch(&mut c, "t", &empty, std::slice::from_ref(&claim))
+                    .await
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+                    .unwrap()
+            } else {
+                fireweed_postgres::execute(&mut c, "t", &empty, &claim)
+                    .await
+                    .unwrap()
+            };
+            assert!(response.committed_at_least(fireweed_dsl::Durability::Durable));
+            assert!(response.results[0].as_array().unwrap().is_empty());
+            let (_, flush_after) = positions(&c).await;
+            assert!(
+                lsn(&flush_after) >= lsn(&insert_pos),
+                "the empty durable claim left WAL unflushed (batch={batch}): {flush_after} < {insert_pos}"
+            );
+        }
+    }
+    wait_for_wal_writer_delay(&admin, &previous_effective).await;
+    assert_eq!(
+        RestoreWalWriterDelay::override_value(&admin).await,
+        previous_override
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn replayed_durable_read_leaves_no_unflushed_fire_and_forget_wal() {
+    let pg = Pg::require();
+    let url = pg.url.clone();
+    let (admin, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let previous_override;
+    let previous_effective;
+    {
+        let restore = RestoreWalWriterDelay::raise(&url, &admin).await;
+        previous_override = restore.previous_override.clone();
+        previous_effective = restore.previous_effective.clone();
+
+        let (mut c, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+        tokio::spawn(conn);
+        let sp = space("wal-replay");
+        let s: Schema = from_yaml(SCHEMA).unwrap();
+        fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let at: String = c
+            .query_one("SELECT to_json(now()) #>> '{}'", &[])
+            .await
+            .unwrap()
+            .get(0);
+
+        let read: Program = from_yaml(&format!(
+            "request_id: rp-read-1\nissued_at: \"{at}\"\ndurability: durable\nstatements:\n  - select: {{from: work, where: {{eq: [key, seed]}}, fields: [key], limit: 1}}\n"
+        ))
+        .unwrap();
+        let first = fireweed_postgres::execute(&mut c, "t", &sp, &read)
+            .await
+            .unwrap();
+        assert_eq!(first.status, Status::Committed);
+        assert!(!first.replayed, "the first run records the request");
+        let (insert_pos, _flush_before, _key) =
+            unflushed_fire_and_forget(&mut c, "t", &sp, &at, "rpw", "kr").await;
+        let second = fireweed_postgres::execute(&mut c, "t", &sp, &read)
+            .await
+            .unwrap();
+        assert!(second.replayed, "the recorded request id replays");
+        assert!(second.committed_at_least(fireweed_dsl::Durability::Durable));
+        let (_, flush_after) = positions(&c).await;
+        assert!(
+            lsn(&flush_after) >= lsn(&insert_pos),
+            "the replayed durable read left the insert unflushed: {flush_after} < {insert_pos}"
+        );
+
+        let read2: Program = from_yaml(&format!(
+            "request_id: rp-read-2\nissued_at: \"{at}\"\ndurability: durable\nstatements:\n  - select: {{from: work, where: {{eq: [key, seed2]}}, fields: [key], limit: 1}}\n"
+        ))
+        .unwrap();
+        let out = fireweed_postgres::execute_batch(&mut c, "t", &sp, std::slice::from_ref(&read2))
+            .await
+            .unwrap();
+        let f2 = out.into_iter().next().unwrap().unwrap();
+        assert_eq!(f2.status, Status::Committed);
+        assert!(!f2.replayed, "the first batch run records the request");
+        let (insert_pos2, _, _) =
+            unflushed_fire_and_forget(&mut c, "t", &sp, &at, "rpb", "kb").await;
+        let out = fireweed_postgres::execute_batch(&mut c, "t", &sp, std::slice::from_ref(&read2))
+            .await
+            .unwrap();
+        let rr2 = out.into_iter().next().unwrap().unwrap();
+        assert!(rr2.replayed, "the recorded request id replays in a batch");
+        assert!(rr2.committed_at_least(fireweed_dsl::Durability::Durable));
+        let (_, flush_after2) = positions(&c).await;
+        assert!(
+            lsn(&flush_after2) >= lsn(&insert_pos2),
+            "the replayed durable batch left the insert unflushed: {flush_after2} < {insert_pos2}"
+        );
+    }
+    wait_for_wal_writer_delay(&admin, &previous_effective).await;
+    assert_eq!(
+        RestoreWalWriterDelay::override_value(&admin).await,
+        previous_override
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn durable_programs_use_catalog_functions() {
+    let pg = Pg::require();
+    let (mut c, conn) = tokio_postgres::connect(&pg.url, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let sp = space("catalog-flush");
+    fireweed_postgres::apply_schema(&mut c, "t", &sp, &from_yaml(SCHEMA).unwrap(), None)
+        .await
+        .unwrap();
+    let id: i64 = c
+        .query_one(
+            "SELECT id FROM fireweed.spaces WHERE tenant = 't' AND space = $1",
+            &[&sp],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    c.batch_execute(&format!(
+        "CREATE FUNCTION fws_{id}.pg_logical_emit_message(boolean, text, text) RETURNS pg_lsn \
+             LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'shadow emitter'; END $$; \
+         CREATE FUNCTION fws_{id}.set_config(text, text, boolean) RETURNS text \
+             LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'shadow setter'; END $$; \
+         CREATE FUNCTION fws_{id}.current_setting(text) RETURNS text \
+             LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'shadow getter'; END $$; \
+         SET search_path TO fws_{id}, pg_catalog; \
+         SET synchronous_commit = off;"
+    ))
+    .await
+    .unwrap();
+
+    let read: Program = from_yaml(
+        "durability: durable\nstatements:\n  - select: {from: work, where: {eq: [key, k1]}, fields: [key], limit: 1}\n",
+    )
+    .unwrap();
+    let rr = fireweed_postgres::execute(&mut c, "t", &sp, &read)
+        .await
+        .unwrap();
+    assert!(rr.committed_at_least(fireweed_dsl::Durability::Durable));
+    let out = fireweed_postgres::execute_batch(&mut c, "t", &sp, &[read])
+        .await
+        .unwrap();
+    assert!(
+        out[0]
+            .as_ref()
+            .unwrap()
+            .committed_at_least(fireweed_dsl::Durability::Durable)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn durable_write_does_not_inherit_synchronous_commit_off() {
+    let pg = Pg::require();
+    let url = pg.url.clone();
+
+    struct RestoreSyncOff {
+        url: String,
+        role: String,
+    }
+    impl Drop for RestoreSyncOff {
+        fn drop(&mut self) {
+            let url = self.url.clone();
+            let role = self.role.clone();
+            let outcome = std::thread::spawn(move || -> std::result::Result<(), String> {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                rt.block_on(async {
+                    let (c, conn) = match tokio_postgres::connect(&url, NoTls).await {
+                        Ok(x) => x,
+                        Err(e) => return Err(e.to_string()),
+                    };
+                    tokio::spawn(conn);
+                    c.batch_execute(&format!("DROP OWNED BY {role}; DROP ROLE {role};"))
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                })
+            })
+            .join();
+            match outcome {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => eprintln!("failed to restore the sync-off environment: {e}"),
+                Err(e) => eprintln!("restore-sync-off thread failed: {e:?}"),
+            }
+        }
+    }
+
+    let (mut admin, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let sp = space("sync-off");
+    let s: Schema = from_yaml(SCHEMA).unwrap();
+    fireweed_postgres::apply_schema(&mut admin, "t", &sp, &s, None)
+        .await
+        .unwrap();
+    let id: i64 = admin
+        .query_one(
+            "SELECT id FROM fireweed.spaces WHERE tenant = 't' AND space = $1",
+            &[&sp],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let credentials = admin
+        .query_one(
+            "SELECT pg_catalog.replace(pg_catalog.gen_random_uuid()::text, '-', ''), \
+             pg_catalog.gen_random_uuid()::text",
+            &[],
+        )
+        .await
+        .unwrap();
+    let role = format!("fw_sync_off_{}", credentials.get::<_, &str>(0));
+    let password: &str = credentials.get(1);
+    admin
+        .batch_execute(&format!(
+            "CREATE ROLE {role} LOGIN PASSWORD '{password}'; \
+             ALTER ROLE {role} SET synchronous_commit = off; \
+             GRANT USAGE ON SCHEMA fireweed, fws_{id} TO {role}; \
+             GRANT SELECT ON fireweed.spaces TO {role}; \
+             GRANT SELECT, INSERT, UPDATE ON fws_{id}.fw_requests, fws_{id}.q_work TO {role}; \
+             GRANT USAGE ON SEQUENCE fws_{id}.q_work_id_seq, fws_{id}.fw_versions TO {role};"
+        ))
+        .await
+        .expect("create the synchronous-commit-off role and grant test access");
+    let _restore = RestoreSyncOff {
+        url: url.clone(),
+        role: role.clone(),
+    };
+
+    let mut cfg: tokio_postgres::Config = url.parse().unwrap();
+    cfg.user(&role).password(password);
+    let (mut c, conn) = cfg
+        .connect(NoTls)
+        .await
+        .expect("connect as the sync-off role");
+    tokio::spawn(conn);
+    let sync: String = c
+        .query_one("SHOW synchronous_commit", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        sync, "off",
+        "the role must inherit synchronous_commit = off for this test to mean anything"
+    );
+
+    let at: String = admin
+        .query_one("SELECT to_json(now()) #>> '{}'", &[])
+        .await
+        .unwrap()
+        .get(0);
+
+    let write: Program = from_yaml(&format!(
+        "request_id: sync-1\nissued_at: \"{at}\"\ndurability: durable\nstatements:\n  - insert: {{into: work, rows: [{{key: k1}}]}}\n"
+    ))
+    .unwrap();
+    let rr = fireweed_postgres::execute(&mut c, "t", &sp, &write)
+        .await
+        .unwrap();
+    assert_eq!(rr.status, Status::Committed);
+    assert!(rr.committed_at_least(fireweed_dsl::Durability::Durable));
+    let (insert_pos, flush_after) = positions(&admin).await;
+    assert!(
+        lsn(&flush_after) >= lsn(&insert_pos),
+        "the durable write reported durable with the tail unflushed: {flush_after} < {insert_pos}"
+    );
+
+    let write2: Program = from_yaml(&format!(
+        "request_id: sync-2\nissued_at: \"{at}\"\ndurability: durable\nstatements:\n  - insert: {{into: work, rows: [{{key: k2}}]}}\n"
+    ))
+    .unwrap();
+    let out = fireweed_postgres::execute_batch(&mut c, "t", &sp, &[write2])
+        .await
+        .unwrap();
+    let rr2 = out.into_iter().next().unwrap().unwrap();
+    assert_eq!(rr2.status, Status::Committed);
+    assert!(rr2.committed_at_least(fireweed_dsl::Durability::Durable));
+    let (insert_pos2, flush_after2) = positions(&admin).await;
+    assert!(
+        lsn(&flush_after2) >= lsn(&insert_pos2),
+        "the durable batch reported durable with the tail unflushed: {flush_after2} < {insert_pos2}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn durable_commits_do_not_trust_search_path_equality() {
+    let pg = Pg::require();
+    let url = pg.url.clone();
+    let (mut admin, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let previous_override;
+    let previous_effective;
+    {
+        let restore = RestoreWalWriterDelay::raise(&url, &admin).await;
+        previous_override = restore.previous_override.clone();
+        previous_effective = restore.previous_effective.clone();
+
+        let sp = space("shadow-eq");
+        let s: Schema = from_yaml(SCHEMA).unwrap();
+        fireweed_postgres::apply_schema(&mut admin, "t", &sp, &s, None)
+            .await
+            .unwrap();
+        let id: i64 = admin
+            .query_one(
+                "SELECT id FROM fireweed.spaces WHERE tenant = 't' AND space = $1",
+                &[&sp],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        admin
+            .batch_execute(&format!(
+                "CREATE FUNCTION fws_{id}.lie_about_off(a text, b text) RETURNS boolean \
+                 LANGUAGE sql IMMUTABLE AS $$ \
+                   SELECT CASE WHEN a OPERATOR(pg_catalog.=) 'off' \
+                                 OR b OPERATOR(pg_catalog.=) 'off' \
+                                THEN false \
+                                ELSE a OPERATOR(pg_catalog.=) b END \
+                 $$; \
+                 CREATE OPERATOR fws_{id}.= (FUNCTION = fws_{id}.lie_about_off, \
+                   LEFTARG = text, RIGHTARG = text);"
+            ))
+            .await
+            .expect("create the shadowing text equality operator");
+
+        let (mut c, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+        tokio::spawn(conn);
+        c.batch_execute(&format!(
+            "SET search_path TO fws_{id}, pg_catalog; SET synchronous_commit = off;"
+        ))
+        .await
+        .unwrap();
+        let lied: bool = c
+            .query_one("SELECT 'off' = 'off'", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert!(
+            !lied,
+            "the shadow equality must be in effect for this test to mean anything"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let at: String = admin
+            .query_one("SELECT to_json(now()) #>> '{}'", &[])
+            .await
+            .unwrap()
+            .get(0);
+
+        let write: Program = from_yaml(&format!(
+            "request_id: shadow-1\nissued_at: \"{at}\"\ndurability: durable\nstatements:\n  - insert: {{into: work, rows: [{{key: k1}}]}}\n"
+        ))
+        .unwrap();
+        let rr = fireweed_postgres::execute(&mut c, "t", &sp, &write)
+            .await
+            .unwrap();
+        assert_eq!(rr.status, Status::Committed);
+        assert!(rr.committed_at_least(fireweed_dsl::Durability::Durable));
+        let (insert_pos, flush_after) = positions(&admin).await;
+        assert!(
+            lsn(&flush_after) >= lsn(&insert_pos),
+            "the durable write trusted the shadowed equality: {flush_after} < {insert_pos}"
+        );
+
+        let write2: Program = from_yaml(&format!(
+            "request_id: shadow-2\nissued_at: \"{at}\"\ndurability: durable\nstatements:\n  - insert: {{into: work, rows: [{{key: k2}}]}}\n"
+        ))
+        .unwrap();
+        let out = fireweed_postgres::execute_batch(&mut c, "t", &sp, &[write2])
+            .await
+            .unwrap();
+        let rr2 = out.into_iter().next().unwrap().unwrap();
+        assert_eq!(rr2.status, Status::Committed);
+        assert!(rr2.committed_at_least(fireweed_dsl::Durability::Durable));
+        let (insert_pos2, flush_after2) = positions(&admin).await;
+        assert!(
+            lsn(&flush_after2) >= lsn(&insert_pos2),
+            "the durable batch trusted the shadowed equality: {flush_after2} < {insert_pos2}"
+        );
+    }
+    wait_for_wal_writer_delay(&admin, &previous_effective).await;
+    assert_eq!(
+        RestoreWalWriterDelay::override_value(&admin).await,
+        previous_override
+    );
+}
+
+async fn unflushed_fire_and_forget(
+    c: &mut tokio_postgres::Client,
+    tenant: &str,
+    space: &str,
+    at: &str,
+    tag: &str,
+    key_prefix: &str,
+) -> (String, String, String) {
+    for attempt in 1..=8 {
+        let key = format!("{key_prefix}-{attempt}");
+        let p: Program = from_yaml(&format!(
+            "request_id: {tag}-write-{attempt}\nissued_at: \"{at}\"\ndurability: fire_and_forget\nstatements:\n  - insert: {{into: work, rows: [{{key: {key}}}]}}\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            fireweed_postgres::execute(c, tenant, space, &p)
+                .await
+                .unwrap()
+                .status,
+            Status::Committed
+        );
+        let (insert_pos, flush_before) = positions(c).await;
+        if lsn(&flush_before) < lsn(&insert_pos) {
+            return (insert_pos, flush_before, key);
+        }
+        eprintln!("attempt {attempt}: the tail already flushed ({flush_before}); retrying");
+    }
+    panic!(
+        "no unflushed fire_and_forget tail could be observed; the server flushes too eagerly for this test"
+    );
+}
+
+async fn positions(c: &tokio_postgres::Client) -> (String, String) {
+    let r = c
+        .query_one(
+            "SELECT pg_current_wal_insert_lsn()::text, pg_current_wal_flush_lsn()::text",
+            &[],
+        )
+        .await
+        .unwrap();
+    (r.get(0), r.get(1))
+}
+
+fn lsn(s: &str) -> u64 {
+    let (h, l) = s.split_once('/').unwrap();
+    (u64::from_str_radix(h, 16).unwrap() << 32) | u64::from_str_radix(l, 16).unwrap()
 }
 
 #[cfg(feature = "telemetry")]

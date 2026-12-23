@@ -1,9 +1,7 @@
-//! [`PgExecutor`]: the PostgreSQL executor behind [`fireweed_dsl::Executor`],
-//! over a small pool of connections.
-
 use std::future::Future;
 use std::sync::Mutex;
 
+use fireweed_dsl::check;
 use fireweed_dsl::time::Clock;
 use fireweed_dsl::{Applied, BoxFuture, Error, Executor, Program, Response, Result, Schema, Swept};
 use tokio_postgres::{Client, NoTls};
@@ -14,11 +12,8 @@ type Connect = Box<
         + Sync,
 >;
 
-/// The PostgreSQL executor as a [`fireweed_dsl::Executor`]. Each call takes
-/// an idle connection, or opens one, and gives it back when the call
-/// finishes. A call that is dropped part way drops its connection instead,
-/// so no connection with an open transaction is reused. Connections are
-/// opened on demand; at most `max_idle` are kept between calls.
+/// The PostgreSQL executor as a [`fireweed_dsl::Executor`]. A call that is
+/// dropped part way drops its connection, so no open transaction is reused.
 pub struct PgExecutor {
     connect: Connect,
     idle: Mutex<Vec<Client>>,
@@ -101,6 +96,7 @@ impl Executor for PgExecutor {
         expected: Option<i64>,
     ) -> BoxFuture<'a, Result<Applied>> {
         Box::pin(async move {
+            check::space_ids(tenant, space)?;
             let mut c = self.take().await?;
             let r = crate::apply_schema(&mut c, tenant, space, schema, expected).await;
             self.give(c);
@@ -114,6 +110,7 @@ impl Executor for PgExecutor {
         space: &'a str,
     ) -> BoxFuture<'a, Result<Option<Schema>>> {
         Box::pin(async move {
+            check::space_ids(tenant, space)?;
             let c = self.take().await?;
             let r = crate::get_schema(&c, tenant, space).await;
             self.give(c);
@@ -128,6 +125,7 @@ impl Executor for PgExecutor {
         program: &'a Program,
     ) -> BoxFuture<'a, Result<Response>> {
         Box::pin(async move {
+            check::space_ids(tenant, space)?;
             let mut c = self.take().await?;
             let r = crate::execute_with_clock(&mut c, tenant, space, program, self.clock.as_ref())
                 .await;
@@ -143,6 +141,7 @@ impl Executor for PgExecutor {
         programs: &'a [Program],
     ) -> BoxFuture<'a, Result<Vec<Result<Response>>>> {
         Box::pin(async move {
+            check::space_ids(tenant, space)?;
             let mut c = self.take().await?;
             let r = crate::execute_batch_with_clock(
                 &mut c,
@@ -164,11 +163,83 @@ impl Executor for PgExecutor {
         batch: u32,
     ) -> BoxFuture<'a, Result<Swept>> {
         Box::pin(async move {
+            check::space_ids(tenant, space)?;
             let mut c = self.take().await?;
             let r =
                 crate::sweep_with_clock(&mut c, tenant, space, batch, self.clock.as_ref()).await;
             self.give(c);
             r
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fireweed_dsl::from_yaml;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn cold_pool() -> (PgExecutor, Arc<AtomicUsize>) {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let exec = PgExecutor::with_connector(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async {
+                let mut config = tokio_postgres::Config::new();
+                let (client, conn) = config
+                    .host("127.0.0.1")
+                    .port(1)
+                    .connect(tokio_postgres::NoTls)
+                    .await?;
+                tokio::spawn(conn);
+                Ok(client)
+            }
+        });
+        (exec, attempts)
+    }
+
+    #[tokio::test]
+    async fn empty_ids_are_refused_before_connecting() {
+        let (exec, attempts) = cold_pool();
+        let schema: Schema = from_yaml(
+            "version: 1\nrequest_retention: 10m\nqueues:\n  work: {max_attempts: unlimited}\n",
+        )
+        .unwrap();
+        let read: Program = from_yaml(
+            "statements:\n  - select: {from: work, where: {eq: [key, k]}, fields: [id], limit: 1}\n",
+        )
+        .unwrap();
+        for (tenant, space) in [("", "acme"), ("acme", ""), ("", "")] {
+            assert!(
+                matches!(
+                    exec.apply_schema(tenant, space, &schema, None).await,
+                    Err(Error::Invalid(_))
+                ),
+                "apply_schema {tenant:?}/{space:?}"
+            );
+            assert!(matches!(
+                exec.get_schema(tenant, space).await,
+                Err(Error::Invalid(_))
+            ));
+            assert!(matches!(
+                exec.execute(tenant, space, &read).await,
+                Err(Error::Invalid(_))
+            ));
+            assert!(matches!(
+                exec.execute_batch(tenant, space, std::slice::from_ref(&read))
+                    .await,
+                Err(Error::Invalid(_))
+            ));
+            assert!(matches!(
+                exec.sweep(tenant, space, 1).await,
+                Err(Error::Invalid(_))
+            ));
+        }
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            0,
+            "a connection was taken for an invalid id"
+        );
     }
 }

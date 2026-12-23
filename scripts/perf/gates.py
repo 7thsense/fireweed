@@ -1,17 +1,7 @@
 #!/usr/bin/env python3
 """§3.8 gates B3 (indexed bulk-change), B4 (claim latency during B3),
 P3 (steady-state claim latency), and B6 (multi-space idle cost & epoch
-takeover) through the `fireweed` CLI, printing CSV rows like `queue.py`.
-
-Examples:
-    scripts/perf/gates.py --gate b34 --fireweed target/release/fireweed \
-        --config scripts/perf/configs/turso.yaml --items 20000 --chunk 1000
-    scripts/perf/gates.py --gate p3 --fireweed target/release/fireweed \
-        --config scripts/perf/configs/turso.yaml --items 20000 --claims 200
-    scripts/perf/gates.py --gate b6 --fireweed target/release/fireweed \
-        --config scripts/perf/configs/turso-ship.yaml --set SHIP_MS=10 --set PUT_DELAY_MS=0 \
-        --spaces 64 --items-per-space 500
-"""
+takeover) through the `fireweed` CLI, printing CSV rows like `queue.py`."""
 
 import argparse
 import asyncio
@@ -94,7 +84,6 @@ def pct(v, p):
 
 
 def rss_mb(pid):
-    """Best-effort resident set size in MiB for `pid` (Linux /proc or macOS ps)."""
     statm = pathlib.Path(f"/proc/{pid}/status")
     if statm.exists():
         for line in statm.read_text().splitlines():
@@ -123,7 +112,6 @@ async def seed_space(fw, space, items, payload):
     await fw.call("apply_schema", space, schema=SCHEMA)
     pad = "x" * payload
     for start in range(0, items, 1000):
-        # 10% of items belong to campaign `target` (for B3), the rest to `other`.
         rows = [
             {
                 "key": f"k{i}",
@@ -242,7 +230,6 @@ async def run_p3(a, label, cfg_path):
 
 
 async def run_b6(a, label, template_path, run_dir, sets):
-    # Phase 1: open N spaces, seed them, measure RSS per idle space.
     cfg1 = render_config(template_path, run_dir, sets)
     proc1 = await asyncio.create_subprocess_exec(
         a.fireweed, "--config", cfg1,
@@ -264,12 +251,10 @@ async def run_b6(a, label, template_path, run_dir, sets):
         f"rss_mb={mem_mb:.1f};mb_per_space={mb_per_space:.2f},ok"
     )
 
-    # Phase 2: if the config ships a log, measure takeover/restore of space 0 at epoch 2 on a fresh local dir.
     cfg1_text = pathlib.Path(cfg1).read_text()
     if "ship:" in cfg1_text:
         takeover_dir = pathlib.Path(run_dir, "takeover")
         takeover_dir.mkdir(parents=True, exist_ok=True)
-        # Keep the same log directory, bump epoch 1 -> 2, and use a fresh db dir.
         new_text = cfg1_text.replace(f"dir: {run_dir}/db", f"dir: {takeover_dir}/db")
         new_text = new_text.replace("epoch: 1", "epoch: 2")
         cfg2 = pathlib.Path(run_dir, "config-takeover.yaml")

@@ -1,7 +1,3 @@
-//! Lowering resolved operands, predicates and assignments to Turso SQL with
-//! bound parameters. Values are bound, never spliced into
-//! SQL; names in SQL are validated DSL names.
-
 use std::collections::{BTreeMap, HashMap};
 
 use fireweed_dsl::check::{
@@ -13,7 +9,6 @@ use serde_json::Value;
 use crate::ddl::{field_index, queue_table, set_table, table_table};
 use crate::sql::{V, Val};
 
-/// A statement being built: SQL text and its parameters, numbered `?N`.
 pub struct Q {
     pub sql: String,
     pub params: Vec<Val>,
@@ -44,7 +39,6 @@ impl Q {
         self.bind(Val::T(s.into()))
     }
 
-    /// The request time, bound once per statement.
     pub fn now(&mut self) -> String {
         if let Some(s) = &self.now_slot {
             return s.clone();
@@ -54,7 +48,6 @@ impl Q {
         s
     }
 
-    /// A literal of a DSL type.
     pub fn literal(&mut self, v: &Value, ty: FieldType) -> Result<String> {
         Ok(match to_val(v, ty)? {
             Val::Null => "NULL".into(),
@@ -62,13 +55,11 @@ impl Q {
         })
     }
 
-    /// A JSON array of values, bound as one parameter, for `json_each`.
     pub fn list(&mut self, vs: Vec<Value>) -> String {
         self.text(Value::Array(vs).to_string())
     }
 }
 
-/// A JSON value with object keys sorted, so equal values have equal text.
 pub fn canon(v: &Value) -> String {
     fn sorted(v: &Value) -> Value {
         match v {
@@ -87,7 +78,6 @@ pub fn canon(v: &Value) -> String {
     sorted(v).to_string()
 }
 
-/// A text set as stored: sorted, without duplicates, as a JSON array.
 pub fn text_set(v: &Value) -> Result<String> {
     let Value::Array(a) = v else {
         return Err(Error::Invalid(format!("{v} is not a text_set")));
@@ -108,7 +98,6 @@ pub fn timestamp(s: &str) -> Result<i64> {
     time::parse(s).ok_or_else(|| Error::Invalid(format!("not a timestamp: {s:?}")))
 }
 
-/// A DSL literal as a bound value.
 pub fn to_val(v: &Value, ty: FieldType) -> Result<Val> {
     if v.is_null() {
         return Ok(Val::Null);
@@ -125,7 +114,6 @@ pub fn to_val(v: &Value, ty: FieldType) -> Result<Val> {
     })
 }
 
-/// A stored value as JSON.
 pub fn decode(v: &V, ty: FieldType) -> Result<Value> {
     let bad = |what: &str| Error::Unavailable(format!("stored {ty:?} is {what}: {v:?}"));
     Ok(match (v, ty) {
@@ -148,7 +136,6 @@ pub fn decode(v: &V, ty: FieldType) -> Result<Value> {
     })
 }
 
-/// A JSON path for SQLite's JSON functions: `$."a"."b"`.
 pub fn json_path(p: &[String]) -> String {
     let mut s = String::from("$");
     for part in p {
@@ -157,15 +144,49 @@ pub fn json_path(p: &[String]) -> String {
     s
 }
 
-/// The object being lowered. A statement's own object is aliased `o`, or
-/// by its table name in an `UPDATE`; a lookup into another object of the
-/// space gets the alias `<alias>_x`.
+fn body_timestamp(alias: &str, path: &str) -> String {
+    let value = format!("upper({alias}.body ->> {path})");
+    let tail = format!("substr({value},20)");
+    let fraction = format!("substr({tail},1,1) = '.'");
+    let zone = format!(
+        "(CASE WHEN {fraction} THEN ltrim(substr({tail},2), '0123456789') ELSE {tail} END)"
+    );
+    let hour = format!("CAST(substr({zone},2,2) AS INTEGER)");
+    let minute = format!("CAST(substr({zone},5,2) AS INTEGER)");
+    let second = format!("substr({value},18,2)");
+    let digits = format!("substr({tail},2,length({tail}) - length({zone}) - 1)");
+    let day = format!("substr({value},1,10)");
+    let secs = format!(
+        "(unixepoch(substr({value},1,17) || \
+                     CASE WHEN {second} = '60' THEN '59' ELSE {second} END || 'Z') \
+          + ({second} = '60') \
+          + CASE substr({zone},1,1) \
+              WHEN '-' THEN {hour} * 3600 + {minute} * 60 \
+              WHEN '+' THEN -({hour} * 3600 + {minute} * 60) \
+              ELSE 0 END)"
+    );
+    format!(
+        "(CASE WHEN json_type({alias}.body, {path}) = 'text' \
+           AND instr({value}, char(0)) = 0 \
+           AND substr({value},1,19) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][T ][0-2][0-9]:[0-5][0-9]:[0-6][0-9]' \
+           AND substr({value},12,2) <= '23' AND {second} <= '60' \
+           AND date({day}, '+0 days') = {day} \
+           AND (NOT ({fraction}) OR substr({tail},2,1) GLOB '[0-9]') \
+           AND ({zone} = 'Z' OR ({zone} GLOB '[+-][0-9][0-9]:[0-9][0-9]' \
+                                AND {hour} <= 23 AND {minute} <= 59)) \
+           AND {secs} BETWEEN unixepoch('0001-01-01') AND unixepoch('9999-12-31T23:59:59Z') \
+         THEN {secs} * 1000000 \
+              + CASE WHEN {fraction} THEN CAST(substr({digits} || '000000',1,6) AS INTEGER) \
+                     ELSE 0 END \
+         END)"
+    )
+}
+
 #[derive(Clone)]
 pub struct Obj<'a> {
     pub table: String,
     pub kind: Kind,
     pub max_attempts: MaxAttempts,
-    /// A table's key fields.
     pub key: Vec<String>,
     pub expires: bool,
     pub alias: String,
@@ -209,13 +230,11 @@ impl<'a> Obj<'a> {
         }
     }
 
-    /// The object as used by an `UPDATE` or `DELETE`, named by its table.
     pub fn for_write(mut self) -> Obj<'a> {
         self.alias = self.table.clone();
         self
     }
 
-    /// Binds per-item parameter slots (`i.p{slot}`) for a `settle` or `renew`.
     pub fn with_item_params(mut self, m: &'a HashMap<(String, FieldType), usize>) -> Obj<'a> {
         self.item_params = Some(m);
         self
@@ -225,7 +244,6 @@ impl<'a> Obj<'a> {
         self.fields
     }
 
-    /// Declared `text_set` fields with an index, which have side tables.
     pub fn indexed_sets(&self) -> Vec<String> {
         self.fields()
             .iter()
@@ -238,7 +256,6 @@ impl<'a> Obj<'a> {
         set_table(&self.table, field)
     }
 
-    /// The SQL name of a column, unqualified.
     pub fn col_name(c: &Column) -> String {
         if c.system {
             c.name.clone()
@@ -247,7 +264,6 @@ impl<'a> Obj<'a> {
         }
     }
 
-    /// True when a queue item has used up its attempts.
     pub fn exhausted(&self) -> String {
         match self.max_attempts {
             MaxAttempts::Unlimited => "0".into(),
@@ -255,7 +271,6 @@ impl<'a> Obj<'a> {
         }
     }
 
-    /// A column. A queue's `state` is its effective state (API-008 §Time).
     pub fn col(&self, q: &mut Q, c: &Column) -> String {
         let a = &self.alias;
         if self.kind == Kind::Queue && c.system && c.name == "state" {
@@ -268,8 +283,6 @@ impl<'a> Obj<'a> {
         format!("{a}.{}", Self::col_name(c))
     }
 
-    /// Rows that are live: a row of an expiring table past its expiry is
-    /// gone.
     pub fn live(&self, q: &mut Q) -> String {
         if self.expires {
             let now = q.now();
@@ -300,9 +313,7 @@ impl<'a> Obj<'a> {
                     FieldType::Int => format!("CAST({a}.body ->> {path} AS INTEGER)"),
                     FieldType::Float => format!("CAST({a}.body ->> {path} AS REAL)"),
                     FieldType::Bool => format!("({a}.body ->> {path})"),
-                    FieldType::Timestamp => format!(
-                        "CAST(round((julianday({a}.body ->> {path}) - 2440587.5) * 86400000000.0) AS INTEGER)"
-                    ),
+                    FieldType::Timestamp => body_timestamp(a, &path),
                     FieldType::TextSet => format!(
                         "(SELECT json_group_array(value) FROM (SELECT DISTINCT value FROM json_each({a}.body -> {path}) ORDER BY value))"
                     ),
@@ -318,7 +329,6 @@ impl<'a> Obj<'a> {
         })
     }
 
-    /// An operand as a JSON value for `json_set` and friends.
     pub fn json_operand(&self, q: &mut Q, o: &Operand) -> Result<String> {
         Ok(match o {
             Operand::Literal(Value::Null, _) => "json('null')".into(),
@@ -348,7 +358,7 @@ impl<'a> Obj<'a> {
                     .collect::<Result<Vec<_>>>()?
                     .join(" OR ")
             ),
-            RPred::Not(p) => format!("(NOT {})", self.pred(q, p)?),
+            RPred::Not(p) => format!("({} IS NOT TRUE)", self.pred(q, p)?),
             RPred::Cmp(op, a, b) => {
                 let op = match op {
                     CmpOp::Eq => "=",
@@ -363,8 +373,6 @@ impl<'a> Obj<'a> {
             RPred::In(_, vs) if vs.is_empty() => "0".into(),
             RPred::In(a, vs) => {
                 let a = self.operand(q, a)?;
-                // Literals go as one JSON list, so the statement text doesn't
-                // depend on how many there are.
                 if vs.iter().all(|v| matches!(v, Operand::Literal(..))) {
                     let mut list = vec![];
                     for v in vs {
@@ -411,7 +419,6 @@ impl<'a> Obj<'a> {
                 matches,
                 filter,
             } => {
-                // An indexed lookup into another object of the same space.
                 let inner = Obj::new(obj, &format!("{}_x", self.alias));
                 let mut conds = vec![inner.live(q)];
                 for (c, v) in matches {
@@ -430,7 +437,6 @@ impl<'a> Obj<'a> {
         })
     }
 
-    /// The new value of an assignment, over the row's old values.
     pub fn assign(&self, q: &mut Q, c: &Column, e: &Expr) -> Result<String> {
         let me = self.col(q, c);
         Ok(match e {
@@ -454,10 +460,6 @@ impl<'a> Obj<'a> {
         })
     }
 
-    /// The index an access term in `filter` reads (API-008 §Index rule), if
-    /// it is one Turso should be told to use: a key or an
-    /// indexed field. Without the hint, a statement ordered by id or by
-    /// claim order may read the table in that order instead.
     pub fn access_index(&self, filter: &RPred) -> Option<String> {
         fn terms<'p>(p: &'p RPred, out: &mut Vec<&'p Column>) {
             match p {
@@ -493,7 +495,6 @@ impl<'a> Obj<'a> {
     }
 }
 
-/// True when `new` keeps a field's merge rule against `old` (ADR-027 D20).
 pub fn merge_ok(rule: MergeRule, old: &str, new: &str) -> String {
     match rule {
         MergeRule::AddOnly => format!(
