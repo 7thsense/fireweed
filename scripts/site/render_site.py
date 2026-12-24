@@ -1,12 +1,4 @@
 #!/usr/bin/env python3
-"""Render the Fireweed microsite under docs/site/.
-
-Example pages are built from the documents listed in
-docs/site/_meta/example-manifest.yaml, shown unchanged.
-check_example_provenance.py renders every page in memory and compares it
-with the committed file.
-"""
-
 from __future__ import annotations
 
 import html
@@ -82,12 +74,10 @@ def load_perf() -> dict:
 
 
 def gh(meta: dict, key: str) -> str:
-    """A repository file on GitHub's main branch."""
     return f"{meta['repository']}/blob/main/{DOC_PATHS[key]}"
 
 
 def rel_to(page: str, target: str) -> str:
-    """Relative path from page to target, both under docs/site/."""
     return os.path.relpath(
         str(Path("docs/site") / target),
         str(Path("docs/site") / Path(page).parent),
@@ -99,7 +89,6 @@ def asset(page: str, name: str) -> str:
 
 
 def inline(text: str) -> str:
-    """Escape prose and turn `code` spans into <code>."""
     escaped = html.escape(" ".join(text.split()))
     return re.sub(r"`([^`]+)`", r"<code>\1</code>", escaped)
 
@@ -113,7 +102,6 @@ def nav_html(page: str, active: str) -> str:
 
 
 def wrap_tables(body: str) -> str:
-    """Let data tables scroll inside a wrapper on narrow viewports."""
     return re.sub(
         r"(<table class=\"data\">.*?</table>)",
         r'<div class="table-wrap">\1</div>',
@@ -926,8 +914,8 @@ docker run --rm -d --name fireweed-pg -e POSTGRES_PASSWORD=fireweed \\
 FIREWEED_PG_TEST_URL=postgres://postgres:fireweed@127.0.0.1:5432/postgres \\
   cargo test --workspace"""
     deps = """[dependencies]
-fireweed = "0.44"      # config-driven facade (PostgreSQL 18 + Turso; feature "s3" for S3 log shipping)
-fireweed-dsl = "0.44"  # Schema, Program, Response, Executor trait (no I/O)
+fireweed = "0.45"      # config-driven facade (PostgreSQL 18 + Turso; feature "s3" for S3 log shipping)
+fireweed-dsl = "0.45"  # Schema, Program, Response, Executor trait (no I/O)
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }"""
     cli_usage = """# Build the CLI runner (reads JSON-lines requests on stdin, writes responses on stdout)
@@ -2094,7 +2082,7 @@ def page_api_rust(meta: dict) -> str:
             directly on an executor. The host installs a process-wide subscriber so
             events from Turso worker threads are captured; Fireweed installs none.</p>
           <pre><code>[dependencies]
-fireweed = {{ version = "0.44", features = ["telemetry"] }}
+fireweed = {{ version = "0.45", features = ["telemetry"] }}
 tracing-subscriber = "0.3"</code></pre>
           <pre><code>// At host startup, before opening an executor:
 tracing_subscriber::fmt().init();</code></pre>
@@ -2185,7 +2173,7 @@ python3 scripts/perf/dsl_patterns.py --items 5000 --batch 100"""
 
         <div class="callout">
           <p>
-            <strong>Measurement basis ({html.escape(perf["measured_on"])}, measured on v{html.escape(perf["version"])}; current workspace release v0.44.0):</strong>
+            <strong>Measurement basis ({html.escape(perf["measured_on"])}, measured on v{html.escape(perf["version"])}; current workspace release v0.45.0):</strong>
             {html.escape(perf["host"])} · {html.escape(perf["payload_spec"])}.
             Every figure below is produced by committed scripts in
             <code>scripts/perf/</code>. For PostgreSQL 18 multi-space catalog
@@ -2299,7 +2287,6 @@ python3 scripts/perf/dsl_patterns.py --items 5000 --batch 100"""
 
 
 def render_all() -> dict[str, str]:
-    """Every page, keyed by its path under docs/site/."""
     meta = load_meta()
     manifest = load_manifest()
     contract = load_contract()

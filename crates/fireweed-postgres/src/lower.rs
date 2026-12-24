@@ -1,14 +1,9 @@
-//! Lowering resolved operands, predicates, assignments and patches to SQL
-//! fragments with bound parameters. Every value is bound as text and cast in
-//! SQL; names are validated DSL names.
-
 use fireweed_dsl::check::{
     CmpOp, Column, Expr, Kind, Obj as DslObj, Operand, QueueObj, RPatch, RPred, TableObj,
 };
 use fireweed_dsl::{FieldType, MaxAttempts, MergeRule};
 use serde_json::Value;
 
-/// A statement being built: SQL text and its parameters.
 #[derive(Default)]
 pub struct Q {
     pub sql: String,
@@ -16,7 +11,6 @@ pub struct Q {
 }
 
 impl Q {
-    /// Binds a text parameter and returns its placeholder.
     pub fn bind(&mut self, v: Option<String>) -> String {
         self.params.push(v);
         format!("(${}::text)", self.params.len())
@@ -26,12 +20,10 @@ impl Q {
         format!("{}::bigint", self.bind(Some(n.to_string())))
     }
 
-    /// A JSON value bound as `jsonb`.
     pub fn bind_json(&mut self, v: &Value) -> String {
         format!("{}::jsonb", self.bind(Some(v.to_string())))
     }
 
-    /// A literal of a DSL type.
     pub fn literal(&mut self, v: &Value, ty: FieldType) -> String {
         if v.is_null() {
             return format!("NULL::{}", cast(ty));
@@ -55,7 +47,6 @@ impl Q {
         format!("ARRAY[{}]::text[]", parts.join(", "))
     }
 
-    /// Integers bound as one `bigint[]` parameter.
     pub fn bind_ids(&mut self, ids: &[i64]) -> String {
         let list: Vec<String> = ids.iter().map(i64::to_string).collect();
         format!(
@@ -81,19 +72,13 @@ pub fn cast(t: FieldType) -> &'static str {
     }
 }
 
-/// The object being lowered. A statement's own object is aliased `o`; a
-/// lookup into another object of the space gets its own alias.
 pub struct Obj {
-    /// The qualified table name.
     pub table: String,
     pub kind: Kind,
     pub max_attempts: MaxAttempts,
-    /// A table's key fields.
     pub key: Vec<String>,
-    /// A table that declares `expire_after_write`.
     pub expires: bool,
     pub alias: String,
-    /// The space's PostgreSQL schema, for lookups into its other objects.
     pub schema_name: String,
 }
 
@@ -130,9 +115,32 @@ impl Obj {
     }
 }
 
+fn body_timestamp(alias: &str, path: &str) -> String {
+    format!(
+        r#"(WITH parts AS (
+             SELECT regexp_match(({alias}.body #>> {path}) COLLATE "C",
+               '^([0-9]{{4}})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])[Tt ]([01][0-9]|2[0-3]):([0-5][0-9]):([0-5][0-9]|60)(?:[.]([0-9]+))?(?:[Zz]|([+-])([01][0-9]|2[0-3]):([0-5][0-9]))$') AS p
+             WHERE jsonb_typeof({alias}.body #> {path}) = 'string'
+         ), calendar AS (
+             SELECT p, make_date(coalesce(nullif(p[1]::int, 0), -1), p[2]::int, 1)
+                       + (p[3]::int - 1) AS day
+             FROM parts
+         ), utc AS (
+             SELECT day + (p[4]::int * 3600 + p[5]::int * 60 + p[6]::int
+                 + CASE p[8] WHEN '-' THEN p[9]::int * 3600 + p[10]::int * 60
+                             WHEN '+' THEN -(p[9]::int * 3600 + p[10]::int * 60)
+                             ELSE 0 END) * interval '1 second'
+                 + coalesce(rpad(p[7], 6, '0')::int, 0) * interval '1 microsecond' AS instant
+             FROM calendar
+             WHERE extract(month FROM day) = p[2]::int
+         )
+         SELECT instant AT TIME ZONE 'UTC' FROM utc
+         WHERE instant >= timestamp '0001-01-01' AND instant < timestamp '10000-01-01')"#
+    )
+}
+
 pub const NOW: &str = "fireweed.now()";
 
-/// True when `new` keeps a field's merge rule against `old` (ADR-027 D20).
 pub fn merge_ok(rule: MergeRule, old: &str, new: &str) -> String {
     match rule {
         MergeRule::AddOnly => format!("({old} IS NULL OR coalesce({new} @> {old}, false))"),
@@ -141,7 +149,6 @@ pub fn merge_ok(rule: MergeRule, old: &str, new: &str) -> String {
 }
 
 impl Obj {
-    /// The SQL name of a column, unqualified.
     pub fn col_name(c: &Column) -> String {
         if c.system {
             c.name.clone()
@@ -150,7 +157,6 @@ impl Obj {
         }
     }
 
-    /// `true` when a queue item has used up its attempts.
     pub fn exhausted(&self, alias: &str) -> String {
         match self.max_attempts {
             MaxAttempts::Unlimited => "false".into(),
@@ -158,8 +164,6 @@ impl Obj {
         }
     }
 
-    /// A column read through alias `o`. A queue's `state` is its effective
-    /// state (API-008 §Time).
     pub fn col(&self, c: &Column) -> String {
         let a = &self.alias;
         if self.kind == Kind::Queue && c.system && c.name == "state" {
@@ -171,16 +175,10 @@ impl Obj {
         format!("{a}.{}", Self::col_name(c))
     }
 
-    /// A new version for a written row. Versions come from one sequence
-    /// per space, so they never repeat, even after a delete and a reinsert
-    /// with the same key (ADR-027 D61).
     pub fn next_version(&self) -> String {
-        format!("nextval('\"{}\".fw_versions')", self.schema_name)
+        format!("pg_catalog.nextval('\"{}\".fw_versions')", self.schema_name)
     }
 
-    /// Rows that are live: a row of an expiring table past its expiry is
-    /// gone. Other objects don't read `expires_at`, so a count over them can
-    /// be answered from an index.
     pub fn live(&self) -> String {
         if self.expires {
             format!(
@@ -206,6 +204,7 @@ impl Obj {
                         format!("fireweed.text_set({}.body #> {path})", self.alias)
                     }
                     FieldType::Text => format!("({}.body #>> {path})", self.alias),
+                    FieldType::Timestamp => body_timestamp(&self.alias, &path),
                     other => format!("(({}.body #>> {path})::{})", self.alias, cast(*other)),
                 }
             }
@@ -243,7 +242,7 @@ impl Obj {
                     .collect::<Vec<_>>()
                     .join(" OR ")
             ),
-            RPred::Not(p) => format!("(NOT {})", self.pred(q, p)),
+            RPred::Not(p) => format!("({} IS NOT TRUE)", self.pred(q, p)),
             RPred::Cmp(op, a, b) => {
                 let op = match op {
                     CmpOp::Eq => "=",
@@ -271,7 +270,6 @@ impl Obj {
                 matches,
                 filter,
             } => {
-                // An indexed lookup into another object of the same space.
                 let inner = Obj::new(&self.schema_name, obj, &format!("{}_x", self.alias));
                 let mut conds = vec![inner.live()];
                 for (c, v) in matches {
@@ -290,12 +288,10 @@ impl Obj {
         }
     }
 
-    /// `"f_x" = <expr>` for an assignment.
     pub fn assign(&self, q: &mut Q, c: &Column, e: &Expr) -> String {
         format!("{} = {}", Self::col_name(c), self.assigned(q, c, e))
     }
 
-    /// The value an assignment gives `c`, over the old row.
     fn assigned(&self, q: &mut Q, c: &Column, e: &Expr) -> String {
         let me = self.col(c);
         match e {
@@ -316,8 +312,6 @@ impl Obj {
         }
     }
 
-    /// A patch's value. It reads fields as `set` leaves them and the patched
-    /// column from `cur`, which holds the patches before it.
     fn patch_value(
         &self,
         q: &mut Q,
@@ -337,8 +331,6 @@ impl Obj {
         }
     }
 
-    /// `body = <patched>` for a list of body patches, applied in order after
-    /// `set` (API-008 §Body patches).
     pub fn patches(&self, q: &mut Q, ps: &[RPatch], set: &[(Column, Expr)]) -> Option<String> {
         let body = Column {
             name: "body".into(),
@@ -348,8 +340,6 @@ impl Obj {
         self.column_patches(q, &body, ps, set)
     }
 
-    /// `<col> = <patched>` for a list of JSON patches on any `jsonb` column,
-    /// applied in order after `set`.
     pub fn column_patches(
         &self,
         q: &mut Q,
@@ -371,13 +361,8 @@ impl Obj {
                 },
                 RPatch::Remove(_) => false,
             };
-            // A patch that reads the patched column uses it twice, so the
-            // patches before it become a subquery; `OFFSET 0` keeps the
-            // planner from copying their expression into both places.
             let from = (reads_self && e != old).then(|| std::mem::replace(&mut e, "b.j".into()));
             e = match p {
-                // A SQL null would make `jsonb_set` return null and empty the
-                // column; the patch writes a JSON null.
                 RPatch::Set(path, v) => format!(
                     "fireweed.json_set({e}, {}, coalesce({}, 'null'::jsonb))",
                     q.path(path),
@@ -405,12 +390,10 @@ impl Obj {
         Some(format!("{} = {e}", Self::col_name(col)))
     }
 
-    /// A JSON object of the given columns, as `jsonb`.
     pub fn json_of(&self, cols: &[(String, String)]) -> String {
         if cols.is_empty() {
             return "'{}'::jsonb".into();
         }
-        // jsonb_build_object takes at most 100 arguments.
         let parts: Vec<String> = cols
             .chunks(40)
             .map(|ch| {

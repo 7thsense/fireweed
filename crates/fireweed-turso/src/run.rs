@@ -1,21 +1,9 @@
-//! Each resolved statement as SQL over the space's tables (API-008
-//! §Statements).
-//!
-//! One writer holds a space's database (ADR-027 §4), so a statement may be
-//! a short sequence of SQL statements in the program's transaction rather
-//! than PostgreSQL's single statement with `FOR UPDATE SKIP LOCKED`: a
-//! claim selects its items through the claim index and leases each one; a
-//! guarded update selects up to `limit + 1` matching ids in id order, counts
-//! them, checks merge rules, and updates the first `limit`. Every selection
-//! goes through an index (the checker admits nothing else), and no rows are
-//! held in the process between statements.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use fireweed_dsl::check::{
     Agg, Column, Expr, Keys, Kind, Obj as DslObj, Operand, Output, QueueObj, RClaim, RInsertQueue,
-    RInsertTable, RLeaseItem, RPatch, RPred, RSelect, RStatement, RUpdate, Resolved, Selection,
-    TableObj,
+    RInsertTable, RLeaseItem, RPatch, RPred, RSeek, RSelect, RStatement, RUpdate, Resolved,
+    SeekIndex, Selection, TableObj,
 };
 use fireweed_dsl::exec::{StatementOutcome as Outcome, unmet, with_met};
 use fireweed_dsl::{
@@ -30,36 +18,46 @@ use crate::ddl::claim_index;
 use crate::lower::{ACTIVE, Obj, Q, canon, decode, json_path, merge_ok, timestamp, to_val};
 use crate::sql::{Db, V, Val};
 
-/// Ids and versions handed out in one transaction. Ids come from a counter
-/// per object, so they are never reused, and versions from one counter per
-/// space, so a key's versions never repeat (ADR-027 D61). Every row a
-/// statement writes gets that statement's version. The counters are
-/// written back before commit.
 #[derive(Default)]
 pub struct Counters {
     last: HashMap<String, i64>,
     dirty: BTreeSet<String>,
-    /// The space's cached schema, carried in and out of the transaction.
     pub schema: Option<(i64, std::sync::Arc<Schema>)>,
 }
 
+fn stored(db: &mut Db, name: &str) -> Result<i64> {
+    let get = |db: &mut Db, n: &str| -> Result<Option<i64>> {
+        db.query_opt(
+            "SELECT last FROM fw_counters WHERE name = ?1",
+            &[Val::T(n.into())],
+        )?
+        .map(|r| r[0].int())
+        .transpose()
+        .map_err(Into::into)
+    };
+    match get(db, name)? {
+        Some(v) => Ok(v),
+        None if name.starts_with("revision:") => Ok(get(db, "revision")?.unwrap_or(0)),
+        None => Ok(0),
+    }
+}
+
 impl Counters {
-    /// Takes `n` values; returns the first.
     pub fn take(&mut self, db: &mut Db, name: &str, n: i64) -> Result<i64> {
         let cur = match self.last.get(name) {
             Some(v) => *v,
-            None => db
-                .query_opt(
-                    "SELECT last FROM fw_counters WHERE name = ?1",
-                    &[Val::T(name.into())],
-                )?
-                .map(|r| r[0].int())
-                .transpose()?
-                .unwrap_or(0),
+            None => stored(db, name)?,
         };
         self.last.insert(name.into(), cur + n);
         self.dirty.insert(name.into());
         Ok(cur + 1)
+    }
+
+    pub fn current(&mut self, db: &mut Db, name: &str) -> Result<i64> {
+        if let Some(v) = self.last.get(name) {
+            return Ok(*v);
+        }
+        stored(db, name)
     }
 
     pub fn flush(&mut self, db: &mut Db) -> Result<()> {
@@ -74,7 +72,6 @@ impl Counters {
     }
 }
 
-/// A program's statements running in one transaction.
 pub struct Run<'a> {
     pub db: &'a mut Db,
     pub schema: &'a Schema,
@@ -82,29 +79,22 @@ pub struct Run<'a> {
     pub counters: &'a mut Counters,
 }
 
-/// Most parameters one statement binds.
 const MAX_PARAMS: usize = 32_766;
 
-/// A place in a multi-row `INSERT ... VALUES` tuple.
 enum Piece {
-    /// Column `n` of the row's parameters.
     Row(usize),
-    /// Literal SQL, or a shared parameter (`?1`...).
     Sql(&'static str),
 }
 
-/// The `INSERT ... VALUES ` prefix and the shape of each row's tuple.
 struct Values {
     head: String,
     tuple: Vec<Piece>,
 }
 
-/// Element `i` of a JSON array held in `from`.
 fn jx_of(from: &str, i: usize) -> String {
     format!("json_extract({from}, '$[{i}]')")
 }
 
-/// Rows of parameters as a JSON array of arrays, for `json_each`.
 fn rows_json<R: AsRef<[Val]>>(rows: &[R]) -> Result<Val> {
     let one = |v: &Val| match v {
         Val::Null => Ok(Value::Null),
@@ -136,7 +126,6 @@ fn sqlite_cast(ty: FieldType) -> &'static str {
 type ItemParamSlot = (String, FieldType);
 type ItemParamSlots = (Vec<ItemParamSlot>, HashMap<ItemParamSlot, usize>);
 
-/// Collects distinct `(param_name, FieldType)` slots referenced by `Operand::ItemParam`.
 fn item_param_slots(set: &[(Column, Expr)], body: &[RPatch]) -> ItemParamSlots {
     let mut list = vec![];
     let mut map = HashMap::new();
@@ -168,7 +157,6 @@ fn item_param_slots(set: &[(Column, Expr)], body: &[RPatch]) -> ItemParamSlots {
     (list, map)
 }
 
-/// True for a claim filter made only of `not exists` lookups.
 fn exclusion_only(p: &RPred) -> bool {
     match p {
         RPred::Not(b) => matches!(**b, RPred::Exists { .. }),
@@ -177,7 +165,6 @@ fn exclusion_only(p: &RPred) -> bool {
     }
 }
 
-/// The columns a claim returns, besides its token.
 fn item_columns(queue: &QueueObj) -> Vec<(String, String, FieldType)> {
     let mut cols: Vec<(String, String, FieldType)> = fireweed_dsl::exec::CLAIMED_COLUMNS
         .iter()
@@ -197,7 +184,21 @@ fn row_json(cols: &[(String, String, FieldType)], row: &[V]) -> Result<Value> {
     Ok(Value::Object(m))
 }
 
+fn revision_counter(object: &str) -> String {
+    format!("revision:{object}")
+}
+
 impl Run<'_> {
+    pub fn bump_revision<'o>(
+        &mut self,
+        objects: impl IntoIterator<Item = &'o String>,
+    ) -> Result<()> {
+        for o in objects {
+            self.counters.take(self.db, &revision_counter(o), 1)?;
+        }
+        Ok(())
+    }
+
     fn version(&mut self) -> Result<i64> {
         self.counters.take(self.db, "version", 1)
     }
@@ -238,11 +239,8 @@ impl Run<'_> {
                 let done = self.lease_update(&ob, q, sets, &st.set, &st.items)?;
                 self.leased(
                     &ob,
-                    &st.body,
-                    &st.set,
-                    &st.items,
-                    st.require_all,
-                    false,
+                    (&st.body, &st.set, &st.items),
+                    (st.require_all, false),
                     done,
                 )
             }
@@ -256,7 +254,12 @@ impl Run<'_> {
                     sets.push(format!("due_at = {until}"));
                 }
                 let done = self.lease_update(&ob, q, sets, &r.set, &r.items)?;
-                self.leased(&ob, &r.body, &r.set, &r.items, r.require_all, true, done)
+                self.leased(
+                    &ob,
+                    (&r.body, &r.set, &r.items),
+                    (r.require_all, true),
+                    done,
+                )
             }
             RStatement::Update(u) => self.update(u),
             RStatement::Delete(d) => {
@@ -303,7 +306,6 @@ impl Run<'_> {
                 let ob = Obj::new(&a.obj, "o");
                 let mut q = Q::new(self.now);
                 let cond = self.selection(&ob, &mut q, sel)?;
-                // Count only as far as the expectation needs.
                 let cap =
                     q.int(expect.max.map_or(expect.min.unwrap_or(0), |m| m + 1).max(1) as i64);
                 q.sql = format!(
@@ -329,7 +331,6 @@ impl Run<'_> {
         }
     }
 
-    /// The `WHERE` condition for a selection, over rows aliased `o`.
     fn selection(&self, ob: &Obj<'_>, q: &mut Q, sel: &Selection) -> Result<String> {
         let mut conds = vec![ob.live(q)];
         if let Some(p) = &sel.filter {
@@ -361,7 +362,6 @@ impl Run<'_> {
         Ok(conds.join(" AND "))
     }
 
-    /// Up to `cap` ids matching a selection, in id order.
     fn matching(
         &mut self,
         o: &DslObj,
@@ -377,8 +377,6 @@ impl Run<'_> {
             cond.push_str(&f(&mut q));
         }
         let n = q.int(cap);
-        // Ordered by id or key, Turso may read the table in primary order
-        // instead of through the access term's index: name the index.
         let hint = if sel.ids.is_some() || matches!(sel.keys, Some(Keys::Table(_))) {
             None
         } else if sel.keys.is_some() {
@@ -438,7 +436,6 @@ impl Run<'_> {
         }
     }
 
-    /// Deletes rows by id, with their set-index entries.
     fn delete_rows(&mut self, ob: &Obj<'_>, ids: &[i64]) -> Result<u64> {
         if ids.is_empty() {
             return Ok(0);
@@ -463,7 +460,6 @@ impl Run<'_> {
         Ok(n.len() as u64)
     }
 
-    /// Rewrites the set-index entries of `fields` for rows `ids`.
     fn reindex_sets(&mut self, ob: &Obj<'_>, fields: &[String], ids: &[i64]) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
@@ -487,7 +483,6 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Indexed set fields an assignment list writes.
     fn set_fields(ob: &Obj<'_>, set: &[(Column, Expr)]) -> Vec<String> {
         let sets = ob.indexed_sets();
         set.iter()
@@ -496,8 +491,6 @@ impl Run<'_> {
             .collect()
     }
 
-    /// Applies JSON patches to `col_sql` on rows `ids`, in order: one statement
-    /// per patch, so each reads what `set` and the patches before it left.
     fn patch_column(
         &mut self,
         ob: &Obj<'_>,
@@ -510,10 +503,6 @@ impl Run<'_> {
             return Ok(());
         }
         let b = format!("coalesce({}.{col_sql}, '{{}}')", ob.alias);
-        // The column with the first parent of `path` that isn't an object, if
-        // any, made one, as PostgreSQL's fireweed.json_set does. `json_set`
-        // creates the parents below it. In the patch's own statement, so the
-        // patch's value still reads the column from before it.
         let with_parents = |q: &mut Q, path: &[String]| {
             let whens: String = (1..path.len())
                 .map(|i| {
@@ -651,10 +640,6 @@ impl Run<'_> {
             ""
         };
         let n = q.int(limit as i64);
-        // Claim order is due time, then priority, then id: the claim index's
-        // order, so the read stops after `limit` claimable items whether most
-        // items are due or most are sleeping. The CASE keeps the planner off
-        // the state index.
         q.sql = format!(
             "SELECT o.id FROM \"{t}\" AS o{hint} WHERE o.state IN {ACTIVE} AND o.due_at <= {bound} \
              AND (CASE WHEN o.state = 'pending' THEN o.due_at <= {elig} ELSE o.due_at <= {now} AND NOT ({exh}) END){filt} \
@@ -674,8 +659,6 @@ impl Run<'_> {
         let cols = item_columns(o);
         let returning: Vec<&str> = cols.iter().map(|(_, s, _)| s.as_str()).collect();
         let until = self.now + lease_ms.saturating_mul(1000);
-        // One statement leases the batch, each item with its own random
-        // token; results come back in claim order.
         let sql = format!(
             "UPDATE \"{}\" SET state = 'leased', lease_token = lower(hex(randomblob(16))), lease_owner = ?1, \
              due_at = ?2, attempts = attempts + 1, version = ?3, updated_at = ?4 \
@@ -703,8 +686,6 @@ impl Run<'_> {
         Ok(Outcome::Done(Value::Array(items)))
     }
 
-    /// Settle and renew: one `UPDATE` of the items whose token (and optional
-    /// version) matches an unexpired lease. Returns `id -> new version`.
     fn lease_update(
         &mut self,
         ob: &Obj<'_>,
@@ -767,18 +748,11 @@ impl Run<'_> {
             .collect()
     }
 
-    /// After a settle or renew updated `done`: a stale item rejects with
-    /// `require_all`; otherwise bodies are patched and each item reported
-    /// `ok` or `stale` (ADR-027 D6, D71).
-    #[allow(clippy::too_many_arguments)]
     fn leased(
         &mut self,
         ob: &Obj<'_>,
-        body: &[RPatch],
-        set: &[(Column, Expr)],
-        items: &[RLeaseItem],
-        require_all: bool,
-        include_version: bool,
+        (body, set, items): (&[RPatch], &[(Column, Expr)], &[RLeaseItem]),
+        (require_all, include_version): (bool, bool),
         done: BTreeMap<i64, i64>,
     ) -> Result<Outcome> {
         if require_all && items.iter().any(|it| !done.contains_key(&it.id)) {
@@ -864,12 +838,10 @@ impl Run<'_> {
         let a = ob.alias.clone();
         let mut q = Q::new(self.now);
         let now = q.now();
-        // The new values, over the old row.
         let mut assigned: Vec<(Column, String)> = vec![];
         for (c, e) in set {
             assigned.push((c.clone(), ob.assign(&mut q, c, e)?));
         }
-        // Merge rules: no row may break one (ADR-027 D20).
         if let (Some(TableObj { decl, .. }), false, false) =
             (o.table(), override_merge, take.is_empty())
         {
@@ -914,7 +886,6 @@ impl Run<'_> {
         sets.push(format!("updated_at = {now}"));
         if o.kind() == Kind::Queue {
             if sets_state {
-                // The new state decides finished_at.
                 let pending = matches!(
                     set.iter().find(|(c, _)| c.system && c.name == "state"),
                     Some((_, Expr::Operand(Operand::Literal(Value::String(s), _)))) if s == "pending"
@@ -928,9 +899,6 @@ impl Run<'_> {
                     }
                 ));
             }
-            // Unless leases are preserved, no matched row keeps a lease: a live
-            // lease is broken, and an expired one is written back as its
-            // effective state, so its old token can never settle (ADR-027 D6).
             if leased != LeasedPolicy::Preserve {
                 let exh = ob.exhausted();
                 let lapsed = format!("({a}.state = 'leased' AND {a}.due_at <= {now})");
@@ -996,6 +964,9 @@ impl Run<'_> {
 
     fn select(&mut self, s: &RSelect) -> Result<Outcome> {
         let ob = Obj::new(&s.obj, "o");
+        if let Some(k) = &s.seek {
+            return self.seek_select(&ob, s, k);
+        }
         let mut q = Q::new(self.now);
         let mut cond = vec![ob.live(&mut q)];
         if let Some(p) = &s.filter {
@@ -1041,7 +1012,12 @@ impl Run<'_> {
                 .iter()
                 .map(|(n, desc)| {
                     let i = cols.iter().position(|(c, _, _)| c == n).expect("checked") + 1;
-                    format!("{i}{}", if *desc { " DESC" } else { "" })
+                    let direction = if *desc {
+                        "DESC NULLS FIRST"
+                    } else {
+                        "ASC NULLS LAST"
+                    };
+                    format!("{i} {direction}")
                 })
                 .collect();
             format!(" ORDER BY {}", keys.join(", "))
@@ -1061,8 +1037,84 @@ impl Run<'_> {
         Ok(Outcome::Done(Value::Array(out)))
     }
 
-    /// `percentile_disc`: the first value, in order, whose position reaches
-    /// `p` of the group's non-null values. A correlated subquery per group.
+    fn seek_select(&mut self, ob: &Obj<'_>, s: &RSelect, k: &RSeek) -> Result<Outcome> {
+        let Output::Fields(fields) = &s.output else {
+            unreachable!("checked")
+        };
+        let mut revision = 0;
+        for o in fireweed_dsl::check::read_objects(s) {
+            revision += self.counters.current(self.db, &revision_counter(&o))?;
+        }
+        let hint = match &k.index {
+            SeekIndex::Id => String::new(),
+            SeekIndex::Key => format!(" INDEXED BY \"{}_key\"", ob.table),
+            SeekIndex::Field(f) => {
+                format!(" INDEXED BY \"{}\"", crate::ddl::field_index(&ob.table, f))
+            }
+        };
+        let (dir, cmp) = if k.desc { ("DESC", "<") } else { ("ASC", ">") };
+        let mut out = vec![];
+        type Range<'a> = (Option<bool>, Option<(usize, usize)>, Option<&'a Vec<Value>>);
+        let mut ranges: Vec<Range<'_>> = vec![];
+        let segments = k.segments();
+        for seg in &segments {
+            match &seg.after {
+                Some(after) => {
+                    for j in (0..after.len()).rev() {
+                        ranges.push((seg.nulls, Some((after.len(), j)), Some(after)));
+                    }
+                }
+                None => ranges.push((seg.nulls, None, None)),
+            }
+        }
+        for (nulls, step, after) in ranges {
+            let want = s.limit as usize - out.len();
+            if want == 0 {
+                break;
+            }
+            let mut q = Q::new(self.now);
+            let mut cond = vec![ob.live(&mut q)];
+            if let Some(p) = &s.filter {
+                cond.push(ob.pred(&mut q, p)?);
+            }
+            let key: Vec<String> = k.cols.iter().map(|c| ob.col(&mut q, c)).collect();
+            match nulls {
+                Some(true) => cond.push(format!("{} IS NULL", key[0])),
+                Some(false) => cond.push(format!("{} IS NOT NULL", key[0])),
+                None => {}
+            }
+            if let (Some((n, j)), Some(after)) = (step, after) {
+                let skip = k.cols.len() - n;
+                for (i, (c, v)) in k.cols[skip..].iter().zip(after).take(j + 1).enumerate() {
+                    let lit = q.literal(v, c.ty)?;
+                    let op = if i == j { cmp } else { "=" };
+                    cond.push(format!("{} {op} {lit}", key[skip + i]));
+                }
+            }
+            let cols: Vec<(String, String, FieldType)> = fields
+                .iter()
+                .map(|c| (c.name.clone(), ob.col(&mut q, c), c.ty))
+                .collect();
+            let order = key
+                .iter()
+                .map(|c| format!("{c} {dir}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let n = q.int(want as i64);
+            let exprs: Vec<&str> = cols.iter().map(|(_, e, _)| e.as_str()).collect();
+            q.sql = format!(
+                "SELECT {} FROM \"{}\" AS o{hint} WHERE {} ORDER BY {order} LIMIT {n}",
+                exprs.join(", "),
+                ob.table,
+                cond.join(" AND ")
+            );
+            for r in self.query(&q)? {
+                out.push(row_json(&cols, &r)?);
+            }
+        }
+        Ok(Outcome::Done(json!({"rows": out, "revision": revision})))
+    }
+
     fn percentile(
         &self,
         q: &mut Q,
@@ -1090,11 +1142,6 @@ impl Run<'_> {
         ))
     }
 
-    /// Writes `rows` with multi-row `INSERT ... VALUES` statements: one
-    /// unless the rows carry more parameters than `MAX_PARAMS`. Each row's
-    /// parameters fill the tuple's [`Piece::Row`] places, after `consts`
-    /// (`?1`...). Rows in `doomed` are deleted first, so a key they held can
-    /// be taken again.
     fn flush_rows(
         &mut self,
         ob: &Obj<'_>,
@@ -1143,7 +1190,6 @@ impl Run<'_> {
         let fields: Vec<(&String, FieldType)> =
             decl.fields.iter().map(|(f, d)| (f, d.ty)).collect();
         let cols: String = fields.iter().map(|(f, _)| format!(", \"f_{f}\"")).collect();
-        // Row columns: id, key, priority, due, body, then the fields.
         let mut tuple = vec![
             Piece::Row(0),
             Piece::Row(1),
@@ -1165,7 +1211,6 @@ impl Run<'_> {
             tuple,
         };
         let consts = [Val::I(version), Val::I(self.now)];
-        // The stored items holding the batch's keys, one lookup.
         let mut known: HashMap<String, (i64, Option<i64>)> = HashMap::new();
         let mut keys: Vec<&String> = rows.iter().filter_map(|r| r.key.as_ref()).collect();
         keys.sort();
@@ -1173,8 +1218,6 @@ impl Run<'_> {
         if !keys.is_empty() {
             let found = self.db.query(
                 &format!(
-                    // The cast gives the key a type, so the planner seeks
-                    // the key index rather than scanning the queue.
                     "SELECT o.key, o.id, o.finished_at FROM json_each(?1) AS j \
                      JOIN \"{}\" AS o ON o.key = CAST(j.value AS TEXT)",
                     ob.table
@@ -1198,7 +1241,6 @@ impl Run<'_> {
             if let Some(k) = &r.key
                 && let Some((id, fin)) = known.get(k).copied()
             {
-                // A finished item past retention gives up its key.
                 let expired = fin.is_some_and(|f| f <= self.now - retention_us);
                 if !expired {
                     if on_conflict == OnConflict::Reject {
@@ -1254,7 +1296,6 @@ impl Run<'_> {
         let fields: Vec<(&String, FieldType)> =
             decl.fields.iter().map(|(f, d)| (f, d.ty)).collect();
         let cols: String = fields.iter().map(|(f, _)| format!(", \"f_{f}\"")).collect();
-        // Row columns: id, then the fields.
         let mut tuple = vec![
             Piece::Row(0),
             Piece::Sql("?1"),
@@ -1288,9 +1329,6 @@ impl Run<'_> {
         let sets = ob.indexed_sets();
         let wob = Obj::table(o, "").for_write();
         if decl.sequenced {
-            // The counter row is written in this transaction, so ids are
-            // gapless and in commit order; the checker puts these inserts
-            // last in a program.
             let last = self
                 .db
                 .query(
@@ -1316,7 +1354,6 @@ impl Run<'_> {
                     .collect(),
             )));
         }
-        // The stored rows holding the batch's keys, one lookup.
         let row_keys: Vec<Vec<Val>> = rows
             .iter()
             .map(|r| {
@@ -1378,7 +1415,6 @@ impl Run<'_> {
             let expired = exp.is_some_and(|e| e <= self.now);
             match on_conflict {
                 OnConflict::Update => {
-                    // The row may be one this batch just wrote.
                     self.flush_rows(&ob, &insert, &consts, &mut doomed, &mut pending)?;
                     known.insert(kid, (id, expires));
                     let given: Vec<&String> = r.keys().filter(|k| !decl.key.contains(*k)).collect();
@@ -1415,8 +1451,6 @@ impl Run<'_> {
                         sets.push(format!("\"f_{g}\" = {v}"));
                     }
                     if expired && decl.expire_after_write.is_some() {
-                        // An expired row starts over: fields this insert
-                        // doesn't give are cleared.
                         for f in decl
                             .fields
                             .keys()
@@ -1478,7 +1512,6 @@ impl Run<'_> {
                         let existing = self.query(&rq)?.into_iter().next().ok_or_else(|| {
                             Error::Unavailable("conflicting row disappeared during merge".into())
                         })?;
-                        // Plain fields update only when every given non_decreasing field advances (or stays equal).
                         let mut advances = true;
                         for (idx, g) in given.iter().enumerate() {
                             if decl.fields[*g].merge == Some(MergeRule::NonDecreasing) {
@@ -1596,7 +1629,6 @@ impl Run<'_> {
                     out.push(json!({"id": id, "status": "updated"}));
                 }
                 _ if expired => {
-                    // A row past its expiry gives up its key.
                     doomed.push(id);
                     let id = self
                         .counters
@@ -1617,12 +1649,11 @@ impl Run<'_> {
 }
 
 impl Run<'_> {
-    /// Writes back expired leases and deletes what retention expired, at
-    /// most `batch` rows per object (API-008 §Time).
     pub fn sweep(&mut self, batch: i64, request_retention_ms: i64) -> Result<Swept> {
         let mut out = Swept::default();
         let schema = self.schema;
         for (name, decl) in &schema.queues {
+            let mut moved = false;
             let o = DslObj::Queue(QueueObj {
                 name: name.clone(),
                 decl: decl.clone(),
@@ -1655,6 +1686,7 @@ impl Run<'_> {
                     &[Val::I(version), ids_json(&ids)],
                 )?;
                 out.expired_leases += ids.len() as u64;
+                moved = true;
             }
             let bound = self.now - decl.retention.0.saturating_mul(1000);
             let ids: Vec<i64> = self
@@ -1669,7 +1701,12 @@ impl Run<'_> {
                 .iter()
                 .map(|r| r[0].int())
                 .collect::<std::result::Result<_, _>>()?;
-            out.deleted += self.delete_rows(&ob, &ids)?;
+            let gone = self.delete_rows(&ob, &ids)?;
+            moved |= gone > 0;
+            out.deleted += gone;
+            if moved {
+                self.bump_revision([name])?;
+            }
         }
         for (name, decl) in &schema.tables {
             if decl.expire_after_write.is_none() {
@@ -1694,9 +1731,6 @@ impl Run<'_> {
                 .collect::<std::result::Result<_, _>>()?;
             out.deleted += self.delete_rows(&ob, &ids)?;
         }
-        // Request records go once the space's horizon passes their issue
-        // time. The horizon only moves forward, and a request issued before
-        // it is refused, so no request runs twice (ADR-027 D61).
         let h = self.now - request_retention_ms.saturating_mul(1000);
         self.db.exec(
             "UPDATE fw_space SET horizon = max(coalesce(horizon, ?1), ?1)",
@@ -1711,8 +1745,6 @@ impl Run<'_> {
         Ok(out)
     }
 
-    /// On replay, claim results are re-read: each item's current fields,
-    /// with the token the claim granted.
     pub fn rehydrate_claims(&mut self, r: &Resolved, resp: &mut Response) -> Result<()> {
         for (i, queue, ids) in fireweed_dsl::exec::recorded_claims(r, resp) {
             let cols = item_columns(queue);

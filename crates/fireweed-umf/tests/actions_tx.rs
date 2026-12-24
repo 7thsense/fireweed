@@ -1,9 +1,3 @@
-//! Qualifies Fireweed's executors (`fireweed-turso`, `fireweed-turso` with
-//! log shipping, and `fireweed-postgres`) against all seven canonical UMF
-//! portable action fixtures (`umf.actions.tx/2`, `sets/1`, `emit/1`,
-//! `insert/1`, `read/1`, `patch/1`, `merge/1`) and Fireweed's
-//! `fireweed.actions` (`0.1.0`) extension (ADR-028, API-010).
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -87,8 +81,6 @@ fn rt() -> tokio::runtime::Runtime {
         .build()
         .expect("tokio runtime")
 }
-
-// ----------------------------------------------------------------- backends
 
 trait TxBackend {
     fn capabilities(&self, retention_ms: i64) -> ExecutorCapabilities;
@@ -232,8 +224,6 @@ impl TxBackend for PgBackend {
     }
 }
 
-// ------------------------------------------------------------ fixture runner
-
 fn select_where(
     backend: &mut dyn TxBackend,
     space: &str,
@@ -353,7 +343,6 @@ fn run_fixture(backend: &mut dyn TxBackend, fixture_path: &Path) {
         );
     }
 
-    // Parse typed UMF IR directly from the fixture JSON (zero UTF-16 Value walking).
     let records: BTreeMap<String, ir::RecordDecl> = serde_json::from_value(doc["records"].clone())
         .unwrap_or_else(|e| panic!("{fixture_id}: parse ir::RecordDecl: {e}"));
     let reads: Vec<ir::ReadDecl> = match doc.get("reads") {
@@ -400,7 +389,6 @@ fn run_fixture(backend: &mut dyn TxBackend, fixture_path: &Path) {
         })
         .unwrap_or_default();
 
-    // 1. Validate executor capability admission via typed IR and JSON wrapper.
     let caps = backend.capabilities(retention_ms);
     let action_refs: Vec<&ir::ActionDoc> = actions.values().collect();
     let reqs = action_requirements_for_docs(&profiles, &required_capabilities, &action_refs);
@@ -412,8 +400,6 @@ fn run_fixture(backend: &mut dyn TxBackend, fixture_path: &Path) {
     check_admission(&caps, &reqs)
         .unwrap_or_else(|e| panic!("{fixture_id}: admission refused: {e}"));
 
-    // 2. Compile the Fireweed Schema directly from typed ir::RecordDecl + ir::ReadDecl
-    //    and confirm full UMF space-document round-trip.
     let mut merged_indexed: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for action in actions.values() {
         for (rec, fields) in &action.indexed_fields {
@@ -437,8 +423,6 @@ fn run_fixture(backend: &mut dyn TxBackend, fixture_path: &Path) {
     let space_doc = export(&schema, &Names::default());
     load_value(umf(), space_doc).expect("fixture schema round-trips through fireweed-umf");
 
-    // 3. Provision a fresh space, set initial clock, and load initial_state
-    //    in the exact order declared by the fixture (no pre-sorting).
     let space = fresh_space(fixture_id);
     backend.apply_schema(&space, &schema);
     let mut current_now = doc["clock"].as_str().expect("clock").to_owned();
@@ -482,7 +466,6 @@ fn run_fixture(backend: &mut dyn TxBackend, fixture_path: &Path) {
         assert_eq!(resp.status, Status::Committed, "{fixture_id}: seed {table}");
     }
 
-    // 4. Execute each fixture step using typed `lower_action_doc` and `decode_action_response`.
     let mut captured_ids: BTreeMap<String, String> = BTreeMap::new();
     for (step_idx, step) in doc["steps"].as_array().expect("steps").iter().enumerate() {
         if let Some(new_now) = step.get("set_now").and_then(Json::as_str) {
@@ -778,8 +761,6 @@ fn run_fixture(backend: &mut dyn TxBackend, fixture_path: &Path) {
                     );
                 }
 
-                // Generic table-state verification (for insert-and-merge, read-and-exists,
-                // json-patch, and future fixtures).
                 for (state_key, state_val) in exp_state {
                     let Some(table_decl) = schema.tables.get(state_key) else {
                         continue;
@@ -844,8 +825,6 @@ fn run_fixture(backend: &mut dyn TxBackend, fixture_path: &Path) {
     }
 }
 
-// ------------------------------------------------------------------- tests
-
 #[test]
 fn executor_capability_admission_reflects_backend_guarantees() {
     let pg = pg_capabilities(86_400_000);
@@ -883,8 +862,6 @@ fn executor_capability_admission_reflects_backend_guarantees() {
     check_admission(&turso, &full_tx_action)
         .expect("Turso admits matched-rows across all 7 portable profiles");
 
-    // Serializable + Predicate phantom protection is admitted on Turso (single writer
-    // per space) and refused on PostgreSQL (READ COMMITTED).
     let serializable_action = ActionRequirements {
         min_isolation: Some(IsolationLevel::Serializable),
         min_predicate_protection: Some(PredicateProtection::Predicate),
@@ -894,7 +871,6 @@ fn executor_capability_admission_reflects_backend_guarantees() {
     let err = check_admission(&pg, &serializable_action).unwrap_err();
     assert_eq!(err.codes(), vec!["TX2_ADMISSION_REFUSED"]);
 
-    // Both executors evaluate in-database and refuse ExternalSnapshot requirements.
     let ext_snap = ActionRequirements {
         required_evaluation: Some(EvaluationMode::ExternalSnapshot),
         ..full_tx_action.clone()
@@ -908,7 +884,6 @@ fn executor_capability_admission_reflects_backend_guarantees() {
         vec!["TX2_ADMISSION_REFUSED"]
     );
 
-    // Emit requires a mandatory caller key.
     let optional_key_emit = ActionRequirements {
         caller_key: CallerKeyPolicy::Optional,
         ..full_tx_action
@@ -967,7 +942,6 @@ fn sets_v1_validation_matches_fireweed_schema_indexes() {
     .unwrap_err();
     assert_eq!(missing_limit.codes(), vec!["SETS_EFFECT_INVALID"]);
 
-    // Extended profile validators (`insert/1`, `read/1`, `patch/1`, `merge/1`).
     validate_insert_effect(
         &json!({
             "id": "ins",
@@ -1115,8 +1089,6 @@ fn fireweed_actions_extension_composes_with_portable_umf() {
     backend.apply_schema(&space, &schema);
     backend.set_now("2026-01-15T12:00:00Z");
 
-    // Step 1: Compose portable UMF Insert (queue + table) with Fireweed Claim
-    // under Durability::Tracked in one unified FireweedActionProgram.
     let enqueue_and_claim = FireweedActionProgram {
         id: "enqueueAndClaim".to_owned(),
         profiles: vec![
@@ -1154,7 +1126,6 @@ fn fireweed_actions_extension_composes_with_portable_umf() {
             }),
         ],
     };
-    // Verify JSON round-trip of FireweedActionProgram.
     let rt_prog = FireweedActionProgram::from_json(&enqueue_and_claim.to_json())
         .expect("FireweedActionProgram JSON round-trip");
     assert_eq!(rt_prog, enqueue_and_claim);
@@ -1193,8 +1164,6 @@ fn fireweed_actions_extension_composes_with_portable_umf() {
         other => panic!("expected committed, got {other:?}"),
     };
 
-    // Step 2: Compose portable UMF Set + Fireweed Settle + portable UMF Emit
-    // (plus Pause/Resume check) atomically under Durability::Tracked.
     let fulfill_and_emit = FireweedActionProgram {
         id: "fulfillAndEmit".to_owned(),
         profiles: vec![
@@ -1286,7 +1255,6 @@ fn fireweed_actions_extension_composes_with_portable_umf() {
         other => panic!("expected committed, got {other:?}"),
     };
 
-    // Idempotent replay returns identical message_id and replayed == true.
     let resp_2_replay = backend
         .execute(&space, &lowered_2.program)
         .expect("replay fulfillAndEmit");
@@ -1302,7 +1270,6 @@ fn fireweed_actions_extension_composes_with_portable_umf() {
         other => panic!("expected committed replay, got {other:?}"),
     }
 
-    // Confirm atomic state across table, queue, and outbox.
     let orders = select_where(
         &mut backend,
         &space,
@@ -1394,9 +1361,6 @@ fn lower_action_refuses_limits_that_do_not_fit_u32() {
                "where": {"eq": ["week", "w-1"]}, "values": {"locked": true}, "limit": limit})
     };
 
-    // `limit` is a u32 bound. An `as u32` cast once ran 2^32 + 100 as a limit
-    // of 100; a negative, fractional or string limit must not be dropped
-    // either, or the statement runs with the default bound instead.
     for bad in [json!(4_294_967_396_u64), json!(-1), json!(2.5), json!("5")] {
         for effect in [bounded_delete(bad.clone()), bounded_set(bad.clone())] {
             let err = lower(effect).expect_err("out-of-range limit is refused");
@@ -1418,9 +1382,6 @@ fn lower_action_refuses_limits_that_do_not_fit_u32() {
 
 #[test]
 fn claim_effect_json_uses_queue_not_from() {
-    // The `fireweed.actions` (0.1.0) package schema requires a `queue`
-    // property on claim effects under `additionalProperties: false`; `from`
-    // is fireweed-dsl's internal field name and must never reach the wire.
     let effect = FireweedEffect::Claim(Claim {
         from: "jobs".to_owned(),
         limit: 5,
@@ -1437,13 +1398,11 @@ fn claim_effect_json_uses_queue_not_from() {
         "claim JSON must not carry \"from\": {value}"
     );
 
-    // The wire shape still round-trips back through `from_json`.
     assert_eq!(
         FireweedEffect::from_json(&value).expect("claim JSON round-trip"),
         effect
     );
 
-    // And inside a composed program, every serialized claim carries `queue`.
     let program = FireweedActionProgram {
         id: "claimQueue".to_owned(),
         profiles: vec![PROFILE_TX_V2.to_owned()],

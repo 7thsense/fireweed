@@ -4,8 +4,6 @@ use fireweed_dsl::{Error, Response, Result, Status, Swept};
 use tracing::callsite::{Callsite, DefaultCallsite};
 use tracing::{Event, Level, Metadata, dispatcher, field::Value, metadata::Kind};
 
-// Use the same named callsite for the early check and the event so subscribers
-// can filter by event name or field set before we read a clock or collect fields.
 macro_rules! event {
     ($name:ident, $level:ident, $($field:ident: $ty:ty),+ $(,)?) => {
         pub(super) mod $name {

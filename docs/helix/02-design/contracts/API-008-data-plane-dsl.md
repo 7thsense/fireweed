@@ -265,7 +265,7 @@ indexed in `in`. Lookups test existence only; there are no joins
 
 ### Index rule
 
-Every `where` in `select`, `update`, `delete`, `assert` and `claim` must
+Every `where` in `select`, `page`, `update`, `delete`, `assert` and `claim` must
 contain, directly or inside a top-level `and`, an **access term**: an `eq`,
 `in` or `contains` comparing an indexed column with a value (literal,
 parameter or `now`). Indexed columns are:
@@ -275,6 +275,7 @@ parameter or `now`). Indexed columns are:
 
 Exceptions and rules:
 - Selections by `ids` or `keys` need no `where`.
+- A `page` with no `where` needs no access term: it reads one index range.
 - A `claim` with no `where`, or a `where` composed solely of `not exists`
   exclusions, uses the claim index directly and needs no separate access
   term.
@@ -575,14 +576,244 @@ select:
   fields: [id, key, state, campaign]          # or:
   aggregate: {n: count, total: {sum: amount}, p95: {percentile: [latency, 0.95]}}
   group_by: [campaign]
-  order_by: [{field: due_at, desc: false}]
+  order_by: [{field: campaign, desc: false}]
   limit: 100                                  # required, max 10000
 ```
 
 Supported aggregates: `count`, `{sum|min|max|avg: field}`, and exact
 discrete percentile `{percentile: [field, p]}` (`0 <= p <= 1`).
 
+Each `order_by` entry must name a built-in or schema-declared field on the
+source queue or table. The field must appear in `fields` for a row query
+or in `group_by` for an aggregate query. Sorting by an aggregate result,
+by a whole `json` field or a path into one, or by a `text_set` field returns
+`Error::Invalid`: JSON values have no single order across the backends. Both
+backends place nulls last in ascending order (the default) and first in
+descending order (`desc: true`).
+
 Result: array of row objects.
+
+### `page` (seek paging)
+
+```yaml
+page:
+  from: <queue or table>
+  where: <pred>                               # optional
+  fields: [id, rank]                          # must include every order key column
+  order_by: [{field: rank, desc: false}]
+  after: [3, 812]                             # optional: the key tuple to continue after
+  limit: 100                                  # required, max 10000
+```
+
+Returns the next `limit` rows strictly after a position in a total order,
+at a cost that does not depend on how many rows come before it. There is no
+offset; a `page` with an `offset` is refused by the parser.
+
+- **Total order.** The order is the `order_by` fields, then the row `id`
+  as the unique, immutable tiebreak, in the same direction. When the
+  `order_by` fields are already a table's whole unique key, no `id` is added.
+  `id` may be named in `order_by` only as the last field. Nulls follow the
+  `select` rule: last ascending, first descending.
+- **Position.** `after` is the key tuple of the last row of the previous
+  page: one value per order column (the `order_by` fields, then `id` if it
+  was added), each a literal or a param. Every key column must be in
+  `fields`, so the caller reads the next `after` from the last row. Only a
+  declared field in the first position can be null in `after`; other key
+  columns are never null. Without `after` the page is the first.
+- **Served by an index, or refused.** The order must be exactly the
+  columns of one ordered index, read in one direction (every `order_by`
+  field ascending, or every one descending), starting after any leading
+  index columns that the `where` equates to a value: `id`; a table's key
+  fields; or an `index: true` field followed by `id`. A unique key whose
+  leading fields the `where` equates is served from its next field: with
+  key `[tenant, email]`, `where: {eq: [tenant, a]}` and `order_by: [email]`
+  is a seek on the key, and no `id` is added or needed in `fields`. The
+  same holds for any equality prefix of a key (`domain`, then
+  `subject_key`). A `where` equality on a column that leads a stored index
+  must be held by the index that serves the order: `where` `domain = x`
+  with `order_by: [name]` is refused when no index holds `domain` then
+  `name`, because it would walk the `name` index and discard rows. When no
+  index serves the order, the statement is refused with
+  `Error::UnservableOrder` (wire code `unservable_order`), and the executor
+  emits no statement for it that orders by anything but the index. What the
+  executor guarantees is the statement it emits: a keyset predicate and an
+  `ORDER BY` that are the index's own columns and direction, with a `LIMIT`.
+  Which plan the database runs for it is the planner's choice. The
+  PostgreSQL executor runs a page with `enable_seqscan = off`, and the suite
+  (`page_plan_is_an_ordered_index_scan_without_a_sort`) shows on a
+  20,000-row table, with hand-written statements of the shape the executor
+  emits and not the executor's own parameterized text, that the planner reads
+  the index in order and does not sort; it does not show that every plan of
+  every statement the executor emits is so. The order is judged first, for
+  every shape of a page: a page whose order no index serves is
+  `unservable_order` even when its `fields` are empty, omit a key column or
+  name a field that does not exist, its order field is a `json` or
+  `text_set` field, a declared field shadows `id`, its `limit` or `after` is
+  malformed, or its `where` does not resolve. A `where` that does not
+  resolve counts only for the columns it equates, read per top-level
+  conjunct: `eq [column, operand]` binds the column when the operand
+  resolves to a non-null value, and a conjunct whose operand is null (bare,
+  `{value: null}` or a null parameter) or does not resolve binds nothing;
+  another conjunct's fault does not unbind a valid one. Once an index serves the order, those faults are
+  `Error::Invalid`. Tables with `expire_after_write` have no such index,
+  so they cannot be paged, and a table expiry sweep cannot change a page.
+- **No membership that turns on the clock.** The revision moves only with
+  writes to the objects it covers, so a page whose rows could change with time alone is refused with
+  `Error::Invalid`: a `where` that reads `now`, a queue's `state` (its
+  effective state turns from `leased` to `pending` or `failed` when a lease
+  runs out, before any sweep writes that back), or a `lookup` (`exists`)
+  into a table with `expire_after_write` or whose own `where` reads such a
+  thing. Pass a timestamp as a param instead, and page the stored state.
+  A `select` takes them as before. What a page projects is a value read at
+  that moment: the effective `state` of a queue item, if `fields` asks for
+  it, is not covered by the revision.
+- **The index rule for `where`.** A `where` is still bound by the index
+  rule: it needs a top-level condition on an indexed column, and a `page`
+  whose `where` has none is `Error::Invalid` even when the order has an
+  index (`where: {eq: [note, x]}` on an unindexed field). That is a
+  decision, not an oversight: a filter with no access term would read the
+  order's whole index range and skip every row it excludes, a cost that
+  depends on how selective the filter is, not on `limit`. A `page` with no
+  `where` reads one index range. Terms of the `where` other than the
+  equalities that fix the index prefix are residual filters on that
+  range, so rows they exclude are read and skipped.
+- **Indexes the order check does not offer.** A seek is served by `id`, a
+  table's unique key, and the `(field, id)` index of each `index: true`
+  field that is not a text set (a table's first key field has no such index;
+  the key leads with it). The checker omits these physical indexes, so no
+  `order_by` is served by them and ordering by one is `unservable_order`: a
+  queue's unique `key` index (the column is nullable, and its nulls would
+  not be a unique order), the queue claim index `(due_at, priority, id)`
+  (partial: pending and leased items only), `(state, due_at, attempts)`, the
+  partial `finished_at` index, the partial `expires_at` indexes of tables,
+  the gin index of a text-set field, and the request-record index.
+
+- **Result.** An object `{rows: [...], revision: N}`. The revision is the
+  revision of the objects the page reads: its `from` table or queue, and any
+  object its `where` looks into (`exists`); for the usual page, the one table
+  it pages. An object's revision is a counter row of the space, one per queue
+  and per table, that each committing transaction which writes the object
+  advances once, last: after every statement of every program and after the
+  request records of the transaction, when it has nothing left to run
+  (`insert`, `update`, `delete`, `claim`, `settle`, `renew`, `pause`,
+  `resume`, and the sweep of queue leases and queue retention, each for the
+  object it writes). A program that writes an object, or a batch with a
+  writing program that did not reject or fail, moves that object's revision
+  by one however many statements and programs write it; a rejected or failed
+  program moves nothing. A page that reads several objects reports the sum of
+  their revisions, which changes exactly when one of them does. A write to any
+  other object of the space, a queue included, leaves it where it was: a
+  workflow queue kept in the space of an audience table does not make the
+  audience's pages stale.
+  The new value becomes visible only when the transaction commits, and
+  writers of one object take its counter's lock in commit order. On
+  PostgreSQL a transaction with a `page` runs at REPEATABLE READ, so the
+  revision and every row range of the page come from one snapshot: a page
+  that reports revision N holds exactly what was committed up to N. On Turso
+  the space has one writer, and the counters are written with the
+  transaction's commit.
+  A caller keeps the revision of the first page and rejects the paging when a
+  later page reports a different one. A write to the paged object that
+  commits after a page's snapshot gives the next page a larger revision, so a
+  changed table is never reported as unchanged.
+  **A page inside a writing transaction** reads the transaction's own rows,
+  and the transaction has not moved the revision yet. It is defined to report
+  the *pending revision*: the committed revision plus one for each object it
+  reads that the transaction has written, which is the value the transaction
+  publishes if it commits. This holds for a page after a write to what it
+  reads in its program, and for a page of a batch after a program of the
+  batch that wrote it; the response is only a result if its program committed
+  (a rejected program reports no results). A page that comes before every
+  write to what it reads reports the committed revision, and the commit then
+  supersedes it: a cursor taken from it is stale, never wrong. A write to an
+  object that such a pending page read, after it, is refused, as
+  `Error::Invalid` for that program (`a write to <object> after a page that
+  read its pending revision`): the page would not hold it while its revision
+  already stood for it. Put the writes first, or page in another program. A
+  write to an object the page did not read is not affected.
+  Because the counter is a row per object, writing transactions of one object
+  serialize on it for the length of their commit; transactions that write
+  different objects do not. A bulk load moves it once per transaction, not per
+  row.
+  **The revision signals more than the ordered result changing.** It moves
+  for a committed write statement of any kind on the paged object: an update
+  of a field that no order reads, and an update that matches no row (both
+  engines move it, the same way, as a statement that runs a write). It is a
+  per-object change signal by contract, not a per-query one. A consumer that
+  binds a cursor to it, such as a 409 `audience_changed` on a changed
+  revision, will fire on any write to the table it pages; to tell "my audience
+  changed" from "the table changed" it must compare the rows or a digest, not
+  the revision. It does not fire on writes to objects the page does not read
+  (the page's object and any object its `where` looks into are the ones it
+  reads). Queue work is a write to its queue: claims, settles, renewals,
+  inserts and pause changes move the revision of a page that reads that
+  queue, and leave alone a page that does not.
+  **Faults outside the checker.** A page whose wire form is malformed in type
+  (`limit: 'bad'`, a scalar `after`) fails at deserialization, before any
+  order is judged, and is outside the order-first rule.
+  **A seek statement.** On Turso the position `(a, b) > (x, y)` is emitted as
+  disjoint ranges read in order, `a = x AND b > y` then `a > x` (`<`
+  descending), each a prefix-equality range with one bound that the index
+  seeks, because Turso evaluates a tuple comparison as a filter from the
+  start of the index. PostgreSQL keeps the tuple comparison, which its
+  planner seeks as an index range. A descending order is the same index read backward on both engines;
+  no reverse index is stored. Turso's seek orders by the plain direction
+  within each range (a range holds no nulls in its first column, or the
+  column cannot be null), since `NULLS LAST` is not the index's order there
+  and the planner would sort the range.
+  **Turso's counter rows** are `revision:<object>` rows of the space's
+  counters, written in name order (`revision:<object>` before `version`) in
+  the transaction's one commit, with one writer per space, so the physical
+  order is invisible to any reader and has no effect.
+  A PostgreSQL role that runs programs needs `SELECT` and `UPDATE` on the
+  space's `fw_revision` table, like its other space tables, and no more.
+  **Upgrading a PostgreSQL deployment.** A space made before the counters has
+  no `fw_revision`, so its first `page` and its first write fail, and a role
+  granted the space's tables one by one has no grant on a table made later.
+  **The upgrade is a stop-the-world step, in this order:** (1) drain or stop
+  every writer of the old build; (2) call
+  `fireweed_postgres::upgrade_revision(client, runtime_roles)` as the role
+  that owns the space schemas; (3) start the new build. Call it again after an
+  `apply_schema` that adds a space or changes a pre-counter one. For every space it creates the
+  `fw_revision` table if it is missing and seeds one counter at 0 for each
+  queue and table of the space's stored schema that has none, and grants
+  `SELECT` and `UPDATE` on it (not `INSERT`) to each runtime role; it changes
+  no schema version, and a repeat leaves a counter and its grants as they
+  are. `apply_schema` seeds the counter of an object it adds, so a space made
+  by this build needs no upgrade.
+  It validates the role names first, so a database with no catalog yet still
+  refuses an unknown role. A space with the old one-row counter is converted
+  with `ALTER TABLE ... RENAME`, which takes an exclusive lock and so waits
+  out any transaction of an old writer still holding the table; an old writer
+  that starts after it reaches the converted table and fails closed, as
+  below. **Drain writers that predate the counters before new cursors are
+  served.** A snapshot taken before the upgrade, or a writer
+  of the old build, cannot see the seeds: a `page` that finds no counter row
+  for an object it reads refuses (`Error::Unavailable`, naming
+  `upgrade_revision`) instead of reading a row that is not there, and a write
+  whose bump updates other than exactly one row fails and rolls back, leaving
+  its rows and request record out. An old build's writer that slips through
+  after the swap runs its unqualified bump, which reaches every counter of a
+  multi-object space and not one row: it rolls back on its exactly-one-row
+  check, and no counter changes. An old writer moves no per-object revision
+  when it commits before the swap, so a cursor taken while one runs could be
+  stale without a changed revision.
+  A Turso space needs nothing: a space without the counters reads 0 and
+  starts each on its first committed write, and a store of the space-wide
+  build carries its one `revision` row into each object's counter on first
+  use, so an old cursor's revision is not reused for a different state.
+  **What a consumer still has to build.** The revision is a fact about the
+  objects a page reads; it is not a cursor. Fireweed does not tie a revision
+  to a query, a position, or the audience a caller means (the `where` and
+  order of a page, and the set of stops it pages with); a consumer that wants
+  a cursor stores and checks those itself. The ordered table API and the
+  propagation of a table's revision to a consumer are not part of this
+  contract (Snorri). The binding layer that ties query, position and the
+  audience/stops pair to a cursor and maps a stale one to a 409
+  `audience_changed` belongs to the consumer's service (Cayce).
+
+`StatementResult::Page { rows, revision }` decodes the result in Rust. A
+`page` is not valid in a declared `read`.
 
 ### `read`
 
@@ -682,6 +913,7 @@ committed (§Transactions and request ids):
 | Error | Retryable? | Meaning |
 |-------|------------|---------|
 | `invalid` | No | Schema/program validation failure (carries reason). |
+| `unservable_order` | No | A `page` whose order no stored index serves as an ordered seek (§`page`). |
 | `space_not_found` | No | Space does not exist. |
 | `schema_conflict` | No | `expected` version did not match current schema version. |
 | `request_id_conflict` | No | Same `request_id` reused with a different program/fingerprint. |
@@ -893,6 +1125,7 @@ durability remain on `Response`.
 | `settle`, `renew` | `LeaseItems(Vec<LeaseItemResult>)` — `id`, `LeaseStatus` (`Applied` — wire `ok` — or `Stale`), and the new `version` of an item `renew` applied to |
 | `update`, `delete`, `assert` | `Affected { matched, met, more, last, last_key }` |
 | `select`, `read` | `Rows(Vec<BTreeMap<String, Value>>)` |
+| `page` | `Page { rows, revision }` |
 | `pause`, `resume` | `Empty` (wire `{}`) |
 
 ## Worked example: at-most-once dispatch (Snorri)
