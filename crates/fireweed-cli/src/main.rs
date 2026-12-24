@@ -134,27 +134,13 @@ async fn run(b: &Arc<Backend>, req: Request) -> R<Value> {
     })
 }
 
-/// The largest input line the command holds in memory, in bytes: 16 MiB.
-/// A line whose content passes this limit fails the run instead of being
-/// read whole.
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Reads one newline-delimited line from `r`, keeping at most
-/// [`MAX_LINE_BYTES`] of it in memory. Bytes past a line's newline stay in
-/// `pending` for the next call. Returns `Ok(None)` at end of input; a line
-/// whose content passes the limit fails with an error as soon as it is seen,
-/// without reading the rest of the stream. A carriage return already buffered
-/// at the limit waits for its newline and does not count against it. A
-/// trailing `\r` before a newline is stripped, as the old line reader did;
-/// bytes that are not valid UTF-8 fail with an [`std::io::ErrorKind::InvalidData`]
-/// error.
 async fn read_line(
     r: &mut (impl AsyncRead + Unpin),
     pending: &mut Vec<u8>,
 ) -> std::io::Result<Option<String>> {
     let mut chunk = [0u8; 8192];
-    // Where the newline search resumes: only newly read bytes are searched.
-    // Any newline waiting in `pending` on entry is found first.
     let mut scanned = pending
         .iter()
         .position(|&b| b == b'\n')
@@ -167,7 +153,6 @@ async fn read_line(
         {
             let mut content: Vec<u8> = pending.drain(..=pos).collect();
             content.pop();
-            // Strip a trailing carriage return, as the old line reader did.
             if content.last() == Some(&b'\r') {
                 content.pop();
             }
@@ -182,9 +167,6 @@ async fn read_line(
                 std::io::Error::new(std::io::ErrorKind::InvalidData, err)
             })?));
         }
-        // A carriage return still waiting for its newline is stripped when
-        // the line is returned, so it does not count against the limit here;
-        // anything longer fails before another read.
         let over_limit = match pending.last() {
             Some(&b'\r') => pending.len() > MAX_LINE_BYTES + 1,
             _ => pending.len() > MAX_LINE_BYTES,
@@ -201,7 +183,6 @@ async fn read_line(
             if pending.is_empty() {
                 return Ok(None);
             }
-            // A final line without its newline, still held to the limit.
             let content = std::mem::take(pending);
             if content.len() > MAX_LINE_BYTES {
                 return Err(std::io::Error::new(
@@ -215,7 +196,6 @@ async fn read_line(
         }
         scanned = pending.len();
         pending.extend_from_slice(&chunk[..n]);
-        // The bytes just added start at `scanned`; they are searched next.
     }
 }
 
@@ -244,7 +224,6 @@ async fn serve(cfg: fireweed::Config) -> R<()> {
                 let (b, tx) = (backend.clone(), tx.clone());
                 tokio::spawn(async move {
                     let v = handle(&b, &line).await;
-                    // Before the send, so the backend is ours once the writer ends.
                     drop(b);
                     let _ = tx.send(v);
                 });
@@ -259,8 +238,6 @@ async fn serve(cfg: fireweed::Config) -> R<()> {
     // Each request task holds a sender; the writer ends when the last ends.
     drop(tx);
     writer.await??;
-    // Whether the input ended cleanly or failed, wait for running requests,
-    // flush their responses, and close the backend before reporting an error.
     Arc::into_inner(backend)
         .ok_or("a request still holds the backend")?
         .close()?;
@@ -300,7 +277,6 @@ mod tests {
     use std::task::{Context, Poll};
     use tokio::io::ReadBuf;
 
-    /// A line of exactly [`MAX_LINE_BYTES`] is read whole.
     #[tokio::test]
     async fn reads_a_line_at_the_limit() {
         let (mut writer, mut reader) = tokio::io::duplex(64);
@@ -313,11 +289,9 @@ mod tests {
         let line = read_line(&mut reader, &mut pending).await.unwrap().unwrap();
         assert_eq!(line.len(), MAX_LINE_BYTES);
         assert!(line.bytes().all(|b| b == b'x'));
-        // The newline is consumed; nothing else waits in the buffer.
         assert!(pending.is_empty());
     }
 
-    /// A line one byte past the limit fails, rather than being read whole.
     #[tokio::test]
     async fn refuses_a_line_above_the_limit() {
         let (mut writer, mut reader) = tokio::io::duplex(64);
@@ -333,14 +307,9 @@ mod tests {
         assert!(err.to_string().contains(&(MAX_LINE_BYTES.to_string())));
     }
 
-    /// A line over the limit fails even when its newline arrives in the same
-    /// read as the bytes that cross the limit, instead of slipping through
-    /// the newline branch unchecked.
     #[tokio::test]
     async fn refuses_an_overlong_line_whose_newline_shares_its_read() {
         let (mut writer, mut reader) = tokio::io::duplex(8192);
-        // MAX is a multiple of the 8192-byte read chunk, so the read that
-        // crosses the limit also carries the newline below.
         let mut payload = vec![b'z'; MAX_LINE_BYTES + 100];
         payload.push(b'\n');
         tokio::spawn(async move {
@@ -352,8 +321,6 @@ mod tests {
         assert!(err.to_string().contains("exceeds"));
     }
 
-    /// Bytes that are not valid UTF-8 fail with InvalidData, as they did
-    /// before the line reader changed.
     #[tokio::test]
     async fn refuses_invalid_utf8() {
         let (mut writer, mut reader) = tokio::io::duplex(8192);
@@ -367,8 +334,6 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 
-    /// A CRLF-terminated line whose content sits exactly at the limit is read
-    /// whole, with the carriage return stripped.
     #[tokio::test]
     async fn reads_a_crlf_line_at_the_limit() {
         let (mut writer, mut reader) = tokio::io::duplex(8192);
@@ -381,13 +346,9 @@ mod tests {
         let line = read_line(&mut reader, &mut pending).await.unwrap().unwrap();
         assert_eq!(line.len(), MAX_LINE_BYTES);
         assert!(line.bytes().all(|b| b == b'w'));
-        // The newline is consumed; nothing else waits in the buffer.
         assert!(pending.is_empty());
     }
 
-    /// A reader serving queued chunks: each read hands out at most what the
-    /// caller's buffer holds, and end of input follows the last chunk. It
-    /// counts the bytes served so a test can show the stream was left unread.
     struct ChunkedReader {
         queue: std::collections::VecDeque<Vec<u8>>,
         pos: usize,
@@ -437,10 +398,6 @@ mod tests {
         }
     }
 
-    /// A CRLF-terminated line whose content sits exactly at the limit is read
-    /// whole even when one read splits the carriage return from the newline:
-    /// the check before the next read must not count the `\r` still waiting
-    /// to be stripped.
     #[tokio::test]
     async fn reads_a_crlf_line_at_the_limit_when_reads_split_the_carriage_return() {
         let payload = vec![b'v'; MAX_LINE_BYTES];
@@ -449,13 +406,9 @@ mod tests {
         let line = read_line(&mut reader, &mut pending).await.unwrap().unwrap();
         assert_eq!(line.len(), MAX_LINE_BYTES);
         assert_eq!(line.as_bytes(), &payload[..]);
-        // The newline is consumed; nothing else waits in the buffer.
         assert!(pending.is_empty());
     }
 
-    /// A line one byte past the limit is refused without reading the rest of
-    /// the stream: at most one byte of the offending line plus the current
-    /// read's worth of bytes stays in flight, bounding memory.
     #[tokio::test]
     async fn refuses_an_overlong_line_without_reading_the_rest_of_the_stream() {
         let tail = vec![b't'; MAX_LINE_BYTES];
@@ -464,13 +417,10 @@ mod tests {
         let err = read_line(&mut reader, &mut pending).await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("exceeds"));
-        // Stopped one byte into the offending line; the megabyte-sized tail
-        // that followed was never read.
         assert_eq!(reader.served(), MAX_LINE_BYTES + 1);
         assert!(pending.is_empty());
     }
 
-    /// An unterminated final line of exactly [`MAX_LINE_BYTES`] is read whole.
     #[tokio::test]
     async fn reads_an_unterminated_final_line_at_the_limit() {
         let mut reader = ChunkedReader::new(vec![vec![b'u'; MAX_LINE_BYTES]]);
@@ -481,8 +431,6 @@ mod tests {
         assert!(pending.is_empty());
     }
 
-    /// An unterminated final line over the limit fails, as one with a newline
-    /// does.
     #[tokio::test]
     async fn refuses_an_unterminated_final_line_above_the_limit() {
         let mut reader = ChunkedReader::new(vec![vec![b'v'; MAX_LINE_BYTES + 1]]);
@@ -493,9 +441,6 @@ mod tests {
         assert!(pending.is_empty());
     }
 
-    /// An unterminated final line holding the limit plus a trailing carriage
-    /// return fails at end of input: without a newline the `\r` is content,
-    /// so the line is over the limit.
     #[tokio::test]
     async fn refuses_an_unterminated_final_line_holding_the_limit_plus_a_carriage_return() {
         let mut payload = vec![b'v'; MAX_LINE_BYTES];

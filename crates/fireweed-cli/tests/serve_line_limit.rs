@@ -1,16 +1,10 @@
-//! End-to-end checks of the command's stdin handling: earlier lines are
-//! answered, then a line over the limit fails the run instead of being read
-//! whole.
-
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
-/// Mirrors `MAX_LINE_BYTES` in the binary; the limit is not exported.
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Removes the scratch directory when the test ends, pass or fail.
 struct TempDir(std::path::PathBuf);
 
 impl Drop for TempDir {
@@ -37,10 +31,6 @@ fn serve_answers_earlier_lines_then_fails_on_an_oversized_one() {
     )
     .unwrap();
 
-    // Many cheap schema requests, then a line one byte past the limit, which
-    // must fail the run only after every earlier request is answered. Their
-    // responses overflow the stdout pipe, which is read late, so a run that
-    // did not drain its writer would lose some of them.
     const REQUESTS: i64 = 3000;
     let mut input: Vec<u8> = Vec::new();
     for id in 1..=REQUESTS {
@@ -67,9 +57,6 @@ fn serve_answers_earlier_lines_then_fails_on_an_oversized_one() {
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
 
-    // Feed stdin, read both pipes, and wait, all at once: the oversized line
-    // ends the run before its rest is consumed, so the writer may see a broken
-    // pipe, which is fine.
     let writer = thread::spawn(move || {
         let _ = stdin.write_all(&input);
         let _ = stdin.flush();
@@ -93,7 +80,6 @@ fn serve_answers_earlier_lines_then_fails_on_an_oversized_one() {
     let status = child.wait().unwrap();
 
     assert_eq!(status.code(), Some(1));
-    // Every earlier line was answered; the oversized line was not.
     let responses: Vec<serde_json::Value> = out
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
@@ -107,7 +93,6 @@ fn serve_answers_earlier_lines_then_fails_on_an_oversized_one() {
         assert!(v.get("ok").is_some(), "response {v} carries an error");
         assert!(v.get("error").is_none(), "response {v} carries an error");
     }
-    // The run failed on the oversized line, reporting where.
     assert!(err.contains("reading stdin"), "stderr: {err}");
     assert!(err.contains("exceeds"), "stderr: {err}");
 }
