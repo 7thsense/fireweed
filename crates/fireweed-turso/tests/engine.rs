@@ -1632,11 +1632,6 @@ fn acquire_and_release_refuse_empty_ids() {
     assert!(l.open_spaces().is_empty(), "{:?}", l.open_spaces());
 }
 
-/// A claim filter written with its operands reversed — the value on the left,
-/// the indexed column on the right, which API-008 §Operands allows for
-/// `{field: name}` — claims through the field index like the normal form:
-/// the same rows come back in the same order, and neither plan walks the
-/// queue whole (API-008 §Index rule; ADR-027 D41).
 #[test]
 fn reversed_claim_filter_claims_through_the_index() {
     use fireweed_turso::ScanProbe;
@@ -1658,8 +1653,6 @@ queues:
 "#,
     )
     .unwrap();
-    // Two identical spaces: one claimed with the filter in the normal order,
-    // the other with its operands reversed.
     for space in ["s", "s2"] {
         s.blocking_apply_schema("t", space, &schema, None).unwrap();
         let stmts: Vec<_> = (0..2000)
@@ -1709,9 +1702,6 @@ queues:
     );
     assert_eq!(normal.len(), 20);
     assert_eq!(normal, reversed, "both orders claim the same rows");
-    // Both plans seek through the field index: neither walks the 2,000-item
-    // queue through another index, which would read the queue's worth of
-    // entries instead of the twenty that match.
     assert!(
         normal_reads < 800,
         "the normal-order claim read {normal_reads} index entries"
