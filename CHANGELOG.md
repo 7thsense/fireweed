@@ -8,6 +8,8 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 ## [Unreleased]
 
+- `fireweed`: added `upgrade_postgres_revision(config, runtime_roles)` and `PostgresRevisionUpgrade`, which run `fireweed_postgres::upgrade_revision` over the connection a `PostgresConfig` describes, with the same `url`, `sslmode` and `tls` rules as `open`. A caller that depends only on `fireweed` can now run the 0.45.0 upgrade step.
+
 ## [0.45.0] - 2026-12-23
 
 - `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`: added the `page` statement, a

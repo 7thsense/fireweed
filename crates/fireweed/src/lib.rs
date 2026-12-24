@@ -189,20 +189,20 @@ fn open_backend(config: &Config, clock: Option<Clock>) -> Result<Backend, Error>
 }
 
 #[cfg(feature = "postgres")]
-fn open_postgres(c: &PostgresConfig, clock: Option<Clock>) -> Result<Backend, Error> {
-    let mut cfg: tokio_postgres::Config = c.url.parse().map_err(err)?;
-    let mut pg = match &c.tls {
+fn postgres_connector(
+    c: &PostgresConfig,
+    cfg: &mut tokio_postgres::Config,
+) -> Result<Option<tokio_postgres_rustls::MakeRustlsConnect>, Error> {
+    match &c.tls {
         None
         | Some(PostgresTlsConfig {
             mode: PostgresTlsMode::Disable,
             ca_cert: None,
-        }) => fireweed_postgres::PgExecutor::new(cfg),
+        }) => Ok(None),
         Some(PostgresTlsConfig {
             mode: PostgresTlsMode::Disable,
             ca_cert: Some(_),
-        }) => {
-            return Err(err("postgres.tls: ca_cert requires mode: verify"));
-        }
+        }) => Err(err("postgres.tls: ca_cert requires mode: verify")),
         Some(tls) => {
             if cfg.get_ssl_mode() == tokio_postgres::config::SslMode::Disable {
                 return Err(err(
@@ -211,17 +211,27 @@ fn open_postgres(c: &PostgresConfig, clock: Option<Clock>) -> Result<Backend, Er
             }
             cfg.ssl_mode(tokio_postgres::config::SslMode::Require);
             let client_cfg = pg_tls::client_config(tls)?;
-            let connector = tokio_postgres_rustls::MakeRustlsConnect::new(client_cfg);
-            fireweed_postgres::PgExecutor::with_connector(move || {
-                let cfg = cfg.clone();
-                let connector = connector.clone();
-                async move {
-                    let (client, conn) = cfg.connect(connector).await?;
-                    tokio::spawn(conn);
-                    Ok(client)
-                }
-            })
+            Ok(Some(tokio_postgres_rustls::MakeRustlsConnect::new(
+                client_cfg,
+            )))
         }
+    }
+}
+
+#[cfg(feature = "postgres")]
+fn open_postgres(c: &PostgresConfig, clock: Option<Clock>) -> Result<Backend, Error> {
+    let mut cfg: tokio_postgres::Config = c.url.parse().map_err(err)?;
+    let mut pg = match postgres_connector(c, &mut cfg)? {
+        None => fireweed_postgres::PgExecutor::new(cfg),
+        Some(connector) => fireweed_postgres::PgExecutor::with_connector(move || {
+            let cfg = cfg.clone();
+            let connector = connector.clone();
+            async move {
+                let (client, conn) = cfg.connect(connector).await?;
+                tokio::spawn(conn);
+                Ok(client)
+            }
+        }),
     };
     if let Some(n) = c.max_idle {
         pg = pg.max_idle(n);
@@ -233,6 +243,50 @@ fn open_postgres(c: &PostgresConfig, clock: Option<Clock>) -> Result<Backend, Er
         executor: Arc::new(pg),
         #[cfg(feature = "turso")]
         turso: None,
+    })
+}
+
+/// What [`upgrade_postgres_revision`] did.
+#[cfg(feature = "postgres")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PostgresRevisionUpgrade {
+    /// Spaces looked at.
+    pub spaces: u64,
+    /// Per-object revision counters that were missing and got created.
+    pub created: u64,
+}
+
+/// Gives every existing PostgreSQL space the per-object revision counters a `page` reads, and
+/// `runtime_roles` the access they need, once, as the schema owner the config connects as.
+/// Connects with the same `url`, `sslmode` and `tls` rules as [`open`], and closes the
+/// connection when done. Idempotent: a second call creates nothing. Run it before the new
+/// build takes traffic, with every writer of the old build drained.
+/// Fails with [`Error`] on a bad `url` or `tls`, an unreachable server, an unknown role, or a
+/// database fault.
+#[cfg(feature = "postgres")]
+pub async fn upgrade_postgres_revision(
+    config: &PostgresConfig,
+    runtime_roles: &[&str],
+) -> Result<PostgresRevisionUpgrade, Error> {
+    let mut cfg: tokio_postgres::Config = config.url.parse().map_err(err)?;
+    let mut client = match postgres_connector(config, &mut cfg)? {
+        None => {
+            let (client, conn) = cfg.connect(tokio_postgres::NoTls).await.map_err(err)?;
+            tokio::spawn(conn);
+            client
+        }
+        Some(connector) => {
+            let (client, conn) = cfg.connect(connector).await.map_err(err)?;
+            tokio::spawn(conn);
+            client
+        }
+    };
+    let done = fireweed_postgres::upgrade_revision(&mut client, runtime_roles)
+        .await
+        .map_err(err)?;
+    Ok(PostgresRevisionUpgrade {
+        spaces: done.spaces,
+        created: done.created,
     })
 }
 
