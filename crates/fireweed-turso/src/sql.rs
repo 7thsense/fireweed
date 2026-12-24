@@ -376,6 +376,7 @@ pub enum Fault {
     RollbackFails,
     PanicBeforeCommit,
     PanicAfterCommit,
+    FailRequestRecord,
 }
 
 const CACHE: usize = 512;
@@ -528,6 +529,13 @@ impl Db {
 
     pub fn query(&mut self, sql: &str, p: &[Val]) -> DpResult<Vec<Vec<V>>> {
         self.call(|db| {
+            #[cfg(test)]
+            if db.fault == Some(Fault::FailRequestRecord)
+                && sql.starts_with("INSERT INTO fw_requests")
+                && matches!(p.first(), Some(Val::T(id)) if id == "boom")
+            {
+                return Err(unavailable("injected: the request record"));
+            }
             #[cfg(feature = "probe")]
             if let Some(plans) = &mut db.plans {
                 plans.probe.statements.fetch_add(1, Ordering::SeqCst);

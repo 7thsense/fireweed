@@ -15,6 +15,8 @@ use serde_json::Value;
 
 pub use fireweed_dsl::Swept;
 
+#[cfg(feature = "accept")]
+pub mod accept;
 pub mod cases;
 pub mod interface;
 pub mod site;
@@ -249,6 +251,23 @@ macro_rules! suite {
             table_json_column_patches,
             empty_selections_match_no_rows,
             empty_ids_are_refused,
+            page_seeks_after_a_key_in_a_total_order,
+            page_reports_the_space_revision_of_its_read,
+            page_refuses_orders_no_index_serves,
+            page_takes_no_offset,
+            page_cost_does_not_grow_with_depth,
+            page_seeks_a_unique_key_prefix_and_an_equality_prefix,
+            page_unservable_orders_are_refused_before_other_errors,
+            page_revision_changes_when_a_write_commits_between_pages,
+            sweeps_of_paged_queue_rows_move_the_revision,
+            the_revision_moves_with_any_committed_write_statement,
+            a_tables_revision_ignores_queue_and_other_table_writes,
+            queue_work_on_another_connection_does_not_stale_a_table_walk,
+            two_connection_paging_detects_commits_and_removals_not_rollbacks,
+            page_in_a_writing_program_reports_the_pending_revision,
+            a_batch_moves_the_revision_once_and_last,
+            page_refuses_a_where_that_turns_on_the_clock,
+            page_order_is_judged_before_every_other_fault,
             site_examples_run_as_their_pages_describe,
             site_create_queue,
             site_enqueue_once,

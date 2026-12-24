@@ -2637,6 +2637,13 @@ pub fn decode_action_response(
                             "rows": rows,
                         }));
                     }
+                    StatementResult::Page { rows, revision } => {
+                        results.push(json!({
+                            "effect": effect_id,
+                            "rows": rows,
+                            "revision": revision,
+                        }));
+                    }
                     StatementResult::Claim(_) | StatementResult::LeaseItems(_) => {
                         let raw = response
                             .results

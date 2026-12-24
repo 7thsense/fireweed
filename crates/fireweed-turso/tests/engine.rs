@@ -986,6 +986,86 @@ fn read_only_durability_and_stale_batch_with_shipping() {
     assert_eq!(res[1].status, fireweed_dsl::LeaseStatus::Stale);
 }
 
+struct Retrying {
+    armed: AtomicBool,
+    inner: DirLogStore,
+    attempts: std::sync::atomic::AtomicUsize,
+    fail_until: usize,
+    release_first: AtomicBool,
+}
+
+impl LogStore for Retrying {
+    fn put_if_absent(&self, key: &str, body: &[u8]) -> Result<bool, String> {
+        if !self.armed.load(Ordering::SeqCst) {
+            return self.inner.put_if_absent(key, body);
+        }
+        let n = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == 1 {
+            while !self.release_first.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        if n <= self.fail_until {
+            return Err("failing".into());
+        }
+        self.inner.put_if_absent(key, body)
+    }
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        self.inner.get(key)
+    }
+    fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
+        self.inner.list(prefix)
+    }
+}
+
+#[test]
+fn a_durable_waiter_arriving_during_failing_puts_is_served_by_a_retry() {
+    let store = Arc::new(Retrying {
+        armed: AtomicBool::new(false),
+        inner: DirLogStore::new(scratch("store")),
+        attempts: std::sync::atomic::AtomicUsize::new(0),
+        fail_until: 3,
+        release_first: AtomicBool::new(false),
+    });
+    let dynstore: Arc<dyn LogStore> = store.clone();
+    let (a, sa) = local(&scratch("a"), Some(shipping(&dynstore, 1)));
+    create(&sa);
+    a.shipper(&key()).unwrap().flush().unwrap();
+    store.armed.store(true, Ordering::SeqCst);
+    enqueue(&sa, "t0", keys("w", 1), Some(Durability::Tracked)).unwrap();
+    let wait_for = |what: &str, ok: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !ok() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    wait_for("the first put is in the store", &|| {
+        store.attempts.load(Ordering::SeqCst) >= 1
+    });
+    let sh = a.shipper(&key()).unwrap();
+    assert!(sh.retry_pauses().is_empty(), "no put has failed yet");
+    let r = std::thread::scope(|sc| {
+        let w = sc.spawn(|| enqueue(&sa, "d1", keys("d", 1), Some(Durability::Durable)));
+        wait_for("the durable waiter is registered", &|| sh.waiters() == 1);
+        assert_eq!(store.attempts.load(Ordering::SeqCst), 1);
+        store.release_first.store(true, Ordering::SeqCst);
+        w.join().unwrap()
+    })
+    .unwrap();
+    assert_eq!(r.durability, Some(Durability::Durable));
+    assert!(
+        store.attempts.load(Ordering::SeqCst) > 3,
+        "the waiter was answered without a retry landing"
+    );
+    assert_eq!(
+        sh.retry_pauses(),
+        vec![Duration::from_millis(10); store.fail_until]
+    );
+    let (captured, shipped) = sh.watermarks();
+    assert!(shipped >= captured, "{shipped} < {captured}");
+}
+
 #[test]
 fn replay_recheck_and_fenced_after_commit() {
     let store_dir = scratch("store");

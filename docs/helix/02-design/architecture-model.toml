@@ -3,7 +3,7 @@ id = "fireweed"
 name = "Fireweed"
 tagline = "Queues and tables for durable workflow data, changed by typed programs and UMF actions that run as plain SQL"
 repo = "7thsense/fireweed"
-summary = "Fireweed is the headless Rust data-plane compiler and executor for Snorri and Cayce (v0.44.0): space schemas (API-008 YAML/JSON or API-009 UMF umf.tables + fireweed.space) and atomic DSL programs or 7-profile UMF actions (API-010 / ADR-028, incl. PR #74 u32 limit bounds & outbox table) lower directly to index-bounded SQL on PostgreSQL 18 or local NVMe Turso MVCC with S3 conditional-put log shipping, injectable Clock (open_with_clock), and opt-in fireweed::runtime tracing telemetry."
+summary = "Fireweed is the headless Rust data-plane compiler and executor for Snorri and Cayce (v0.45.0): space schemas (API-008 YAML/JSON or API-009 UMF umf.tables + fireweed.space) and atomic DSL programs or 7-profile UMF actions (API-010 / ADR-028, incl. PR #74 u32 limit bounds & outbox table) lower directly to index-bounded SQL on PostgreSQL 18 or local NVMe Turso MVCC with S3 conditional-put log shipping, injectable Clock (open_with_clock), and opt-in fireweed::runtime tracing telemetry."
 
 [theme]
 accent = "#0F766E"

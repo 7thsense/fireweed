@@ -1,11 +1,14 @@
 //! What API-008 defines once for every executor.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
-use crate::check::{QueueObj, RStatement, Resolved};
-use crate::{Durability, Expect, FieldType, OnUnmet, RejectReason, Rejection, Response, Status};
+use crate::check::{QueueObj, RStatement, Resolved, read_objects};
+use crate::{
+    Durability, Error, Expect, FieldType, OnUnmet, Program, RejectReason, Rejection, Response,
+    Result, Statement, Status,
+};
 
 pub const CLAIMED_COLUMNS: &[(&str, FieldType)] = &[
     ("id", FieldType::Int),
@@ -120,5 +123,69 @@ pub fn rehydrate_claim(result: &mut Value, mut current: BTreeMap<i64, Value>) {
             v["token"] = it["token"].clone();
             *it = v;
         }
+    }
+}
+
+/// What one transaction has done so far, as far as its pages are concerned.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TxPages {
+    /// The objects written so far; the commit moves each one's revision by one.
+    pub written: BTreeSet<String>,
+    /// The objects read by pages that already reported a pending revision.
+    pub pending_pages: BTreeSet<String>,
+}
+
+impl TxPages {
+    /// True if the transaction has written anything.
+    pub fn wrote(&self) -> bool {
+        !self.written.is_empty()
+    }
+}
+
+/// Plans the pages of a program that runs in a transaction in state `before`.
+/// Returns how far each `page` moves its revision, and the state once the program has run.
+/// A write to an object that a pending page read is refused.
+pub fn plan_pages(p: &Program, r: &Resolved, before: TxPages) -> Result<(Vec<i64>, TxPages)> {
+    let mut state = before;
+    let mut pending = Vec::with_capacity(p.statements.len());
+    for (i, (st, rs)) in p.statements.iter().zip(&r.statements).enumerate() {
+        if st.writes()
+            && let Some(name) = rs.written()
+        {
+            if state.pending_pages.contains(name) {
+                return Err(Error::Invalid(format!(
+                    "statement {i}: a write to {name} after a page that read its pending \
+                         revision; put the writes first, or page in another program \
+                         (API-008 §Seek paging)"
+                )));
+            }
+            state.written.insert(name.to_owned());
+        }
+        let mut moved = 0;
+        if let (Statement::Page(_), RStatement::Select(sel)) = (st, rs) {
+            let read = read_objects(sel);
+            moved = read.iter().filter(|o| state.written.contains(*o)).count() as i64;
+            if moved > 0 {
+                state.pending_pages.extend(read);
+            }
+        }
+        pending.push(moved);
+    }
+    Ok((pending, state))
+}
+
+/// A page's result with its revision moved to the pending one, `by` more.
+pub fn pending_revision(outcome: StatementOutcome, by: i64) -> StatementOutcome {
+    if by == 0 {
+        return outcome;
+    }
+    match outcome {
+        StatementOutcome::Done(mut v) => {
+            if let Some(n) = v["revision"].as_i64() {
+                v["revision"] = json!(n + by);
+            }
+            StatementOutcome::Done(v)
+        }
+        other => other,
     }
 }

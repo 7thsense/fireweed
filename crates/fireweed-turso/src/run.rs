@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use fireweed_dsl::check::{
     Agg, Column, Expr, Keys, Kind, Obj as DslObj, Operand, Output, QueueObj, RClaim, RInsertQueue,
-    RInsertTable, RLeaseItem, RPatch, RPred, RSelect, RStatement, RUpdate, Resolved, Selection,
-    TableObj,
+    RInsertTable, RLeaseItem, RPatch, RPred, RSeek, RSelect, RStatement, RUpdate, Resolved,
+    SeekIndex, Selection, TableObj,
 };
 use fireweed_dsl::exec::{StatementOutcome as Outcome, unmet, with_met};
 use fireweed_dsl::{
@@ -25,22 +25,39 @@ pub struct Counters {
     pub schema: Option<(i64, std::sync::Arc<Schema>)>,
 }
 
+fn stored(db: &mut Db, name: &str) -> Result<i64> {
+    let get = |db: &mut Db, n: &str| -> Result<Option<i64>> {
+        db.query_opt(
+            "SELECT last FROM fw_counters WHERE name = ?1",
+            &[Val::T(n.into())],
+        )?
+        .map(|r| r[0].int())
+        .transpose()
+        .map_err(Into::into)
+    };
+    match get(db, name)? {
+        Some(v) => Ok(v),
+        None if name.starts_with("revision:") => Ok(get(db, "revision")?.unwrap_or(0)),
+        None => Ok(0),
+    }
+}
+
 impl Counters {
     pub fn take(&mut self, db: &mut Db, name: &str, n: i64) -> Result<i64> {
         let cur = match self.last.get(name) {
             Some(v) => *v,
-            None => db
-                .query_opt(
-                    "SELECT last FROM fw_counters WHERE name = ?1",
-                    &[Val::T(name.into())],
-                )?
-                .map(|r| r[0].int())
-                .transpose()?
-                .unwrap_or(0),
+            None => stored(db, name)?,
         };
         self.last.insert(name.into(), cur + n);
         self.dirty.insert(name.into());
         Ok(cur + 1)
+    }
+
+    pub fn current(&mut self, db: &mut Db, name: &str) -> Result<i64> {
+        if let Some(v) = self.last.get(name) {
+            return Ok(*v);
+        }
+        stored(db, name)
     }
 
     pub fn flush(&mut self, db: &mut Db) -> Result<()> {
@@ -167,7 +184,21 @@ fn row_json(cols: &[(String, String, FieldType)], row: &[V]) -> Result<Value> {
     Ok(Value::Object(m))
 }
 
+fn revision_counter(object: &str) -> String {
+    format!("revision:{object}")
+}
+
 impl Run<'_> {
+    pub fn bump_revision<'o>(
+        &mut self,
+        objects: impl IntoIterator<Item = &'o String>,
+    ) -> Result<()> {
+        for o in objects {
+            self.counters.take(self.db, &revision_counter(o), 1)?;
+        }
+        Ok(())
+    }
+
     fn version(&mut self) -> Result<i64> {
         self.counters.take(self.db, "version", 1)
     }
@@ -933,6 +964,9 @@ impl Run<'_> {
 
     fn select(&mut self, s: &RSelect) -> Result<Outcome> {
         let ob = Obj::new(&s.obj, "o");
+        if let Some(k) = &s.seek {
+            return self.seek_select(&ob, s, k);
+        }
         let mut q = Q::new(self.now);
         let mut cond = vec![ob.live(&mut q)];
         if let Some(p) = &s.filter {
@@ -1001,6 +1035,84 @@ impl Run<'_> {
             .map(|r| row_json(&cols, r))
             .collect::<Result<Vec<_>>>()?;
         Ok(Outcome::Done(Value::Array(out)))
+    }
+
+    fn seek_select(&mut self, ob: &Obj<'_>, s: &RSelect, k: &RSeek) -> Result<Outcome> {
+        let Output::Fields(fields) = &s.output else {
+            unreachable!("checked")
+        };
+        let mut revision = 0;
+        for o in fireweed_dsl::check::read_objects(s) {
+            revision += self.counters.current(self.db, &revision_counter(&o))?;
+        }
+        let hint = match &k.index {
+            SeekIndex::Id => String::new(),
+            SeekIndex::Key => format!(" INDEXED BY \"{}_key\"", ob.table),
+            SeekIndex::Field(f) => {
+                format!(" INDEXED BY \"{}\"", crate::ddl::field_index(&ob.table, f))
+            }
+        };
+        let (dir, cmp) = if k.desc { ("DESC", "<") } else { ("ASC", ">") };
+        let mut out = vec![];
+        type Range<'a> = (Option<bool>, Option<(usize, usize)>, Option<&'a Vec<Value>>);
+        let mut ranges: Vec<Range<'_>> = vec![];
+        let segments = k.segments();
+        for seg in &segments {
+            match &seg.after {
+                Some(after) => {
+                    for j in (0..after.len()).rev() {
+                        ranges.push((seg.nulls, Some((after.len(), j)), Some(after)));
+                    }
+                }
+                None => ranges.push((seg.nulls, None, None)),
+            }
+        }
+        for (nulls, step, after) in ranges {
+            let want = s.limit as usize - out.len();
+            if want == 0 {
+                break;
+            }
+            let mut q = Q::new(self.now);
+            let mut cond = vec![ob.live(&mut q)];
+            if let Some(p) = &s.filter {
+                cond.push(ob.pred(&mut q, p)?);
+            }
+            let key: Vec<String> = k.cols.iter().map(|c| ob.col(&mut q, c)).collect();
+            match nulls {
+                Some(true) => cond.push(format!("{} IS NULL", key[0])),
+                Some(false) => cond.push(format!("{} IS NOT NULL", key[0])),
+                None => {}
+            }
+            if let (Some((n, j)), Some(after)) = (step, after) {
+                let skip = k.cols.len() - n;
+                for (i, (c, v)) in k.cols[skip..].iter().zip(after).take(j + 1).enumerate() {
+                    let lit = q.literal(v, c.ty)?;
+                    let op = if i == j { cmp } else { "=" };
+                    cond.push(format!("{} {op} {lit}", key[skip + i]));
+                }
+            }
+            let cols: Vec<(String, String, FieldType)> = fields
+                .iter()
+                .map(|c| (c.name.clone(), ob.col(&mut q, c), c.ty))
+                .collect();
+            let order = key
+                .iter()
+                .map(|c| format!("{c} {dir}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let n = q.int(want as i64);
+            let exprs: Vec<&str> = cols.iter().map(|(_, e, _)| e.as_str()).collect();
+            q.sql = format!(
+                "SELECT {} FROM \"{}\" AS o{hint} WHERE {} ORDER BY {order} LIMIT {n}",
+                exprs.join(", "),
+                ob.table,
+                cond.join(" AND ")
+            );
+            for r in self.query(&q)? {
+                out.push(row_json(&cols, &r)?);
+            }
+        }
+        Ok(Outcome::Done(json!({"rows": out, "revision": revision})))
     }
 
     fn percentile(
@@ -1541,6 +1653,7 @@ impl Run<'_> {
         let mut out = Swept::default();
         let schema = self.schema;
         for (name, decl) in &schema.queues {
+            let mut moved = false;
             let o = DslObj::Queue(QueueObj {
                 name: name.clone(),
                 decl: decl.clone(),
@@ -1573,6 +1686,7 @@ impl Run<'_> {
                     &[Val::I(version), ids_json(&ids)],
                 )?;
                 out.expired_leases += ids.len() as u64;
+                moved = true;
             }
             let bound = self.now - decl.retention.0.saturating_mul(1000);
             let ids: Vec<i64> = self
@@ -1587,7 +1701,12 @@ impl Run<'_> {
                 .iter()
                 .map(|r| r[0].int())
                 .collect::<std::result::Result<_, _>>()?;
-            out.deleted += self.delete_rows(&ob, &ids)?;
+            let gone = self.delete_rows(&ob, &ids)?;
+            moved |= gone > 0;
+            out.deleted += gone;
+            if moved {
+                self.bump_revision([name])?;
+            }
         }
         for (name, decl) in &schema.tables {
             if decl.expire_after_write.is_none() {

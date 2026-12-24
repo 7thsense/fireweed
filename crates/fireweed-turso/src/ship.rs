@@ -182,6 +182,9 @@ impl DirLogStore {
         let path = self.root.join(key);
         let parent = path.parent().ok_or("key has no parent")?;
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        if path.exists() {
+            return Ok(false);
+        }
         let tmp = parent.join(format!(
             ".tmp-{}-{}",
             std::process::id(),
@@ -618,6 +621,8 @@ struct ShipState {
     running: bool,
     queued: Option<Instant>,
     waiters: u32,
+    #[cfg(feature = "probe")]
+    retry_pauses: Vec<Duration>,
     last_put: Option<Instant>,
     imaging: bool,
     pages: Vec<u64>,
@@ -1172,6 +1177,18 @@ impl SpaceShipper {
         (st.captured, st.shipped)
     }
 
+    /// `Durable` waits registered now, including a flush in progress (it waits at `DurabilityLevel::Tracked`) (for tests).
+    #[cfg(feature = "probe")]
+    pub fn waiters(&self) -> u32 {
+        self.lock().waiters
+    }
+
+    /// The pauses chosen for all failed puts queued to retry (for tests).
+    #[cfg(feature = "probe")]
+    pub fn retry_pauses(&self) -> Vec<Duration> {
+        self.lock().retry_pauses.clone()
+    }
+
     fn run_round(self: &Arc<Self>) {
         {
             let mut st = self.lock();
@@ -1295,7 +1312,10 @@ impl SpaceShipper {
                     for j in jobs.into_iter().rev() {
                         st.pending.push_front(j);
                     }
-                    let due = Instant::now() + Duration::from_millis(100);
+                    let pause = Duration::from_millis(if st.waiters > 0 { 10 } else { 100 });
+                    #[cfg(feature = "probe")]
+                    st.retry_pauses.push(pause);
+                    let due = Instant::now() + pause;
                     st.running = false;
                     st.queued = Some(due);
                     drop(st);

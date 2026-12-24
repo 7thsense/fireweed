@@ -3973,3 +3973,1314 @@ pub fn empty_ids_are_refused<E: Harness>(e: &E) {
     let r = c.execute(TENANT, &sp, &read).unwrap();
     assert_eq!(r.status, Status::Committed);
 }
+
+const PAGE_SCHEMA: &str = r#"
+version: 1
+queues:
+  jobs:
+    max_attempts: 2
+    fields:
+      rank: {type: int, index: true}
+      note: {type: text}
+tables:
+  members:
+    key: [email]
+    fields:
+      email: {type: text}
+      tier: {type: int, index: true}
+"#;
+
+fn page_setup<E: Harness>(e: &E, tag: &str) -> (E::Conn, String) {
+    let mut c = e.connect();
+    let sp = space(tag);
+    let s: Schema = from_yaml(PAGE_SCHEMA).unwrap();
+    c.apply_schema(TENANT, &sp, &s, None).unwrap();
+    (c, sp)
+}
+
+fn page_of(r: &Response, i: usize) -> (Vec<Value>, i64) {
+    let page = &r.results[i];
+    (
+        page["rows"].as_array().cloned().unwrap(),
+        page["revision"].as_i64().unwrap(),
+    )
+}
+
+fn walk<C: Conn>(
+    c: &mut C,
+    sp: &str,
+    head: &str,
+    key_of: impl Fn(&Value) -> Vec<Value>,
+    size: usize,
+) -> (Vec<Value>, Vec<i64>) {
+    let mut all = vec![];
+    let mut revisions = vec![];
+    let mut after: Option<Vec<Value>> = None;
+    loop {
+        let after_yaml = after
+            .as_ref()
+            .map(|a| format!(", after: {}", Value::Array(a.clone())))
+            .unwrap_or_default();
+        let r = run(
+            c,
+            sp,
+            &format!("statements:\n  - page: {{{head}{after_yaml}, limit: {size}}}\n"),
+        );
+        let (rows, revision) = page_of(&r, 0);
+        revisions.push(revision);
+        if let Some(last) = rows.last() {
+            after = Some(key_of(last));
+        }
+        let done = rows.len() < size;
+        all.extend(rows);
+        if done {
+            return (all, revisions);
+        }
+    }
+}
+
+pub fn page_seeks_after_a_key_in_a_total_order<E: Harness>(e: &E) {
+    let (mut c, sp) = page_setup(e, "page-order");
+    let ranks: Vec<Option<i64>> = (0..47)
+        .map(|i| {
+            if i % 7 == 3 {
+                None
+            } else {
+                Some((i % 5) as i64)
+            }
+        })
+        .collect();
+    let rows: Vec<String> = ranks
+        .iter()
+        .enumerate()
+        .map(|(i, r)| match r {
+            Some(r) => format!("{{key: j{i}, rank: {r}, note: n{i}}}"),
+            None => format!("{{key: j{i}, note: n{i}}}"),
+        })
+        .collect();
+    run(
+        &mut c,
+        &sp,
+        &format!(
+            "request_id: page-order-seed\nstatements:\n  - insert: {{into: jobs, rows: [{}]}}\n",
+            rows.join(", ")
+        ),
+    );
+    let mut expected: Vec<(Option<i64>, i64)> = ranks
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (*r, i as i64 + 1))
+        .collect();
+    let rank_key = |r: &Option<i64>| (r.is_none(), r.unwrap_or(0));
+    expected.sort_by_key(|(r, id)| (rank_key(r), *id));
+    let key_of = |row: &Value| vec![row["rank"].clone(), row["id"].clone()];
+
+    let head = "from: jobs, fields: [id, rank], order_by: [{field: rank}]";
+    for size in [1, 4, 47, 50] {
+        let (got, _) = walk(&mut c, &sp, head, key_of, size);
+        let got: Vec<(Option<i64>, i64)> = got
+            .iter()
+            .map(|r| (r["rank"].as_i64(), r["id"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(got, expected, "ascending, page size {size}");
+    }
+
+    let head = "from: jobs, fields: [id, rank], order_by: [{field: rank, desc: true}]";
+    let mut reversed = expected.clone();
+    reversed.reverse();
+    for size in [1, 5, 46] {
+        let (got, _) = walk(&mut c, &sp, head, key_of, size);
+        let got: Vec<(Option<i64>, i64)> = got
+            .iter()
+            .map(|r| (r["rank"].as_i64(), r["id"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(got, reversed, "descending, page size {size}");
+    }
+
+    let head =
+        "from: jobs, where: {eq: [rank, 2]}, fields: [id], order_by: [{field: id, desc: true}]";
+    let (got, _) = walk(&mut c, &sp, head, |r| vec![r["id"].clone()], 3);
+    let want: Vec<i64> = expected
+        .iter()
+        .filter(|(r, _)| *r == Some(2))
+        .map(|(_, id)| *id)
+        .rev()
+        .collect();
+    assert_eq!(
+        got.iter()
+            .map(|r| r["id"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        want
+    );
+
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: page-members
+statements:
+  - insert:
+      into: members
+      rows: [{email: d, tier: 1}, {email: b, tier: 2}, {email: a, tier: 2}, {email: c, tier: 1}]
+"#,
+    );
+    assert_eq!(r.status, Status::Committed);
+    let (got, _) = walk(
+        &mut c,
+        &sp,
+        "from: members, fields: [email], order_by: [{field: email}]",
+        |r| vec![r["email"].clone()],
+        3,
+    );
+    let emails: Vec<&str> = got.iter().map(|r| r["email"].as_str().unwrap()).collect();
+    assert_eq!(emails, ["a", "b", "c", "d"]);
+    let (got, _) = walk(
+        &mut c,
+        &sp,
+        "from: members, fields: [id, tier], order_by: [{field: tier, desc: true}]",
+        |r| vec![r["tier"].clone(), r["id"].clone()],
+        3,
+    );
+    let tiers: Vec<(i64, i64)> = got
+        .iter()
+        .map(|r| (r["tier"].as_i64().unwrap(), r["id"].as_i64().unwrap()))
+        .collect();
+    assert_eq!(tiers, [(2, 3), (2, 2), (1, 4), (1, 1)]);
+}
+
+pub fn page_reports_the_space_revision_of_its_read<E: Harness>(e: &E) {
+    let (mut c, sp) = page_setup(e, "page-revision");
+    let head = "page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 10}";
+    let read = |c: &mut E::Conn| page_of(&run(c, &sp, &format!("statements:\n  - {head}\n")), 0);
+    run(
+        &mut c,
+        &sp,
+        "request_id: rev-seed\nstatements:\n  - insert: {into: jobs, rows: [{key: a, rank: 1}, {key: b, rank: 2}]}\n",
+    );
+    let (rows, r1) = read(&mut c);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(read(&mut c).1, r1, "a read does not move the revision");
+    run(
+        &mut c,
+        &sp,
+        "request_id: rev-more\nstatements:\n  - insert: {into: jobs, rows: [{key: c, rank: 3}]}\n",
+    );
+    let (_, r2) = read(&mut c);
+    assert!(r2 > r1, "an insert moves it: {r1} then {r2}");
+    run(
+        &mut c,
+        &sp,
+        "request_id: rev-edit\nstatements:\n  - update: {target: jobs, where: {eq: [rank, 3]}, set: {rank: 0}}\n",
+    );
+    let (_, r3) = read(&mut c);
+    assert!(r3 > r2, "an update moves it: {r2} then {r3}");
+    run(
+        &mut c,
+        &sp,
+        "request_id: rev-drop\nstatements:\n  - delete: {target: jobs, where: {eq: [rank, 0]}}\n",
+    );
+    let (rows, r4) = read(&mut c);
+    assert_eq!(rows.len(), 2);
+    assert!(r4 > r3, "a delete moves it: {r3} then {r4}");
+    let after = run(
+        &mut c,
+        &sp,
+        "statements:\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], after: [1, 1], limit: 10}\n",
+    );
+    assert_eq!(page_of(&after, 0).1, r4);
+}
+
+pub fn page_refuses_orders_no_index_serves<E: Harness>(e: &E) {
+    let (mut c, sp) = page_setup(e, "page-refuse");
+    for (what, page) in [
+        (
+            "unindexed field",
+            "from: jobs, fields: [id, note], order_by: [{field: note}], limit: 5",
+        ),
+        (
+            "two fields",
+            "from: jobs, fields: [id, rank, note], order_by: [{field: rank}, {field: note}], limit: 5",
+        ),
+        (
+            "mixed directions",
+            "from: jobs, fields: [id, rank], order_by: [{field: rank}, {field: id, desc: true}], limit: 5",
+        ),
+        (
+            "system column without an index",
+            "from: jobs, fields: [id, priority], order_by: [{field: priority}], limit: 5",
+        ),
+        (
+            "id before another field",
+            "from: jobs, fields: [id, rank], order_by: [{field: id}, {field: rank}], limit: 5",
+        ),
+    ] {
+        let r = try_run(&mut c, &sp, &format!("statements:\n  - page: {{{page}}}\n"));
+        assert!(matches!(r, Err(Error::UnservableOrder(_))), "{what}: {r:?}");
+    }
+    for (what, page) in [
+        (
+            "key missing from fields",
+            "from: jobs, fields: [rank], order_by: [{field: rank}], limit: 5",
+        ),
+        (
+            "filter without an access term",
+            "from: jobs, where: {eq: [note, x]}, fields: [id, rank], order_by: [{field: rank}], limit: 5",
+        ),
+        (
+            "no order",
+            "from: jobs, fields: [id], order_by: [], limit: 5",
+        ),
+        (
+            "wrong length after",
+            "from: jobs, fields: [id, rank], order_by: [{field: rank}], after: [1], limit: 5",
+        ),
+        (
+            "null id in after",
+            "from: jobs, fields: [id, rank], order_by: [{field: rank}], after: [1, null], limit: 5",
+        ),
+    ] {
+        let r = try_run(&mut c, &sp, &format!("statements:\n  - page: {{{page}}}\n"));
+        assert!(matches!(r, Err(Error::Invalid(_))), "{what}: {r:?}");
+    }
+}
+
+pub fn page_takes_no_offset<E: Harness>(_: &E) {
+    let doc = "statements:\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], offset: 5, limit: 5}\n";
+    assert!(matches!(from_yaml::<Program>(doc), Err(Error::Invalid(_))));
+    let doc = "statements:\n  - select: {from: jobs, fields: [id, rank], where: {eq: [rank, 1]}, offset: 5, limit: 5}\n";
+    assert!(matches!(from_yaml::<Program>(doc), Err(Error::Invalid(_))));
+}
+
+pub fn page_cost_does_not_grow_with_depth<E: Harness>(e: &E) {
+    use std::time::Instant;
+    let total: usize = std::env::var("FIREWEED_PAGE_ROWS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100_000);
+    let size = 100;
+    let (mut c, sp) = setup(e, "page-depth");
+    for (n, start) in (0..total).step_by(1000).enumerate() {
+        let batch: Vec<String> = (start..(start + 1000).min(total))
+            .map(|i| format!("{{entity: \"e{i:08}\"}}"))
+            .collect();
+        run(
+            &mut c,
+            &sp,
+            &format!(
+                "request_id: depth-seed-{n}\nstatements:\n  - insert: {{into: work, rows: [{}]}}\n",
+                batch.join(", ")
+            ),
+        );
+    }
+    c.analyze(TENANT, &sp);
+    let head = "from: work, fields: [id, entity], order_by: [{field: entity}]";
+    let depth_key = |c: &mut E::Conn, depth: usize| -> Option<Vec<Value>> {
+        if depth == 0 {
+            return None;
+        }
+        let r = run(
+            c,
+            &sp,
+            &format!(
+                "statements:\n  - select: {{from: work, where: {{eq: [entity, \"e{:08}\"]}}, fields: [id, entity], limit: 1}}\n",
+                depth - 1
+            ),
+        );
+        let row = &rows(&r, 0)[0];
+        Some(vec![row["entity"].clone(), row["id"].clone()])
+    };
+    let timed = |c: &mut E::Conn, depth: usize| -> (f64, usize) {
+        let after = depth_key(c, depth);
+        let after_yaml = after
+            .map(|a| format!(", after: {}", Value::Array(a)))
+            .unwrap_or_default();
+        let doc = format!("statements:\n  - page: {{{head}{after_yaml}, limit: {size}}}\n");
+        let mut samples = vec![];
+        let mut got = 0;
+        for _ in 0..15 {
+            let p = program(c, &sp, &doc);
+            let t = Instant::now();
+            let r = c.execute(TENANT, &sp, &p).unwrap();
+            samples.push(t.elapsed().as_secs_f64() * 1000.0);
+            let (page, _) = page_of(&r, 0);
+            got = page.len();
+            assert_eq!(
+                page.first().unwrap()["entity"].as_str().unwrap(),
+                format!("e{depth:08}")
+            );
+        }
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        (samples[samples.len() / 2], got)
+    };
+    let mut results = vec![];
+    for depth in [0, total / 2, total - size] {
+        let (ms, got) = timed(&mut c, depth);
+        assert_eq!(got, size);
+        results.push((depth, ms));
+    }
+    eprintln!("page cost over {total} rows, page size {size}: {results:?} (median ms of 15)");
+    let (shallow, deep) = (results[0].1, results[2].1);
+    assert!(
+        deep < shallow * 5.0 + 5.0,
+        "a page at depth {} took {deep} ms against {shallow} ms at depth 0",
+        results[2].0
+    );
+}
+
+const AUDIENCE_SCHEMA: &str = r#"
+version: 1
+queues:
+  jobs:
+    max_attempts: 2
+    fields:
+      rank: {type: int, index: true}
+tables:
+  members:
+    key: [tenant, email]
+    fields:
+      tenant: {type: text}
+      email: {type: text}
+      domain: {type: text, index: true}
+      name: {type: text, index: true}
+      note: {type: text}
+      meta: {type: json}
+      tags: {type: text_set}
+  contacts:
+    key: [domain, subject_key]
+    fields:
+      domain: {type: text}
+      subject_key: {type: text}
+  roster:
+    key: [domain, name]
+    fields:
+      domain: {type: text}
+      name: {type: text}
+  mailbox:
+    key: [domain, email]
+    fields:
+      domain: {type: text}
+      email: {type: text}
+  sessions:
+    key: [owner]
+    expire_after_write: 1h
+    fields:
+      owner: {type: text}
+  shadow:
+    key: [email]
+    fields:
+      email: {type: text}
+      id: {type: text}
+"#;
+
+fn audience_setup<E: Harness>(e: &E, tag: &str) -> (E::Conn, String) {
+    let mut c = e.connect();
+    let sp = space(tag);
+    let s: Schema = from_yaml(AUDIENCE_SCHEMA).unwrap();
+    c.apply_schema(TENANT, &sp, &s, None).unwrap();
+    (c, sp)
+}
+
+pub fn page_seeks_a_unique_key_prefix_and_an_equality_prefix<E: Harness>(e: &E) {
+    let (mut c, sp) = audience_setup(e, "page-prefix");
+    let shapes = [
+        ("members", "tenant", "email"),
+        ("contacts", "domain", "subject_key"),
+        ("roster", "domain", "name"),
+        ("mailbox", "domain", "email"),
+    ];
+    for (n, (table, lead, field)) in shapes.into_iter().enumerate() {
+        let order = [5, 2, 8, 0, 7, 3, 9, 1, 6, 4];
+        let mut rows: Vec<String> = order
+            .iter()
+            .map(|i| format!("{{{lead}: pref, {field}: v{i:02}}}"))
+            .collect();
+        rows.extend((0..4).map(|i| format!("{{{lead}: other, {field}: v{i:02}}}")));
+        run(
+            &mut c,
+            &sp,
+            &format!(
+                "request_id: prefix-seed-{n}\nstatements:\n  - insert: {{into: {table}, rows: [{}]}}\n",
+                rows.join(", ")
+            ),
+        );
+        let want: Vec<String> = (0..10).map(|i| format!("v{i:02}")).collect();
+        let values = |rows: &[Value]| -> Vec<String> {
+            rows.iter()
+                .map(|r| r[field].as_str().unwrap().to_owned())
+                .collect()
+        };
+        for fields in [format!("[{field}]"), format!("[id, {field}]")] {
+            let head = format!(
+                "from: {table}, where: {{eq: [{lead}, pref]}}, fields: {fields}, order_by: [{{field: {field}}}]"
+            );
+            for size in [1, 3, 10, 11] {
+                let (got, _) = walk(&mut c, &sp, &head, |r| vec![r[field].clone()], size);
+                assert_eq!(
+                    values(&got),
+                    want,
+                    "{table} {fields} ascending, size {size}"
+                );
+            }
+            let head = format!(
+                "from: {table}, where: {{eq: [{lead}, pref]}}, fields: {fields}, order_by: [{{field: {field}, desc: true}}]"
+            );
+            let (got, _) = walk(&mut c, &sp, &head, |r| vec![r[field].clone()], 4);
+            let mut down = want.clone();
+            down.reverse();
+            assert_eq!(values(&got), down, "{table} {fields} descending");
+        }
+        let head = format!(
+            "from: {table}, where: {{eq: [{lead}, pref]}}, fields: [{lead}, {field}], order_by: [{{field: {lead}}}, {{field: {field}}}]"
+        );
+        let (got, _) = walk(
+            &mut c,
+            &sp,
+            &head,
+            |r| vec![r[lead].clone(), r[field].clone()],
+            3,
+        );
+        assert_eq!(values(&got), want, "{table} full key");
+    }
+}
+
+pub fn page_unservable_orders_are_refused_before_other_errors<E: Harness>(e: &E) {
+    let (mut c, sp) = audience_setup(e, "page-unservable");
+    let try_page = |c: &mut E::Conn, page: &str| {
+        try_run(c, &sp, &format!("statements:\n  - page: {{{page}}}\n"))
+    };
+    for (what, page) in [
+        (
+            "unindexed order, key not projected",
+            "from: members, fields: [email], order_by: [{field: note}], limit: 5",
+        ),
+        (
+            "unindexed json field",
+            "from: members, fields: [id], order_by: [{field: meta}], limit: 5",
+        ),
+        (
+            "text_set field",
+            "from: members, fields: [id], order_by: [{field: tags}], limit: 5",
+        ),
+        (
+            "field shadowing the row id",
+            "from: shadow, fields: [email], order_by: [{field: id}], limit: 5",
+        ),
+        (
+            "order field absent from the fields",
+            "from: members, fields: [email], order_by: [{field: name, desc: true}, {field: note}], limit: 5",
+        ),
+        (
+            "equality prefix the order's index does not hold",
+            "from: members, where: {eq: [domain, x]}, fields: [id, name], order_by: [{field: name}], limit: 5",
+        ),
+        (
+            "key prefix equality with an id order",
+            "from: members, where: {eq: [tenant, a]}, fields: [id], order_by: [{field: id}], limit: 5",
+        ),
+        (
+            "prefix equality, order past the key's next field",
+            "from: contacts, where: {eq: [domain, x]}, fields: [id, domain], order_by: [{field: domain}, {field: id}], limit: 5",
+        ),
+        (
+            "expiring table",
+            "from: sessions, fields: [id], order_by: [{field: id}], limit: 5",
+        ),
+    ] {
+        let r = try_page(&mut c, page);
+        assert!(matches!(r, Err(Error::UnservableOrder(_))), "{what}: {r:?}");
+    }
+    for (what, page) in [
+        (
+            "key not projected",
+            "from: members, fields: [name], order_by: [{field: name}], limit: 5",
+        ),
+        (
+            "filter with no access term",
+            "from: members, where: {eq: [note, x]}, fields: [id, name], order_by: [{field: name}], limit: 5",
+        ),
+    ] {
+        let r = try_page(&mut c, page);
+        assert!(matches!(r, Err(Error::Invalid(_))), "{what}: {r:?}");
+    }
+    for page in [
+        "from: members, where: {eq: [domain, x]}, fields: [id, domain], order_by: [{field: domain}], limit: 5",
+        "from: members, where: {eq: [tenant, a]}, fields: [email], order_by: [{field: email}], limit: 5",
+        "from: members, where: {eq: [domain, x]}, fields: [id], order_by: [{field: id}], limit: 5",
+    ] {
+        let r = try_page(&mut c, page);
+        assert!(r.is_ok(), "{page}: {r:?}");
+    }
+}
+
+pub fn page_revision_changes_when_a_write_commits_between_pages<E: Harness>(e: &E) {
+    let (mut c, sp) = audience_setup(e, "page-between");
+    run(
+        &mut c,
+        &sp,
+        "request_id: between-seed\nstatements:\n  - insert: {into: jobs, rows: [{key: a, rank: 1}, {key: b, rank: 2}, {key: c, rank: 3}]}\n",
+    );
+    let first = run(
+        &mut c,
+        &sp,
+        "statements:\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 2}\n",
+    );
+    let (rows, r1) = page_of(&first, 0);
+    assert_eq!(rows.len(), 2);
+    run(
+        &mut c,
+        &sp,
+        "request_id: between-write\nstatements:\n  - insert: {into: jobs, rows: [{key: d, rank: 9}]}\n",
+    );
+    let last = rows.last().unwrap();
+    let second = run(
+        &mut c,
+        &sp,
+        &format!(
+            "statements:\n  - page: {{from: jobs, fields: [id, rank], order_by: [{{field: rank}}], after: [{}, {}], limit: 2}}\n",
+            last["rank"], last["id"]
+        ),
+    );
+    let (rest, r2) = page_of(&second, 0);
+    assert_eq!(rest.len(), 2);
+    assert_ne!(r1, r2, "a write committed between the pages");
+    assert!(r2 > r1);
+}
+
+pub fn the_revision_moves_with_any_committed_write_statement<E: Harness>(e: &E) {
+    let (mut c, sp) = page_setup(e, "page-any-write");
+    run(
+        &mut c,
+        &sp,
+        "request_id: any-seed\nstatements:\n  - insert: {into: jobs, rows: [{key: a, rank: 1}, {key: b, rank: 2}]}\n  - insert: {into: members, rows: [{email: x, tier: 1}]}\n",
+    );
+    let (_, mut last) = revision_of(&mut c, &sp);
+    for (n, (what, st)) in [
+        (
+            "an update that matches no row (where)",
+            "update: {target: jobs, where: {eq: [rank, 99]}, set: {note: z}}",
+        ),
+        (
+            "an update that matches no row (keys)",
+            "update: {target: jobs, keys: [nobody], set: {note: z}}",
+        ),
+        (
+            "an update of a field no order reads",
+            "update: {target: jobs, where: {eq: [rank, 1]}, set: {note: z}}",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        run(
+            &mut c,
+            &sp,
+            &format!("request_id: any-{n}\nstatements:\n  - {st}\n"),
+        );
+        let (_, now) = revision_of(&mut c, &sp);
+        assert_eq!(now, last + 1, "{what}");
+        last = now;
+    }
+    for (n, st) in [
+        "update: {target: members, keys: [{email: nobody}], set: {tier: 2}}",
+        "update: {target: members, keys: [{email: x}], set: {tier: 2}}",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        run(
+            &mut c,
+            &sp,
+            &format!("request_id: any-other-{n}\nstatements:\n  - {st}\n"),
+        );
+        assert_eq!(
+            revision_of(&mut c, &sp).1,
+            last,
+            "a write to another object: {st}"
+        );
+    }
+    assert_eq!(revision_of(&mut c, &sp).1, last);
+}
+
+pub fn a_tables_revision_ignores_queue_and_other_table_writes<E: Harness>(e: &E) {
+    let (mut c, sp) = audience_setup(e, "page-table-rev");
+    let members = |c: &mut E::Conn| {
+        page_of(
+            &run(
+                c,
+                &sp,
+                "statements:\n  - page: {from: members, fields: [tenant, email], order_by: [{field: tenant}, {field: email}], limit: 100}\n",
+            ),
+            0,
+        )
+    };
+    run(
+        &mut c,
+        &sp,
+        "request_id: tr-seed\nstatements:\n  - insert: {into: members, rows: [{tenant: t, email: a}, {tenant: t, email: b}]}\n  - insert: {into: contacts, rows: [{domain: d, subject_key: s}]}\n  - insert: {into: jobs, rows: [{key: j1, rank: 1}, {key: j2, rank: 2}, {key: j3, rank: 3}]}\n",
+    );
+    let (seen, r0) = members(&mut c);
+    assert_eq!(seen.len(), 2);
+
+    run(
+        &mut c,
+        &sp,
+        "request_id: tr-enq\nstatements:\n  - insert: {into: jobs, rows: [{key: j4, rank: 4}]}\n",
+    );
+    let claimed = run(
+        &mut c,
+        &sp,
+        "request_id: tr-claim\nstatements:\n  - claim: {from: jobs, limit: 3, lease: 30s, worker: w}\n",
+    );
+    let items = rows(&claimed, 0);
+    assert_eq!(items.len(), 3);
+    let refs: Vec<String> = items
+        .iter()
+        .map(|i| {
+            format!(
+                "{{id: {}, token: \"{}\"}}",
+                i["id"],
+                i["token"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(members(&mut c).1, r0, "a claim");
+    run(
+        &mut c,
+        &sp,
+        &format!(
+            "request_id: tr-renew\nstatements:\n  - renew: {{queue: jobs, lease: 60s, items: [{}]}}\n",
+            refs.join(", ")
+        ),
+    );
+    assert_eq!(members(&mut c).1, r0, "a lease write-back");
+    run(
+        &mut c,
+        &sp,
+        &format!(
+            "request_id: tr-settle\nstatements:\n  - settle: {{queue: jobs, outcome: complete, items: [{}]}}\n",
+            refs[..2].join(", ")
+        ),
+    );
+    assert_eq!(members(&mut c).1, r0, "a delivery-state transition");
+    run(
+        &mut c,
+        &sp,
+        "request_id: tr-pause\nstatements:\n  - pause: {queue: jobs}\n  - resume: {queue: jobs}\n  - update: {target: jobs, where: {eq: [rank, 4]}, set: {rank: 5}}\n",
+    );
+    assert_eq!(members(&mut c).1, r0, "a pause, a resume, a queue update");
+    run(
+        &mut c,
+        &sp,
+        "request_id: tr-claim\nstatements:\n  - claim: {from: jobs, limit: 3, lease: 30s, worker: w}\n",
+    );
+    assert_eq!(members(&mut c).1, r0, "a replayed claim");
+
+    run(
+        &mut c,
+        &sp,
+        "request_id: tr-other\nstatements:\n  - delete: {target: contacts, keys: [{domain: d, subject_key: s}]}\n  - insert: {into: roster, rows: [{domain: d, name: n}]}\n",
+    );
+    assert_eq!(members(&mut c).1, r0, "a write to another table");
+    let rejected = run(
+        &mut c,
+        &sp,
+        "request_id: tr-rb\nstatements:\n  - insert: {into: members, rows: [{tenant: t, email: z}]}\n  - insert: {into: members, rows: [{tenant: t, email: a}], on_conflict: reject}\n",
+    );
+    assert_eq!(rejected.status, Status::Rejected);
+    assert_eq!(members(&mut c).1, r0, "a rolled-back write");
+
+    let mut last = r0;
+    for (n, st) in [
+        "update: {target: members, where: {eq: [domain, nobody]}, set: {note: z}}",
+        "insert: {into: members, rows: [{tenant: t, email: c}]}",
+        "update: {target: members, keys: [{tenant: t, email: a}], set: {note: z}}",
+        "delete: {target: members, keys: [{tenant: t, email: c}]}",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        run(
+            &mut c,
+            &sp,
+            &format!("request_id: tr-edit-{n}\nstatements:\n  - {st}\n"),
+        );
+        let now = members(&mut c).1;
+        assert_eq!(now, last + 1, "an edit of the table: {st}");
+        last = now;
+    }
+    let jobs = |c: &mut E::Conn| revision_of(c, &sp).1;
+    let j0 = jobs(&mut c);
+    run(
+        &mut c,
+        &sp,
+        "request_id: tr-both\nstatements:\n  - insert: {into: members, rows: [{tenant: t, email: d}]}\n  - insert: {into: jobs, rows: [{key: j9, rank: 9}]}\n  - update: {target: members, keys: [{tenant: t, email: d}], set: {note: y}}\n",
+    );
+    let r_end = members(&mut c).1;
+    assert_eq!(r_end, last + 1);
+    assert_eq!(jobs(&mut c), j0 + 1);
+
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+    let swept = c.sweep(TENANT, &sp, 100).unwrap();
+    assert!(swept.expired_leases > 0, "{swept:?}");
+    assert_eq!(members(&mut c).1, r_end, "a sweep of the queue");
+    c.set_now(None);
+}
+
+pub fn sweeps_of_paged_queue_rows_move_the_revision<E: Harness>(e: &E) {
+    let (mut c, sp) = audience_setup(e, "page-sweep");
+    let revision = |c: &mut E::Conn| {
+        page_of(
+            &run(
+                c,
+                &sp,
+                "statements:\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 10}\n",
+            ),
+            0,
+        )
+    };
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: sweep-seed
+statements:
+  - insert: {into: jobs, rows: [{key: a, rank: 1}, {key: b, rank: 2}]}
+  - claim: {from: jobs, limit: 2, lease: 30s, worker: w}
+"#,
+    );
+    let items = rows(&r, 1);
+    let (_, r0) = revision(&mut c);
+    c.set_now(Some("2030-01-01T00:01:00Z"));
+    let swept = c.sweep(TENANT, &sp, 100).unwrap();
+    assert_eq!(swept.expired_leases, 2, "{swept:?}");
+    let (_, r1) = revision(&mut c);
+    assert!(r1 > r0, "lease expiry moves it: {r0} then {r1}");
+    c.set_now(Some("2030-01-01T00:02:00Z"));
+    let r = run(
+        &mut c,
+        &sp,
+        "request_id: sweep-claim\nstatements:\n  - claim: {from: jobs, limit: 2, lease: 30s, worker: w}\n",
+    );
+    let refs: Vec<String> = rows(&r, 0)
+        .iter()
+        .map(|i| {
+            format!(
+                "{{id: {}, token: \"{}\"}}",
+                i["id"],
+                i["token"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(refs.len(), items.len());
+    run(
+        &mut c,
+        &sp,
+        &format!(
+            "request_id: sweep-done\nstatements:\n  - settle: {{queue: jobs, outcome: complete, items: [{}]}}\n",
+            refs.join(", ")
+        ),
+    );
+    let (rows_before, r2) = revision(&mut c);
+    assert_eq!(rows_before.len(), 2);
+    c.set_now(Some("2030-01-20T00:00:00Z"));
+    let swept = c.sweep(TENANT, &sp, 100).unwrap();
+    assert!(swept.deleted >= 2, "{swept:?}");
+    let (gone, r3) = revision(&mut c);
+    assert!(gone.is_empty());
+    assert!(r3 > r2, "retention removal moves it: {r2} then {r3}");
+    c.set_now(None);
+}
+
+pub fn queue_work_on_another_connection_does_not_stale_a_table_walk<E: Harness>(e: &E) {
+    let (mut reader, sp) = audience_setup(e, "page-queue-walk");
+    let mut worker = e.connect();
+    let page = |c: &mut E::Conn, after: Option<(Value, Value)>| {
+        let after = after
+            .map(|(t, m)| format!(", after: [{t}, {m}]"))
+            .unwrap_or_default();
+        page_of(
+            &run(
+                c,
+                &sp,
+                &format!(
+                    "statements:\n  - page: {{from: members, fields: [tenant, email], order_by: [{{field: tenant}}, {{field: email}}]{after}, limit: 2}}\n"
+                ),
+            ),
+            0,
+        )
+    };
+    run(
+        &mut worker,
+        &sp,
+        "request_id: qw-seed\nstatements:\n  - insert: {into: members, rows: [{tenant: t, email: a}, {tenant: t, email: b}, {tenant: t, email: c}, {tenant: t, email: d}]}\n  - insert: {into: jobs, rows: [{key: j1, rank: 1}, {key: j2, rank: 2}]}\n",
+    );
+    let (one, r1) = page(&mut reader, None);
+    assert_eq!(one.len(), 2);
+    let last = one.last().unwrap();
+    let after = Some((last["tenant"].clone(), last["email"].clone()));
+    let claimed = run(
+        &mut worker,
+        &sp,
+        "request_id: qw-claim\nstatements:\n  - claim: {from: jobs, limit: 2, lease: 5m, worker: w}\n",
+    );
+    let items = rows(&claimed, 0);
+    assert_eq!(items.len(), 2);
+    let refs: Vec<String> = items
+        .iter()
+        .map(|i| {
+            format!(
+                "{{id: {}, token: \"{}\"}}",
+                i["id"],
+                i["token"].as_str().unwrap()
+            )
+        })
+        .collect();
+    run(
+        &mut worker,
+        &sp,
+        &format!(
+            "request_id: qw-settle\nstatements:\n  - settle: {{queue: jobs, outcome: complete, items: [{}]}}\n",
+            refs.join(", ")
+        ),
+    );
+    let (two, r2) = page(&mut reader, after.clone());
+    assert_eq!(r2, r1, "queue claims and settles do not stale the walk");
+    assert_eq!(two.len(), 2);
+    run(
+        &mut worker,
+        &sp,
+        "request_id: qw-edit\nstatements:\n  - insert: {into: members, rows: [{tenant: t, email: bb}]}\n",
+    );
+    let (_, r3) = page(&mut reader, after);
+    assert!(r3 > r1, "an edit of the table is detected: {r1} then {r3}");
+}
+
+pub fn two_connection_paging_detects_commits_and_removals_not_rollbacks<E: Harness>(e: &E) {
+    let (mut reader, sp) = audience_setup(e, "page-two-conn");
+    let mut writer = e.connect();
+    let page = |c: &mut E::Conn, after: Option<(Value, Value)>| {
+        let after = after
+            .map(|(r, i)| format!(", after: [{r}, {i}]"))
+            .unwrap_or_default();
+        page_of(
+            &run(
+                c,
+                &sp,
+                &format!(
+                    "statements:\n  - page: {{from: jobs, fields: [id, rank], order_by: [{{field: rank}}]{after}, limit: 2}}\n"
+                ),
+            ),
+            0,
+        )
+    };
+    run(
+        &mut writer,
+        &sp,
+        "request_id: tc-seed\nstatements:\n  - insert: {into: jobs, rows: [{key: a, rank: 1}, {key: b, rank: 2}, {key: c, rank: 3}, {key: d, rank: 4}]}\n",
+    );
+    let (one, r1) = page(&mut reader, None);
+    assert_eq!(one.len(), 2);
+    let last = one.last().unwrap();
+    let next = Some((last["rank"].clone(), last["id"].clone()));
+
+    let rej = run(
+        &mut writer,
+        &sp,
+        "request_id: tc-rollback\nstatements:\n  - insert: {into: jobs, rows: [{key: e, rank: 0}]}\n  - insert: {into: jobs, rows: [{key: a, rank: 1}], on_conflict: reject}\n",
+    );
+    assert_eq!(rej.status, Status::Rejected);
+    let (two, r2) = page(&mut reader, next.clone());
+    assert_eq!(r2, r1, "a rolled-back write leaves the revision");
+    let ranks: Vec<_> = two.iter().map(|r| r["rank"].as_i64().unwrap()).collect();
+    assert_eq!(ranks, [3, 4], "and loses no rows");
+    let (again, r1b) = page(&mut reader, None);
+    assert_eq!(
+        (again, r1b),
+        (one.clone(), r1),
+        "the rolled-back row never shows"
+    );
+
+    run(
+        &mut writer,
+        &sp,
+        "request_id: tc-commit\nstatements:\n  - insert: {into: jobs, rows: [{key: f, rank: 3}]}\n",
+    );
+    let (three, r3) = page(&mut reader, next.clone());
+    assert!(
+        r3 > r1,
+        "a commit is detectable on the next page: {r1} then {r3}"
+    );
+    assert_eq!(three.len(), 2);
+    let seen: Vec<i64> = one
+        .iter()
+        .chain(&two)
+        .map(|r| r["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(
+        three[0], two[0],
+        "the earlier row of rank 3 is where it was"
+    );
+    assert_eq!(three[1]["rank"].as_i64(), Some(3), "the new row has rank 3");
+    let new_id = three[1]["id"].as_i64().unwrap();
+    assert!(
+        seen.iter().all(|id| *id < new_id),
+        "the new row is a row not seen before: {new_id} among {seen:?}"
+    );
+
+    reader.set_now(Some("2030-01-01T00:00:00Z"));
+    writer.set_now(Some("2030-01-01T00:00:00Z"));
+    let claimed = run(
+        &mut writer,
+        &sp,
+        "request_id: tc-claim\nstatements:\n  - claim: {from: jobs, limit: 10, lease: 30s, worker: w}\n",
+    );
+    let refs: Vec<String> = rows(&claimed, 0)
+        .iter()
+        .map(|i| {
+            format!(
+                "{{id: {}, token: \"{}\"}}",
+                i["id"],
+                i["token"].as_str().unwrap()
+            )
+        })
+        .collect();
+    run(
+        &mut writer,
+        &sp,
+        &format!(
+            "request_id: tc-settle\nstatements:\n  - settle: {{queue: jobs, outcome: complete, items: [{}]}}\n",
+            refs.join(", ")
+        ),
+    );
+    let (_, r4) = page(&mut reader, None);
+    writer.set_now(Some("2030-01-20T00:00:00Z"));
+    let swept = writer.sweep(TENANT, &sp, 100).unwrap();
+    assert!(swept.deleted >= 5, "{swept:?}");
+    let (left, r5) = page(&mut reader, next);
+    assert!(r5 > r4, "a removal invalidates the paging: {r4} then {r5}");
+    assert!(left.is_empty());
+    reader.set_now(None);
+}
+
+fn revision_of<C: Conn>(c: &mut C, sp: &str) -> (Vec<Value>, i64) {
+    page_of(
+        &run(
+            c,
+            sp,
+            "statements:\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 100}\n",
+        ),
+        0,
+    )
+}
+
+pub fn page_in_a_writing_program_reports_the_pending_revision<E: Harness>(e: &E) {
+    let (mut c, sp) = audience_setup(e, "page-pending-rev");
+    run(
+        &mut c,
+        &sp,
+        "request_id: pr-seed\nstatements:\n  - insert: {into: jobs, rows: [{key: a, rank: 1}, {key: b, rank: 2}]}\n",
+    );
+    let (_, r0) = revision_of(&mut c, &sp);
+
+    let r = run(
+        &mut c,
+        &sp,
+        "request_id: pr-wp\nstatements:\n  - insert: {into: jobs, rows: [{key: c, rank: 3}]}\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 100}\n",
+    );
+    let (inside, rev) = page_of(&r, 1);
+    assert_eq!(inside.len(), 3, "the page reads the program's own row");
+    assert_eq!(rev, r0 + 1, "and reports the revision it will publish");
+    let (after, r1) = revision_of(&mut c, &sp);
+    assert_eq!(r1, r0 + 1, "which is the committed one");
+    assert_eq!(after, inside, "over the same rows");
+
+    let r = run(
+        &mut c,
+        &sp,
+        "request_id: pr-pw\nstatements:\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 100}\n  - insert: {into: jobs, rows: [{key: d, rank: 4}]}\n",
+    );
+    let (inside, rev) = page_of(&r, 0);
+    assert_eq!((inside.len(), rev), (3, r1));
+    let (_, r2) = revision_of(&mut c, &sp);
+    assert_eq!(r2, r1 + 1, "the program moved it once");
+
+    run(
+        &mut c,
+        &sp,
+        "request_id: pr-many\nstatements:\n  - insert: {into: jobs, rows: [{key: e, rank: 5}]}\n  - insert: {into: jobs, rows: [{key: f, rank: 6}]}\n  - delete: {target: jobs, keys: [e]}\n",
+    );
+    let (_, r3) = revision_of(&mut c, &sp);
+    assert_eq!(r3, r2 + 1);
+
+    let refused = try_run(
+        &mut c,
+        &sp,
+        "request_id: pr-wpw\nstatements:\n  - insert: {into: jobs, rows: [{key: g, rank: 7}]}\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 100}\n  - insert: {into: jobs, rows: [{key: h, rank: 8}]}\n",
+    );
+    assert!(
+        matches!(&refused, Err(Error::Invalid(m)) if m.contains("pending revision")),
+        "{refused:?}"
+    );
+    let (rows_now, r4) = revision_of(&mut c, &sp);
+    assert_eq!(r4, r3, "a refused program changes nothing");
+    assert!(rows_now.iter().all(|r| r["rank"] != 7 && r["rank"] != 8));
+
+    let rej = run(
+        &mut c,
+        &sp,
+        "request_id: pr-rej\nstatements:\n  - insert: {into: jobs, rows: [{key: i, rank: 9}]}\n  - insert: {into: jobs, rows: [{key: a, rank: 1}], on_conflict: reject}\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 100}\n",
+    );
+    assert_eq!(rej.status, Status::Rejected);
+    assert_eq!(revision_of(&mut c, &sp).1, r3);
+}
+
+pub fn a_batch_moves_the_revision_once_and_last<E: Harness>(e: &E) {
+    let (mut c, sp) = audience_setup(e, "page-batch-rev");
+    run(
+        &mut c,
+        &sp,
+        "request_id: br-seed\nstatements:\n  - insert: {into: jobs, rows: [{key: a, rank: 1}]}\n",
+    );
+    let (_, r0) = revision_of(&mut c, &sp);
+    let prog = |doc: &str, c: &mut E::Conn| program(c, &sp, doc);
+    let write = |key: &str, rank: i32| {
+        format!(
+            "request_id: br-{key}\nstatements:\n  - insert: {{into: jobs, rows: [{{key: {key}, rank: {rank}}}]}}\n"
+        )
+    };
+    let page = "statements:\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 100}\n";
+
+    let batch = vec![
+        prog(&write("b", 2), &mut c),
+        prog(&write("c", 3), &mut c),
+        prog(page, &mut c),
+    ];
+    let out = c.execute_batch(TENANT, &sp, &batch).unwrap();
+    let seen = out[2].as_ref().unwrap();
+    let (rows, rev) = page_of(seen, 0);
+    assert_eq!(rows.len(), 3, "the page reads the batch's writes");
+    assert_eq!(rev, r0 + 1, "and the revision the batch publishes");
+    let (_, r1) = revision_of(&mut c, &sp);
+    assert_eq!(r1, r0 + 1, "two writing programs moved it once");
+
+    let batch = vec![
+        prog(page, &mut c),
+        prog(&write("d", 4), &mut c),
+        prog(&write("e", 5), &mut c),
+    ];
+    let out = c.execute_batch(TENANT, &sp, &batch).unwrap();
+    let (rows, rev) = page_of(out[0].as_ref().unwrap(), 0);
+    assert_eq!((rows.len(), rev), (3, r1));
+    let (_, r2) = revision_of(&mut c, &sp);
+    assert_eq!(r2, r1 + 1);
+
+    let batch = vec![
+        prog(&write("f", 6), &mut c),
+        prog(page, &mut c),
+        prog(&write("g", 7), &mut c),
+    ];
+    let out = c.execute_batch(TENANT, &sp, &batch).unwrap();
+    assert!(out[0].is_ok() && out[1].is_ok());
+    assert!(
+        matches!(&out[2], Err(Error::Invalid(m)) if m.contains("pending revision")),
+        "{:?}",
+        out[2]
+    );
+    let (rows, r3) = revision_of(&mut c, &sp);
+    assert_eq!(r3, r2 + 1);
+    assert!(rows.iter().any(|r| r["rank"] == 6) && rows.iter().all(|r| r["rank"] != 7));
+
+    let rejects = |key: &str| {
+        format!(
+            "request_id: br-rej-{key}\nstatements:\n  - insert: {{into: jobs, rows: [{{key: {key}, rank: 0}}]}}\n  - insert: {{into: jobs, rows: [{{key: a, rank: 1}}], on_conflict: reject}}\n"
+        )
+    };
+    let batch = vec![prog(&rejects("x"), &mut c), prog(&rejects("y"), &mut c)];
+    let out = c.execute_batch(TENANT, &sp, &batch).unwrap();
+    assert!(
+        out.iter()
+            .all(|r| r.as_ref().unwrap().status == Status::Rejected)
+    );
+    assert_eq!(revision_of(&mut c, &sp).1, r3);
+
+    let batch = vec![prog(&rejects("z"), &mut c), prog(&write("h", 8), &mut c)];
+    c.execute_batch(TENANT, &sp, &batch).unwrap();
+    let (rows, r4) = revision_of(&mut c, &sp);
+    assert_eq!(r4, r3 + 1);
+    assert!(rows.iter().all(|r| r["rank"] != 0));
+}
+
+pub fn page_refuses_a_where_that_turns_on_the_clock<E: Harness>(e: &E) {
+    let (mut c, sp) = audience_setup(e, "page-clock");
+    let page = |c: &mut E::Conn, page: &str| {
+        try_run(c, &sp, &format!("statements:\n  - page: {{{page}}}\n"))
+    };
+    for (what, page_doc) in [
+        (
+            "queue state",
+            "from: jobs, where: {and: [{eq: [rank, 1]}, {ne: [state, leased]}]}, fields: [id, rank], order_by: [{field: rank}], limit: 5",
+        ),
+        (
+            "queue state, negated",
+            "from: jobs, where: {and: [{eq: [rank, 1]}, {not: {eq: [state, leased]}}]}, fields: [id, rank], order_by: [{field: rank}], limit: 5",
+        ),
+        (
+            "now",
+            "from: jobs, where: {and: [{eq: [rank, 1]}, {lt: [due_at, {now: {}}]}]}, fields: [id, rank], order_by: [{field: rank}], limit: 5",
+        ),
+        (
+            "now with an offset",
+            "from: members, where: {and: [{eq: [domain, x]}, {gt: [created_at, {now: -1h}]}]}, fields: [id, domain], order_by: [{field: domain}], limit: 5",
+        ),
+        (
+            "a lookup into an expiring table",
+            "from: members, where: {and: [{eq: [domain, x]}, {exists: {in: sessions, match: {owner: {field: email}}}}]}, fields: [id, domain], order_by: [{field: domain}], limit: 5",
+        ),
+        (
+            "a negated lookup into an expiring table",
+            "from: members, where: {and: [{eq: [domain, x]}, {not: {exists: {in: sessions, match: {owner: {field: email}}}}}]}, fields: [id, domain], order_by: [{field: domain}], limit: 5",
+        ),
+        (
+            "a lookup that reads a queue's state",
+            "from: members, where: {and: [{eq: [domain, x]}, {exists: {in: jobs, match: {key: {field: email}}, where: {eq: [state, pending]}}}]}, fields: [id, domain], order_by: [{field: domain}], limit: 5",
+        ),
+    ] {
+        let r = page(&mut c, page_doc);
+        assert!(
+            matches!(&r, Err(Error::Invalid(m)) if m.contains("clock")),
+            "{what}: {r:?}"
+        );
+    }
+    for page_doc in [
+        "from: members, where: {and: [{eq: [domain, x]}, {exists: {in: mailbox, match: {domain: {field: domain}}}}]}, fields: [id, domain], order_by: [{field: domain}], limit: 5",
+        "from: jobs, where: {and: [{eq: [rank, 1]}, {gt: [attempts, 0]}]}, fields: [id, rank], order_by: [{field: rank}], limit: 5",
+    ] {
+        let r = page(&mut c, page_doc);
+        assert!(r.is_ok(), "{page_doc}: {r:?}");
+    }
+    let lookup = "statements:\n  - page: {from: members, where: {and: [{eq: [domain, x]}, {exists: {in: mailbox, match: {domain: {field: domain}}}}]}, fields: [id, domain], order_by: [{field: domain}], limit: 5}\n";
+    let sum = |c: &mut E::Conn| page_of(&run(c, &sp, lookup), 0).1;
+    assert_eq!(sum(&mut c), 0);
+    run(
+        &mut c,
+        &sp,
+        "request_id: lk-m\nstatements:\n  - insert: {into: members, rows: [{tenant: a, email: a, domain: x}]}\n",
+    );
+    run(
+        &mut c,
+        &sp,
+        "request_id: lk-b1\nstatements:\n  - insert: {into: mailbox, rows: [{domain: x, email: a}]}\n",
+    );
+    run(
+        &mut c,
+        &sp,
+        "request_id: lk-b2\nstatements:\n  - insert: {into: mailbox, rows: [{domain: x, email: b}]}\n",
+    );
+    assert_eq!(sum(&mut c), 3, "one move for members, two for mailbox");
+    let pending = run(
+        &mut c,
+        &sp,
+        &format!(
+            "request_id: lk-both\nstatements:\n  - insert: {{into: members, rows: [{{tenant: a, email: b, domain: x}}]}}\n  - insert: {{into: mailbox, rows: [{{domain: x, email: c}}]}}\n{}",
+            lookup.split_once('\n').unwrap().1
+        ),
+    );
+    assert_eq!(
+        page_of(&pending, 2).1,
+        5,
+        "committed 3 plus one for each object written"
+    );
+    assert_eq!(sum(&mut c), 5);
+    for select in [
+        "from: jobs, where: {and: [{eq: [rank, 1]}, {eq: [state, pending]}]}, fields: [id], limit: 5",
+        "from: members, where: {and: [{eq: [domain, x]}, {exists: {in: sessions, match: {owner: {field: email}}}}]}, fields: [id], limit: 5",
+    ] {
+        let r = try_run(
+            &mut c,
+            &sp,
+            &format!("statements:\n  - select: {{{select}}}\n"),
+        );
+        assert!(r.is_ok(), "{select}: {r:?}");
+    }
+}
+
+pub fn page_order_is_judged_before_every_other_fault<E: Harness>(e: &E) {
+    let (mut c, sp) = audience_setup(e, "page-first");
+    let page = |c: &mut E::Conn, page: &str| {
+        try_run(c, &sp, &format!("statements:\n  - page: {{{page}}}\n"))
+    };
+    let faults = [
+        ("empty fields", "fields: []"),
+        ("unknown projected field", "fields: [id, nosuch]"),
+        ("unknown field after the key", "fields: [email, nosuch]"),
+        ("limit zero", "fields: [id], limit: 0"),
+        (
+            "position of the wrong length",
+            "fields: [id], after: [1, 2, 3, 4]",
+        ),
+        (
+            "position of the wrong type",
+            "fields: [id], after: [{x: 1}]",
+        ),
+    ];
+    for (what, fault) in faults {
+        let limit = if fault.contains("limit") {
+            ""
+        } else {
+            ", limit: 5"
+        };
+        let unservable = format!("from: members, {fault}, order_by: [{{field: note}}]{limit}");
+        let r = page(&mut c, &unservable);
+        assert!(matches!(r, Err(Error::UnservableOrder(_))), "{what}: {r:?}");
+        let unservable = format!("from: sessions, {fault}, order_by: [{{field: id}}]{limit}");
+        let r = page(&mut c, &unservable);
+        assert!(
+            matches!(r, Err(Error::UnservableOrder(_))),
+            "{what}, expiring: {r:?}"
+        );
+        let servable = format!("from: members, {fault}, order_by: [{{field: name}}]{limit}");
+        let r = page(&mut c, &servable);
+        assert!(
+            matches!(r, Err(Error::Invalid(_))),
+            "{what}, servable: {r:?}"
+        );
+    }
+    for (what, filter) in [
+        ("unknown field", "{eq: [nosuch, 1]}"),
+        ("no access term", "{eq: [note, x]}"),
+        ("an unknown operand", "{eq: [domain, {field: nosuch}]}"),
+    ] {
+        let r = page(
+            &mut c,
+            &format!(
+                "from: members, where: {filter}, fields: [id], order_by: [{{field: note}}], limit: 5"
+            ),
+        );
+        assert!(matches!(r, Err(Error::UnservableOrder(_))), "{what}: {r:?}");
+        let r = page(
+            &mut c,
+            &format!(
+                "from: members, where: {filter}, fields: [id, name], order_by: [{{field: name}}], limit: 5"
+            ),
+        );
+        assert!(
+            matches!(r, Err(Error::Invalid(_))),
+            "{what}, servable: {r:?}"
+        );
+    }
+    let r = page(
+        &mut c,
+        "from: members, where: {and: [{eq: [domain, x]}, {eq: [nosuch, 1]}]}, fields: [id, name], order_by: [{field: name}], limit: 5",
+    );
+    assert!(matches!(r, Err(Error::UnservableOrder(_))), "{r:?}");
+    for null in ["{value: null}", "null"] {
+        let r = page(
+            &mut c,
+            &format!(
+                "from: members, where: {{and: [{{eq: [domain, {null}]}}, {{eq: [nosuch, 1]}}]}}, fields: [id, name], order_by: [{{field: name}}], limit: 5"
+            ),
+        );
+        assert!(matches!(r, Err(Error::Invalid(_))), "null {null}: {r:?}");
+    }
+}

@@ -914,8 +914,8 @@ docker run --rm -d --name fireweed-pg -e POSTGRES_PASSWORD=fireweed \\
 FIREWEED_PG_TEST_URL=postgres://postgres:fireweed@127.0.0.1:5432/postgres \\
   cargo test --workspace"""
     deps = """[dependencies]
-fireweed = "0.44"      # config-driven facade (PostgreSQL 18 + Turso; feature "s3" for S3 log shipping)
-fireweed-dsl = "0.44"  # Schema, Program, Response, Executor trait (no I/O)
+fireweed = "0.45"      # config-driven facade (PostgreSQL 18 + Turso; feature "s3" for S3 log shipping)
+fireweed-dsl = "0.45"  # Schema, Program, Response, Executor trait (no I/O)
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }"""
     cli_usage = """# Build the CLI runner (reads JSON-lines requests on stdin, writes responses on stdout)
@@ -2082,7 +2082,7 @@ def page_api_rust(meta: dict) -> str:
             directly on an executor. The host installs a process-wide subscriber so
             events from Turso worker threads are captured; Fireweed installs none.</p>
           <pre><code>[dependencies]
-fireweed = {{ version = "0.44", features = ["telemetry"] }}
+fireweed = {{ version = "0.45", features = ["telemetry"] }}
 tracing-subscriber = "0.3"</code></pre>
           <pre><code>// At host startup, before opening an executor:
 tracing_subscriber::fmt().init();</code></pre>
@@ -2173,7 +2173,7 @@ python3 scripts/perf/dsl_patterns.py --items 5000 --batch 100"""
 
         <div class="callout">
           <p>
-            <strong>Measurement basis ({html.escape(perf["measured_on"])}, measured on v{html.escape(perf["version"])}; current workspace release v0.44.0):</strong>
+            <strong>Measurement basis ({html.escape(perf["measured_on"])}, measured on v{html.escape(perf["version"])}; current workspace release v0.45.0):</strong>
             {html.escape(perf["host"])} · {html.escape(perf["payload_spec"])}.
             Every figure below is produced by committed scripts in
             <code>scripts/perf/</code>. For PostgreSQL 18 multi-space catalog

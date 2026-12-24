@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use fireweed_dsl::check::{
     Agg, Column, Expr, Keys, Kind, Obj as DslObj, Operand, Output, QueueObj, RClaim, RInsertQueue,
-    RInsertTable, RLeaseItem, RPatch, RSelect, RStatement, RUpdate, Selection, TableObj,
+    RInsertTable, RLeaseItem, RPatch, RSeek, RSelect, RStatement, RUpdate, Selection, TableObj,
 };
 use fireweed_dsl::exec::{StatementOutcome as Outcome, unmet, with_met};
 use fireweed_dsl::{
@@ -592,6 +592,9 @@ fn item_json(queue: &QueueObj, ob: &Obj) -> String {
 
 async fn select(tx: &Transaction<'_>, sp: &Space, s: &RSelect) -> R {
     let ob = obj(sp, &s.obj);
+    if let Some(k) = &s.seek {
+        return seek_select(tx, sp, &ob, s, k).await;
+    }
     let mut q = Q::default();
     let mut cond = vec![ob.live()];
     if let Some(p) = &s.filter {
@@ -670,6 +673,102 @@ async fn select(tx: &Transaction<'_>, sp: &Space, s: &RSelect) -> R {
         .map(|r| parse(r.get(0)))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Outcome::Done(Value::Array(out)))
+}
+
+pub(crate) async fn bump_revision(
+    tx: &Transaction<'_>,
+    schema_name: &str,
+    objects: &std::collections::BTreeSet<String>,
+) -> std::result::Result<(), Attempt> {
+    let sql = format!("UPDATE \"{schema_name}\".fw_revision SET n = n + 1 WHERE obj = $1");
+    for obj in objects {
+        let n = tx
+            .execute_typed(sql.as_str(), &[(obj, Type::TEXT)])
+            .await
+            .map_err(Attempt::from)?;
+        if n != 1 {
+            return Err(Attempt::Failed(fireweed_dsl::Error::Unavailable(format!(
+                "the revision counter of {obj} updated {n} rows, not 1: run upgrade_revision"
+            ))));
+        }
+    }
+    Ok(())
+}
+
+async fn seek_select(tx: &Transaction<'_>, sp: &Space, ob: &Obj, s: &RSelect, k: &RSeek) -> R {
+    let Output::Fields(fields) = &s.output else {
+        unreachable!("checked")
+    };
+    let read: Vec<String> = fireweed_dsl::check::read_objects(s).into_iter().collect();
+    let mut rq = Q::default();
+    let names = rq.bind_json(&json!(read));
+    rq.sql = format!(
+        "SELECT count(*), coalesce(sum(n), 0)::bigint FROM \"{}\".fw_revision \
+         WHERE obj IN (SELECT jsonb_array_elements_text({names}))",
+        sp.schema_name
+    );
+    let rr = query(tx, &rq).await?;
+    let (found, revision): (i64, i64) = (rr[0].get(0), rr[0].get(1));
+    if found != read.len() as i64 {
+        return Err(Attempt::Failed(fireweed_dsl::Error::Unavailable(
+            "the space has no visible revision counter for an object the page reads: run \
+             upgrade_revision, and drain writers that predate the counters before serving pages"
+                .into(),
+        )));
+    }
+    let cols: Vec<(String, String)> = fields.iter().map(|c| (c.name.clone(), ob.col(c))).collect();
+    let key: Vec<String> = k.cols.iter().map(|c| ob.col(c)).collect();
+    let (dir, cmp) = if k.desc {
+        ("DESC NULLS FIRST", "<")
+    } else {
+        ("ASC NULLS LAST", ">")
+    };
+    let order = key
+        .iter()
+        .map(|c| format!("{c} {dir}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut out = vec![];
+    for seg in k.segments() {
+        let want = s.limit as usize - out.len();
+        if want == 0 {
+            break;
+        }
+        let mut q = Q::default();
+        let mut cond = vec![ob.live()];
+        if let Some(p) = &s.filter {
+            cond.push(ob.pred(&mut q, p));
+        }
+        match seg.nulls {
+            Some(true) => cond.push(format!("{} IS NULL", key[0])),
+            Some(false) => cond.push(format!("{} IS NOT NULL", key[0])),
+            None => {}
+        }
+        if let Some(after) = &seg.after {
+            let skip = k.cols.len() - after.len();
+            let lits: Vec<String> = k.cols[skip..]
+                .iter()
+                .zip(after)
+                .map(|(c, v)| q.literal(v, c.ty))
+                .collect();
+            cond.push(format!(
+                "({}) {cmp} ({})",
+                key[skip..].join(", "),
+                lits.join(", ")
+            ));
+        }
+        let n = q.bind_i64(want as i64);
+        q.sql = format!(
+            "SELECT {}::text FROM {} o WHERE {} ORDER BY {order} LIMIT {n}",
+            ob.json_of(&cols),
+            ob.table,
+            cond.join(" AND ")
+        );
+        for r in query(tx, &q).await? {
+            out.push(parse(r.get(0))?);
+        }
+    }
+    Ok(Outcome::Done(json!({"rows": out, "revision": revision})))
 }
 
 fn record_type(t: FieldType) -> &'static str {
@@ -1044,9 +1143,11 @@ pub async fn sweep(
     tx: &Transaction<'_>,
     sp: &Space,
     batch: i64,
-) -> std::result::Result<Swept, tokio_postgres::Error> {
+) -> std::result::Result<Swept, Attempt> {
     let mut out = Swept::default();
     let mut work: Vec<(bool, String, String, Option<i64>)> = vec![];
+    let mut owners: Vec<&str> = vec![];
+    let mut queue_work = 0;
     let pick = |t: &str, cond: &str, id: &str| {
         format!("SELECT {id} FROM {t} o WHERE {cond} LIMIT $1::text::bigint FOR UPDATE SKIP LOCKED")
     };
@@ -1075,6 +1176,7 @@ pub async fn sweep(
             ),
             None,
         ));
+        owners.push(name);
         let done = aged("finished_at");
         work.push((
             false,
@@ -1082,6 +1184,8 @@ pub async fn sweep(
             format!("DELETE FROM {t} o USING s WHERE o.id = s.id AND {done}"),
             Some(decl.retention.0),
         ));
+        owners.push(name);
+        queue_work = work.len();
     }
     for (name, decl) in &sp.schema.tables {
         if decl.expire_after_write.is_none() {
@@ -1116,7 +1220,8 @@ pub async fn sweep(
         format!("DELETE FROM {r} o USING s WHERE o.request_id = s.request_id AND {old}"),
         None,
     ));
-    for (leases, sel, sql, bound) in work {
+    let mut moved = std::collections::BTreeSet::new();
+    for (i, (leases, sel, sql, bound)) in work.into_iter().enumerate() {
         let mut params = vec![Some(batch.to_string())];
         params.extend(bound.map(|b| Some(b.to_string())));
         let q = Q {
@@ -1131,7 +1236,11 @@ pub async fn sweep(
         } else {
             out.deleted += n;
         }
+        if n > 0 && i < queue_work {
+            moved.insert(owners[i].to_owned());
+        }
     }
+    bump_revision(tx, &sp.schema_name, &moved).await?;
     Ok(out)
 }
 

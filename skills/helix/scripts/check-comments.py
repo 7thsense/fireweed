@@ -133,11 +133,53 @@ def reasoned(name: str, rest: str) -> bool:
     return len(words) >= 2 and not {'TODO', 'FIXME'} & {word.upper() for word in words}
 
 
+TRIPLE = re.compile(r'"""|\'\'\'')
+
+
+def outside_triple(line: str, quote: str | None) -> tuple[str, str | None]:
+    kept, position = [], 0
+    for match in TRIPLE.finditer(line):
+        if quote is None:
+            before = line[position:match.start()]
+            if '#' in re.sub(STRINGS, '', before):
+                break
+            kept.append(before)
+            quote = match.group()
+        elif match.group() == quote:
+            quote, position = None, match.end()
+    if quote is None:
+        kept.append(line[position:])
+    return ''.join(kept), quote
+
+
+PUB_ITEM = re.compile(r'^pub(?=\s)(?!\s*\()')
+RUST_TOKENS = re.compile(r'(?<!\w)b?r(#*)".*?"\1|b?"(?:\\.|[^"\\])*"|\'(?:\\[^\']+|[^\'\\])\'|//.*|([\[\]])')
+
+
+def bracket_delta(line: str) -> int:
+    return sum(1 if match[2] == '[' else -1 for match in RUST_TOKENS.finditer(line) if match[2])
+
+
+def documents_pub(lines: list[str], index: int) -> bool:
+    if lines[index].lstrip().startswith('//!'):
+        return True
+    if not lines[index].lstrip().startswith('///'):
+        return False
+    depth = 0
+    for line in map(str.strip, lines[index + 1:]):
+        if depth or line.startswith('#['):
+            depth = max(0, depth + bracket_delta(line))
+        elif line and not line.startswith('//'):
+            return bool(PUB_ITEM.match(line))
+    return False
+
+
 def failures(text: str, kind: str, public_api: bool) -> set[range] | None:
     lines = [line.rstrip('\r') for line in text.split('\n')]
-    parsed, state = [], None
+    parsed, state, quote = [], None, None
     for line in lines:
-        found, state = comments(line, kind, state)
+        code, quote = outside_triple(line, quote) if kind == 'py' else (line, None)
+        found, state = comments(code, kind, state)
         parsed.append(found)
     alone = [bool(found) and found[0][1] for found in parsed]
     header = next((i for i, line in enumerate(lines) if line.strip() and not alone[i]), len(lines))
@@ -163,7 +205,7 @@ def failures(text: str, kind: str, public_api: bool) -> set[range] | None:
         elif index not in licensed:
             for body, _, doc in found:
                 allowed = SUPPRESSION.match(body) or ALLOW.search(body) or index == 0 and line.startswith('#!')
-                if not (public_api and doc or allowed or kind == 'go' and GO_DIRECTIVE.match(line)):
+                if not (public_api and doc and documents_pub(lines, index) or allowed or kind == 'go' and GO_DIRECTIVE.match(line)):
                     failed.add(range(index + 1, index + 2))
     for match in ATTRIBUTE.finditer(text) if kind == 'rs' else ():
         attribute = match.group(1) or ''
@@ -179,7 +221,7 @@ def main() -> int:
     scope = parser.add_mutually_exclusive_group(required=True)
     scope.add_argument('--base', help='revision to compare with, from its merge base with HEAD')
     scope.add_argument('--repo-wide', action='store_true', help='check every line of every file')
-    parser.add_argument('--public-api', action='append', default=[], help='fnmatch glob (* crosses /) of externally consumed API files whose ///, //! and /** docs are allowed')
+    parser.add_argument('--public-api', action='append', default=[], help='fnmatch glob (* crosses /) of files of published crates whose /// docs on pub items and //! docs are allowed')
     args = parser.parse_args()
     os.environ.pop('GIT_DIFF_OPTS', None)
     try:

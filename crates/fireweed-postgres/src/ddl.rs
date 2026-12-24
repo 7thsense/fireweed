@@ -241,7 +241,35 @@ CREATE INDEX ON {t} (expires_at) WHERE NOT (expires_at IS NULL);
     sql
 }
 
+pub fn revision(schema: &str, s: &Schema) -> String {
+    let mut sql = revision_table(schema);
+    sql.push_str(&revision_rows(schema, s).unwrap_or_default());
+    sql
+}
+
+pub fn revision_table(schema: &str) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS \"{schema}\".fw_revision (obj text COLLATE \"C\" PRIMARY KEY, n bigint NOT NULL);\n"
+    )
+}
+
+pub fn revision_rows(schema: &str, s: &Schema) -> Option<String> {
+    let names: Vec<String> = s
+        .queues
+        .keys()
+        .chain(s.tables.keys())
+        .map(|n| format!("('{}', 0)", n.replace('\'', "''")))
+        .collect();
+    (!names.is_empty()).then(|| {
+        format!(
+            "INSERT INTO \"{schema}\".fw_revision (obj, n) VALUES {} ON CONFLICT DO NOTHING;\n",
+            names.join(", ")
+        )
+    })
+}
+
 pub fn create(schema: &str, s: &Schema) -> String {
+    let revision_table = revision(schema, s);
     let mut sql = format!(
         "CREATE SCHEMA \"{schema}\";
 CREATE TABLE \"{schema}\".fw_requests (
@@ -251,6 +279,7 @@ CREATE TABLE \"{schema}\".fw_requests (
   issued_at timestamptz NOT NULL);
 CREATE INDEX ON \"{schema}\".fw_requests (issued_at);
 CREATE SEQUENCE \"{schema}\".fw_versions;
+{revision_table}
 CREATE TABLE \"{schema}\".fw_queue_state (queue text PRIMARY KEY, paused boolean NOT NULL);
 CREATE TABLE \"{schema}\".fw_sequences (tbl text PRIMARY KEY, last bigint NOT NULL);
 "
@@ -265,7 +294,7 @@ CREATE TABLE \"{schema}\".fw_sequences (tbl text PRIMARY KEY, last bigint NOT NU
 }
 
 pub fn change(schema: &str, old: &Schema, new: &Schema) -> String {
-    let mut sql = String::new();
+    let mut sql = revision(schema, new);
     for (n, q) in &new.queues {
         match old.queues.get(n) {
             None => sql.push_str(&queue(schema, n, q)),

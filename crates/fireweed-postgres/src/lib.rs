@@ -10,6 +10,7 @@ mod run;
 mod telemetry;
 
 use fireweed_dsl::check;
+use fireweed_dsl::exec::{TxPages, pending_revision, plan_pages};
 use fireweed_dsl::time::{self, Clock};
 use fireweed_dsl::{Applied, Durability, Error, Program, Response, Result, Schema, Swept};
 use tokio_postgres::types::{ToSql, Type};
@@ -50,6 +51,20 @@ fn db_with_scope(
 fn retryable(e: &tokio_postgres::Error) -> bool {
     e.code()
         .is_some_and(|c| matches!(c.code(), "40001" | "40P01"))
+}
+
+fn reads_a_page(p: &Program) -> bool {
+    p.statements
+        .iter()
+        .any(|s| matches!(s, fireweed_dsl::Statement::Page(_)))
+}
+
+async fn begin(c: &mut Client, page: bool) -> Result<tokio_postgres::Transaction<'_>> {
+    let mut b = c.build_transaction();
+    if page {
+        b = b.isolation_level(tokio_postgres::IsolationLevel::RepeatableRead);
+    }
+    b.start().await.map_err(db)
 }
 
 pub(crate) async fn rows(
@@ -221,6 +236,121 @@ pub async fn apply_schema(
     Ok(applied)
 }
 
+/// What [`upgrade_revision`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RevisionUpgrade {
+    /// Spaces looked at.
+    pub spaces: u64,
+    /// Counters that were missing and got created: at 0, or, for a space-wide counter carried from before, at its old value.
+    pub created: u64,
+}
+
+/// Gives every existing space the per-object revision counters a `page` reads, and the runtime roles the access they need.
+/// Idempotent: run it once before the new build takes traffic.
+pub async fn upgrade_revision(c: &mut Client, runtime_roles: &[&str]) -> Result<RevisionUpgrade> {
+    for r in runtime_roles {
+        if r.is_empty() || r.contains('\0') {
+            return Err(Error::Invalid(format!("not a role name: {r:?}")));
+        }
+    }
+    let tx = c.transaction().await.map_err(db)?;
+    tx.batch_execute("SELECT pg_advisory_xact_lock(7342651001)")
+        .await
+        .map_err(db)?;
+    for r in runtime_roles {
+        let known: bool = tx
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = $1)",
+                &[r],
+            )
+            .await
+            .map_err(db)?
+            .get(0);
+        if !known {
+            return Err(Error::Invalid(format!("no role {r:?}")));
+        }
+    }
+    let spaces = match tx
+        .query(
+            "SELECT id, schema_doc::text FROM fireweed.spaces ORDER BY id",
+            &[],
+        )
+        .await
+    {
+        Ok(rows) => rows
+            .iter()
+            .map(|r| (r.get::<_, i64>(0), r.get::<_, String>(1)))
+            .collect::<Vec<_>>(),
+        Err(e)
+            if e.code()
+                .is_some_and(|c| c.code() == "42P01" || c.code() == "3F000") =>
+        {
+            return Ok(RevisionUpgrade::default());
+        }
+        Err(e) => return Err(db(e)),
+    };
+    let grantees = runtime_roles
+        .iter()
+        .map(|r| format!("\"{}\"", r.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut out = RevisionUpgrade::default();
+    for (id, doc) in spaces {
+        let schema = ddl::schema_name(id);
+        let stored: Schema = serde_json::from_str(&doc)
+            .map_err(|e| Error::Unavailable(format!("stored schema of space {id}: {e}")))?;
+        let spacewide = tx
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM information_schema.columns \
+                 WHERE table_schema = $1 AND table_name = 'fw_revision' AND column_name = 'k')",
+                &[&schema],
+            )
+            .await
+            .map_err(db)?
+            .get::<_, bool>(0);
+        let mut carried = 0;
+        if spacewide {
+            tx.batch_execute(&format!(
+                "ALTER TABLE \"{schema}\".fw_revision RENAME TO fw_revision_spacewide"
+            ))
+            .await
+            .map_err(db)?;
+            tx.batch_execute(&ddl::revision_table(&schema))
+                .await
+                .map_err(db)?;
+            if let Some(sql) = ddl::revision_rows(&schema, &stored) {
+                let sql = sql.replace(
+                    ", 0)",
+                    &format!(", (SELECT n FROM \"{schema}\".fw_revision_spacewide))"),
+                );
+                carried = tx.execute(sql.as_str(), &[]).await.map_err(db)?;
+            }
+            tx.batch_execute(&format!("DROP TABLE \"{schema}\".fw_revision_spacewide"))
+                .await
+                .map_err(db)?;
+        }
+        tx.batch_execute(&ddl::revision_table(&schema))
+            .await
+            .map_err(db)?;
+        let seeded = carried
+            + match ddl::revision_rows(&schema, &stored) {
+                Some(sql) => tx.execute(sql.as_str(), &[]).await.map_err(db)?,
+                None => 0,
+            };
+        if !grantees.is_empty() {
+            tx.batch_execute(&format!(
+                "GRANT SELECT, UPDATE ON \"{schema}\".fw_revision TO {grantees}"
+            ))
+            .await
+            .map_err(db)?;
+        }
+        out.spaces += 1;
+        out.created += seeded;
+    }
+    tx.commit().await.map_err(db)?;
+    Ok(out)
+}
+
 /// Runs a program as one transaction (API-008 §Transactions).
 pub async fn execute(c: &mut Client, tenant: &str, space: &str, p: &Program) -> Result<Response> {
     execute_with_clock(c, tenant, space, p, None).await
@@ -260,9 +390,25 @@ async fn execute_inner(
     };
     for _attempt in 0..RETRIES {
         let settings = setup(sync, clock)?;
-        let tx = c.transaction().await.map_err(db)?;
-        match program(&tx, (tenant, space), None, p, &request, &settings, achieved).await {
-            Ok(r) => {
+        let tx = begin(c, reads_a_page(p)).await?;
+        match program(
+            &tx,
+            (tenant, space),
+            None,
+            p,
+            &request,
+            &settings,
+            achieved,
+            TxPages::default(),
+        )
+        .await
+        {
+            Ok(ran) => {
+                if let Err(a) = run::bump_revision(&tx, &ran.schema, &ran.after.written).await {
+                    settle_attempt(a, "execute", _attempt + 2)?;
+                    continue;
+                }
+                let r = ran.resp;
                 if achieved == Some(Durability::Durable) {
                     match tx.batch_execute(FLUSH_RECORD).await {
                         Ok(_) => {}
@@ -375,7 +521,8 @@ async fn execute_batch_inner(
             SyncCommit::Leave
         };
         let settings = setup(sync, clock)?;
-        let tx = c.transaction().await.map_err(db)?;
+        let paged = pending.iter().any(|&i| reads_a_page(&programs[i]));
+        let tx = begin(c, paged).await?;
         let sp = match load_in_tx(&tx, tenant, space, &settings).await {
             Ok(Some(sp)) => sp,
             Ok(None) => return Err(Error::SpaceNotFound),
@@ -392,13 +539,24 @@ async fn execute_batch_inner(
             Err(Attempt::Failed(e)) => return Err(e),
         };
         let mut done = vec![];
+        let mut state = TxPages::default();
         #[cfg(feature = "telemetry")]
         let mut retry_details = Vec::new();
         for &i in &pending {
             let Ok(request) = &requests[i] else { continue };
             let p = &programs[i];
             let achieved = achieved_durability(p);
-            let mut r = program(&tx, (tenant, space), Some(&sp), p, request, "", achieved).await;
+            let mut r = program(
+                &tx,
+                (tenant, space),
+                Some(&sp),
+                p,
+                request,
+                "",
+                achieved,
+                state.clone(),
+            )
+            .await;
             if r.is_ok()
                 && achieved == Some(Durability::Durable)
                 && let Err(e) = tx.batch_execute(FLUSH_RECORD).await
@@ -412,7 +570,10 @@ async fn execute_batch_inner(
             };
             tx.batch_execute(undo).await.map_err(db)?;
             match r {
-                Ok(resp) => done.push((i, Ok(resp))),
+                Ok(ran) => {
+                    state = ran.after;
+                    done.push((i, Ok(ran.resp)));
+                }
                 Err(Attempt::Failed(e)) => done.push((i, Err(e))),
                 Err(Attempt::Retry {
                     #[cfg(feature = "telemetry")]
@@ -426,6 +587,10 @@ async fn execute_batch_inner(
                     }
                 }
             }
+        }
+        if let Err(a) = run::bump_revision(&tx, &sp.schema_name, &state.written).await {
+            settle_attempt(a, "execute_batch", _attempt + 2)?;
+            continue;
         }
         if matches!(sync, SyncCommit::ForceOn) {
             tx.batch_execute(FORCE_SYNC_ON).await.map_err(db)?;
@@ -625,6 +790,10 @@ impl From<Error> for Attempt {
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "program takes eight parameters: the transaction, the tenant and space, the loaded space, the page, the request, the setup SQL, the durability and the transaction state before"
+)]
 async fn program(
     tx: &Transaction<'_>,
     (tenant, space): (&str, &str),
@@ -633,7 +802,8 @@ async fn program(
     request: &check::Request,
     setup: &str,
     durability: Option<Durability>,
-) -> std::result::Result<Response, Attempt> {
+    before: TxPages,
+) -> std::result::Result<Ran, Attempt> {
     let owned_sp: Option<Space>;
     let sp: &Space;
     let mut replay_row: Option<(Option<String>, Option<String>)> = None;
@@ -702,11 +872,17 @@ async fn program(
         run::rehydrate_claims(tx, sp, &r, &mut resp).await?;
         resp.durability = durability;
         resp.replayed = true;
-        return Ok(resp);
+        return Ok(Ran {
+            resp,
+            after: before,
+            schema: sp.schema_name.clone(),
+        });
     }
+    let (pending, mut after) = plan_pages(p, &r, before.clone())?;
     let mut results = fireweed_dsl::exec::Results::default();
-    for st in &r.statements {
-        if !results.push(run::statement(tx, sp, st).await?) {
+    for (st, pending) in r.statements.iter().zip(pending) {
+        let outcome = pending_revision(run::statement(tx, sp, st).await?, pending);
+        if !results.push(outcome) {
             break;
         }
     }
@@ -714,9 +890,15 @@ async fn program(
     let resp = results.response(p.request_id.clone(), durability);
     if is_rejected {
         tx.batch_execute("ROLLBACK TO SAVEPOINT program").await?;
+        after = before;
     }
+    let ran = |resp| Ran {
+        resp,
+        after,
+        schema: sp.schema_name.clone(),
+    };
     let Some(rid) = &p.request_id else {
-        return Ok(resp);
+        return Ok(ran(resp));
     };
     let recorded = fireweed_dsl::exec::compact_claims(&r, &resp);
     let mut q = Q::default();
@@ -731,7 +913,29 @@ async fn program(
         sp.schema_name
     );
     rows(tx, &q).await?;
-    Ok(resp)
+    Ok(ran(resp))
+}
+
+struct Ran {
+    resp: Response,
+    after: TxPages,
+    schema: String,
+}
+
+fn settle_attempt(a: Attempt, _operation: &'static str, _next_attempt: usize) -> Result<()> {
+    match a {
+        Attempt::Retry {
+            #[cfg(feature = "telemetry")]
+            detail,
+        } => {
+            #[cfg(feature = "telemetry")]
+            if let Some(detail) = detail {
+                detail.emit(_operation, _next_attempt);
+            }
+            Ok(())
+        }
+        Attempt::Failed(e) => Err(e),
+    }
 }
 
 /// Writes back time-driven state and deletes what retention has expired, at most
@@ -760,7 +964,12 @@ async fn sweep_with_clock(
     )?;
     let tx = c.transaction().await.map_err(db)?;
     tx.batch_execute(&settings).await.map_err(db)?;
-    let out = run::sweep(&tx, &sp, batch as i64).await.map_err(db)?;
+    let out = run::sweep(&tx, &sp, batch as i64)
+        .await
+        .map_err(|a| match a {
+            Attempt::Failed(e) => e,
+            _ => Error::Unavailable("the sweep must be retried".into()),
+        })?;
     tx.commit().await.map_err(db)?;
     #[cfg(feature = "telemetry")]
     telemetry::sweep(&out);
