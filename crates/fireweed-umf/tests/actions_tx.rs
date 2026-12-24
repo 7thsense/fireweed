@@ -1460,8 +1460,6 @@ fn claim_effect_json_uses_queue_not_from() {
 
 // ------------------------------------------------------------- queue_policy
 
-/// ADR-028 names `queue_policy` and its values but not what a policy applies
-/// to, so every spelling of it is refused instead of being dropped.
 fn refuses_queue_policy(backend: &mut dyn TxBackend) {
     let records = json!({
         "entries": {"key": ["id"], "fields": {"id": "text", "week": "text"}}
@@ -1499,13 +1497,26 @@ fn refuses_queue_policy(backend: &mut dyn TxBackend) {
         out
     };
 
-    let mut policies = vec![json!({"kind": "queue_policy"})];
-    for leased in ["skip", "preserve", "break", "any"] {
-        policies.push(json!({"kind": "queue_policy", "leased": leased}));
-    }
-    for step_by in ["id", "key"] {
-        policies.push(json!({"kind": "queue_policy", "step_by": step_by}));
-    }
+    let unsupported = Some("QUEUE_POLICY_UNSUPPORTED");
+    let invalid = Some("QUEUE_POLICY_INVALID");
+    let policies = [
+        (json!({"kind": "queue_policy"}), unsupported),
+        (json!({"kind": "queue_policy", "leased": "skip"}), None),
+        (
+            json!({"kind": "queue_policy", "leased": "preserve"}),
+            invalid,
+        ),
+        (json!({"kind": "queue_policy", "leased": "break"}), invalid),
+        (json!({"kind": "queue_policy", "leased": "any"}), None),
+        (
+            json!({"kind": "queue_policy", "step_by": "id"}),
+            unsupported,
+        ),
+        (
+            json!({"kind": "queue_policy", "step_by": "key"}),
+            unsupported,
+        ),
+    ];
 
     let inputs = serde_json::Map::new();
     let invocation = fireweed_umf::actions::Invocation {
@@ -1518,7 +1529,7 @@ fn refuses_queue_policy(backend: &mut dyn TxBackend) {
 
     invoke.key = Some("accepted".to_owned());
 
-    for policy in policies {
+    for (policy, parse_error) in policies {
         let extensions = json!({"fireweed.actions": policy});
         let program = json!({"id": "p", "effects": [delete]});
         let programs = [
@@ -1527,24 +1538,23 @@ fn refuses_queue_policy(backend: &mut dyn TxBackend) {
             json!({"id": "p", "effects": [with(&delete, "queue_policy", policy.clone())]}),
             json!({"id": "p", "effects": [policy, delete]}),
         ];
-        // The typed form on a delete effect is the one place a policy is
-        // accepted; it is refused here only because `entries` is a table.
-        let typed =
-            json!({"id": "p", "effects": [with(&delete, "extensions", extensions.clone())]});
-        match FireweedActionProgram::from_json(&typed) {
-            Err(e) => {
-                let invalid = matches!(policy["leased"].as_str(), Some("preserve" | "break"));
-                let code = if invalid {
-                    "QUEUE_POLICY_INVALID"
-                } else {
-                    "QUEUE_POLICY_UNSUPPORTED"
-                };
-                assert_eq!(e.codes(), vec![code], "{typed}");
+        let typed_delete = with(&delete, "extensions", extensions.clone());
+        let typed_program = json!({"id": "p", "effects": [typed_delete]});
+        let parsed = FireweedActionProgram::from_json(&typed_program);
+        match parse_error {
+            Some(code) => {
+                let err = parsed.expect_err("typed policy must be refused during parsing");
+                assert_eq!(err.codes(), vec![code], "{typed_program}");
             }
-            Ok(accepted) => {
+            None => {
+                let accepted = parsed.unwrap_or_else(|err| {
+                    panic!(
+                        "typed policy must parse before table validation: {typed_program}: {err}"
+                    )
+                });
                 let err = lower_fireweed_action(&schema, &accepted, &invoke)
                     .expect_err("leased on a table is refused");
-                assert_eq!(err.codes(), vec!["QUEUE_POLICY_INVALID"], "{typed}");
+                assert_eq!(err.codes(), vec!["QUEUE_POLICY_INVALID"], "{typed_program}");
             }
         }
         for value in programs {
@@ -1573,6 +1583,14 @@ fn refuses_queue_policy(backend: &mut dyn TxBackend) {
                 .expect_err("queue_policy is refused by lower_action");
             assert_eq!(err.codes(), vec!["QUEUE_POLICY_UNSUPPORTED"], "{value}");
         }
+        let typed_action = json!({"effects": [typed_delete]});
+        let err = fireweed_umf::actions::lower_action(&schema, &typed_action, &invocation)
+            .expect_err("queue_policy on a table delete is refused by lower_action");
+        assert_eq!(
+            err.codes(),
+            vec![parse_error.unwrap_or("QUEUE_POLICY_INVALID")],
+            "{typed_action}"
+        );
     }
     assert_eq!(count_table(backend, &space, "entries"), 1);
 }
@@ -1715,6 +1733,24 @@ fn leased_outside_the_typed_place_is_refused() {
     let ext = |payload: Json| json!({"fireweed.actions": payload});
 
     let mut cases: Vec<(&str, Json, &str)> = Vec::new();
+    for (name, payload) in [
+        (
+            "misspelled namespace with a typed policy",
+            policy(json!("preserve")),
+        ),
+        (
+            "misspelled namespace without a policy kind",
+            json!({"leased": "preserve"}),
+        ),
+        (
+            "misspelled namespace without leased",
+            json!({"kind": "queue_policy"}),
+        ),
+    ] {
+        let mut effect = set.clone();
+        effect["extensions"] = json!({"firewed.actions": payload});
+        cases.push((name, effect, "QUEUE_POLICY_INVALID"));
+    }
     for (effect, bad) in [(&set, "any"), (&delete, "preserve"), (&delete, "break")] {
         cases.push((
             "kind rejects value",
@@ -1823,5 +1859,54 @@ fn leased_outside_the_typed_place_is_refused() {
         )
         .expect_err(name);
         assert_eq!(err.codes(), vec![code], "lower_action {name}: {effect}");
+    }
+}
+
+#[test]
+fn misplaced_queue_policy_at_action_and_program_scope_is_refused() {
+    let schema = queue_schema();
+    let inputs = serde_json::Map::new();
+    let invocation = fireweed_umf::actions::Invocation {
+        caller_key: "k",
+        issued_at: "2026-01-15T12:00:00Z",
+        inputs: &inputs,
+        cursor: None,
+        durability: None,
+    };
+    let set = json!({"id": "s", "kind": "set", "record": "jobs",
+                     "where": {"eq": ["kind", "a"]}, "values": {"kind": "b"}, "limit": 5});
+    let program = json!({"id": "p", "effects": [set]});
+    FireweedActionProgram::from_json(&program).expect("unadorned program parses");
+    fireweed_umf::actions::lower_action(&schema, &program, &invocation)
+        .expect("unadorned action lowers");
+
+    for (key, value) in [
+        ("leased", json!("preserve")),
+        ("extensions", json!({"queue_policy": "preserve"})),
+        (
+            "extensions",
+            json!({"queue_policy": {"kind": "queue_policy", "leased": "preserve"}}),
+        ),
+        (
+            "extensions",
+            json!({"firewed.actions": {"kind": "queue_policy", "leased": "preserve"}}),
+        ),
+    ] {
+        let mut value_at_scope = program.clone();
+        value_at_scope[key] = value;
+        let err = FireweedActionProgram::from_json(&value_at_scope)
+            .expect_err("misplaced queue policy must be refused while parsing the program");
+        assert_eq!(
+            err.codes(),
+            vec!["QUEUE_POLICY_INVALID"],
+            "{value_at_scope}"
+        );
+        let err = fireweed_umf::actions::lower_action(&schema, &value_at_scope, &invocation)
+            .expect_err("misplaced queue policy must be refused while lowering the action");
+        assert_eq!(
+            err.codes(),
+            vec!["QUEUE_POLICY_INVALID"],
+            "{value_at_scope}"
+        );
     }
 }

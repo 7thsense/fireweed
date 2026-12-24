@@ -51,7 +51,7 @@ pub use umf_codegen::actions::tx_v2::{
     derive_emit_message_id, parse_utc_rfc3339_ms,
 };
 
-use crate::{Error, Problem, Result, problem, to_umf};
+use crate::{Error, Problem, Result, pointer_escape, problem, to_umf};
 
 /// Capability name for transactional outbox emission (`umf.actions.emit/1`).
 pub const CAP_TRANSACTIONAL_EMIT: &str = "transactional_emit";
@@ -2281,33 +2281,57 @@ pub fn lower_action(
 
 // ------------------------------------------------ fireweed.actions extension
 
-/// Refuses a `queue_policy` on an action, program or effect object, whether
-/// it is the object's `kind`, a `queue_policy` member or its
-/// `fireweed.actions` extension payload.
-///
-/// ADR-028 §3 names the policy's values but not what it applies to or what it
-/// overrides, so none of them is lowered. Dropping one would run the
-/// mutation under another `leased` or `step_by` rule than the caller asked
-/// for.
+fn is_queue_policy(value: &Json) -> bool {
+    value.get("kind").and_then(Json::as_str) == Some("queue_policy")
+}
+
+fn is_queue_policy_extension(key: &str, payload: &Json) -> bool {
+    matches!(key, "queue_policy" | "leased")
+        || is_queue_policy(payload)
+        || ["queue_policy", "leased", "step_by"]
+            .iter()
+            .any(|member| payload.get(member).is_some())
+}
+
+fn misplaced_queue_policy(path: &str) -> Error {
+    problem(
+        "QUEUE_POLICY_INVALID",
+        path,
+        "a queue policy is accepted only in a set or delete effect's extensions.\"fireweed.actions\"",
+    )
+}
+
 fn refuse_queue_policy(value: &Json, path: &str) -> Result<()> {
-    let kind_is_policy = |v: &Json| v.get("kind").and_then(Json::as_str) == Some("queue_policy");
-    let at = if kind_is_policy(value) {
+    let at = if is_queue_policy(value) {
         "/kind"
     } else if value.get("queue_policy").is_some() {
         "/queue_policy"
     } else if value
         .pointer("/extensions/fireweed.actions")
-        .is_some_and(kind_is_policy)
+        .is_some_and(is_queue_policy)
     {
         "/extensions/fireweed.actions"
     } else {
+        if value.get("leased").is_some() {
+            return Err(misplaced_queue_policy(&format!("{path}/leased")));
+        }
+        if let Some(extensions) = value.get("extensions").and_then(Json::as_object)
+            && let Some((key, _)) = extensions
+                .iter()
+                .find(|(key, payload)| is_queue_policy_extension(key, payload))
+        {
+            return Err(misplaced_queue_policy(&format!(
+                "{path}/extensions/{}",
+                pointer_escape(key)
+            )));
+        }
         return Ok(());
     };
     Err(problem(
         "QUEUE_POLICY_UNSUPPORTED",
         format!("{path}{at}"),
-        "queue_policy is not lowered: ADR-028 does not say which statements it applies to; \
-         set leased or step_by on an API-008 update or delete",
+        "queue_policy is supported only on individual set or delete effects through \
+         extensions.\"fireweed.actions\"",
     ))
 }
 
@@ -2364,23 +2388,19 @@ fn effect_leased(effect: &Json, path: &str) -> Result<Option<EffectLeased>> {
         return Err(unsupported("/queue_policy"));
     }
     if effect.get("leased").is_some() {
-        return Err(invalid(
-            "/leased",
-            "leased is accepted only as extensions.\"fireweed.actions\" \
-             {\"kind\": \"queue_policy\", \"leased\": ...}",
-        ));
+        return Err(misplaced_queue_policy(&format!("{path}/leased")));
     }
     let Some(extensions) = effect.get("extensions").and_then(Json::as_object) else {
         return Ok(None);
     };
-    for key in extensions.keys() {
-        if matches!(key.as_str(), "queue_policy" | "leased")
-            || (key != "fireweed.actions" && key.starts_with("fireweed.act"))
+    for (key, payload) in extensions {
+        if key != "fireweed.actions"
+            && (key.starts_with("fireweed.act") || is_queue_policy_extension(key, payload))
         {
-            return Err(invalid(
-                &format!("/extensions/{key}"),
-                "a queue policy is accepted only as extensions.\"fireweed.actions\"",
-            ));
+            return Err(misplaced_queue_policy(&format!(
+                "{path}/extensions/{}",
+                pointer_escape(key)
+            )));
         }
     }
     let Some(payload) = extensions.get("fireweed.actions") else {
