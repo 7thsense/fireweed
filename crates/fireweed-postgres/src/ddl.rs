@@ -1,10 +1,10 @@
 use fireweed_dsl::{FieldDecl, FieldType, QueueDecl, Schema, TableDecl};
 
-pub(crate) const CATALOG_REVISION: &str = "fireweed-catalog-revision-2";
+pub(crate) const CATALOG_REVISION: &str = "fireweed-catalog-revision-3";
 
 #[cfg(test)]
 pub(crate) const CATALOG_SQL_SHA256: &str =
-    "086ba3406fa817e73eef42be2fe7bcb217415e2fcfadb5ae4fbc2989dffb9cbb";
+    "161fe72bee06295da47dcc04dcfc50b4d2190a13a1bbf127435c52cdfa75999e";
 
 const CATALOG_HEAD: &str = r#"
 CREATE SCHEMA IF NOT EXISTS fireweed;
@@ -73,54 +73,92 @@ $$ SELECT coalesce(nullif(current_setting('fireweed.now', true), '')::timestampt
 CREATE OR REPLACE FUNCTION fireweed.text_set(j jsonb) RETURNS text[] LANGUAGE sql IMMUTABLE AS
 $$ SELECT CASE WHEN j IS NULL OR jsonb_typeof(j) = 'null' THEN NULL
   ELSE coalesce((SELECT array_agg(DISTINCT x COLLATE "C" ORDER BY x COLLATE "C") FROM jsonb_array_elements_text(j) x), '{}') END $$;
-CREATE OR REPLACE FUNCTION fireweed.json_check_index(seg text, alen int) RETURNS void LANGUAGE plpgsql IMMUTABLE AS $$
--- Refuses a path segment that cannot address a slot of an array parent:
--- jsonb_set would otherwise append placeholders or drop the value below.
+CREATE OR REPLACE FUNCTION fireweed.json_index(seg text) RETURNS int LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE WHEN seg IS NULL OR seg !~ '^(0|[1-9][0-9]*)$' THEN NULL
+    WHEN length(seg) > 9 THEN 2147483647 ELSE seg::int END $$;
+CREATE OR REPLACE FUNCTION fireweed.json_get(j jsonb, p text[]) RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE i int; cur jsonb := j; idx int;
 BEGIN
-  IF seg IS NULL OR seg !~ '^(0|[1-9][0-9]*)$' THEN
-    RAISE EXCEPTION 'fireweed.json_set: % is not an array index', coalesce(seg, '(null)') USING ERRCODE = '22023';
-  END IF;
-  IF seg::numeric > alen THEN
-    RAISE EXCEPTION 'fireweed.json_set: array index % is past the end of an array with % elements', seg, alen USING ERRCODE = '22023';
-  END IF;
+  FOR i IN 1 .. coalesce(array_length(p, 1), 0) LOOP
+    IF jsonb_typeof(cur) = 'array' THEN
+      idx := fireweed.json_index(p[i]);
+      IF idx IS NULL THEN
+        RETURN NULL;
+      END IF;
+      cur := cur -> idx;
+    ELSIF jsonb_typeof(cur) = 'object' THEN
+      cur := cur -> p[i];
+    ELSE
+      RETURN NULL;
+    END IF;
+  END LOOP;
+  RETURN cur;
+END $$;
+CREATE OR REPLACE FUNCTION fireweed.json_remove(j jsonb, p text[]) RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE i int; cur jsonb;
+BEGIN
+  j := coalesce(j, '{}'::jsonb);
+  cur := j;
+  FOR i IN 1 .. coalesce(array_length(p, 1), 0) LOOP
+    IF jsonb_typeof(cur) = 'array' THEN
+      IF fireweed.json_index(p[i]) IS NULL THEN
+        RAISE EXCEPTION 'fireweed.json_remove: % is not an array index', coalesce(p[i], '(null)') USING ERRCODE = '22023';
+      END IF;
+      cur := cur -> fireweed.json_index(p[i]);
+    ELSIF jsonb_typeof(cur) = 'object' THEN
+      cur := cur -> p[i];
+    ELSE
+      RETURN j;
+    END IF;
+    IF cur IS NULL THEN
+      RETURN j;
+    END IF;
+  END LOOP;
+  RETURN j #- p;
 END $$;
 CREATE OR REPLACE FUNCTION fireweed.json_set(j jsonb, p text[], v jsonb) RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $$
 "#;
 
-const CATALOG_TAIL: &str = r#"DECLARE i int; n int; cont jsonb; seg text;
+const CATALOG_TAIL: &str = r#"DECLARE i int; n int; cur jsonb; seg text; idx int; alen int; np text[] := '{}';
 BEGIN
   j := coalesce(j, '{}'::jsonb);
   n := coalesce(array_length(p, 1), 0);
   IF n = 0 THEN
     RETURN v;
   END IF;
-  FOR i IN 1 .. n - 1 LOOP
-    -- An array parent holds exactly the elements a path may address: a
-    -- segment past its end would push jsonb_set into appending placeholders
-    -- and losing the value below, so refuse the path instead.
-    cont := j #> p[1:i-1];
-    IF jsonb_typeof(cont) = 'array' THEN
-      PERFORM fireweed.json_check_index(p[i], jsonb_array_length(cont));
+  IF jsonb_typeof(j) NOT IN ('object', 'array') THEN
+    j := '{}'::jsonb;
+  END IF;
+  cur := j;
+  FOR i IN 1 .. n LOOP
+    seg := p[i];
+    IF jsonb_typeof(cur) = 'array' THEN
+      idx := fireweed.json_index(seg);
+      IF idx IS NULL THEN
+        RAISE EXCEPTION 'fireweed.json_set: % is not an array index', coalesce(seg, '(null)') USING ERRCODE = '22023';
+      END IF;
+      alen := jsonb_array_length(cur);
+      IF i < n AND idx > alen THEN
+        RETURN j;
+      END IF;
+      seg := least(idx, alen)::text;
     END IF;
-    -- A parent that is already an object or an array is kept as it is, so a
-    -- path can reach through an array element without destroying the array.
-    IF coalesce(jsonb_typeof(j #> p[1:i]), '') NOT IN ('object', 'array') THEN
-      j := jsonb_set(j, p[1:i], '{}'::jsonb, true);
+    np := np || seg;
+    IF i = n THEN
+      RETURN jsonb_set(j, np, v, true);
+    END IF;
+    cur := j #> np;
+    IF coalesce(jsonb_typeof(cur), '') NOT IN ('object', 'array') THEN
+      j := jsonb_set(j, np, '{}'::jsonb, true);
+      cur := '{}'::jsonb;
     END IF;
   END LOOP;
-  -- Indices run from 0: the index equal to the length appends at the next
-  -- slot, like jsonb_set(create_missing); further out the value cannot be
-  -- stored, so the path raises rather than landing somewhere surprising.
-  cont := j #> p[1:n-1];
-  IF jsonb_typeof(cont) = 'array' THEN
-    PERFORM fireweed.json_check_index(p[n], jsonb_array_length(cont));
-  END IF;
-  RETURN jsonb_set(j, p, v, true);
+  RETURN j;
 END $$;
 CREATE OR REPLACE FUNCTION fireweed.json_append(j jsonb, p text[], v jsonb, keep int) RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$
   SELECT fireweed.json_set(j, p, CASE WHEN keep IS NULL THEN a
     ELSE jsonb_path_query_array(a, '$[$from to last]', jsonb_build_object('from', greatest(jsonb_array_length(a) - keep, 0))) END)
-  FROM (SELECT CASE WHEN jsonb_typeof(j #> p) = 'array' THEN j #> p ELSE '[]'::jsonb END || jsonb_build_array(v) AS a) x
+  FROM (SELECT CASE WHEN jsonb_typeof(fireweed.json_get(j, p)) = 'array' THEN fireweed.json_get(j, p) ELSE '[]'::jsonb END || jsonb_build_array(v) AS a) x
 $$;
 "#;
 

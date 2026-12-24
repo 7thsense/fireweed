@@ -320,6 +320,16 @@ Applied in list order:
 | `{append: /a, value: v, keep_last: n}` | Appends to the array at the path (creating one if absent), optionally retaining only the last `n` elements. |
 | `{replace: v}` | Replaces the entire JSON document. |
 
+**Array paths.** On an object, every segment is a literal key. On an array,
+a segment must be a zero-based index written as `0` or ASCII decimal digits
+without a leading zero. A read through any other segment finds no value.
+A patch that uses any such segment to address an array fails with `invalid`,
+including at an intermediate step. For `set` and `append`, a final index at
+or beyond the array length writes a single new element at the end. An
+intermediate index equal to the length adds an object parent at the end.
+If an intermediate index exceeds the length, the patch leaves the document
+unchanged.
+
 **Order.** A statement's `set` applies first, with every value read from the
 row or item as it was. Then each patch applies in turn. For `body`, its value
 reads the fields as `set` left them and the body as the patches before it left

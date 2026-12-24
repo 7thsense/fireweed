@@ -8,6 +8,8 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 ## [Unreleased]
 
+- `fireweed-postgres`: body paths address JSON array elements by canonical index, as `fireweed-turso` does. `set`, `append`, `remove` and body path reads step into an array with a segment such as `0` or `12` and treat `01`, `-1` or `x` on an array as invalid for writes and absent for reads; objects keep every segment as a literal key. A write at an index at or past the end of an array appends, and a path through an index past the end is skipped. The catalog moves to revision 3, which `apply_schema` reinstalls on first use.
+
 ## [0.46.0] - 2026-12-24
 
 - `fireweed`: added `upgrade_postgres_revision(config, runtime_roles)` and `PostgresRevisionUpgrade`, which run `fireweed_postgres::upgrade_revision` over the connection a `PostgresConfig` describes, with the same `url`, `sslmode` and `tls` rules as `open`. A caller that depends only on `fireweed` can now run the 0.45.0 upgrade step.
