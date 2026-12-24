@@ -1,48 +1,3 @@
-//! Log shipping and the ownership fence (ADR-027 §Durability; Turso-queue
-//! plan §5.1, §5.2, phase L3).
-//!
-//! Each space has a log of objects in a [`LogStore`] under
-//! `<prefix>/<tenant hex>/<space hex>/log/<seq>`, written in sequence order with
-//! put-if-absent (S3 `If-None-Match: *`). An object is one of:
-//!
-//! - **Takeover**: written at the next sequence when an engine opens the
-//!   space at its ownership epoch, before it accepts writes.
-//! - **Base** / **Delta**: a full copy of the database file, or the pages
-//!   that changed since the image the log already holds, right after a
-//!   checkpoint the engine ran itself; each starts a new generation. A full
-//!   base replaces deltas once the deltas since the last base outgrow the
-//!   database, which bounds a restore to one base plus deltas of at most
-//!   the database's size. Current engines write the image to a side object
-//!   under `<prefix>/<tenant hex>/<space hex>/img/` and ship a **BaseRef** /
-//!   **DeltaRef** object in the sequence (with the generation's first
-//!   frames), once the image exists; restore reads both forms.
-//! - **Frames**: a contiguous byte range of the local Turso logical log
-//!   (`space.db-log`) in the current generation.
-//!
-//! Turso's automatic checkpoints are turned off: a checkpoint truncates the
-//! logical log, and a log restored across one is silently wrong (plan
-//! §1.6). The engine checkpoints when the log passes a threshold, after
-//! copying to memory the log bytes not yet uploaded, and an uploader thread
-//! builds and stores the image after it, off the space lock.
-//!
-//! After every commit the engine queues the new byte range of the local
-//! log; the uploader streams it from the file. Each space's puts are one at
-//! a time, in order, at least `interval` apart; spaces ship in parallel. A
-//! `Durable` request waits until its commit's bytes are stored (prefix
-//! order is the log order). Writes are refused with `RateLimited` while more
-//! than `max_unshipped_bytes` wait.
-//!
-//! **Fence.** If a put finds its sequence taken by a higher epoch, the space
-//! is fenced for good: every later request on it, and every request waiting
-//! for `Durable`, fails with `InstanceSuperseded`. The fence is per space,
-//! so one engine serving many spaces loses only the space that moved.
-//!
-//! **Restore.** Opening at a higher epoch than the log's newest object
-//! replaces the local files with the latest base and the frames after it,
-//! after checking that the frames are contiguous (plan §1.6 gap 2). Opening
-//! at the same epoch keeps the local files and ships a fresh base, since the
-//! local log may hold commits the log never got.
-
 use std::collections::{BinaryHeap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -53,18 +8,12 @@ use crate::err::{DataPlaneError, DpResult, DurabilityLevel, SpaceKey};
 /// Object storage with put-if-absent. S3 with `If-None-Match: *` is the
 /// production store; [`DirLogStore`] is a local stand-in for tests.
 pub trait LogStore: Send + Sync {
-    /// Stores `body` at `key` unless the key exists. `Ok(true)`: stored;
-    /// `Ok(false)`: the key already existed and nothing was written.
     fn put_if_absent(&self, key: &str, body: &[u8]) -> Result<bool, String>;
-    /// [`put_if_absent`](Self::put_if_absent) for a body that lives partly
-    /// in files. A store that can stream (the directory store, S3) reads it
-    /// in chunks; the default reads it whole.
     fn put_if_absent_body(&self, key: &str, body: &Body) -> Result<bool, String> {
         let bytes = body.to_vec().map_err(|e| e.to_string())?;
         self.put_if_absent(key, &bytes)
     }
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String>;
-    /// Keys starting with `prefix`, sorted.
     fn list(&self, prefix: &str) -> Result<Vec<String>, String>;
 }
 
@@ -79,13 +28,11 @@ pub struct Body {
 #[derive(Clone)]
 enum Seg {
     Mem(Arc<Vec<u8>>),
-    /// `len` bytes of `file` at `offset`.
     File {
         file: Arc<std::fs::File>,
         offset: u64,
         len: u64,
     },
-    /// A byte range of the local log; see [`FrameRange`].
     Frames(Arc<FrameRange>),
 }
 
@@ -98,7 +45,6 @@ impl Seg {
         }
     }
 
-    /// Reads at `at` within the segment.
     fn read_at(&self, at: u64, buf: &mut [u8]) -> std::io::Result<usize> {
         use std::os::unix::fs::FileExt;
         let n = (buf.len() as u64).min(self.len() - at) as usize;
@@ -153,7 +99,6 @@ impl Body {
         Ok(v)
     }
 
-    /// The first `n` bytes.
     fn head(&self, n: usize) -> std::io::Result<Vec<u8>> {
         use std::io::Read;
         let mut v = vec![0; n.min(self.len as usize)];
@@ -170,8 +115,6 @@ pub struct BodyReader {
 }
 
 impl std::io::Read for BodyReader {
-    /// Fills `buf` across segments, so a body of many small ones (a delta's
-    /// page numbers and pages) costs few calls to the store.
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let mut filled = 0;
         while filled < buf.len() {
@@ -191,10 +134,6 @@ impl std::io::Read for BodyReader {
     }
 }
 
-/// A byte range of the local log, shipped straight from the file. Before
-/// the engine checkpoints (which truncates the file) the range is copied
-/// into memory ([`spill`](Self::spill)), so a range still queued or being
-/// uploaded then is read from there.
 pub(crate) struct FrameRange {
     file: Arc<std::fs::File>,
     start: u64,
@@ -243,6 +182,9 @@ impl DirLogStore {
         let path = self.root.join(key);
         let parent = path.parent().ok_or("key has no parent")?;
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        if path.exists() {
+            return Ok(false);
+        }
         let tmp = parent.join(format!(
             ".tmp-{}-{}",
             std::process::id(),
@@ -259,8 +201,6 @@ impl DirLogStore {
                 }
                 f.write_all(&buf[..n])?;
             }
-            // The name is linked only after the data is on disk; the size
-            // is part of the data.
             f.sync_data()
         };
         if let Err(e) = write() {
@@ -326,15 +266,7 @@ impl LogStore for DirLogStore {
 /// (ADR-027 §10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ownership {
-    /// The embedder's control plane grants each space at its own epoch with
-    /// [`TursoExecutor::acquire`](crate::TursoExecutor::acquire) and ends
-    /// the grant with [`release`](crate::TursoExecutor::release). A request
-    /// for a space this engine wasn't granted fails with `NotOwner` and
-    /// never takes the space over.
     Granted,
-    /// This engine owns every space under the prefix at this epoch: one
-    /// writer for the whole prefix, such as a single node or a test. A
-    /// request for any space opens it, taking it over from a lower epoch.
     All(u64),
 }
 
@@ -342,21 +274,12 @@ pub enum Ownership {
 #[derive(Clone)]
 pub struct Shipping {
     pub store: Arc<dyn LogStore>,
-    /// Key prefix for every space this engine serves.
     pub prefix: String,
     pub ownership: Ownership,
-    /// How long the uploader gathers commits into one object (a `Durable`
-    /// request waiting ends the gathering).
     pub interval: Duration,
-    /// How long a `Durable` request waits before `DurabilityPending`.
     pub durable_wait: Duration,
-    /// Writes are refused while more than this many bytes wait to ship.
     pub max_unshipped_bytes: u64,
-    /// The engine checkpoints (and ships a delta or base) when the local log
-    /// passes this size.
     pub checkpoint_bytes: u64,
-    /// Uploader threads for the engine's spaces; a space's puts are still
-    /// one at a time.
     pub upload_threads: usize,
 }
 
@@ -369,16 +292,11 @@ impl Shipping {
             interval: Duration::from_millis(10),
             durable_wait: Duration::from_secs(10),
             max_unshipped_bytes: 64 << 20,
-            // Background Passive checkpoints flush MVCC memory every 4 MiB,
-            // so `checkpoint_bytes` bounds shipped generation size and image
-            // write amplification without growing the in-memory MVCC store.
             checkpoint_bytes: 16 << 20,
             upload_threads: std::thread::available_parallelism().map_or(8, |n| n.get().max(8)),
         }
     }
 }
-
-// ---------------------------------------------------------------- objects
 
 const MAGIC: &[u8; 4] = b"FWL1";
 const HEADER: usize = 4 + 1 + 8 + 8 + 8;
@@ -389,11 +307,7 @@ enum Kind {
     Frames = 1,
     Base = 2,
     Delta = 3,
-    /// A base stored as a side object (see [`image_key`]); `start` holds
-    /// the image's nonce, and the payload is the new generation's first
-    /// frames, from offset 0 (possibly none).
     BaseRef = 4,
-    /// Like `BaseRef`, for a delta.
     DeltaRef = 5,
 }
 
@@ -402,8 +316,6 @@ struct Obj {
     kind: Kind,
     epoch: u64,
     generation: u64,
-    /// Frames: offset of the first byte in the generation's log. Image
-    /// references: the image's nonce.
     start: u64,
     payload: Vec<u8>,
 }
@@ -450,8 +362,6 @@ impl Obj {
     }
 }
 
-/// The database page size, from the SQLite header (offset 16, big-endian;
-/// 1 means 65,536).
 fn page_size(db: &[u8]) -> usize {
     match db.get(16..18) {
         Some(b) => match u16::from_be_bytes([b[0], b[1]]) {
@@ -463,9 +373,6 @@ fn page_size(db: &[u8]) -> usize {
     }
 }
 
-/// A 64-bit hash of a page (xxHash64's rounds on four lanes), several times
-/// faster than SipHash. A collision would drop a changed page from a
-/// delta, so the hash has to mix well.
 fn page_hash(p: &[u8]) -> u64 {
     const P1: u64 = 0x9E37_79B1_85EB_CA87;
     const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
@@ -512,7 +419,6 @@ fn page_hashes(db: &[u8], ps: usize) -> Vec<u64> {
     db.chunks(ps).map(page_hash).collect()
 }
 
-/// Page hashes of a file, read in chunks.
 fn file_page_hashes(f: &std::fs::File, len: u64, ps: usize) -> std::io::Result<Vec<u64>> {
     use std::os::unix::fs::FileExt;
     let pages_per_chunk = ((1 << 20) / ps).max(1);
@@ -528,8 +434,6 @@ fn file_page_hashes(f: &std::fs::File, len: u64, ps: usize) -> std::io::Result<V
     Ok(out)
 }
 
-/// Delta payload: new length (u64), page size (u32), page count (u32),
-/// then each page number (u32) and its bytes.
 fn delta_header(len: u64, ps: usize, pages: usize) -> Vec<u8> {
     let mut v = Vec::with_capacity(16);
     v.extend_from_slice(&len.to_le_bytes());
@@ -568,13 +472,8 @@ fn io_err(e: std::io::Error) -> DataPlaneError {
     DataPlaneError::Unavailable(e.to_string())
 }
 
-// ---------------------------------------------------------------- uploader
-
-/// What the uploader threads run.
 enum Task {
-    /// Ship a space's queued objects.
     Round(Arc<SpaceShipper>),
-    /// Build, then store, a space's checkpoint image.
     Image(Arc<SpaceShipper>, ImageWork),
 }
 
@@ -596,7 +495,6 @@ impl PartialOrd for Timed {
     }
 }
 impl Ord for Timed {
-    /// Earliest first, from a max-heap.
     fn cmp(&self, o: &Self) -> std::cmp::Ordering {
         (o.due, o.n).cmp(&(self.due, self.n))
     }
@@ -609,7 +507,6 @@ struct PoolQueue {
     closed: bool,
 }
 
-/// The uploader threads' task queue, ordered by when each task is due.
 pub(crate) struct Pool {
     q: Mutex<PoolQueue>,
     cv: Condvar,
@@ -646,9 +543,6 @@ impl Pool {
     }
 }
 
-/// The engine's uploader threads. A space's puts are one at a time and in
-/// order, but different spaces' puts, and a space's checkpoint image, run
-/// in parallel. The threads exit when the engine drops this.
 pub(crate) struct Uploader {
     pool: Arc<Pool>,
 }
@@ -686,22 +580,15 @@ impl Drop for Uploader {
     }
 }
 
-// ---------------------------------------------------------------- per space
-
 enum Work {
-    /// A range of the local log.
     Frames(Arc<FrameRange>),
-    /// A checkpoint's image; the object that references it is shipped once
-    /// the image is stored.
     Image { kind: Kind, nonce: u64, ready: bool },
 }
 
 struct Job {
     work: Work,
     generation: u64,
-    /// Frames: offset in the generation's log.
     start: u64,
-    /// The commit index this job makes durable.
     upto: u64,
 }
 
@@ -721,62 +608,43 @@ impl Job {
 struct ShipState {
     next_seq: u64,
     generation: u64,
-    /// Bytes of the current generation's local log already captured.
     read_off: u64,
     pending: VecDeque<Job>,
-    /// Ranges of the object being put, which a checkpoint must keep.
     inflight: Vec<Arc<FrameRange>>,
     unshipped_bytes: u64,
-    /// Commits captured, in order; the index of the latest.
     captured: u64,
-    /// Highest commit index whose bytes are stored.
     shipped: u64,
     fenced: bool,
-    /// The engine was abandoned (a crash in tests): nothing more ships.
     abandoned: bool,
-    /// The grant ended: nothing more ships, and waits fail with `NotOwner`.
     released: bool,
-    /// Set when the uploader last failed; cleared on success.
     last_error: Option<String>,
-    /// A round of puts is running for this space.
     running: bool,
-    /// When the round queued for this space is due, if one is.
     queued: Option<Instant>,
-    /// `Durable` waits (and flushes) in progress: while any, puts do not
-    /// wait out `interval`.
     waiters: u32,
-    /// When the last put started: puts start at least `interval` apart.
+    #[cfg(feature = "probe")]
+    retry_pauses: Vec<Duration>,
     last_put: Option<Instant>,
-    /// A checkpoint's image is being built or stored from the database
-    /// file, which the next checkpoint would change.
     imaging: bool,
-    /// Page hashes of the database image the log holds (empty: unknown, so
-    /// the next checkpoint ships a full base).
     pages: Vec<u64>,
     page_size: usize,
-    /// Delta bytes shipped since the last full base.
     delta_since_base: u64,
 }
 
 pub struct SpaceShipper {
     cfg: Shipping,
-    /// The epoch this engine holds the space at.
     epoch: u64,
     log_prefix: String,
     img_prefix: String,
     db_path: PathBuf,
     log_path: PathBuf,
-    /// The open local log and its inode.
     log_file: Mutex<Option<(Arc<std::fs::File>, u64)>>,
     st: Mutex<ShipState>,
     cv: Condvar,
     pool: Arc<Pool>,
 }
 
-/// What the engine must do after opening the database.
 pub(crate) struct Opened {
     pub shipper: Arc<SpaceShipper>,
-    /// The local files were kept (or are new): ship a fresh base once open.
     pub needs_base: bool,
 }
 
@@ -804,9 +672,6 @@ fn log_prefix(cfg: &Shipping, key: &SpaceKey) -> String {
     format!("{}log/", space_prefix(cfg, key))
 }
 
-/// Where a checkpoint image is stored: beside the sequence of log objects,
-/// so uploading it does not hold up the frames before it, and under a key
-/// no other attempt shares.
 fn image_key(img_prefix: &str, epoch: u64, generation: u64, nonce: u64) -> String {
     format!("{img_prefix}{epoch:020}-{generation:020}-{nonce:016x}")
 }
@@ -823,7 +688,6 @@ fn nonce() -> u64 {
     h.finish()
 }
 
-/// Whether the space has a log (so it exists, possibly on another host).
 pub(crate) fn log_exists(cfg: &Shipping, key: &SpaceKey) -> DpResult<bool> {
     Ok(!cfg
         .store
@@ -832,8 +696,6 @@ pub(crate) fn log_exists(cfg: &Shipping, key: &SpaceKey) -> DpResult<bool> {
         .is_empty())
 }
 
-/// Writes a whole file and syncs it, so its name is only as good as its
-/// bytes.
 fn write_synced(path: &Path, bytes: &[u8]) -> DpResult<()> {
     use std::io::Write;
     let mut f = std::fs::File::create(path).map_err(io_err)?;
@@ -842,25 +704,17 @@ fn write_synced(path: &Path, bytes: &[u8]) -> DpResult<()> {
     Ok(())
 }
 
-/// Syncs a directory so a rename inside it survives power loss. The restore
-/// hand depends on this: a failure aborts the open rather than publishing an
-/// unproven state.
 fn sync_dir(path: &Path) -> std::io::Result<()> {
     let d = std::fs::File::open(path)?;
     d.sync_all()
 }
 
-/// Restore operations that can fail on demand in tests.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RestoreFault {
-    /// The directory sync after creating the marker.
     MarkerSync,
-    /// The directory sync after both restored files are written.
     DirSyncAfterWrite,
-    /// Removing the `.restoring` marker.
     MarkerUnlink,
-    /// The last directory sync, before the takeover is published.
     FinalSync,
 }
 
@@ -892,10 +746,6 @@ fn fail_restore_sync(point: RestoreFault) -> std::io::Result<()> {
 }
 
 impl SpaceShipper {
-    /// Takes over the space at `epoch`: restores the local files from the
-    /// log when a lower epoch wrote it last, then writes a takeover record
-    /// at the next sequence. Fails with `InstanceSuperseded` if the log
-    /// already has a higher epoch.
     pub(crate) fn open(
         cfg: &Shipping,
         epoch: u64,
@@ -906,9 +756,6 @@ impl SpaceShipper {
         let log_prefix = log_prefix(cfg, key);
         let img_prefix = format!("{}img/", space_prefix(cfg, key));
         let log_path = PathBuf::from(format!("{}-log", db_path.display()));
-        // Stands beside the database while a restore is underway, so an
-        // interrupted one cannot leave files behind that the next open
-        // would mistake for complete.
         let marker = PathBuf::from(format!("{}.restoring", db_path.display()));
         let fetch_image = |o: &Obj| -> DpResult<Vec<u8>> {
             let k = image_key(&img_prefix, o.epoch, o.generation, o.start);
@@ -923,7 +770,6 @@ impl SpaceShipper {
                 Some(k) => seq_of(k)? + 1,
                 None => 0,
             };
-            // Walk back to the latest base.
             let mut tail = vec![];
             let mut base = None;
             let mut newest_epoch = 0;
@@ -956,8 +802,6 @@ impl SpaceShipper {
                 let base = base.ok_or_else(|| {
                     DataPlaneError::Internal("the space's log has no base".into())
                 })?;
-                // Apply deltas in order; keep the frames of the generation
-                // the last image starts, checking they are contiguous.
                 let (mut image, mut log) = if base.kind == Kind::BaseRef {
                     (fetch_image(&base)?, base.payload.clone())
                 } else {
@@ -995,10 +839,6 @@ impl SpaceShipper {
                         _ => {}
                     }
                 }
-                // The marker goes up before anything is removed and comes
-                // down only after both files and their directory entries
-                // are synced. While the marker stands, the next open redoes
-                // the restore.
                 std::fs::File::create(&marker)
                     .and_then(|f| f.sync_all())
                     .map_err(io_err)?;
@@ -1008,9 +848,6 @@ impl SpaceShipper {
                 for ext in ["", "-log", "-wal", "-shm"] {
                     match std::fs::remove_file(format!("{}{ext}", db_path.display())) {
                         Ok(()) => {}
-                        // Gone already is the only failure a restore lives
-                        // through; anything else would carry a stale sidecar
-                        // into the new image.
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                         Err(e) => return Err(io_err(e)),
                     }
@@ -1025,13 +862,9 @@ impl SpaceShipper {
                 sync_dir(parent).map_err(io_err)?;
                 #[cfg(test)]
                 if take_restore_fault(RestoreFault::MarkerUnlink) {
-                    // A directory in the marker's place makes the unlink fail.
                     std::fs::remove_file(&marker).unwrap();
                     std::fs::create_dir(&marker).unwrap();
                 }
-                // If the marker cannot come down the open fails: the engine
-                // would take local writes that the next same-epoch restore
-                // discards.
                 std::fs::remove_file(&marker).map_err(io_err)?;
                 st.generation = generation;
                 st.read_off = log.len() as u64;
@@ -1041,7 +874,6 @@ impl SpaceShipper {
                 false
             } else {
                 remove_staged(db_path);
-                // The next generation after anything the log holds.
                 st.generation = tail
                     .iter()
                     .map(|o| o.generation)
@@ -1050,9 +882,6 @@ impl SpaceShipper {
                     .map_or(0, |g| g + 1);
                 true
             };
-            // A same-epoch retry may see restored files and no marker
-            // after a failed final sync. Sync the directory before
-            // publishing in either case so the marker removal is durable.
             if !keys.is_empty() {
                 #[cfg(test)]
                 fail_restore_sync(RestoreFault::FinalSync).map_err(io_err)?;
@@ -1089,7 +918,6 @@ impl SpaceShipper {
                     needs_base,
                 });
             }
-            // Another writer took the sequence; look again.
         }
         Err(DataPlaneError::SpaceBusy)
     }
@@ -1106,8 +934,6 @@ impl SpaceShipper {
         }
     }
 
-    /// The local log's open file, reopened if the path now names another
-    /// file.
     fn log_handle(&self, ino: u64) -> DpResult<Arc<std::fs::File>> {
         let mut g = self.log_file.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((f, i)) = &*g
@@ -1120,14 +946,10 @@ impl SpaceShipper {
         Ok(f)
     }
 
-    /// After the database is open: whether the local log still matches what
-    /// was restored. If not, a base must ship.
     pub(crate) fn matches_local_log(&self) -> DpResult<bool> {
         Ok(self.log_len()? == self.lock().read_off)
     }
 
-    /// Before a write: refuses it if the space is fenced or shipping is
-    /// behind.
     pub fn admit(&self) -> DpResult<()> {
         let st = self.lock();
         if st.fenced {
@@ -1153,9 +975,6 @@ impl SpaceShipper {
         self.epoch
     }
 
-    /// Ends the grant: ships nothing more, and fails remaining `durable`
-    /// waits with `NotOwner`. What is still queued is dropped; the caller
-    /// flushes first for a clean handover.
     pub(crate) fn release(&self) {
         let mut st = self.lock();
         st.released = true;
@@ -1163,8 +982,6 @@ impl SpaceShipper {
         self.cv.notify_all();
     }
 
-    /// Drops everything still queued and ships nothing more, as a crash
-    /// would.
     pub(crate) fn abandon(&self) {
         let mut st = self.lock();
         st.abandoned = true;
@@ -1177,11 +994,6 @@ impl SpaceShipper {
         self.lock().shipped >= n
     }
 
-    /// Queues a round of puts for the space unless one is running or queued
-    /// as soon. A put starts at least `interval` after the last one
-    /// started, so a commit on an idle space ships at once and a busy one
-    /// ships about every `interval`; with a `Durable` request waiting, a put
-    /// starts as soon as the one in flight is done.
     fn kick(self: &Arc<Self>, st: &mut ShipState) {
         if st.running || st.fenced || st.abandoned || st.released {
             return;
@@ -1217,9 +1029,6 @@ impl SpaceShipper {
         st.captured
     }
 
-    /// After a commit: queues the new bytes of the local log, which the
-    /// uploader reads from the file as it stores them. Returns the commit
-    /// index a `Durable` wait needs.
     pub(crate) fn after_commit(self: &Arc<Self>) -> DpResult<u64> {
         use std::os::unix::fs::MetadataExt;
         let mut st = self.lock();
@@ -1255,21 +1064,15 @@ impl SpaceShipper {
         Ok(commit)
     }
 
-    /// Whether a checkpoint image is currently being hashed or uploaded from
-    /// the database file.
     pub(crate) fn is_imaging(&self) -> bool {
         self.lock().imaging
     }
 
-    /// Whether the log has passed the checkpoint threshold and the last
-    /// checkpoint's image is out of the database file.
     pub(crate) fn checkpoint_due(&self) -> bool {
         let st = self.lock();
         !st.imaging && st.read_off >= self.cfg.checkpoint_bytes
     }
 
-    /// Before an engine checkpoint, which truncates the local log: copies
-    /// into memory the log bytes still queued or being uploaded.
     pub(crate) fn before_checkpoint(&self) -> DpResult<()> {
         let st = self.lock();
         for j in &st.pending {
@@ -1283,11 +1086,6 @@ impl SpaceShipper {
         Ok(())
     }
 
-    /// After an engine checkpoint (`TRUNCATE`): starts a new generation and
-    /// queues its image, which an uploader thread builds from the database
-    /// file (the pages that changed since the image the log holds, or a
-    /// full base) and stores beside the log. The next checkpoint waits for
-    /// that. The commit does no more than this.
     pub(crate) fn after_checkpoint(self: &Arc<Self>) -> DpResult<u64> {
         let wal = PathBuf::from(format!("{}-wal", self.db_path.display()));
         if std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0) {
@@ -1322,9 +1120,6 @@ impl SpaceShipper {
         Ok(n)
     }
 
-    /// Waits until commit `n` is stored. Fails with `InstanceSuperseded`
-    /// if the space is fenced, and with `DurabilityPending` after
-    /// `durable_wait`.
     pub(crate) fn await_durable(
         self: &Arc<Self>,
         n: u64,
@@ -1382,12 +1177,18 @@ impl SpaceShipper {
         (st.captured, st.shipped)
     }
 
-    /// Stores what is queued, in order, one object per put: consecutive
-    /// frames of a generation together (and with the image reference that
-    /// starts it), each streamed from the local log. Jobs are taken off the
-    /// queue under the lock and the put runs outside it; only this space's
-    /// round takes jobs, so a failed put puts them back at the front. Runs
-    /// on an uploader thread; another space's slow put does not delay it.
+    /// `Durable` waits registered now, including a flush in progress (it waits at `DurabilityLevel::Tracked`) (for tests).
+    #[cfg(feature = "probe")]
+    pub fn waiters(&self) -> u32 {
+        self.lock().waiters
+    }
+
+    /// The pauses chosen for all failed puts queued to retry (for tests).
+    #[cfg(feature = "probe")]
+    pub fn retry_pauses(&self) -> Vec<Duration> {
+        self.lock().retry_pauses.clone()
+    }
+
     fn run_round(self: &Arc<Self>) {
         {
             let mut st = self.lock();
@@ -1462,8 +1263,6 @@ impl SpaceShipper {
             let key = format!("{}{seq:020}", self.log_prefix);
             let stored = match self.cfg.store.put_if_absent_body(&key, &body) {
                 Ok(true) => Ok(()),
-                // The sequence is taken: ours (a retried put that landed)
-                // or a newer owner's.
                 Ok(false) => match self.cfg.store.get(&key) {
                     Ok(Some(b))
                         if b.len() as u64 == body.len()
@@ -1494,8 +1293,6 @@ impl SpaceShipper {
                     }
                 }
                 Err(None) => {
-                    // A different object at our next sequence: a takeover by
-                    // another epoch. Stop for good.
                     #[cfg(feature = "telemetry")]
                     let transitioned = !st.fenced;
                     st.fenced = true;
@@ -1515,7 +1312,10 @@ impl SpaceShipper {
                     for j in jobs.into_iter().rev() {
                         st.pending.push_front(j);
                     }
-                    let due = Instant::now() + Duration::from_millis(100);
+                    let pause = Duration::from_millis(if st.waiters > 0 { 10 } else { 100 });
+                    #[cfg(feature = "probe")]
+                    st.retry_pauses.push(pause);
+                    let due = Instant::now() + pause;
                     st.running = false;
                     st.queued = Some(due);
                     drop(st);
@@ -1526,9 +1326,6 @@ impl SpaceShipper {
         }
     }
 
-    /// Builds and stores a checkpoint's image, then lets its reference
-    /// ship. The image goes to its own key, in parallel with the objects
-    /// before it, so the sequence waits only for the image to exist.
     fn run_image(self: &Arc<Self>, work: ImageWork) {
         let retry = |work: ImageWork, err: String| {
             self.lock().last_error = Some(err);
@@ -1570,15 +1367,12 @@ impl SpaceShipper {
             } => {
                 let key = image_key(&self.img_prefix, self.epoch, generation, nonce);
                 match self.cfg.store.put_if_absent_body(&key, &body) {
-                    // Existing: our own earlier attempt (the key is ours).
                     Ok(_) => {
                         if let Some(p) = &staged {
                             let _ = std::fs::remove_file(p);
                         }
                         let mut st = self.lock();
                         if kind == Kind::DeltaRef {
-                            // A delta was read from the database file all
-                            // along; a base from its copy.
                             st.imaging = false;
                         }
                         for j in &mut st.pending {
@@ -1610,10 +1404,6 @@ impl SpaceShipper {
         }
     }
 
-    /// Reads the database file after a checkpoint: hashes its pages,
-    /// compares them with the image the log holds, and describes what to
-    /// store. A delta streams from the database file, which the next
-    /// checkpoint then waits for; a full base is first copied aside.
     fn prepare_image(&self, generation: u64, nonce: u64) -> DpResult<ImageWork> {
         use std::os::unix::fs::FileExt;
         let file = Arc::new(std::fs::File::open(&self.db_path).map_err(io_err)?);
@@ -1649,7 +1439,6 @@ impl SpaceShipper {
             st.delta_since_base = 0;
             st.pages = hashes;
             st.page_size = ps;
-            // The copy is the image: the next checkpoint may go ahead.
             st.imaging = false;
             Ok(ImageWork::Upload {
                 generation,
@@ -1683,23 +1472,20 @@ impl SpaceShipper {
     }
 }
 
-/// A checkpoint image's two steps.
 enum ImageWork {
-    /// Hash the database file and decide what to store.
-    Prepare { generation: u64, nonce: u64 },
-    /// Store it.
+    Prepare {
+        generation: u64,
+        nonce: u64,
+    },
     Upload {
         generation: u64,
         nonce: u64,
         kind: Kind,
         body: Body,
-        /// A copy of the database file made for the upload.
         staged: Option<PathBuf>,
     },
 }
 
-/// Removes the copies of the database file left by a base upload that a
-/// crash cut short.
 fn remove_staged(db_path: &Path) {
     let (Some(dir), Some(name)) = (db_path.parent(), db_path.file_name()) else {
         return;
@@ -1728,7 +1514,6 @@ mod telemetry_tests {
         let store = Arc::new(DirLogStore::new(dir.join("store")));
         let mut cfg = Shipping::new(store.clone(), "fleet", Ownership::All(1));
         cfg.interval = Duration::ZERO;
-        // Drive uploader rounds on this thread so the lock probe cannot race a worker.
         let uploader = Uploader {
             pool: Arc::new(Pool {
                 q: Mutex::default(),
@@ -1802,10 +1587,6 @@ mod telemetry_tests {
     }
 }
 
-/// The restore tail must fail closed: every step that publishes or completes
-/// a restore either succeeds or fails the open, so an interrupted power loss
-/// never leaves the engine taking local writes the next same-epoch restore
-/// would discard.
 #[cfg(test)]
 mod restore_tests {
     use super::*;
@@ -1832,17 +1613,12 @@ mod restore_tests {
         }
     }
 
-    /// A stand-in database image: two pages of bytes that say nothing about
-    /// structure, which is all a restore checks.
     fn image() -> Vec<u8> {
         vec![0xab; 8192]
     }
 
     const KEY: (&str, &str) = ("tenant-private", "space-private");
 
-    /// Seeds the store with a generation-0 log at epoch 1: one base carrying
-    /// [`image`] and, when `frames` is not empty, the frames after it.
-    /// Returns the shipping config for an epoch-2 open and the log prefix.
     fn seed(store: &Arc<dyn LogStore>, frames: &[u8]) -> (Shipping, String) {
         let cfg = Shipping::new(store.clone(), "fleet", Ownership::All(2));
         let lp = log_prefix(&cfg, &SpaceKey::new(KEY.0, KEY.1));
@@ -1877,19 +1653,13 @@ mod restore_tests {
         (cfg, lp)
     }
 
-    /// An unlink of an old `-log`, `-wal` or `-shm` that fails for any reason
-    /// but "not found" fails the open and publishes nothing: a stale sidecar
-    /// must not survive into the new image.
     #[test]
     fn failed_unlink_of_old_sidecars_fails_open() {
         for ext in ["-log", "-wal", "-shm"] {
             let dir = scratch(&format!("sidecar{ext}"));
             let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(dir.join("store")));
-            // No frames: the restore writes no log file, so the blocked name
-            // is the only thing that can fail the open.
             let (cfg, lp) = seed(&store, b"");
             let db = dir.join("space.db");
-            // A directory cannot be unlinked.
             std::fs::create_dir(dir.join(format!("space.db{ext}"))).unwrap();
             let err =
                 match SpaceShipper::open(&cfg, 2, &SpaceKey::new(KEY.0, KEY.1), &db, &uploader()) {
@@ -1900,14 +1670,10 @@ mod restore_tests {
                 matches!(err, DataPlaneError::Unavailable(_)),
                 "{ext}: {err:?}"
             );
-            // Nothing was published: the log still holds only the seed.
             assert_eq!(store.list(&lp).unwrap().len(), 1, "{ext}");
         }
     }
 
-    /// A directory sync that fails aborts the restore before anything is
-    /// removed: the old files stand, the marker is up, and the next open
-    /// redoes the whole restore.
     #[test]
     fn failed_dir_sync_aborts_before_removal() {
         let dir = scratch("dirsync");
@@ -1924,10 +1690,8 @@ mod restore_tests {
             Err(e) => e,
         };
         assert!(matches!(err, DataPlaneError::Unavailable(_)), "{err:?}");
-        // The old files were left exactly as they were...
         assert_eq!(std::fs::read(&db).unwrap(), b"old database");
         assert_eq!(std::fs::read(&log).unwrap(), b"old log");
-        // ...and the marker stands, so the next open redoes the restore.
         assert!(dir.join("space.db.restoring").exists());
         let opened = SpaceShipper::open(&cfg, 2, &key, &db, &uploader()).unwrap();
         assert!(!opened.needs_base);
@@ -1936,8 +1700,6 @@ mod restore_tests {
         assert!(!dir.join("space.db.restoring").exists());
     }
 
-    /// Each restore-tail step that fails fails the open and publishes
-    /// nothing, and the next open redoes the restore over clean ground.
     #[test]
     fn failed_restore_tail_fails_open_and_redoes() {
         for fault in [
@@ -1960,15 +1722,11 @@ mod restore_tests {
                 matches!(err, DataPlaneError::Unavailable(_)),
                 "{fault:?}: {err:?}"
             );
-            // Nothing was published.
             assert_eq!(store.list(&lp).unwrap().len(), 2, "{fault:?}");
             match fault {
-                // The marker came down, but the last sync could not be proven.
                 RestoreFault::FinalSync => assert!(!marker.exists(), "{fault:?}"),
-                // The marker is still standing: the next open redoes.
                 _ => assert!(marker.exists(), "{fault:?}"),
             }
-            // Undo the sabotage and redo the restore.
             if marker.is_dir() {
                 std::fs::remove_dir(&marker).unwrap();
             }
@@ -1993,9 +1751,6 @@ mod restore_tests {
         let db = dir.join("space.db");
         let marker = dir.join("space.db.restoring");
 
-        // First open restores the missing database. The retry sees both
-        // files and no marker at the same epoch, but must still sync before
-        // publishing. Neither open may publish while the sync fails.
         for attempt in ["restore", "retry"] {
             RESTORE_FAULT.with(|f| f.set(Some(RestoreFault::FinalSync)));
             let err = match SpaceShipper::open(&cfg, 1, &key, &db, &uploader()) {

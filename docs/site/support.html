@@ -23,6 +23,7 @@
         <nav class="site-nav" aria-label="Primary">
         <a href="index.html">Home</a>
         <a href="why.html">Why</a>
+        <a href="architecture.html">Architecture</a>
         <a href="concepts.html">Concepts</a>
         <a href="get-started.html">Get started</a>
         <a href="examples/index.html">Examples</a>
@@ -45,11 +46,11 @@
         <div class="table-wrap"><table class="data">
           <thead><tr><th>Component</th><th>Status</th><th>Notes</th></tr></thead>
           <tbody>
-            <tr><td><code>fireweed</code></td><td><span class="badge ok">on crates.io</span></td><td>Host facade: opens <code>PgExecutor</code> or <code>TursoExecutor</code> from one YAML config (<code>Config</code>, <code>Backend</code>, <code>open</code>).</td></tr>
-            <tr><td><code>fireweed-dsl</code></td><td><span class="badge ok">on crates.io</span></td><td>The language: schema and program types, YAML and JSON reading, the checker, typed results (<code>StatementResult</code>), and the <code>Executor</code> trait. No I/O.</td></tr>
-            <tr><td><code>fireweed-postgres</code></td><td><span class="badge ok">on crates.io</span></td><td>The executor for PostgreSQL 18: DDL from a schema, one SQL statement per DSL statement, amortized batch execution. <code>PgExecutor</code> runs over a pool of connections.</td></tr>
-            <tr><td><code>fireweed-turso</code></td><td><span class="badge ok">on crates.io</span></td><td>The executor for Turso MVCC: one database per space on local NVMe, one writer per space, 5 s statement timeout, and log shipping to S3 with feature <code>s3</code>. <code>TursoExecutor</code>.</td></tr>
-            <tr><td><code>fireweed-umf</code></td><td><span class="badge ok">on crates.io</span></td><td>Space schemas as UMF core 0.10 documents with the <code>fireweed.space</code> extension (API-009), plus qualified UMF transactional actions lowered to API-008 programs (<code>fireweed_umf::actions</code>, ADR-028, API-010).</td></tr>
+            <tr><td><code>fireweed</code></td><td><span class="badge ok">on crates.io</span></td><td>Host facade: opens <code>PgExecutor</code> (with optional <code>rustls</code> <code>PostgresTlsConfig</code>) or <code>TursoExecutor</code> from one YAML config (<code>Config</code>, <code>Backend</code>, <code>open</code>, <code>open_with_clock</code>, <code>Clock</code>, <code>acquire</code>/<code>release</code>/<code>close</code>, opt-in <code>telemetry</code>).</td></tr>
+            <tr><td><code>fireweed-dsl</code></td><td><span class="badge ok">on crates.io</span></td><td>The language: schema and program types, YAML and JSON reading, the checker, typed results (<code>StatementResult</code>), and the <code>Executor</code> trait. Zero I/O, <code>#![forbid(unsafe_code)]</code>.</td></tr>
+            <tr><td><code>fireweed-postgres</code></td><td><span class="badge ok">on crates.io</span></td><td>The executor for PostgreSQL 18: DDL from a schema, one SQL statement per DSL statement, amortized batch execution, opt-in <code>telemetry</code>. <code>PgExecutor</code> runs over a pool of connections.</td></tr>
+            <tr><td><code>fireweed-turso</code></td><td><span class="badge ok">on crates.io</span></td><td>The executor for Turso MVCC: one database per space on local NVMe, one writer per space, 5 s statement timeout, log shipping to S3 with feature <code>s3</code>, opt-in <code>telemetry</code>. <code>TursoExecutor</code>.</td></tr>
+            <tr><td><code>fireweed-umf</code></td><td><span class="badge ok">on crates.io</span></td><td>Space schemas as UMF core 0.10 documents with <code>fireweed.space</code> (<a href="api/index.html#api-009">API-009</a>), plus qualified UMF transactional actions and <code>FireweedActionProgram</code> (<a href="api/index.html#api-010">API-010</a>, ADR-028).</td></tr>
           </tbody>
         </table></div>
         <div class="prose">

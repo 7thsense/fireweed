@@ -1,40 +1,3 @@
-//! The local executor for Fireweed's data-plane DSL (API-008): one Turso
-//! MVCC database per space on local disk, with an optional log shipped to
-//! object storage (ADR-027 §4, §Durability).
-//!
-//! [`TursoExecutor`] and [`Session`] implement [`fireweed_dsl::Executor`]:
-//! `apply_schema` creates a space's tables and indexes from its schema,
-//! `execute` runs a program as one transaction of SQL statements over them,
-//! with the PostgreSQL executor's results, and `sweep` writes back
-//! time-driven state and deletes what retention has expired. The trait's
-//! calls run on tokio's blocking pool; a [`Session`]'s `blocking_*` methods
-//! do the same work on the calling thread.
-//!
-//! **One writer per space.** An engine holds a space's files with a file
-//! lock and runs its programs one at a time. It keeps open database handles
-//! and, with shipping, each space's log state; it keeps no copies of rows,
-//! no cached schemas and no loaded queues. Each call reads the space's
-//! schema row, checks the program, and runs it.
-//!
-//! **Ownership** (ADR-027 §10). With shipping, the embedder's control plane
-//! decides which engine writes a space and at what epoch.
-//! [`ship::Ownership::Granted`] serves only the spaces granted with
-//! [`TursoExecutor::acquire`]: any other request fails with `NotOwner` and
-//! never takes the space over. [`TursoExecutor::release`] ends one space's
-//! grant. [`ship::Ownership::All`] makes the engine the one writer for every
-//! space under its prefix.
-//!
-//! **Time.** By default each space uses the system clock with a
-//! nondecreasing floor while the space is open. [`TursoExecutor::with_clock`]
-//! supplies timestamps directly. A [`Session`] can also fix its timestamp,
-//! as PostgreSQL's `fireweed.now` setting does in conformance tests.
-//!
-//! **Durability** (ADR-027 §Durability): `fire_and_forget` commits without
-//! an fsync; `tracked` after an fsync; `durable` (the default) once the
-//! commit's log frames and every earlier one are in object storage. Without
-//! [`ship::Shipping`] a `durable` program reaches `tracked`. The response
-//! reports the level reached.
-
 #![forbid(unsafe_code)]
 
 mod ddl;
@@ -45,6 +8,8 @@ mod lower;
 #[cfg(test)]
 mod panic_test;
 mod record;
+#[cfg(test)]
+mod revision_test;
 mod run;
 #[cfg(feature = "s3")]
 pub mod s3;
@@ -66,6 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
+use fireweed_dsl::exec::{TxPages, pending_revision, plan_pages};
 use fireweed_dsl::time::Clock;
 use fireweed_dsl::{Applied, Durability, Error, Program, Response, Result, Schema, Swept};
 use fireweed_dsl::{check, time};
@@ -84,7 +50,6 @@ pub struct Config {
     pub dir: PathBuf,
     /// Ships each space's log to object storage, for `durable` commits.
     pub shipping: Option<ship::Shipping>,
-    /// Counts statements that read a whole object table (the crate's tests).
     #[cfg(feature = "probe")]
     pub probe: Option<Arc<ScanProbe>>,
 }
@@ -100,18 +65,10 @@ impl Config {
     }
 }
 
-/// Logical log growth that triggers a concurrent background `Passive`
-/// checkpoint to keep Turso's in-memory MVCC store small without blocking
-/// commits.
 const PASSIVE_CHECKPOINT_BYTES: u64 = 4 << 20;
 
-/// Logical log size on a non-shipping space that triggers a post-reply
-/// `Truncate` checkpoint if continuous writes kept `Passive` checkpoints from
-/// reclaiming the logical log and WAL.
 const LOCAL_TRUNCATE_BYTES: u64 = 32 << 20;
 
-/// Minimum unflushed log bytes before running a pre-flush `Passive`
-/// checkpoint ahead of a `Truncate` checkpoint.
 const PREFLUSH_MIN_BYTES: u64 = 512 << 10;
 
 struct CheckpointerQueue {
@@ -119,8 +76,6 @@ struct CheckpointerQueue {
     closed: bool,
 }
 
-/// Shared background pool running concurrent `Passive` MVCC checkpoints for
-/// all spaces (zero per-space threads).
 struct Checkpointer {
     q: Arc<(Mutex<CheckpointerQueue>, Condvar)>,
 }
@@ -188,49 +143,29 @@ impl Drop for Checkpointer {
 }
 
 struct OpenSpace {
-    /// `None` after a failure that left the database in an unknown state:
-    /// the next request opens it again ([`Session::ready`]).
     db: Option<Db>,
-    /// The latest request time used, so the clock never goes back.
     floor: i64,
     shipper: Option<Arc<ship::SpaceShipper>>,
-    /// Released while a request waited for it: refuse the request.
     released: bool,
-    /// The schema last read, with its version: programs reuse it while
-    /// `fw_space` still holds that version. Cleared whenever a schema is
-    /// applied.
     schema: Option<(i64, Arc<Schema>)>,
-    /// Logical log offset when the last background `Passive` checkpoint
-    /// started in the current generation.
     last_passive_off: u64,
-    /// Whether a pre-flush `Passive` checkpoint has already been triggered
-    /// ahead of the current generation's `Truncate` checkpoint.
     passive_pre_flushed: bool,
-    /// Whether the last transaction on this space ran with fsync enabled
-    /// (the crate's tests).
     #[cfg(feature = "probe")]
     last_sync: Option<bool>,
     lock: Option<File>,
 }
 
 impl OpenSpace {
-    /// The database, which [`Session::ready`] has opened.
     fn db(&mut self) -> &mut Db {
         self.db.as_mut().expect("the space's database is open")
     }
 
-    /// Closes the database, which drops any open transaction. The space
-    /// keeps its file lock, and its shipper until the next request opens the
-    /// database again.
     fn close_db(&mut self) {
         self.schema = None;
         let db = self.db.take();
-        // After a panic inside Turso, closing may panic too.
         let _ = catch_unwind(AssertUnwindSafe(|| drop(db)));
     }
 
-    /// Ends a transaction that didn't commit. If it can't be rolled back,
-    /// closes the database.
     fn roll_back(&mut self) {
         let r = catch_unwind(AssertUnwindSafe(|| self.db().rollback()));
         if !matches!(r, Ok(Ok(()))) {
@@ -242,10 +177,7 @@ impl OpenSpace {
 struct Shared {
     cfg: Config,
     spaces: Mutex<HashMap<SpaceKey, Arc<Mutex<OpenSpace>>>>,
-    /// With [`ship::Ownership::Granted`], the spaces granted and their
-    /// epochs. Lock order: `spaces`, then `grants`.
     grants: Mutex<HashMap<SpaceKey, u64>>,
-    /// Each open space's thread (see [`lane`]).
     lanes: Mutex<HashMap<SpaceKey, Arc<lane::Lane>>>,
     uploader: OnceLock<ship::Uploader>,
     checkpointer: OnceLock<Checkpointer>,
@@ -293,9 +225,6 @@ impl TursoExecutor {
         })
     }
 
-    /// Uses the supplied clock for every transaction, schema changes
-    /// included: each transaction samples it once, as PostgreSQL sets
-    /// `fireweed.now` per transaction attempt.
     pub fn with_clock(mut self, clock: Clock) -> Self {
         self.clock = Some(clock);
         self
@@ -309,9 +238,6 @@ impl TursoExecutor {
         }
     }
 
-    /// Abandons the engine in process, as a crash would: nothing more ships,
-    /// queued log bytes are dropped, and the spaces' file locks are
-    /// released.
     pub fn crash(&self) {
         self.shared.abandoned.store(true, Ordering::Release);
         let spaces: Vec<_> = lock(&self.shared.spaces).drain().map(|(_, v)| v).collect();
@@ -337,23 +263,12 @@ impl TursoExecutor {
             .is_some_and(|s| lock(s).shipper.as_ref().is_some_and(|sh| sh.is_fenced()))
     }
 
-    /// Grants this engine the space at `epoch`, as the control plane
-    /// decided (ADR-027 §10), and opens it now when it exists: restoring
-    /// it from the log if a lower epoch wrote it last, and writing a
-    /// takeover record. A space that doesn't exist yet is created at this
-    /// epoch by its first `apply_schema`. Returns whether it exists.
-    ///
-    /// If the space is open at another epoch, it is released first. Without
-    /// shipping there is no log and no epoch: this only opens the space.
-    /// Blocks on object storage; call it from a blocking thread.
     pub fn acquire(&self, key: &SpaceKey, epoch: u64) -> Result<bool> {
         check::space_ids(&key.tenant, &key.space)?;
         if self.shared.cfg.shipping.is_some() {
             let held = lock(&self.shared.spaces).get(key).cloned();
             let held_at = held.and_then(|s| lock(&s).shipper.as_ref().map(|sh| sh.epoch()));
             if held_at.is_some_and(|e| e != epoch) {
-                // The old grant's flush may fail (fenced, store down); the
-                // new grant proceeds either way.
                 let _ = self.release(key);
             }
             lock(&self.shared.grants).insert(key.clone(), epoch);
@@ -361,12 +276,6 @@ impl TursoExecutor {
         Ok(self.session().space(key, false)?.is_some())
     }
 
-    /// Ends this engine's grant of the space, as when its lease ends: waits
-    /// until what it committed has shipped, then closes it. Later requests
-    /// fail with `NotOwner` (with [`ship::Ownership::All`] they open it
-    /// again), as do `durable` waits that can no longer complete. Other
-    /// spaces keep serving. Fails if the space's log could not be shipped
-    /// (for example, a later owner fenced it); it is closed regardless.
     pub fn release(&self, key: &SpaceKey) -> Result<()> {
         check::space_ids(&key.tenant, &key.space)?;
         lock(&self.shared.grants).remove(key);
@@ -374,7 +283,6 @@ impl TursoExecutor {
         let Some(h) = lock(&self.shared.spaces).remove(key) else {
             return Ok(());
         };
-        // Waits for the request running on the space, if any.
         let mut sp = lock(&h);
         sp.released = true;
         let shipped = if let Some(sh) = sp.shipper.clone() {
@@ -420,10 +328,8 @@ impl TursoExecutor {
     }
 }
 
-/// What a commit waits on for `durable`: the shipper and the commit index.
 type Wait = Option<(Arc<ship::SpaceShipper>, u64)>;
 
-// Keep early returns inside the timed operation when telemetry is enabled.
 macro_rules! with_completion {
     ($start:ident, $finish:ident $(, $field:expr)*; $body:block) => {{
         #[cfg(feature = "telemetry")]
@@ -447,11 +353,6 @@ impl Session {
         Ok(())
     }
 
-    /// The request time now, as RFC 3339. Takes its sample the way a
-    /// transaction does: the session's fixed instant, else one reading of
-    /// the engine's clock rendered canonically, else the system clock. An
-    /// unreadable clock reading is reported as it came; a transaction that
-    /// reads it refuses it with [`Error::Invalid`].
     pub fn now_text(&self) -> String {
         match (&self.now, &self.clock) {
             (None, Some(clock)) => {
@@ -470,10 +371,6 @@ impl Session {
             .join(ship::hex(&key.space))
     }
 
-    /// One sample of a transaction's time: the session's fixed instant,
-    /// else the engine's clock, else the system clock held up by the space
-    ///'s floor. Every transaction takes it this way, schema changes
-    /// included.
     fn now(&self, sp: &mut OpenSpace) -> Result<i64> {
         match (self.now, &self.clock) {
             (Some(t), _) => Ok(t),
@@ -494,8 +391,6 @@ impl Session {
         if let Some(s) = m.get(key) {
             return Ok(Some(s.clone()));
         }
-        // The epoch to hold the space at; a space this engine wasn't granted
-        // is someone else's, whether or not it exists.
         let epoch = match &self.shared.cfg.shipping {
             None => None,
             Some(sh) => {
@@ -558,8 +453,6 @@ impl Session {
         })
     }
 
-    /// Opens the database of a space whose file lock is held and, with
-    /// shipping, its log at `epoch`.
     fn open_db(
         &self,
         key: &SpaceKey,
@@ -608,14 +501,8 @@ impl Session {
         Ok((db, Some(opened.shipper)))
     }
 
-    /// Admits a request (see [`Session::admit`]), and opens the space's
-    /// database again if a failure closed it. What committed is in the
-    /// local files; with shipping, the log restarts from them with a new
-    /// base. If that fails, so does the request, and the next one tries
-    /// again.
     fn ready(&self, key: &SpaceKey, sp: &mut OpenSpace, write: bool) -> Result<()> {
         Self::admit(sp, write)?;
-        // A read outside a transaction panicked inside Turso.
         if sp.db.as_ref().is_some_and(Db::interrupted) {
             sp.close_db();
         }
@@ -625,8 +512,6 @@ impl Session {
         if self.shared.abandoned.load(Ordering::Acquire) {
             return Err(Error::Unavailable("the engine was abandoned".into()));
         }
-        // Earlier commits ship first: requests may be waiting on them, and
-        // their bytes are read from the local log.
         if let Some(sh) = &sp.shipper {
             sh.flush()?;
         }
@@ -639,8 +524,6 @@ impl Session {
         Ok(())
     }
 
-    /// Before a request: refuses it if the space is fenced, or, for a
-    /// write, if shipping is behind.
     fn admit(sp: &OpenSpace, write: bool) -> Result<()> {
         if sp.released {
             return Err(DataPlaneError::NotGranted.into());
@@ -656,10 +539,6 @@ impl Session {
         self.shared.checkpointer.get_or_init(Checkpointer::start)
     }
 
-    /// Captures what a commit wrote to the local log and returns what
-    /// `durable` waits on. A replay waits on the commits before it, which
-    /// hold the effects it reports. Checkpointing runs afterwards, off the
-    /// committing caller's path (see [`Session::maybe_checkpoint`]).
     fn settle(sp: &mut OpenSpace, replay: bool) -> Result<Wait> {
         let Some(sh) = sp.shipper.clone() else {
             return Ok(None);
@@ -669,10 +548,6 @@ impl Session {
         Ok(Some((sh, if replay { earlier } else { n })))
     }
 
-    /// Handles fast checkpoint bookkeeping (resetting counters and submitting
-    /// non-blocking background `Passive` MVCC checkpoints) before replying to
-    /// the caller, and returns `true` only when a synchronous `Truncate`
-    /// checkpoint must run after `reply.send`.
     fn prepare_checkpoint(&self, sp: &mut OpenSpace) -> bool {
         if let Some(sh) = sp.shipper.clone() {
             let off = sp.db().log_offset();
@@ -703,7 +578,6 @@ impl Session {
         } else {
             let off = sp.db().log_offset();
             if off < sp.last_passive_off {
-                // A background `Passive` checkpoint reclaimed the log while idle.
                 sp.last_passive_off = 0;
                 sp.passive_pre_flushed = false;
             }
@@ -733,8 +607,6 @@ impl Session {
         }
     }
 
-    /// Runs the synchronous generation-cutting `Truncate` checkpoint after the
-    /// committing caller has already received its reply.
     fn run_truncate_checkpoint(sp: &mut OpenSpace) {
         let result = if let Some(sh) = sp.shipper.clone() {
             shipped_truncate_checkpoint(
@@ -759,9 +631,6 @@ impl Session {
         }
     }
 
-    /// Runs `f` in a transaction on the space, commits, and ships. If `f`
-    /// fails or panics, the transaction is rolled back and the space keeps
-    /// serving; a panic is raised again in the caller.
     fn transaction<T: Send + 'static>(
         &self,
         key: &SpaceKey,
@@ -776,13 +645,11 @@ impl Session {
             .entry(key.clone())
             .or_default()
             .clone();
-        // On the space's own thread; this caller waits for its result.
         let this = self.clone();
         let key = key.clone();
         lane.run_reply(move |reply| {
             let mut g = lock(&h);
             let sp = &mut *g;
-            // Between `BEGIN` and `COMMIT`.
             let uncommitted = Cell::new(false);
             let r = catch_unwind(AssertUnwindSafe(|| {
                 this.ready(&key, sp, write)?;
@@ -802,7 +669,6 @@ impl Session {
                     sp.schema = None;
                 }
                 let mut counters = Counters::default();
-                // Taken, so a panic leaves no cached schema behind.
                 counters.schema = sp.schema.take();
                 let out = f(sp.db(), now, &mut counters)
                     .and_then(|out| counters.flush(sp.db()).map(|()| out));
@@ -849,10 +715,6 @@ impl Session {
                     reply.send(Err(e));
                 }
                 Err(panic) => {
-                    // Our own code panicked between statements: roll back. From
-                    // inside Turso, or from `COMMIT` on, the database's state is
-                    // unknown: close it, and the local files decide what committed
-                    // when the next request opens it.
                     if uncommitted.get() && !sp.db().interrupted() {
                         sp.roll_back();
                     } else {
@@ -867,8 +729,6 @@ impl Session {
         })
     }
 
-    /// The level a commit reached: waits for shipping when `durable` was
-    /// asked for.
     fn reached(asked: Durability, wait: &Wait) -> Result<Durability> {
         match (asked, wait) {
             (Durability::Durable, Some((sh, n))) => match sh.await_durable(*n, Durability::Tracked)
@@ -882,8 +742,6 @@ impl Session {
         }
     }
 
-    /// [`Executor::apply_schema`](fireweed_dsl::Executor::apply_schema), on the
-    /// calling thread.
     pub fn blocking_apply_schema(
         &self,
         tenant: &str,
@@ -959,8 +817,6 @@ impl Session {
         Ok(applied)
     }
 
-    /// [`Executor::get_schema`](fireweed_dsl::Executor::get_schema), on the
-    /// calling thread.
     pub fn blocking_get_schema(&self, tenant: &str, space: &str) -> Result<Option<Schema>> {
         check::space_ids(tenant, space)?;
         let key = SpaceKey::new(tenant, space);
@@ -1007,10 +863,6 @@ impl Session {
         })
     }
 
-    /// [`Executor::execute_batch`](fireweed_dsl::Executor::execute_batch), on
-    /// the calling thread: runs independent programs in one space as one
-    /// transaction with one commit (API-008 §Batches). Each runs under its own
-    /// savepoint, so one that fails or rejects leaves the others alone.
     pub fn blocking_execute_batch(
         &self,
         tenant: &str,
@@ -1049,11 +901,12 @@ impl Session {
                 move |db, now, counters| {
                     let mut out = vec![];
                     let mut replays = true;
+                    let mut state = TxPages::default();
                     for p in &owned {
                         let p_asked = asked_durability(p);
                         let r = check::request(p).and_then(|request| {
                             db.batch("SAVEPOINT open")?;
-                            let r = program(db, now, p, &request, p_asked, counters);
+                            let r = program_in(db, now, p, &request, p_asked, counters, state.clone());
                             let undo = if r.is_ok() {
                                 "RELEASE SAVEPOINT open"
                             } else {
@@ -1064,9 +917,13 @@ impl Session {
                             }
                             r
                         });
-                        replays &= r.as_ref().is_ok_and(|(_, replay)| *replay);
-                        out.push(r.map(|(resp, _)| resp));
+                        replays &= r.as_ref().is_ok_and(|(_, replay, _)| *replay);
+                        if let Ok((_, _, after)) = &r {
+                            state = after.clone();
+                        }
+                        out.push(r.map(|(resp, ..)| resp));
                     }
+                    publish_revision(db, now, counters, &state.written)?;
                     Ok((out, replays))
                 },
             )?;
@@ -1099,9 +956,6 @@ impl Session {
         })
     }
 
-    /// Writes back time-driven state and deletes what retention has
-    /// expired, at most `batch` rows per object (API-008 §Time). Blocks the
-    /// calling thread.
     pub fn blocking_sweep(&self, tenant: &str, space: &str, batch: u32) -> Result<Swept> {
         check::space_ids(tenant, space)?;
         let key = SpaceKey::new(tenant, space);
@@ -1121,7 +975,6 @@ impl Session {
         Ok(out)
     }
 
-    /// A request's stored response record, as JSON text (the crate's tests).
     #[cfg(feature = "probe")]
     pub fn stored_response(
         &self,
@@ -1143,8 +996,6 @@ impl Session {
         Ok(r.and_then(|r| r[0].opt_text().ok().flatten().map(str::to_owned)))
     }
 
-    /// Whether the space's last transaction ran with fsync enabled (the
-    /// crate's tests).
     #[cfg(feature = "probe")]
     pub fn last_sync(&self, tenant: &str, space: &str) -> Result<Option<bool>> {
         check::space_ids(tenant, space)?;
@@ -1156,7 +1007,6 @@ impl Session {
     }
 }
 
-/// A shipped generation cut completes once its checkpoint image is queued.
 fn shipped_truncate_checkpoint(
     before: impl FnOnce() -> err::DpResult<()>,
     truncate: impl FnOnce() -> err::DpResult<()>,
@@ -1172,16 +1022,11 @@ fn shipped_truncate_checkpoint(
     result
 }
 
-/// `CREATE TABLE` / `CREATE INDEX` with `IF NOT EXISTS`, so opening a space
-/// can create its catalog every time.
 fn if_not_exists(s: &str) -> String {
     s.replacen("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1)
         .replacen("CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ", 1)
 }
 
-/// Opening a space made by an earlier release: gives each queue table the
-/// current indexes (see [`ddl::layout_upgrade`]) in one transaction, once.
-/// A space with no schema yet has nothing to upgrade.
 fn upgrade_layout(db: &mut Db) -> Result<()> {
     let Some(row) = db.query_opt("SELECT schema_doc FROM fw_space", &[])? else {
         return Ok(());
@@ -1210,9 +1055,6 @@ fn upgrade_layout(db: &mut Db) -> Result<()> {
     Ok(())
 }
 
-/// The durability level a program asks for (API-008 §Durability, ADR-027 D73).
-/// Writing or recorded programs default to `durable`; unrecorded read-only
-/// programs wait for nothing (`None`) unless they explicitly name `durable`.
 fn asked_durability(p: &Program) -> Option<Durability> {
     let writes = p.request_id.is_some() || p.statements.iter().any(|s| s.writes());
     if writes {
@@ -1224,7 +1066,6 @@ fn asked_durability(p: &Program) -> Option<Durability> {
     }
 }
 
-/// The space's schema and request horizon.
 fn load_schema(db: &mut Db) -> Result<(Schema, Option<i64>)> {
     let row = db
         .query_opt("SELECT schema_doc, horizon FROM fw_space", &[])?
@@ -1234,7 +1075,6 @@ fn load_schema(db: &mut Db) -> Result<(Schema, Option<i64>)> {
     Ok((schema, row[1].opt_int()?))
 }
 
-/// The system clock in microseconds since the Unix epoch.
 fn system_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1242,9 +1082,6 @@ fn system_now() -> i64 {
         .unwrap_or(0)
 }
 
-/// The space's schema and request horizon. The schema is parsed once per
-/// version: a program reads the version and horizon, and the document only
-/// when the cached version is not the stored one.
 fn cached_schema(db: &mut Db, counters: &mut Counters) -> Result<(Arc<Schema>, Option<i64>)> {
     let row = db
         .query_opt("SELECT version, horizon FROM fw_space", &[])?
@@ -1261,9 +1098,6 @@ fn cached_schema(db: &mut Db, counters: &mut Counters) -> Result<(Arc<Schema>, O
     Ok((schema, horizon))
 }
 
-/// Runs one program inside the open transaction. Returns its response and
-/// whether it was a replay. A rejection rolls back its statements but keeps
-/// the request record (API-008 §Transactions).
 fn program(
     db: &mut Db,
     now: i64,
@@ -1272,6 +1106,40 @@ fn program(
     asked: Option<Durability>,
     counters: &mut Counters,
 ) -> Result<(Response, bool)> {
+    let (resp, replay, after) =
+        program_in(db, now, p, request, asked, counters, TxPages::default())?;
+    publish_revision(db, now, counters, &after.written)?;
+    Ok((resp, replay))
+}
+
+fn publish_revision(
+    db: &mut Db,
+    now: i64,
+    counters: &mut Counters,
+    written: &std::collections::BTreeSet<String>,
+) -> Result<()> {
+    if written.is_empty() {
+        return Ok(());
+    }
+    let (schema, _) = cached_schema(db, counters)?;
+    Run {
+        db,
+        schema: &schema,
+        now,
+        counters,
+    }
+    .bump_revision(written)
+}
+
+fn program_in(
+    db: &mut Db,
+    now: i64,
+    p: &Program,
+    request: &check::Request,
+    asked: Option<Durability>,
+    counters: &mut Counters,
+    before: TxPages,
+) -> Result<(Response, bool, TxPages)> {
     let (schema, horizon) = cached_schema(db, counters)?;
     let schema = &*schema;
     let mut recorded: Option<(String, Option<String>)> = None;
@@ -1285,10 +1153,6 @@ fn program(
         if issued < horizon.unwrap_or(i64::MIN).max(now - retention) {
             return Err(Error::RequestExpired);
         }
-        // The record is written once, with the response, when the program
-        // ends. A duplicate is found by reading: this connection is the
-        // space's only writer, and a batch's earlier programs have already
-        // written theirs inside the same transaction.
         if let Some(r) = db.query_opt(
             "SELECT fingerprint, response FROM fw_requests WHERE request_id = ?1",
             &[Val::T(rid.clone())],
@@ -1315,8 +1179,9 @@ fn program(
         }
         .rehydrate_claims(&r, &mut resp)?;
         resp.replayed = true;
-        return Ok((resp, true));
+        return Ok((resp, true, before));
     }
+    let (pending, mut after) = plan_pages(p, &r, before.clone())?;
     db.batch("SAVEPOINT program")?;
     let mut results = fireweed_dsl::exec::Results::default();
     {
@@ -1326,19 +1191,20 @@ fn program(
             now,
             counters: &mut *counters,
         };
-        for st in &r.statements {
-            if !results.push(run.statement(st)?) {
+        for (st, pending) in r.statements.iter().zip(pending) {
+            let outcome = pending_revision(run.statement(st)?, pending);
+            if !results.push(outcome) {
                 break;
             }
         }
     }
     if results.is_rejected() {
         db.batch("ROLLBACK TO SAVEPOINT program")?;
+        after = before;
     }
     db.batch("RELEASE SAVEPOINT program")?;
     let resp = results.response(p.request_id.clone(), asked);
     if let (Some(rid), Some(issued)) = (&p.request_id, request.issued_at) {
-        // Claims are recorded as ids and tokens; a replay re-reads the items.
         let rec = fireweed_dsl::exec::compact_claims(&r, &resp);
         db.exec(
             "INSERT INTO fw_requests (request_id, fingerprint, response, issued_at) \
@@ -1357,5 +1223,5 @@ fn program(
         )?;
     }
     let no_write = p.request_id.is_none() && !p.statements.iter().any(|s| s.writes());
-    Ok((resp, no_write))
+    Ok((resp, no_write, after))
 }

@@ -1,8 +1,3 @@
-//! Local-engine checks the shared suite can't express: a second engine on a
-//! held space, `durable` restore across checkpoints, takeover and the epoch
-//! fence, a `durable` wait that runs out, and backpressure. The log store
-//! is a local directory standing in for S3.
-
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,8 +17,6 @@ use telemetry::{Entries, Entry, Value};
 
 const T0: &str = "2030-01-01T00:00:00Z";
 
-/// Isolate fixtures with a process-wide subscriber from concurrently running
-/// engine tests, since events from the lane and uploader have no space labels.
 #[cfg(feature = "telemetry")]
 fn record() -> Option<Entries> {
     const CHILD: &str = "FIREWEED_TURSO_TELEMETRY_TEST";
@@ -93,7 +86,6 @@ fn engine(dir: &PathBuf, ship: Option<Shipping>) -> Session {
     s
 }
 
-/// The engine behind a session, for its controls.
 fn local(dir: &PathBuf, ship: Option<Shipping>) -> (TursoExecutor, Session) {
     let mut cfg = Config::new(dir);
     cfg.shipping = ship;
@@ -139,7 +131,6 @@ fn enqueue(
     s.blocking_execute("t", "s", &p)
 }
 
-/// Every claimable item's key, by claiming them all.
 fn drain_keys(s: &Session, tag: &str) -> BTreeSet<String> {
     let mut keys = BTreeSet::new();
     for n in 0.. {
@@ -163,8 +154,6 @@ fn keys(prefix: &str, n: usize) -> Vec<String> {
     (0..n).map(|i| format!("{prefix}{i:05}")).collect()
 }
 
-/// A second engine opening a held space is refused; once the holder is
-/// gone, it opens.
 #[test]
 fn second_engine_is_refused_while_the_space_is_held() {
     let dir = scratch("busy");
@@ -179,7 +168,6 @@ fn second_engine_is_refused_while_the_space_is_held() {
     assert_eq!(drain_keys(&b, "d").len(), 3);
 }
 
-/// Tracked commits survive a reopen of the engine's own storage.
 #[test]
 fn tracked_survives_reopen() {
     let dir = scratch("reopen");
@@ -188,7 +176,6 @@ fn tracked_survives_reopen() {
         create(&s);
         let r = enqueue(&s, "e1", keys("k", 50), Some(Durability::Tracked)).unwrap();
         assert_eq!(r.durability, Some(Durability::Tracked));
-        // Without shipping, `durable` (the default) reaches `tracked`.
         let r = enqueue(&s, "e2", keys("j", 1), None).unwrap();
         assert_eq!(r.durability, Some(Durability::Tracked));
     }
@@ -196,8 +183,6 @@ fn tracked_survives_reopen() {
     assert_eq!(drain_keys(&s, "d").len(), 51);
 }
 
-/// `durable` commits survive loss of the local storage. The new owner
-/// restores from the log across several checkpoints and bases.
 #[test]
 fn durable_survives_loss_of_local_storage() {
     let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(scratch("store")));
@@ -218,14 +203,10 @@ fn durable_survives_loss_of_local_storage() {
             assert_eq!(r.durability, Some(level));
             expect.extend(ks);
         }
-        // The last commit was durable, so (prefix property) every commit is
-        // stored. The machine is now lost: its directory is never reused.
     }
     let b = engine(&scratch("b"), Some(shipping(&store, 2)));
     let got = drain_keys(&b, "d");
     assert_eq!(got, expect);
-    // The restored engine checkpoints and ships page deltas against the
-    // image it restored; a later owner restores through them.
     {
         let mut s = shipping(&store, 3);
         s.checkpoint_bytes = 64 << 10;
@@ -241,12 +222,8 @@ fn durable_survives_loss_of_local_storage() {
         more.insert("z00000".into());
         s.ownership = Ownership::All(4);
         let d = engine(&scratch("d"), Some(s));
-        // Everything drained at epoch 2 stays leased; the new items are
-        // pending.
         assert_eq!(drain_keys(&d, "x"), more);
     }
-    // Byte 4 of a log object is its kind: 2 or 4 a full base (in the object
-    // or stored beside the log), 3 or 5 a page delta.
     let kinds: Vec<u8> = store
         .list("fleet/74/73/log/")
         .unwrap()
@@ -260,10 +237,6 @@ fn durable_survives_loss_of_local_storage() {
     assert!(deltas > bases, "bases {bases}, deltas {deltas}");
 }
 
-/// An interrupted restore redoes itself: while the marker stands, an open
-/// whose restore hits a directory in the way of a restored file fails loudly;
-/// and once the way is clear, the marker makes the next open redo the whole
-/// restore from the log even though a stale database file stands in its way.
 #[test]
 fn interrupted_restore_is_redone() {
     let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(scratch("store")));
@@ -277,7 +250,6 @@ fn interrupted_restore_is_redone() {
             expect.extend(ks);
         }
     }
-    // The space opens locally at the next epoch, then goes away.
     let dir = scratch("b");
     let p: Program = from_yaml(
         "request_id: r0\nissued_at: \"2030-01-01T00:00:00Z\"\nstatements:\n  - select: {from: work, where: {eq: [key, k00-00000]}, fields: [id], limit: 1}\n",
@@ -287,13 +259,8 @@ fn interrupted_restore_is_redone() {
         let (_keep, s) = local(&dir, Some(shipping(&store, 2)));
         s.blocking_execute("t", "s", &p).unwrap();
     }
-    // Another restore died mid-flight: its marker stands, the local log is
-    // gone, and a directory blocks the name of the wal. The open fails loudly
-    // instead of half-restoring; the retry reaches the restore the marker
-    // forces, and fails at the blocked name.
     std::fs::remove_file(dir.join("74/73/space.db-log")).unwrap();
     std::fs::write(dir.join("74/73/space.db.restoring"), b"").unwrap();
-    // The wal left over from the last session stands in the way.
     let _ = std::fs::remove_file(dir.join("74/73/space.db-wal"));
     let _ = std::fs::remove_file(dir.join("74/73/space.db-shm"));
     std::fs::create_dir(dir.join("74/73/space.db-wal")).unwrap();
@@ -301,17 +268,12 @@ fn interrupted_restore_is_redone() {
         let (_keep, s) = local(&dir, Some(shipping(&store, 2)));
         assert!(s.blocking_execute("t", "s", &p).is_err());
     }
-    // The way is clear, but a stale database file stands where the restore
-    // belongs. Without the marker the open would keep it; with it, the next
-    // open restores everything from the log again.
     std::fs::remove_dir(dir.join("74/73/space.db-wal")).unwrap();
     std::fs::write(dir.join("74/73/space.db"), b"stale".repeat(1024)).unwrap();
     let (_keep, s) = local(&dir, Some(shipping(&store, 2)));
     assert_eq!(drain_keys(&s, "d"), expect);
 }
 
-/// A clean handover (close, then open at the next epoch elsewhere) keeps
-/// every commit, including tracked ones.
 #[test]
 fn clean_handover_keeps_tracked_commits() {
     let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(scratch("store")));
@@ -319,7 +281,6 @@ fn clean_handover_keeps_tracked_commits() {
         let (a, s) = local(&scratch("a"), Some(shipping(&store, 1)));
         create(&s);
         enqueue(&s, "e1", keys("k", 30), Some(Durability::Tracked)).unwrap();
-        // A claim charges an attempt; the charge moves with the log.
         let p: Program = from_yaml(&format!(
             "request_id: c1\nissued_at: \"{T0}\"\nstatements:\n  - claim: {{from: work, limit: 10, lease: 60s, worker: w}}\n"
         ))
@@ -329,16 +290,11 @@ fn clean_handover_keeps_tracked_commits() {
         a.close().unwrap();
     }
     let mut b = engine(&scratch("b"), Some(shipping(&store, 2)));
-    // 20 pending; the 10 leased are not claimable until their lease ends.
     assert_eq!(drain_keys(&b, "d").len(), 20);
     b.set_now(Some("2030-01-01T00:01:01Z")).unwrap();
-    // Then all 30 leases (10 from `a`, 20 from `b`) have ended.
     assert_eq!(drain_keys(&b, "e").len(), 30);
 }
 
-/// After a higher epoch takes over, the old engine's next upload fails, and
-/// its requests, including one waiting for `durable`, fail as superseded.
-/// The new owner has every durable commit.
 #[test]
 fn higher_epoch_fences_the_old_writer() {
     #[cfg(feature = "telemetry")]
@@ -349,16 +305,13 @@ fn higher_epoch_fences_the_old_writer() {
     let (a, sa) = local(&scratch("a"), Some(shipping(&store, 1)));
     create(&sa);
     enqueue(&sa, "e1", keys("d", 10), Some(Durability::Durable)).unwrap();
-    // The control plane moves the space while `a` still runs.
     let b = engine(&scratch("b"), Some(shipping(&store, 2)));
     enqueue(&b, "e2", keys("n", 5), None).unwrap();
-    // The old writer's next durable commit cannot ship.
     let e = enqueue(&sa, "e3", keys("x", 5), Some(Durability::Durable)).unwrap_err();
     assert!(e == Error::NotOwner && !e.is_retryable(), "{e}");
     assert!(a.is_fenced(&key()));
     let e = enqueue(&sa, "e4", keys("y", 1), None).unwrap_err();
     assert!(e == Error::NotOwner && !e.is_retryable(), "{e}");
-    // Reads are refused too.
     let p: Program = from_yaml(
         "statements:\n  - select: {from: work, where: {eq: [key, d00000]}, fields: [id], limit: 1}\n",
     )
@@ -409,7 +362,6 @@ fn higher_epoch_fences_the_old_writer() {
     assert!(!got.iter().any(|k| k.starts_with('x')));
 }
 
-/// Shipping where the control plane grants each space.
 fn granted(store: &Arc<dyn LogStore>) -> Shipping {
     let mut s = shipping(store, 0);
     s.ownership = Ownership::Granted;
@@ -438,24 +390,19 @@ fn insert(s: &Session, space: &str, id: &str, n: usize) -> Result<Response, Erro
     s.blocking_execute("t", space, &p)
 }
 
-/// A request routed to an engine that wasn't granted the space fails with
-/// `NotOwner` and takes nothing over: the owner keeps writing, durably.
 #[test]
 fn ungranted_request_is_refused_and_takes_nothing_over() {
     let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(scratch("store")));
     let (a, sa) = local(&scratch("a"), Some(granted(&store)));
-    // Not granted yet: even creating the space is refused.
     let schema: Schema = from_yaml("version: 1\nqueues:\n  work: {}\n").unwrap();
     let e = sa
         .blocking_apply_schema("t", "s", &schema, None)
         .unwrap_err();
     assert!(e == Error::NotOwner && e.is_busy(), "{e}");
-    // The space doesn't exist yet; the grant lets `a` create it.
     assert!(!a.acquire(&key(), 1).unwrap());
     create(&sa);
     enqueue(&sa, "e1", keys("a", 3), Some(Durability::Durable)).unwrap();
 
-    // `b` serves the same prefix but holds no grant for the space.
     let (b, sb) = local(&scratch("b"), Some(granted(&store)));
     let e = enqueue(&sb, "e2", keys("b", 1), None).unwrap_err();
     assert!(e == Error::NotOwner && e.is_busy(), "{e}");
@@ -465,16 +412,12 @@ fn ungranted_request_is_refused_and_takes_nothing_over() {
     );
     assert!(b.open_spaces().is_empty());
 
-    // The owner was not fenced and its next durable commit ships.
     assert!(!a.is_fenced(&key()));
     let r = enqueue(&sa, "e3", keys("c", 2), Some(Durability::Durable)).unwrap();
     assert_eq!(r.durability, Some(Durability::Durable));
     assert_eq!(drain_keys(&sa, "d").len(), 5);
 }
 
-/// Releasing one space ships what it committed and closes only that space:
-/// its requests fail with `NotOwner`, its sibling keeps serving, and the
-/// engine granted it next restores every commit, `tracked` ones included.
 #[test]
 fn release_closes_one_space_and_hands_it_over() {
     let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(scratch("store")));
@@ -493,12 +436,9 @@ fn release_closes_one_space_and_hands_it_over() {
     assert!(e == Error::NotOwner && e.is_busy(), "{e}");
     insert(&sa, "s2", "more", 1).unwrap();
 
-    // The control plane grants the space to `b` at the next epoch.
     let (b, sb) = local(&scratch("b"), Some(granted(&store)));
     assert!(b.acquire(&key(), 2).unwrap());
     assert_eq!(drain_keys(&sb, "d").len(), 20);
-    // Granting it back to `a` (at a later epoch) works too, and `a` sees
-    // what `b` wrote once `b` releases it.
     insert(&sb, "s", "from-b", 2).unwrap();
     b.release(&key()).unwrap();
     assert!(a.acquire(&key(), 3).unwrap());
@@ -507,7 +447,6 @@ fn release_closes_one_space_and_hands_it_over() {
     assert_eq!(drain_keys(&sa, "e").len(), 22);
 }
 
-/// An engine opened at an epoch below the log's newest is refused.
 #[test]
 fn lower_epoch_open_is_superseded() {
     let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(scratch("store")));
@@ -519,7 +458,6 @@ fn lower_epoch_open_is_superseded() {
     assert!(e == Error::NotOwner && !e.is_retryable(), "{e}");
 }
 
-/// A store that can be paused, to hold shipping back.
 struct Gate {
     inner: DirLogStore,
     hold: AtomicBool,
@@ -540,11 +478,6 @@ impl LogStore for Gate {
     }
 }
 
-/// While shipping is held, a `durable` request commits and reports
-/// `tracked`, the level it reached; tracked requests go on until the
-/// unshipped bytes pass the limit, then writes are refused as rate limited.
-/// When shipping resumes, everything ships, and a replay of the request
-/// reports `durable`.
 #[test]
 fn held_shipping_reports_tracked_then_backpressure() {
     #[cfg(feature = "telemetry")]
@@ -640,8 +573,6 @@ fn held_shipping_reports_tracked_then_backpressure() {
     );
 }
 
-/// A store with a per-put delay for keys matching a pattern, and a switch
-/// that fails puts to the log's sequence (not the images beside it).
 struct Slow {
     inner: DirLogStore,
     delay: Vec<(String, Duration)>,
@@ -690,10 +621,6 @@ impl LogStore for Slow {
     }
 }
 
-/// Slow puts leave log bytes queued across several checkpoints (the engine
-/// reads them from the local log until it truncates it, then from memory),
-/// and checkpoint images upload beside the log; a later owner restores every
-/// commit through them.
 #[test]
 fn slow_store_across_checkpoints_restores() {
     let slow = Slow::new(
@@ -735,9 +662,6 @@ fn slow_store_across_checkpoints_restores() {
     assert_eq!(drain_keys(&b, "d"), expect);
 }
 
-/// A crash after a checkpoint's image is stored but before the log object
-/// that references it is leaves an unreferenced image; a later owner
-/// restores the commits that did ship and ignores it.
 #[test]
 fn crash_between_image_and_its_reference_loses_nothing_acknowledged() {
     let slow = Slow::new(scratch("store"), vec![]);
@@ -755,7 +679,6 @@ fn crash_between_image_and_its_reference_loses_nothing_acknowledged() {
     let ks = keys("ack-", 2);
     enqueue(&sa, "ack", ks.clone(), Some(Durability::Durable)).unwrap();
     expect.extend(ks);
-    // From here nothing reaches the log; images still do.
     slow.hold_log.store(true, Ordering::SeqCst);
     let images = |n: usize| store.list("fleet/74/73/img/").unwrap().len() >= n;
     let before = store.list("fleet/74/73/img/").unwrap().len();
@@ -778,7 +701,6 @@ fn crash_between_image_and_its_reference_loses_nothing_acknowledged() {
     slow.hold_log.store(false, Ordering::SeqCst);
     let b = engine(&scratch("b"), Some(shipping(&store, 2)));
     let got = drain_keys(&b, "d");
-    // Everything acknowledged durable is there.
     assert!(
         expect.is_subset(&got),
         "missing {:?}",
@@ -786,10 +708,8 @@ fn crash_between_image_and_its_reference_loses_nothing_acknowledged() {
     );
 }
 
-/// One space's slow puts do not hold up another space's durable commits.
 #[test]
 fn a_slow_space_does_not_delay_another() {
-    // The space "slow" is 736c6f77 in hex.
     let slow = Slow::new(
         scratch("store"),
         vec![("736c6f77".into(), Duration::from_millis(600))],
@@ -825,9 +745,6 @@ fn a_slow_space_does_not_delay_another() {
     });
 }
 
-/// A batch insert costs the same number of SQL statements however many rows
-/// it carries, for queues, keyed tables and sequenced tables, and what it
-/// stores reads back as given.
 #[test]
 fn inserts_run_a_constant_number_of_statements() {
     use fireweed_turso::ScanProbe;
@@ -892,8 +809,6 @@ tables:
         );
         (probe.statements() - before, r)
     };
-    // The first program after `apply_schema` also reads the schema document
-    // into the space's cache; warm it so both counts see the cached schema.
     fill("w", 1);
     let (small, _) = fill("s", 3);
     let (big, r) = fill("b", 300);
@@ -906,7 +821,6 @@ tables:
         .map(|e| e["id"].as_i64().unwrap())
         .collect();
     assert_eq!(ids, (5..305).collect::<Vec<_>>());
-    // Existing keys come back as such, in order, with the new ones inserted.
     let r = run(
         "again",
         json!([{"insert": {"into": "work", "rows": [
@@ -919,7 +833,6 @@ tables:
         .map(|e| e["status"].as_str().unwrap())
         .collect();
     assert_eq!(st, ["exists", "inserted", "exists"]);
-    // Values survive the round trip.
     let big_int = 9_007_199_254_740_993_i64;
     run(
         "edge",
@@ -946,8 +859,6 @@ tables:
     assert_eq!(row["f"], 7.5);
 }
 
-/// Rows too wide for one statement's parameters are split across
-/// statements, none lost.
 #[test]
 fn wide_inserts_split_across_statements() {
     let dir = scratch("wide");
@@ -982,11 +893,6 @@ fn wide_inserts_split_across_statements() {
     assert_eq!(r.results[1][0], json!({"c0": 99900, "c39": 99939}));
 }
 
-/// While shipping is held: an unrecorded read returns immediately with no
-/// `durability` (`committed_at_least == false`), a `durable` read waits and
-/// reports `tracked` on timeout then `durable` after shipping resumes, and a
-/// durable batch with a stale item reaches `durable` while reporting `Applied`
-/// and `Stale` separately (ADR-027 D73).
 #[test]
 fn read_only_durability_and_stale_batch_with_shipping() {
     let gate = Arc::new(Gate {
@@ -1006,7 +912,6 @@ fn read_only_durability_and_stale_batch_with_shipping() {
     let ins = enqueue(&sa, "i1", keys("k", 2), Some(Durability::Durable)).unwrap();
     assert!(ins.committed_at_least(Durability::Durable));
 
-    // Hold shipping, make a tracked write (unshipped).
     gate.hold.store(true, Ordering::SeqCst);
     let cl_prog: Program = serde_json::from_value(json!({
         "durability": "tracked",
@@ -1019,7 +924,6 @@ fn read_only_durability_and_stale_batch_with_shipping() {
     let tok0 = cl.results[0][0]["token"].as_str().unwrap().to_owned();
     let id1 = cl.results[0][1]["id"].as_i64().unwrap();
 
-    // Unrecorded read naming no level returns at once with no durability.
     let read_fast: Program = serde_json::from_value(json!({
         "statements": [{"select": {"from": "work", "where": {"in": ["id", [id0, id1]]}, "fields": ["id", "state"], "limit": 5}}]
     }))
@@ -1035,7 +939,6 @@ fn read_only_durability_and_stale_batch_with_shipping() {
     assert!(!rf.committed_at_least(Durability::FireAndForget));
     assert_eq!(rf.results[0].as_array().unwrap().len(), 2);
 
-    // Unrecorded read naming `durable` waits for shipping timeout -> Tracked.
     let read_dur: Program = serde_json::from_value(json!({
         "durability": "durable",
         "statements": [{"select": {"from": "work", "where": {"in": ["id", [id0, id1]]}, "fields": ["id", "state"], "limit": 5}}]
@@ -1045,7 +948,6 @@ fn read_only_durability_and_stale_batch_with_shipping() {
     assert_eq!(rd.durability, Some(Durability::Tracked));
     assert!(!rd.committed_at_least(Durability::Durable));
 
-    // Resume shipping -> durable read succeeds at Durable.
     gate.hold.store(false, Ordering::SeqCst);
     let sh = a.shipper(&key()).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -1056,8 +958,6 @@ fn read_only_durability_and_stale_batch_with_shipping() {
     assert_eq!(rd2.durability, Some(Durability::Durable));
     assert!(rd2.committed_at_least(Durability::Durable));
 
-    // Durable batch with one live item and one stale token commits at Durable
-    // while reporting `Applied` and `Stale` separately.
     let batch_prog: Program = serde_json::from_value(json!({
         "request_id": "rn-mix",
         "issued_at": T0,
@@ -1086,10 +986,86 @@ fn read_only_durability_and_stale_batch_with_shipping() {
     assert_eq!(res[1].status, fireweed_dsl::LeaseStatus::Stale);
 }
 
-/// A `durable` write that timed out at `tracked` replays at `durable` once the
-/// log as of the replay ships (even if a later commit is still held); and a
-/// write whose space is fenced during its wait returns `NotOwner`, after which
-/// resending to the new owner runs or replays cleanly (API-008 §Durability).
+struct Retrying {
+    armed: AtomicBool,
+    inner: DirLogStore,
+    attempts: std::sync::atomic::AtomicUsize,
+    fail_until: usize,
+    release_first: AtomicBool,
+}
+
+impl LogStore for Retrying {
+    fn put_if_absent(&self, key: &str, body: &[u8]) -> Result<bool, String> {
+        if !self.armed.load(Ordering::SeqCst) {
+            return self.inner.put_if_absent(key, body);
+        }
+        let n = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == 1 {
+            while !self.release_first.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        if n <= self.fail_until {
+            return Err("failing".into());
+        }
+        self.inner.put_if_absent(key, body)
+    }
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        self.inner.get(key)
+    }
+    fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
+        self.inner.list(prefix)
+    }
+}
+
+#[test]
+fn a_durable_waiter_arriving_during_failing_puts_is_served_by_a_retry() {
+    let store = Arc::new(Retrying {
+        armed: AtomicBool::new(false),
+        inner: DirLogStore::new(scratch("store")),
+        attempts: std::sync::atomic::AtomicUsize::new(0),
+        fail_until: 3,
+        release_first: AtomicBool::new(false),
+    });
+    let dynstore: Arc<dyn LogStore> = store.clone();
+    let (a, sa) = local(&scratch("a"), Some(shipping(&dynstore, 1)));
+    create(&sa);
+    a.shipper(&key()).unwrap().flush().unwrap();
+    store.armed.store(true, Ordering::SeqCst);
+    enqueue(&sa, "t0", keys("w", 1), Some(Durability::Tracked)).unwrap();
+    let wait_for = |what: &str, ok: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !ok() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    wait_for("the first put is in the store", &|| {
+        store.attempts.load(Ordering::SeqCst) >= 1
+    });
+    let sh = a.shipper(&key()).unwrap();
+    assert!(sh.retry_pauses().is_empty(), "no put has failed yet");
+    let r = std::thread::scope(|sc| {
+        let w = sc.spawn(|| enqueue(&sa, "d1", keys("d", 1), Some(Durability::Durable)));
+        wait_for("the durable waiter is registered", &|| sh.waiters() == 1);
+        assert_eq!(store.attempts.load(Ordering::SeqCst), 1);
+        store.release_first.store(true, Ordering::SeqCst);
+        w.join().unwrap()
+    })
+    .unwrap();
+    assert_eq!(r.durability, Some(Durability::Durable));
+    assert!(
+        store.attempts.load(Ordering::SeqCst) > 3,
+        "the waiter was answered without a retry landing"
+    );
+    assert_eq!(
+        sh.retry_pauses(),
+        vec![Duration::from_millis(10); store.fail_until]
+    );
+    let (captured, shipped) = sh.watermarks();
+    assert!(shipped >= captured, "{shipped} < {captured}");
+}
+
 #[test]
 fn replay_recheck_and_fenced_after_commit() {
     let store_dir = scratch("store");
@@ -1103,13 +1079,11 @@ fn replay_recheck_and_fenced_after_commit() {
     let (a, sa) = local(&scratch("a"), Some(s));
     create(&sa);
 
-    // 1. Write at durable while shipping is held -> commits at Tracked.
     gate.hold.store(true, Ordering::SeqCst);
     let r1 = enqueue(&sa, "e1", keys("k", 2), Some(Durability::Durable)).unwrap();
     assert_eq!(r1.durability, Some(Durability::Tracked));
     assert!(!r1.committed_at_least(Durability::Durable));
 
-    // Resume shipping until e1 ships, then verify replay reaches Durable.
     gate.hold.store(false, Ordering::SeqCst);
     let sh = a.shipper(&key()).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -1120,10 +1094,6 @@ fn replay_recheck_and_fenced_after_commit() {
     assert!(r_replay.replayed);
     assert!(r_replay.committed_at_least(Durability::Durable));
 
-    // 2. Hold shipping on `a`, write e2 (never ships from `a`), then epoch 2
-    //    opens the space directly against the underlying store and writes a
-    //    takeover record. Unholding `a` and writing e3 at durable fences `a`
-    //    with `NotOwner`. Resending to `b`: e1 replays (shipped), e3 runs fresh.
     gate.hold.store(true, Ordering::SeqCst);
     let _ = enqueue(&sa, "e2", keys("m", 1), Some(Durability::Tracked)).unwrap();
     let direct: Arc<dyn LogStore> = Arc::new(DirLogStore::new(store_dir));
@@ -1133,7 +1103,6 @@ fn replay_recheck_and_fenced_after_commit() {
     let err = enqueue(&sa, "e3", keys("z", 1), Some(Durability::Durable)).unwrap_err();
     assert_eq!(err, Error::NotOwner);
 
-    // On the new owner `b`: e1 replays, e3 runs fresh!
     let b_e1 = enqueue(&sb, "e1", keys("k", 2), Some(Durability::Durable)).unwrap();
     assert!(b_e1.replayed);
     assert!(b_e1.committed_at_least(Durability::Durable));
@@ -1142,8 +1111,6 @@ fn replay_recheck_and_fenced_after_commit() {
     assert!(b_e3.committed_at_least(Durability::Durable));
 }
 
-/// A `durable` request wakes the uploader immediately rather than waiting out
-/// a long `interval` (B5).
 #[test]
 fn durable_request_wakes_uploader_before_ship_interval() {
     let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(scratch("store")));
@@ -1152,7 +1119,6 @@ fn durable_request_wakes_uploader_before_ship_interval() {
     s.durable_wait = Duration::from_secs(2);
     let (_a, sa) = local(&scratch("a"), Some(s));
     create(&sa);
-    // Warm up with a tracked write so `last_put` is populated.
     enqueue(&sa, "t0", keys("w", 1), Some(Durability::Tracked)).unwrap();
     let t0 = std::time::Instant::now();
     let r = enqueue(&sa, "d1", keys("d", 1), Some(Durability::Durable)).unwrap();
@@ -1164,9 +1130,6 @@ fn durable_request_wakes_uploader_before_ship_interval() {
     );
 }
 
-/// Background `Passive` checkpoints (at 4 MiB) followed by a generation-cutting
-/// `Truncate` checkpoint keep the local log intact for shipping and restore
-/// every committed row at epoch 2.
 #[test]
 fn passive_and_truncate_checkpoints_restore_cleanly() {
     #[cfg(feature = "telemetry")]
@@ -1175,8 +1138,6 @@ fn passive_and_truncate_checkpoints_restore_cleanly() {
     };
     let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(scratch("store")));
     let mut s = shipping(&store, 1);
-    // Larger than PASSIVE_CHECKPOINT_BYTES (4 MiB) so background Passive
-    // checkpoints run before the Truncate generation cut.
     s.checkpoint_bytes = 5 << 20;
     let (a, sa) = local(&scratch("a"), Some(s));
     create(&sa);
@@ -1192,9 +1153,6 @@ fn passive_and_truncate_checkpoints_restore_cleanly() {
         assert_eq!(checkpoints[0].fields["ok"], Value::Bool(true));
     }
     let mut expected = BTreeSet::new();
-    // Each batch of 500 items with 1 KiB bodies writes ~600 KiB to the log;
-    // 10 batches (~6 MiB) crosses both the 4 MiB Passive and 5 MiB Truncate
-    // thresholds.
     let pad = "p".repeat(1024);
     for b in 0..10 {
         let rows: Vec<_> = (0..500)
@@ -1221,8 +1179,6 @@ fn passive_and_truncate_checkpoints_restore_cleanly() {
         let mut checkpoints = wait_for_events(&events, |seen| {
             seen.iter().any(|e| checkpoint(e, "passive"))
         });
-        // A commit arriving during the passive checkpoint can defer truncate
-        // until the next write, so keep issuing writes until the cut runs.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         for n in 0.. {
             if checkpoints.iter().any(|e| checkpoint(e, "truncate")) {
@@ -1387,8 +1343,6 @@ fn runtime_events_cover_blocking_async_and_sweep_without_user_values() {
     }
 }
 
-/// Mixing a `fire_and_forget` write with a `durable` unrecorded read in one
-/// batch must fsync the commit before reporting `tracked` (or `durable`).
 #[test]
 fn batch_fsync_covers_fire_and_forget_write_with_durable_read() {
     let s = engine(&scratch("batch-fsync"), None);
@@ -1413,7 +1367,6 @@ fn batch_fsync_covers_fire_and_forget_write_with_durable_read() {
         serde_json::from_value(v).unwrap()
     };
 
-    // Solo fire_and_forget write skips fsync.
     let solo = s
         .blocking_execute(
             "t",
@@ -1424,7 +1377,6 @@ fn batch_fsync_covers_fire_and_forget_write_with_durable_read() {
     assert_eq!(solo.durability, Some(Durability::FireAndForget));
     assert_eq!(s.last_sync("t", "s").unwrap(), Some(false));
 
-    // Mixed batch: fire_and_forget write + durable unrecorded read must fsync.
     let out = s
         .blocking_execute_batch(
             "t",
@@ -1444,7 +1396,6 @@ fn batch_fsync_covers_fire_and_forget_write_with_durable_read() {
     assert_eq!(r1.results[0].as_array().unwrap().len(), 1);
     assert_eq!(s.last_sync("t", "s").unwrap(), Some(true));
 
-    // fire_and_forget write + plain unrecorded read skips fsync.
     let out = s
         .blocking_execute_batch(
             "t",
@@ -1462,7 +1413,6 @@ fn batch_fsync_covers_fire_and_forget_write_with_durable_read() {
     assert_eq!(out[1].as_ref().unwrap().durability, None);
     assert_eq!(s.last_sync("t", "s").unwrap(), Some(false));
 
-    // fire_and_forget write + tracked write must fsync.
     let out = s
         .blocking_execute_batch(
             "t",
@@ -1483,7 +1433,6 @@ fn batch_fsync_covers_fire_and_forget_write_with_durable_read() {
     );
     assert_eq!(s.last_sync("t", "s").unwrap(), Some(true));
 
-    // Read-only durable batch skips fsync.
     let out = s
         .blocking_execute_batch("t", "s", &[read_prog("k-mix", Some("durable"))])
         .unwrap();
@@ -1494,8 +1443,6 @@ fn batch_fsync_covers_fire_and_forget_write_with_durable_read() {
     assert_eq!(s.last_sync("t", "s").unwrap(), Some(false));
 }
 
-/// A batch with multiple `durable` programs waits for shipping at most once
-/// and reuses the result; failed durable members trigger no wait.
 #[test]
 fn batch_waits_at_most_once_for_durable_programs() {
     let gate = Arc::new(Gate {
@@ -1532,7 +1479,6 @@ fn batch_waits_at_most_once_for_durable_programs() {
         serde_json::from_value(v).unwrap()
     };
 
-    // Hold shipping: 6 durable items in one batch must wait once (~200ms), not 6 times (>= 1200ms).
     gate.hold.store(true, Ordering::SeqCst);
     let batch = vec![
         write_prog("dw-0", "dw-0", "durable"),
@@ -1570,7 +1516,6 @@ fn batch_waits_at_most_once_for_durable_programs() {
     assert_eq!(out[8].as_ref().unwrap().durability, None);
     assert_eq!(sa.last_sync("t", "s").unwrap(), Some(true));
 
-    // Only failing program asked for durable: no wait should happen.
     let t0 = std::time::Instant::now();
     let out = sa
         .blocking_execute_batch(
@@ -1593,7 +1538,6 @@ fn batch_waits_at_most_once_for_durable_programs() {
         "batch waited {elapsed:?} with no succeeding durable program"
     );
 
-    // Resume shipping: mixed batch reaches Durable with fsync enabled.
     gate.hold.store(false, Ordering::SeqCst);
     let sh = a.shipper(&key()).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -1626,10 +1570,6 @@ fn batch_waits_at_most_once_for_durable_programs() {
     assert_eq!(sa.last_sync("t", "s").unwrap(), Some(true));
 }
 
-/// API-008 §Names: an empty tenant or space id is refused with a typed
-/// `Error::Invalid` by every entry point. The hex of "" is empty and
-/// `PathBuf::join` skips it, so ("", x) and (x, "") would otherwise alias one
-/// directory; refusing the ids up front keeps each space its own files.
 #[test]
 fn empty_ids_are_refused_by_every_entry_point() {
     let dir = scratch("empty-ids");
@@ -1668,17 +1608,12 @@ fn empty_ids_are_refused_by_every_entry_point() {
             Err(Error::Invalid(_))
         ));
     }
-    // No refusal opened or created a space.
     assert!(l.open_spaces().is_empty(), "{:?}", l.open_spaces());
 
-    // The engine still serves a well-formed pair afterwards.
     create(&s);
     assert_eq!(l.open_spaces(), vec![SpaceKey::new("t", "s")]);
 }
 
-/// API-008 §Names: `acquire` and `release` refuse an empty tenant or space
-/// id with `Error::Invalid` too, so no grant or lane is ever recorded under
-/// a key whose "" half would alias another space's storage.
 #[test]
 fn acquire_and_release_refuse_empty_ids() {
     let dir = scratch("acquire-release-empty");
@@ -1694,7 +1629,6 @@ fn acquire_and_release_refuse_empty_ids() {
             "release {tenant:?}/{space:?}"
         );
     }
-    // No refusal granted or opened a space.
     assert!(l.open_spaces().is_empty(), "{:?}", l.open_spaces());
 }
 

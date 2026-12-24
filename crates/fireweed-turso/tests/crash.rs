@@ -1,12 +1,3 @@
-//! Subprocess `SIGKILL` crash tests and torn-log recovery checks for
-//! `fireweed-turso` (ADR-027 §Durability, Turso plan DUR-4, bead
-//! `fireweed-2219c58f`).
-//!
-//! Each crash scenario spawns this test binary as a child process with
-//! `FIREWEED_CRASH_CHILD` set, waits for the child to reach a precise fault
-//! point (printed on stdout), kills it with `SIGKILL`, and then reopens or
-//! restores the space in the parent process to verify durability and atomicity.
-
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -86,8 +77,6 @@ fn sigkill(pid: u32) {
     assert!(status.success(), "kill -9 {pid} failed");
 }
 
-/// Spawns `test_name` in a child process with `FIREWEED_CRASH_CHILD=1`, waits
-/// until it prints `signal_line`, sends `SIGKILL`, and reaps the child.
 fn run_child_and_sigkill(test_name: &str, db_dir: &Path, store_dir: &Path, signal_line: &str) {
     let exe = std::env::current_exe().expect("current_exe");
     let mut child = Command::new(exe)
@@ -122,9 +111,6 @@ fn run_child_and_sigkill(test_name: &str, db_dir: &Path, store_dir: &Path, signa
     );
 }
 
-/// A `LogStore` wrapper that triggers a signal once a put matching a predicate
-/// is observed (either before storing or right after storing an out-of-band
-/// image) and pauses so the parent can deliver `SIGKILL` mid-operation.
 struct FaultStore {
     inner: DirLogStore,
     trigger: Box<dyn Fn(&str) -> bool + Send + Sync>,
@@ -172,9 +158,6 @@ impl LogStore for FaultStore {
     }
 }
 
-/// (a) `SIGKILL` immediately after a local `Tracked` commit before the caller
-/// observes the ack: reopening the local directory recovers every committed
-/// row whole and replays the `request_id` without duplicating items.
 #[test]
 fn sigkill_after_tracked_commit_before_ack() {
     if std::env::var_os("FIREWEED_CRASH_CHILD").is_some() {
@@ -199,7 +182,6 @@ fn sigkill_after_tracked_commit_before_ack() {
             )
             .unwrap();
         assert_eq!(r2.durability, Some(Durability::Tracked));
-        // Signal after local fsync commit, before returning ack to caller; pause for SIGKILL.
         println!("READY_AFTER_TRACKED_COMMIT");
         std::thread::sleep(Duration::from_secs(60));
         return;
@@ -218,7 +200,6 @@ fn sigkill_after_tracked_commit_before_ack() {
     let mut s = eng.session();
     s.set_now(Some(T0)).unwrap();
 
-    // Resending b2 replays the committed receipt instead of inserting again.
     let replay = s
         .blocking_execute(
             "t",
@@ -236,10 +217,6 @@ fn sigkill_after_tracked_commit_before_ack() {
     let _ = std::fs::remove_dir_all(&store_dir);
 }
 
-/// (b) `SIGKILL` mid-upload (after an earlier `Durable` batch committed and
-/// while a second unacknowledged batch is stalled in a log PUT): restoring at
-/// epoch 2 from object storage alone recovers every acknowledged `Durable`
-/// commit whole and no partial unacknowledged write.
 #[test]
 fn sigkill_mid_upload_recovers_acknowledged_durable_commits() {
     if std::env::var_os("FIREWEED_CRASH_CHILD").is_some() {
@@ -264,7 +241,6 @@ fn sigkill_mid_upload_recovers_acknowledged_durable_commits() {
         s.set_now(Some(T0)).unwrap();
         s.blocking_apply_schema("t", "s", &schema(), None).unwrap();
 
-        // Batch 1 is acknowledged Durable.
         let r1 = s
             .blocking_execute(
                 "t",
@@ -274,7 +250,6 @@ fn sigkill_mid_upload_recovers_acknowledged_durable_commits() {
             .unwrap();
         assert_eq!(r1.durability, Some(Durability::Durable));
 
-        // Arm the fault store so the next log PUT pauses mid-upload for SIGKILL.
         arm.store(true, Ordering::SeqCst);
         let _ = s.blocking_execute(
             "t",
@@ -293,7 +268,6 @@ fn sigkill_mid_upload_recovers_acknowledged_durable_commits() {
         "READY_MID_UPLOAD",
     );
 
-    // Restore on a brand-new local directory at epoch 2 (simulating local disk loss).
     let fresh_dir = scratch("upload-restore");
     let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(&store_dir));
     let mut sh = Shipping::new(store, "crash", Ownership::Granted);
@@ -313,10 +287,6 @@ fn sigkill_mid_upload_recovers_acknowledged_durable_commits() {
     let _ = std::fs::remove_dir_all(&fresh_dir);
 }
 
-/// (c) `SIGKILL` during a checkpoint image upload (right after the `/img/`
-/// side object is written, before its `BaseRef`/`DeltaRef` log object ships):
-/// restoring at epoch 2 ignores the unreferenced image and recovers every
-/// acknowledged `Durable` batch whole.
 #[test]
 fn sigkill_mid_checkpoint_image_upload_restores_cleanly() {
     if std::env::var_os("FIREWEED_CRASH_CHILD").is_some() {
@@ -326,8 +296,6 @@ fn sigkill_mid_checkpoint_image_upload_restores_cleanly() {
         let img_clone = img_count.clone();
         let store: Arc<dyn LogStore> = Arc::new(FaultStore {
             inner: DirLogStore::new(&store_dir),
-            // Let the initial base image succeed, then pause right after the
-            // second checkpoint's `/img/` PUT lands (before its Ref ships).
             trigger: Box::new(move |k| {
                 k.contains("/img/") && img_clone.fetch_add(1, Ordering::SeqCst) == 1
             }),
@@ -346,7 +314,6 @@ fn sigkill_mid_checkpoint_image_upload_restores_cleanly() {
         s.set_now(Some(T0)).unwrap();
         s.blocking_apply_schema("t", "s", &schema(), None).unwrap();
 
-        // First durable batch is guaranteed shipped before checkpoint 2 triggers.
         let r0 = s
             .blocking_execute(
                 "t",
@@ -356,7 +323,6 @@ fn sigkill_mid_checkpoint_image_upload_restores_cleanly() {
             .unwrap();
         assert_eq!(r0.durability, Some(Durability::Durable));
 
-        // Subsequent tracked writes cross checkpoint_bytes and trigger image #2.
         for b in 1..=20 {
             let _ = s.blocking_execute(
                 "t",
@@ -392,8 +358,6 @@ fn sigkill_mid_checkpoint_image_upload_restores_cleanly() {
     let mut s = eng.session();
     s.set_now(Some(T0)).unwrap();
 
-    // Every acknowledged durable item from c0 is present; any c1..c20 batch that
-    // made it into the log before SIGKILL must be present whole (all 40 or 0).
     let got = drain_keys(&s, "recover");
     for k in keys("c0-", 20) {
         assert!(got.contains(&k), "missing durable key {k}");
@@ -412,9 +376,6 @@ fn sigkill_mid_checkpoint_image_upload_restores_cleanly() {
     let _ = std::fs::remove_dir_all(&fresh_dir);
 }
 
-/// (d) A torn or corrupted log object (truncated header, bad magic, or
-/// non-contiguous frames gap) is refused cleanly on restore rather than
-/// silently recovering partial data.
 #[test]
 fn torn_log_object_is_refused_on_restore() {
     let store_dir = scratch("torn-store");
@@ -469,7 +430,6 @@ fn torn_log_object_is_refused_on_restore() {
     let last_path = log_paths.last().unwrap().clone();
     let original = std::fs::read(&last_path).unwrap();
 
-    // Case 1: Torn object truncated below the 29-byte header.
     std::fs::write(&last_path, &original[..10]).unwrap();
     let try_restore = |tag: &str| {
         let fresh = scratch(tag);
@@ -488,7 +448,6 @@ fn torn_log_object_is_refused_on_restore() {
         "expected refusal on truncated log object, got {err:?}"
     );
 
-    // Case 2: Corrupted magic bytes.
     let mut bad_magic = original.clone();
     bad_magic[0] ^= 0xff;
     std::fs::write(&last_path, &bad_magic).unwrap();
@@ -498,7 +457,6 @@ fn torn_log_object_is_refused_on_restore() {
         "expected refusal on corrupted magic, got {err:?}"
     );
 
-    // Case 3: Non-contiguous frame offset gap (corrupt `start` u64 at bytes 21..29).
     let mut bad_offset = original.clone();
     if bad_offset.len() >= 29 && bad_offset[4] == 1 {
         let bumped = u64::from_le_bytes(bad_offset[21..29].try_into().unwrap()) + 128;
@@ -511,7 +469,6 @@ fn torn_log_object_is_refused_on_restore() {
         );
     }
 
-    // Restore original bytes -> epoch 2 takeover succeeds cleanly.
     std::fs::write(&last_path, &original).unwrap();
     let fresh = scratch("torn-ok");
     let mut sh = Shipping::new(store, "torn", Ownership::Granted);

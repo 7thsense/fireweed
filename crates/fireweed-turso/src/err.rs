@@ -1,7 +1,3 @@
-//! The engine's own failures, and how they reach a caller of the DSL
-//! functions: a space this engine doesn't hold is `NotOwner`, and shipping
-//! that is behind is `RetryLater`.
-
 use fireweed_dsl::Error;
 
 pub type DurabilityLevel = fireweed_dsl::Durability;

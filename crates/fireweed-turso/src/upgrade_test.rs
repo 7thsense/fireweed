@@ -1,6 +1,3 @@
-//! A space made by an earlier release (a `claim_at` column under full claim
-//! and `finished_at` indexes) gets the current indexes when it is opened.
-
 use std::path::{Path, PathBuf};
 
 use fireweed_dsl::{Program, Schema, from_yaml};
@@ -96,7 +93,6 @@ fn an_old_layout_space_is_upgraded_on_open() {
         indexes(&path),
         ["q_work_done", "q_work_due", "q_work_key", "q_work_state"]
     );
-    // Make it an old space: the old column and indexes, and no new ones.
     {
         let mut db = Db::open(
             &path,
@@ -123,7 +119,6 @@ fn an_old_layout_space_is_upgraded_on_open() {
     );
     {
         let s = open(&dir);
-        // Opening upgrades; the rest of the queue is still claimable, in order.
         assert_eq!(claim(&s, "c2", 10), ["k2", "k3", "k4"]);
         run(
             &s,
@@ -136,7 +131,6 @@ fn an_old_layout_space_is_upgraded_on_open() {
         indexes(&path),
         ["q_work_done", "q_work_due", "q_work_key", "q_work_state"]
     );
-    // A second open leaves the upgraded layout alone.
     let s = open(&dir);
     assert!(claim(&s, "c4", 10).is_empty());
 }
