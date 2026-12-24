@@ -2018,11 +2018,9 @@ impl<'a> LowerCtx<'a> {
     }
 }
 
-/// Per-invocation options of [`lower_action_doc_inner`].
 #[derive(Clone, Copy)]
 struct LowerOptions<'a> {
     durability: Option<Durability>,
-    /// The typed leased policy of each effect, by index; empty for none.
     leased: &'a [Option<EffectLeased>],
 }
 
@@ -2381,8 +2379,6 @@ fn leased_on_table(path: &str) -> Error {
 #[derive(Clone, Debug, PartialEq)]
 pub enum FireweedEffect {
     Portable(ir::ActionEffect),
-    /// A portable `set` or `delete` carrying the typed `leased` policy of the
-    /// `fireweed.actions` extension on that effect.
     PortableLeased(ir::ActionEffect, EffectLeased),
     Claim(Claim),
     Settle(Settle),

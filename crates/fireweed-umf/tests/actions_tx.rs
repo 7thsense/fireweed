@@ -1417,8 +1417,6 @@ fn claim_effect_json_uses_queue_not_from() {
     );
 }
 
-// ------------------------------------------------------------- queue_policy
-
 fn refuses_queue_policy(backend: &mut dyn TxBackend) {
     let records = json!({
         "entries": {"key": ["id"], "fields": {"id": "text", "week": "text"}}
@@ -1565,8 +1563,6 @@ fn postgres_refuses_queue_policy() {
     refuses_queue_policy(&mut PgBackend::require());
 }
 
-// ------------------------------------------------------------ leased policy
-
 fn queue_schema() -> fireweed_dsl::Schema {
     let field = |ty, index| FieldDecl {
         ty,
@@ -1645,7 +1641,6 @@ fn typed_leased_changes_the_lowered_statement() {
         fireweed_dsl::DeleteLeasedPolicy::Skip
     );
 
-    // The typed form survives a program round trip.
     let program = FireweedActionProgram::from_json(&json!({"id": "p", "effects": [
         with_policy(&delete, policy("skip"))
     ]}))
@@ -1663,7 +1658,6 @@ fn portable_delete_on_a_queue_must_state_leased() {
         lower_effect(&schema, &delete).expect_err("refused"),
         vec!["QUEUE_POLICY_REQUIRED"]
     );
-    // Through lower_action as well.
     let inputs = serde_json::Map::new();
     let invocation = fireweed_umf::actions::Invocation {
         caller_key: "k",
