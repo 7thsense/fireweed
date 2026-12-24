@@ -81,10 +81,8 @@ pub struct Run<'a> {
 
 const MAX_PARAMS: usize = 32_766;
 
-/// Rows a sweep deletes or writes back per statement and transaction.
 pub const SWEEP_CHUNK: i64 = 1_000;
 
-/// A place in a multi-row `INSERT ... VALUES` tuple.
 enum Piece {
     Row(usize),
     Sql(&'static str),
@@ -1653,8 +1651,6 @@ impl Run<'_> {
 }
 
 impl Run<'_> {
-    /// Writes back up to `limit` of the queue's expired leases. Returns how
-    /// many it wrote.
     pub fn sweep_leases(&mut self, queue: &str, limit: i64) -> Result<u64> {
         let schema = self.schema;
         let Some(decl) = schema.queues.get(queue) else {
@@ -1697,8 +1693,6 @@ impl Run<'_> {
         Ok(ids.len() as u64)
     }
 
-    /// Deletes up to `limit` of the queue's items finished past retention.
-    /// Returns how many it deleted.
     pub fn sweep_finished(&mut self, queue: &str, limit: i64) -> Result<u64> {
         let schema = self.schema;
         let Some(decl) = schema.queues.get(queue) else {
@@ -1729,8 +1723,6 @@ impl Run<'_> {
         Ok(gone)
     }
 
-    /// Deletes up to `limit` expired rows of the table. Returns how many it
-    /// deleted.
     pub fn sweep_expired(&mut self, table: &str, limit: i64) -> Result<u64> {
         let schema = self.schema;
         let Some(decl) = schema.tables.get(table) else {
@@ -1759,10 +1751,6 @@ impl Run<'_> {
         self.delete_rows(&ob, &ids)
     }
 
-    /// Request records go once the space's horizon passes their issue
-    /// time. The horizon only moves forward, and a request issued before
-    /// it is refused, so no request runs twice (ADR-027 D61). Deletes up to
-    /// `limit` records and returns how many.
     pub fn sweep_requests(&mut self, limit: i64, request_retention_ms: i64) -> Result<u64> {
         let h = self.now - request_retention_ms.saturating_mul(1000);
         self.db.exec(

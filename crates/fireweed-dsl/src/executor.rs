@@ -45,9 +45,6 @@ pub trait Executor: Send + Sync {
         programs: &'a [Program],
     ) -> BoxFuture<'a, Result<Vec<Result<Response>>>>;
 
-    /// Writes back expired leases and deletes what retention expired, at
-    /// most `batch.min(check::MAX_SWEEP_BATCH)` rows per object; a larger batch
-    /// reports the number done so callers can sweep again.
     fn sweep<'a>(
         &'a self,
         tenant: &'a str,

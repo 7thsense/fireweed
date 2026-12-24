@@ -956,12 +956,6 @@ impl Session {
         })
     }
 
-    /// Writes back time-driven state and deletes what retention has
-    /// expired, at most `batch.min(MAX_SWEEP_BATCH)` rows per object
-    /// (API-008 §Time); a larger batch reports the number done so callers can
-    /// sweep again. Each object is worked in chunks of [`run::SWEEP_CHUNK`]
-    /// rows, one transaction per chunk, so no statement nears the statement
-    /// timeout. Blocks the calling thread.
     pub fn blocking_sweep(&self, tenant: &str, space: &str, batch: u32) -> Result<Swept> {
         check::space_ids(tenant, space)?;
         let batch = i64::from(batch.min(check::MAX_SWEEP_BATCH));
@@ -985,7 +979,6 @@ impl Session {
             let mut left = batch;
             loop {
                 let limit = left.min(run::SWEEP_CHUNK);
-                // The requests step always runs once, to move the horizon.
                 if limit == 0 && step != Sweep::Requests {
                     break;
                 }
@@ -1115,7 +1108,6 @@ fn asked_durability(p: &Program) -> Option<Durability> {
     }
 }
 
-/// One kind of sweep work on one object.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Sweep {
     Leases,
@@ -1124,7 +1116,6 @@ enum Sweep {
     Requests,
 }
 
-/// The space's schema and request horizon.
 fn load_schema(db: &mut Db) -> Result<(Schema, Option<i64>)> {
     let row = db
         .query_opt("SELECT schema_doc, horizon FROM fw_space", &[])?
