@@ -267,7 +267,7 @@
             },
             {
               "label": "Workspace Version",
-              "value": "0.45.0 (Rust 1.99.0, edition 2024)"
+              "value": "0.46.0 (Rust 1.99.0, edition 2024)"
             }
           ],
           "artifacts": [
@@ -289,7 +289,7 @@
           "role": "own",
           "provider": "rust",
           "status": "built",
-          "statusLabel": "v0.45.0 Published Crate (No I/O)",
+          "statusLabel": "v0.46.0 Published Crate (No I/O)",
           "beside": [
             "fireweed-umf-bridge"
           ],
@@ -342,7 +342,7 @@
           "role": "own",
           "provider": "rust",
           "status": "built",
-          "statusLabel": "v0.45.0 Published Crate",
+          "statusLabel": "v0.46.0 Published Crate",
           "beside": [
             "fireweed-umf-bridge"
           ],
@@ -388,7 +388,7 @@
           "role": "own",
           "provider": "rust",
           "status": "built",
-          "statusLabel": "v0.45.0 Published Crate (open_with_clock)",
+          "statusLabel": "v0.46.0 Published Crate (open_with_clock)",
           "beside": [
             "fireweed-facade"
           ],
@@ -494,7 +494,7 @@
           "role": "store",
           "provider": "postgres",
           "status": "built",
-          "statusLabel": "Production Executor (v0.45.0)",
+          "statusLabel": "Production Executor (v0.46.0)",
           "beside": [
             "turso-s3-store"
           ],
@@ -548,7 +548,7 @@
           "role": "store",
           "provider": "s3",
           "status": "built",
-          "statusLabel": "Local + S3 Executor (v0.45.0)",
+          "statusLabel": "Local + S3 Executor (v0.46.0)",
           "beside": [
             "pg-executor-store"
           ],
