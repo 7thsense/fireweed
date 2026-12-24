@@ -3,16 +3,18 @@
 # Normative specification: docs/helix/02-design/contracts/API-008-data-plane-dsl.md.
 
 version: v1
-revision_date: "v0.43.0"
+revision_date: "v0.46.0"
 pending_note: >
-  Implemented across fireweed-dsl, fireweed-postgres, fireweed-turso, and
-  fireweed-umf through v0.43.0 (see CHANGELOG.md): keyed tables may declare a
-  user field named id (stored as f_id, shadowing the internal row id in DSL
-  expressions); stepped update/delete supports step_by: id | key and returns
-  last_key; Update.patches generalizes JSON patching to any declared json
-  column on keyed tables and queues; and fireweed-umf qualifies the seven
-  portable umf.actions.* profiles, lowering them to API-008 programs through
-  fireweed_umf::actions (ADR-028, API-010).
+  Implemented across fireweed, fireweed-dsl, fireweed-postgres, fireweed-turso,
+  and fireweed-umf through v0.46.0 (see CHANGELOG.md): keyed tables may declare
+  a user field named id (stored as f_id, shadowing internal row id); stepped
+  update/delete supports step_by: id | key returning last_key; Update.patches
+  generalizes JSON patching to any declared json column; insert supports
+  on_conflict: merge with CAP_MERGE_RULES; fireweed::open_with_clock injects a
+  shared per-transaction Clock; default-off telemetry emits anonymous
+  fireweed::runtime tracing events; and fireweed-umf qualifies all seven
+  portable umf.actions.* profiles plus FireweedActionProgram (ADR-028, API-010),
+  with strict 0..=u32::MAX limit validation and outbox staging.
 
 types:
   - name: text
@@ -414,6 +416,38 @@ statements:
     result_rust: "StatementResult::Rows(Vec<BTreeMap<String, Value>>)"
     rejections: []
 
+  - name: page
+    categories: [read]
+    writes: false
+    signature: "page: {from, where?, fields, order_by, after?, limit}"
+    summary: Keyset page of rows after a key tuple in a total order (order_by, then id); page cost does not grow with depth. No offset.
+    example_slug: indexed-count
+    example_title: Count by state and field
+    tags: [query, page, seek, order_by, index]
+    yaml: |
+      - page:
+          from: sends
+          fields: [id, step]
+          order_by: [{field: step}]
+          after: [2, 41]
+          limit: 100
+    fields:
+      - {name: from, type: name, req: required, desc: Target queue or table name.}
+      - {name: where, type: pred, req: optional, desc: Bound by the index rule; equalities on leading index columns fix the index prefix.}
+      - {name: fields, type: "list<name>", req: required, desc: Columns to return; must include every order key column.}
+      - {name: order_by, type: "list<{field, desc?}>", req: required, desc: One direction for every field; the row id is appended as the unique tiebreak.}
+      - {name: after, type: "list<value>", req: optional, desc: Key tuple of the last row of the previous page; omit for the first page.}
+      - {name: limit, type: int, req: "1..10000", desc: Maximum rows returned (required).}
+    rules:
+      - An order no stored index serves as an ordered seek is refused with unservable_order; the executor emits only an index-ordered keyset statement, and the database planner chooses its plan.
+      - The revision is that of the objects the page reads (its table, and any object its where looks into, summed) is a counter per queue and table that each committing transaction which writes the object advances once, last, visible only at its commit; a PostgreSQL page reads it and its rows in one REPEATABLE READ snapshot. Compare it across pages. It is not tied to a query or a position. It moves for any committed write statement to the paged object, including an update of a non-order field and one that matches no row, and for nothing else; writes to objects the page does not read leave it alone, but queue claims, settles and other queue writes do move it for a page that reads that queue.
+      - A page in a writing transaction reports the pending revision (the committed one plus one for each object it reads that the transaction wrote); a write to an object after a page that read its pending revision is invalid.
+      - A where that reads now, a queue's state, or a lookup into an expiring table is invalid in a page, because the rows would change with the clock and the revision would not.
+      - An order is judged first for every shape of a page, so an order no index serves is unservable_order whatever else is wrong. A where with no access term is invalid even with an order index.
+    result_wire: "{rows: [{col: val, ...}], revision: N}"
+    result_rust: "StatementResult::Page { rows, revision }"
+    rejections: []
+
   - name: read
     categories: [read]
     writes: false
@@ -511,6 +545,7 @@ rejections:
 
 errors:
   - {code: invalid, retryable: "No", classifier: "—", meaning: "Schema or program validation failed (grammar, type, index rule, limit, or issued_at >5m ahead)."}
+  - {code: unservable_order, retryable: "No", classifier: "—", meaning: "A page order no stored index serves as an ordered seek."}
   - {code: space_not_found, retryable: "No", classifier: "—", meaning: "Target space has no applied schema."}
   - {code: schema_conflict, retryable: "No", classifier: "—", meaning: "apply_schema expected version did not match stored version."}
   - {code: request_id_conflict, retryable: "No", classifier: "—", meaning: "request_id already exists with a different program fingerprint."}
@@ -542,3 +577,29 @@ telemetry:
     - {name: shipping_backlog, level: DEBUG, backend: turso, fields: "unshipped_bytes: u64; max_unshipped_bytes: u64; change: captured | stored", boundary: "After a nonzero byte change and lock release; samples can arrive out of order."}
     - {name: checkpoint_finished, level: DEBUG, backend: turso, fields: "mode: passive | truncate; elapsed_us: u64; ok: bool", boundary: "Full checkpoint sequence on success or error; shipped truncate includes capture and image queueing, with asynchronous upload."}
     - {name: ownership_fenced, level: WARN, backend: turso, fields: "reason: newer_owner", boundary: "Once after a conflicting upload fences the writer, notifies waiters and releases the lock."}
+
+umf_profiles:
+  - {profile: "umf.actions.tx/2", contract: "CONTRACT-911", mechanism: "Program.request_id + issued_at (SHA-256), +5m future-skew check, RequestIdConflict, monotonic horizon + RequestExpired, recorded rejection replay, Expect.on_unmet: Report"}
+  - {profile: "umf.actions.sets/1", contract: "CONTRACT-912", mechanism: "Indexed where predicates, Update/Delete with step_by: key, key-order cursor past last_key, limit 1..=1000 enforced by validate_sets_effect"}
+  - {profile: "umf.actions.emit/1", contract: "CONTRACT-913", mechanism: "Statement::Insert into OUTBOX_TABLE (\"outbox\") keyed by derive_emit_message_id(caller_key, ordinal), rolled back atomically with writes on rejection"}
+  - {profile: "umf.actions.insert/1", contract: "CONTRACT-914", mechanism: "Statement::Insert with on_conflict: reject | skip | update | merge"}
+  - {profile: "umf.actions.read/1", contract: "CONTRACT-915", mechanism: "Statement::Select, versioned Statement::Read, and indexed Pred::Exists semi-join lookups"}
+  - {profile: "umf.actions.patch/1", contract: "CONTRACT-916", mechanism: "Statement::Update with Update.patches (set, remove, append + keep_last, replace) on declared json fields"}
+  - {profile: "umf.actions.merge/1", contract: "CONTRACT-917", mechanism: "Table field MergeRule (add_only, non_decreasing), OnConflict::Merge, override_merge, merge_violation, CAP_MERGE_RULES"}
+
+umf_capabilities:
+  - {capability: "isolation", postgres: "ReadCommitted", turso: "Serializable (single local writer per space)"}
+  - {capability: "evaluation", postgres: "InDatabase", turso: "InDatabase"}
+  - {capability: "predicate_protection", postgres: "MatchedRows", turso: "Predicate"}
+  - {capability: "profiles", postgres: "All 7 portable umf.actions.* profiles", turso: "All 7 portable umf.actions.* profiles"}
+  - {capability: "capabilities", postgres: "transactional_emit, on_limit_step, merge_rules", turso: "transactional_emit, on_limit_step, merge_rules"}
+  - {capability: "future_skew_ms", postgres: "300000 (5 minutes)", turso: "300000 (5 minutes)"}
+  - {capability: "supports_step", postgres: "true", turso: "true"}
+
+umf_functions:
+  - {fn: "schema_from_record_decls(records, reads, indexed_fields, retention_ms, include_outbox)", desc: "Compiles typed RecordDecl (merge rules, user id -> f_id) and ReadDecl into an API-008 Schema with optional outbox table (JSON wrappers: schema_from_records_with_reads, schema_from_records)."}
+  - {fn: "action_requirements(doc) / action_requirements_for_docs(...)", desc: "Derives umf.actions.tx/2 ActionRequirements from JSON or typed ActionDoc inputs."}
+  - {fn: "check_admission(capabilities, requirements)", desc: "Delegates to umf_codegen::actions::tx_v2::check_executor_admission; refuses Serializable/Predicate on PG and ExternalSnapshot on both."}
+  - {fn: "lower_action_doc(schema, action, invoke)", desc: "Lowers typed ActionDoc + InvokeRequest directly into one API-008 Program (JSON wrapper lower_action enforces 0..=u32::MAX limits on bounded set/delete)."}
+  - {fn: "lower_fireweed_action(schema, program, invoke)", desc: "Lowers FireweedActionProgram combining portable umf.actions.* effects (FireweedEffect::Portable) with Fireweed queue effects (claim, settle, renew, pause, resume) and Durability."}
+  - {fn: "decode_action_response(lowering, response)", desc: "Decodes executor Response into ActionOutcome (committed/rejected, replayed, per-effect StepOutcome from last_key, emitted_message_ids, met reports, rows)."}

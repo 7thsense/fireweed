@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Stage the Pages tree and serve it locally for Playwright / manual checks.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT="${1:-${ROOT}/target/site-pages}"

@@ -1,6 +1,3 @@
-//! The checker on its own, with no database: each rule's refusal, by its
-//! message, and the forms just inside each rule.
-
 use fireweed_dsl::check::{self, RStatement, Resolved};
 use fireweed_dsl::{Error, Program, Schema, from_yaml};
 use serde_json::{Value, json};
@@ -51,7 +48,6 @@ fn schema() -> Schema {
     from_yaml(SCHEMA).unwrap()
 }
 
-/// A program of one statement, with a request id.
 fn program(statement: &str) -> Program {
     from_yaml(&format!(
         "request_id: r\nissued_at: 2030-01-01T00:00:00Z\nparams: {{s: x, n: 1, list: [a, b], t: \"2030-01-01T01:00:00+01:00\"}}\nstatements:\n  - {statement}\n"
@@ -68,7 +64,6 @@ fn accept(statement: &str) -> RStatement {
     r.statements.remove(0)
 }
 
-/// Each case is refused with a message containing its second part.
 #[track_caller]
 fn refused<T: std::fmt::Debug>(cases: &[(&str, &str)], check: impl Fn(&str) -> Result<T, Error>) {
     let wrong: Vec<String> = cases
@@ -81,12 +76,9 @@ fn refused<T: std::fmt::Debug>(cases: &[(&str, &str)], check: impl Fn(&str) -> R
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// A select over `work` with this `where`.
 fn filtered(pred: &str) -> String {
     format!("select: {{from: work, where: {pred}, fields: [id], limit: 1}}")
 }
-
-// ------------------------------------------------------------------ schemas
 
 #[test]
 fn schemas_that_break_a_rule_are_refused() {
@@ -172,7 +164,6 @@ fn schemas_that_break_a_rule_are_refused() {
 
 #[test]
 fn a_schema_change_only_adds() {
-    // Each change is an edit of SCHEMA's text with the version raised.
     let change = |from: &str, to: &str| {
         assert!(SCHEMA.contains(from), "{from}");
         let new = SCHEMA
@@ -255,8 +246,6 @@ fn a_schema_change_only_adds() {
     }
 }
 
-// ----------------------------------------------------------------- programs
-
 #[test]
 fn a_program_has_a_request_and_a_bounded_size() {
     let s = schema();
@@ -291,7 +280,6 @@ fn a_program_has_a_request_and_a_bounded_size() {
                 &format!("{{issued_at: 2030-01-01, statements: [{read}]}}"),
                 "issued_at \"2030-01-01\" is not an RFC 3339 time",
             ),
-            // Errors name the statement, counting from 0.
             (
                 &format!(
                     "{{statements: [{read}, {{select: {{from: nope, fields: [id], limit: 1}}}}]}}"
@@ -306,7 +294,6 @@ fn a_program_has_a_request_and_a_bounded_size() {
         |doc| check::resolve(&s, &from_yaml(doc)?),
     );
     check::resolve(&s, &from_yaml(&many(read, 64)).unwrap()).unwrap();
-    // After a sequenced insert, another one and a read are fine.
     let p = format!(
         "{{request_id: r, issued_at: 2030-01-01T00:00:00Z, statements: [{i}, {i}, {read}]}}",
         i = "{insert: {into: log, rows: [{n: 1}]}}"
@@ -327,8 +314,6 @@ fn a_request_carries_its_issued_at_and_fingerprint() {
     let utc = at("1970-01-01T00:00:01Z").unwrap();
     assert_eq!(utc.issued_at, Some(1_000_000));
     assert_eq!(utc, at("1970-01-01T00:00:01Z").unwrap());
-    // The fingerprint is of the program as sent, so a retry resends it
-    // unchanged (API-008 §Transactions).
     let offset = at("1970-01-01T01:00:01+01:00").unwrap();
     assert_eq!(offset.issued_at, utc.issued_at);
     assert_ne!(offset.fingerprint, utc.fingerprint);
@@ -338,8 +323,6 @@ fn a_request_carries_its_issued_at_and_fingerprint() {
     let p = from_yaml("{statements: []}").unwrap();
     assert_eq!(check::request(&p).unwrap().issued_at, None);
 }
-
-// ------------------------------------------------- operands and predicates
 
 #[test]
 fn operands_and_predicates_are_checked() {
@@ -413,7 +396,6 @@ fn operands_and_predicates_are_checked() {
         ),
     ];
     refused(&cases, |pred| resolve(&filtered(pred)));
-    // A path reads a queue item's body; a table has none.
     refused(
         &[(
             "select: {from: slots, where: {eq: [{path: /a, type: int}, 1]}, fields: [id], limit: 1}",
@@ -466,7 +448,6 @@ fn literals_have_their_fields_type() {
     }
 }
 
-/// Every timestamp a program can carry reaches the executor in one form.
 #[test]
 fn timestamps_resolve_to_utc() {
     let utc = "2030-01-01T00:00:00.123456+00:00";
@@ -490,7 +471,6 @@ fn timestamps_resolve_to_utc() {
         let r = format!("{:?}", accept(&st));
         assert!(r.contains(utc) && !r.contains("01:00:00.1"), "{st}\n{r}");
     }
-    // A param too. Text that looks like a time stays as written.
     let r = format!(
         "{:?}",
         accept("insert: {into: work, rows: [{due: {param: t}, campaign: {param: t}}]}")
@@ -498,8 +478,6 @@ fn timestamps_resolve_to_utc() {
     assert!(r.contains("2030-01-01T00:00:00+00:00"), "{r}");
     assert!(r.contains("2030-01-01T01:00:00+01:00"), "{r}");
 }
-
-// --------------------------------------------------------------- statements
 
 #[test]
 fn inserts_are_checked() {
@@ -569,7 +547,6 @@ fn inserts_are_checked() {
                 "insert: {into: log, rows: [{n: 1}], on_conflict: reject}",
                 "a sequenced table has no conflicts",
             ),
-            // One instant, written two ways, is one key.
             (
                 "insert: {into: slots, rows: [{contact: a, hour: \"2030-01-01T00:00:00Z\"}, {contact: a, hour: \"2030-01-01T01:00:00+01:00\"}]}",
                 "a key appears twice in one insert",
@@ -648,7 +625,6 @@ fn claims_settles_and_renewals_are_checked() {
                 "settle: {queue: work, outcome: complete, items: [{id: 1, token: {field: campaign}}]}",
                 "a token is a literal or a param",
             ),
-            // Only an update moves an item's schedule.
             (
                 "settle: {queue: work, outcome: retry, items: [{id: 1, token: t}], set: {due_at: {now: {}}}}",
                 "due_at is a system column",
@@ -691,7 +667,6 @@ fn claims_settles_and_renewals_are_checked() {
         resolve,
     );
     accept(&claim("limit: 1000, lease: 1s, where: {eq: [campaign, a]}"));
-    // Excluding a few items needs no access term of its own.
     accept(&claim(
         "limit: 1, lease: 1s, where: {and: [{not: {exists: {in: slots, match: {contact: {field: campaign}}}}}]}",
     ));
@@ -717,7 +692,6 @@ fn d72_optional_request_id_and_symmetric_delete_are_checked() {
         assert_eq!(req.fingerprint, None);
         check::resolve(&s, &p).unwrap();
     };
-    // D72: claim, settle, and lease-only renew may omit request_id.
     ok("{statements: [{claim: {from: work, limit: 10, lease: 30s, worker: w}}]}");
     ok("{statements: [{settle: {queue: work, outcome: complete, items: [{id: 1, token: t}]}}]}");
     ok("{statements: [{renew: {queue: work, items: [{id: 1, token: t}], lease: 30s}}]}");
@@ -725,7 +699,6 @@ fn d72_optional_request_id_and_symmetric_delete_are_checked() {
         "{statements: [{claim: {from: work, limit: 1, lease: 30s, worker: w}}, {select: {from: work, where: {eq: [id, 1]}, fields: [id], limit: 1}}]}",
     );
 
-    // Any other write without request_id is refused.
     refused(
         &[
             (
@@ -752,7 +725,6 @@ fn d72_optional_request_id_and_symmetric_delete_are_checked() {
         |doc| check::resolve(&s, &from_yaml(doc)?),
     );
 
-    // Symmetric delete: leased and on_limit: step.
     refused(
         &[
             (
@@ -770,7 +742,6 @@ fn d72_optional_request_id_and_symmetric_delete_are_checked() {
         "delete: {target: work, where: {eq: [campaign, a]}, leased: skip, limit: 10, on_limit: step}",
     );
 
-    // step_by: key requires on_limit: step and a keyed table.
     refused(
         &[
             (
@@ -799,7 +770,6 @@ fn d72_optional_request_id_and_symmetric_delete_are_checked() {
         "delete: {target: slots, where: {eq: [contact, a]}, limit: 10, on_limit: step, step_by: key}",
     );
 
-    // Keyed tables may declare a user field named `id`, while sequenced tables still reserve it.
     let keyed_id: Schema = from_yaml(
         "version: 1\ntables:\n  entries:\n    key: [id]\n    fields:\n      id: {type: text}\n      week: {type: text, index: true}\n      locked: {type: bool}\n",
     )
@@ -925,7 +895,6 @@ statements:
         StatementResult::Empty
     );
 
-    // Replayed claim with deleted item decodes snapshot: None; fresh claim refuses missing snapshot.
     let mut replay_deleted = tracked.clone();
     replay_deleted.replayed = true;
     replay_deleted.results[1] = json!([{"id": 1, "token": "t1"}]);
@@ -941,7 +910,6 @@ statements:
     fresh_deleted.replayed = false;
     assert!(fresh_deleted.statement_result(&write_prog, 1).is_err());
 
-    // Rejected response refuses committed_at_least and statement_result.
     let rejected = Response {
         request_id: Some("r1".into()),
         status: Status::Rejected,
@@ -1020,7 +988,6 @@ fn updates_deletes_and_asserts_are_checked() {
                 &set("state: leased"),
                 "state is set to pending, complete or failed",
             ),
-            // A preserved lease keeps its schedule.
             (
                 "update: {target: work, ids: [1], set: {due_at: {now: {}}}, leased: preserve}",
                 "due_at is a system column",
@@ -1095,7 +1062,6 @@ fn updates_deletes_and_asserts_are_checked() {
         "update: {target: work, ids: [1], set: {campaign: {coalesce: [{field: campaign}, a]}, tags: {set_add: [a]}}}",
         "update: {target: work, keys: [a], set: {tags: {set_remove: [a]}, state: pending, due_at: {now: 5m}, priority: 1}, leased: break}",
         "update: {target: work, ids: [1], body: [{set: /a, value: 1}, {remove: /b}, {append: /c, value: 1, keep_last: 3}, {replace: {value: {}}}]}",
-        // An id or key bounds the rows, so where needs no access term.
         "delete: {target: work, ids: [1], where: {eq: [step, 1]}}",
         "assert: {target: slots, where: {eq: [contact, a]}, expect: {max: 0}}",
     ] {
@@ -1136,7 +1102,6 @@ tables:
         check::resolve(&s, &p)
     };
 
-    // Valid table and queue column patches.
     for st in [
         "update: {target: profiles, keys: [{user_id: u1}], patches: {prefs: [{set: /theme, value: dark}, {set: /notify/email, value: false}, {append: /tags, value: v2, keep_last: 2}, {remove: /legacy}, {replace: {value: {theme: light}}}]}}",
         "update: {target: profiles, keys: [{user_id: u1}], set: {label: hi}, patches: {prefs: [{set: /a, value: 1}], extra: [{set: /b, value: 2}]}}",
@@ -1147,7 +1112,6 @@ tables:
         check_stmt(st).unwrap_or_else(|e| panic!("{e}\n{st}"));
     }
 
-    // Invalid column patches.
     refused(
         &[
             (
@@ -1270,9 +1234,6 @@ fn selects_and_reads_are_checked() {
     accept(&read("by_campaign", 1, &format!("c: a, {since}")));
 }
 
-/// A whole json or text_set field has no order the backends share (API-008
-/// §select), so sorting by one is refused on a direct select and on a stored
-/// read checked at schema apply.
 #[test]
 fn sorting_whole_json_and_text_set_fields_is_refused() {
     let want = "cannot sort";
@@ -1310,8 +1271,6 @@ fn sorting_whole_json_and_text_set_fields_is_refused() {
     );
 }
 
-/// A select needs an access term, or an aggregate one index can answer
-/// (API-008 §Index rule).
 #[test]
 fn selects_are_bounded_by_an_index() {
     let want = "where needs a condition on an indexed column, or the aggregate must read only";
@@ -1339,9 +1298,7 @@ fn selects_are_bounded_by_an_index() {
             "where: {not: {exists: {in: slots, match: {contact: a}}}}, aggregate: {n: count}",
         ),
         ("work", "aggregate: {n: {percentile: [score, 0.5]}}"),
-        // Every read of an expiring table also tests expires_at.
         ("seen", "aggregate: {n: count}"),
-        // Only a table key's first field leads an index.
         (
             "slots",
             "where: {eq: [hour, \"2030-01-01T00:00:00Z\"]}, fields: [id]",
@@ -1372,8 +1329,6 @@ fn selects_are_bounded_by_an_index() {
     }
 }
 
-// ---------------------------------------------------------------- documents
-
 #[test]
 fn yaml_and_json_read_the_same() {
     let yaml = r#"
@@ -1403,7 +1358,6 @@ statements:
     let from_text: Program = from_yaml(yaml).unwrap();
     assert_eq!(from_text, from_yaml(&json.to_string()).unwrap());
     assert_eq!(from_text, serde_json::from_value(json).unwrap());
-    // What is written out reads back, with the same fingerprint.
     let again: Program = from_yaml(&serde_json::to_string(&from_text).unwrap()).unwrap();
     assert_eq!(
         check::request(&from_text).unwrap(),

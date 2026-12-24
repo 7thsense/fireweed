@@ -1,7 +1,3 @@
-//! [`LogStore`] on S3: put-if-absent is `PutObject` with
-//! `If-None-Match: *` (AWS since August 2024; MinIO supports it too). A
-//! `412 Precondition Failed` means the key exists.
-
 use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::primitives::{ByteStream, SdkBody};
 
@@ -79,7 +75,6 @@ impl S3LogStore {
     }
 }
 
-/// A [`Body`] read as it is sent: one chunk at a time, from its files.
 struct Stream {
     r: BodyReader,
     left: u64,
@@ -98,7 +93,6 @@ impl http_body::Body for Stream {
         if buf.is_empty() {
             return std::task::Poll::Ready(None);
         }
-        // A read from the page cache; it does not wait on the network.
         std::task::Poll::Ready(Some(self.r.read(&mut buf).and_then(|n| {
             if n == 0 {
                 return Err(std::io::ErrorKind::UnexpectedEof.into());

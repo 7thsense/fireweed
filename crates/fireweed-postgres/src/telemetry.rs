@@ -5,8 +5,6 @@ use tokio_postgres::error::DbError;
 use tracing::callsite::{Callsite, DefaultCallsite};
 use tracing::{Event, Level, Metadata, dispatcher, field::Value, metadata::Kind};
 
-// Use the same named callsite for the early check and the event so subscribers
-// can filter by event name or field set before we read a clock or collect fields.
 macro_rules! event {
     ($name:ident, $level:ident, $($field:ident: $ty:ty),+ $(,)?) => {
         pub(super) mod $name {
@@ -134,9 +132,6 @@ fn classify_cancel(sqlstate: &str, scope: CancellationScope) -> Option<(&'static
         ("55P03", CancellationScope::CatalogRowLock { limit_ms }) => {
             Some(("lock_timeout", limit_ms))
         }
-        // Statement timeouts and external cancels (such as pg_cancel_backend)
-        // both use 57014. Elsewhere 55P03 can be raised by NOWAIT, including
-        // in database hooks, or by a timeout Fireweed did not configure.
         ("57014" | "55P03", _) => Some(("cancel_cause_unknown", 0)),
         _ => None,
     }

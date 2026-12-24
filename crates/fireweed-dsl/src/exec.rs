@@ -1,17 +1,15 @@
-//! What API-008 defines once for every executor: a statement's outcome,
-//! `expect` handling, the response, and how a request record keeps and
-//! restores claim results. Executors lower statements to their own SQL and
-//! use these to give the same results.
+//! What API-008 defines once for every executor.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
-use crate::check::{QueueObj, RStatement, Resolved};
-use crate::{Durability, Expect, FieldType, OnUnmet, RejectReason, Rejection, Response, Status};
+use crate::check::{QueueObj, RStatement, Resolved, read_objects};
+use crate::{
+    Durability, Error, Expect, FieldType, OnUnmet, Program, RejectReason, Rejection, Response,
+    Result, Statement, Status,
+};
 
-/// The system columns a claimed item reports (API-008 §claim), besides its
-/// lease token and its declared fields.
 pub const CLAIMED_COLUMNS: &[(&str, FieldType)] = &[
     ("id", FieldType::Int),
     ("key", FieldType::Text),
@@ -21,18 +19,12 @@ pub const CLAIMED_COLUMNS: &[(&str, FieldType)] = &[
     ("body", FieldType::Json),
 ];
 
-/// What one statement did.
 #[derive(Clone, Debug, PartialEq)]
 pub enum StatementOutcome {
-    /// The statement's result (API-008 gives its shape per statement).
     Done(Value),
-    /// The statement rejected the program.
     Rejected(RejectReason),
 }
 
-/// The outcome of an unmet `expect`, if it is unmet: a rejection, or with
-/// `on_unmet: report` a result saying so (API-008 §update). A guarded
-/// write has already skipped its changes when the count missed.
 pub fn unmet(expect: &Option<Expect>, matched: i64) -> Option<StatementOutcome> {
     let e = expect.as_ref().filter(|e| !e.holds(matched as u64))?;
     Some(match e.on_unmet {
@@ -41,7 +33,6 @@ pub fn unmet(expect: &Option<Expect>, matched: i64) -> Option<StatementOutcome> 
     })
 }
 
-/// Adds `met: true` to a result when the statement had an `expect`.
 pub fn with_met(mut out: Value, expect: &Option<Expect>) -> Value {
     if expect.is_some() {
         out["met"] = json!(true);
@@ -49,7 +40,6 @@ pub fn with_met(mut out: Value, expect: &Option<Expect>) -> Value {
     out
 }
 
-/// A program's statements, run in order until one rejects.
 #[derive(Debug, Default)]
 pub struct Results {
     results: Vec<Value>,
@@ -57,8 +47,7 @@ pub struct Results {
 }
 
 impl Results {
-    /// Records the next statement's outcome. False once the program has
-    /// rejected: run no more statements.
+    /// Records the next outcome; false once the program has rejected.
     pub fn push(&mut self, outcome: StatementOutcome) -> bool {
         match outcome {
             StatementOutcome::Done(v) => self.results.push(v),
@@ -72,13 +61,10 @@ impl Results {
         self.rejected.is_none()
     }
 
-    /// True if a statement rejected: the executor rolls the statements back
-    /// and keeps the request record (API-008 §Transactions).
     pub fn is_rejected(&self) -> bool {
         self.rejected.is_some()
     }
 
-    /// The program's response. A rejected program reports no results.
     pub fn response(self, request_id: Option<String>, durability: Option<Durability>) -> Response {
         let rejected = self.rejected.is_some();
         Response {
@@ -96,8 +82,7 @@ impl Results {
     }
 }
 
-/// The response to record: claim results keep only ids and tokens, so a
-/// record never copies item bodies (ADR-027 §5).
+/// Claim results keep only ids and tokens, never item bodies (ADR-027 §5).
 pub fn compact_claims(r: &Resolved, resp: &Response) -> Response {
     let mut out = resp.clone();
     for (st, res) in r.statements.iter().zip(out.results.iter_mut()) {
@@ -112,8 +97,6 @@ pub fn compact_claims(r: &Resolved, resp: &Response) -> Response {
     out
 }
 
-/// The claims in a recorded response that a replay re-reads: for each claim
-/// statement with items, its index, its queue and the item ids.
 pub fn recorded_claims<'r>(
     r: &'r Resolved,
     resp: &Response,
@@ -133,8 +116,6 @@ pub fn recorded_claims<'r>(
         .collect()
 }
 
-/// Puts re-read items into a replayed claim's result: each item's current
-/// fields, with the token the claim granted. `current` is keyed by id.
 pub fn rehydrate_claim(result: &mut Value, mut current: BTreeMap<i64, Value>) {
     let Value::Array(items) = result else { return };
     for it in items.iter_mut() {
@@ -142,5 +123,69 @@ pub fn rehydrate_claim(result: &mut Value, mut current: BTreeMap<i64, Value>) {
             v["token"] = it["token"].clone();
             *it = v;
         }
+    }
+}
+
+/// What one transaction has done so far, as far as its pages are concerned.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TxPages {
+    /// The objects written so far; the commit moves each one's revision by one.
+    pub written: BTreeSet<String>,
+    /// The objects read by pages that already reported a pending revision.
+    pub pending_pages: BTreeSet<String>,
+}
+
+impl TxPages {
+    /// True if the transaction has written anything.
+    pub fn wrote(&self) -> bool {
+        !self.written.is_empty()
+    }
+}
+
+/// Plans the pages of a program that runs in a transaction in state `before`.
+/// Returns how far each `page` moves its revision, and the state once the program has run.
+/// A write to an object that a pending page read is refused.
+pub fn plan_pages(p: &Program, r: &Resolved, before: TxPages) -> Result<(Vec<i64>, TxPages)> {
+    let mut state = before;
+    let mut pending = Vec::with_capacity(p.statements.len());
+    for (i, (st, rs)) in p.statements.iter().zip(&r.statements).enumerate() {
+        if st.writes()
+            && let Some(name) = rs.written()
+        {
+            if state.pending_pages.contains(name) {
+                return Err(Error::Invalid(format!(
+                    "statement {i}: a write to {name} after a page that read its pending \
+                         revision; put the writes first, or page in another program \
+                         (API-008 §Seek paging)"
+                )));
+            }
+            state.written.insert(name.to_owned());
+        }
+        let mut moved = 0;
+        if let (Statement::Page(_), RStatement::Select(sel)) = (st, rs) {
+            let read = read_objects(sel);
+            moved = read.iter().filter(|o| state.written.contains(*o)).count() as i64;
+            if moved > 0 {
+                state.pending_pages.extend(read);
+            }
+        }
+        pending.push(moved);
+    }
+    Ok((pending, state))
+}
+
+/// A page's result with its revision moved to the pending one, `by` more.
+pub fn pending_revision(outcome: StatementOutcome, by: i64) -> StatementOutcome {
+    if by == 0 {
+        return outcome;
+    }
+    match outcome {
+        StatementOutcome::Done(mut v) => {
+            if let Some(n) = v["revision"].as_i64() {
+                v["revision"] = json!(n + by);
+            }
+            StatementOutcome::Done(v)
+        }
+        other => other,
     }
 }

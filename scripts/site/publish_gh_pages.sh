@@ -1,9 +1,4 @@
 #!/usr/bin/env bash
-# Publish the staged microsite to the gh-pages branch (branch-based GitHub Pages source).
-# Used when GitHub Actions is unavailable at the org, or for a manual cut.
-#
-# Prefer .github/workflows/pages.yml once org Actions is enabled (workflow deploys
-# via actions/deploy-pages). This script remains a supported fallback.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

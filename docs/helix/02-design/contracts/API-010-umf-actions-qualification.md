@@ -147,3 +147,24 @@ direct API-008 statements (`update` / `delete` `leased` and `step_by`). The
 package declares no `select` or percentile schema: the `percentiles` aggregate
 extension remains expressible only as a direct API-008 statement (`select`
 aggregates with `{percentile: [field, p]}`).
+
+`FireweedActionProgram::from_json`, `FireweedEffect::from_json` and
+`lower_action` refuse a `queue_policy` with `QUEUE_POLICY_UNSUPPORTED`, whether
+it is an effect `kind`, a `queue_policy` member or a `fireweed.actions`
+extension payload on the action, program or effect.
+
+The one accepted form is a `leased` policy on a portable `set` or `delete`
+effect: `extensions."fireweed.actions" = {"kind": "queue_policy", "leased":
+...}` on that effect. A policy attaches to one effect; there is no action-level
+or program-level default and nothing is inherited. `set` accepts `skip`,
+`preserve` and `break` (default `skip`); `delete` accepts `skip` and `any`
+(default `any`). The policy applies to queues only. A portable `delete` that
+targets a queue must state its policy, or it is refused with
+`QUEUE_POLICY_REQUIRED`. A bare `leased` member, `extensions.queue_policy`, a
+`fireweed.actions` payload without `kind: queue_policy`, an unknown member or
+a value the effect kind does not accept is refused with
+`QUEUE_POLICY_INVALID`. A policy with `step_by`, or with no `leased`, stays
+`QUEUE_POLICY_UNSUPPORTED`. `lower_action_doc` takes a typed `ir::ActionDoc`
+that carries no policy, so a delete on a queue through it is always refused
+with `QUEUE_POLICY_REQUIRED`; use `lower_action` or
+`lower_fireweed_action`.
