@@ -49,7 +49,7 @@
         </div>
 
         <div class="callout">
-          <p><strong>Contract revision (v0.45.0):</strong> Implemented across fireweed, fireweed-dsl, fireweed-postgres, fireweed-turso, and fireweed-umf through v0.45.0 (see CHANGELOG.md): keyed tables may declare a user field named id (stored as f_id, shadowing internal row id); stepped update/delete supports step_by: id | key returning last_key; Update.patches generalizes JSON patching to any declared json column; insert supports on_conflict: merge with CAP_MERGE_RULES; fireweed::open_with_clock injects a shared per-transaction Clock; default-off telemetry emits anonymous fireweed::runtime tracing events; and fireweed-umf qualifies all seven portable umf.actions.* profiles plus FireweedActionProgram (ADR-028, API-010), with strict 0..=u32::MAX limit validation and outbox staging.</p>
+          <p><strong>Contract revision (v0.46.0):</strong> Implemented across fireweed, fireweed-dsl, fireweed-postgres, fireweed-turso, and fireweed-umf through v0.46.0 (see CHANGELOG.md): keyed tables may declare a user field named id (stored as f_id, shadowing internal row id); stepped update/delete supports step_by: id | key returning last_key; Update.patches generalizes JSON patching to any declared json column; insert supports on_conflict: merge with CAP_MERGE_RULES; fireweed::open_with_clock injects a shared per-transaction Clock; default-off telemetry emits anonymous fireweed::runtime tracing events; and fireweed-umf qualifies all seven portable umf.actions.* profiles plus FireweedActionProgram (ADR-028, API-010), with strict 0..=u32::MAX limit validation and outbox staging.</p>
         </div>
 
         <nav class="api-jump" aria-label="Contract sections">
@@ -1599,6 +1599,7 @@
       },
       &quot;queue_policy&quot;: {
         &quot;type&quot;: &quot;object&quot;,
+        &quot;description&quot;: &quot;Per-effect policy. It attaches to one set or delete effect as that effect&#x27;s extensions[\&quot;fireweed.actions\&quot;] payload; there is no action-level or program-level default. A set effect accepts leased skip, preserve or break (default skip); a delete effect accepts skip or any (default any, but a delete that targets a queue must state it). step_by is not lowered yet and is refused.&quot;,
         &quot;additionalProperties&quot;: false,
         &quot;required&quot;: [
           &quot;kind&quot;

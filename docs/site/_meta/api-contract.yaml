@@ -3,10 +3,10 @@
 # Normative specification: docs/helix/02-design/contracts/API-008-data-plane-dsl.md.
 
 version: v1
-revision_date: "v0.45.0"
+revision_date: "v0.46.0"
 pending_note: >
   Implemented across fireweed, fireweed-dsl, fireweed-postgres, fireweed-turso,
-  and fireweed-umf through v0.45.0 (see CHANGELOG.md): keyed tables may declare
+  and fireweed-umf through v0.46.0 (see CHANGELOG.md): keyed tables may declare
   a user field named id (stored as f_id, shadowing internal row id); stepped
   update/delete supports step_by: id | key returning last_key; Update.patches
   generalizes JSON patching to any declared json column; insert supports
