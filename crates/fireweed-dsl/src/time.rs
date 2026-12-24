@@ -1,15 +1,8 @@
-//! Timestamps (API-008 §Documents): RFC 3339 text, and microseconds since the
-//! Unix epoch. The checker parses every timestamp in a program here, so no
-//! backend reads one by rules of its own.
+//! Timestamps (API-008 §Documents): RFC 3339 text and microseconds since the Unix epoch.
 
-/// A shared source of RFC 3339 timestamps for an executor.
-///
-/// The source may be called concurrently by different transactions. Each
-/// transaction that uses time samples it once, including each retry attempt.
-/// An invalid timestamp causes the operation to fail with [`crate::Error::Invalid`].
+/// May be called concurrently; each transaction samples it once, including each retry attempt.
 pub type Clock = std::sync::Arc<dyn Fn() -> String + Send + Sync>;
 
-/// Days since 1970-01-01 of a proleptic Gregorian date.
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
@@ -32,18 +25,13 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
-/// The number `b` spells, if it is all digits.
 fn num(b: &[u8]) -> Option<i64> {
     b.iter().try_fold(0, |n, c| {
         c.is_ascii_digit().then(|| n * 10 + i64::from(c - b'0'))
     })
 }
 
-/// Parses an RFC 3339 timestamp, `YYYY-MM-DDTHH:MM:SS[.f…](Z|±HH:MM)`, to
-/// microseconds since the Unix epoch. As RFC 3339 allows, `T` and `Z` may be
-/// lower case and a space may stand for the `T`. Digits past the microsecond
-/// are dropped, and second 60 is the next minute's first. `None` for anything
-/// else, and for an instant outside the years 1 to 9999 in UTC.
+/// Parses an RFC 3339 timestamp to microseconds since the Unix epoch.
 pub fn parse(s: &str) -> Option<i64> {
     let (head, rest) = s.as_bytes().split_at_checked(19)?;
     if head[4] != b'-'
@@ -95,8 +83,7 @@ fn month_days(y: i64, m: i64) -> i64 {
     }
 }
 
-/// Renders microseconds since the Unix epoch as RFC 3339 in UTC, the way
-/// PostgreSQL renders a `timestamptz` in JSON (`2030-01-01T10:00:00.5+00:00`).
+/// Renders microseconds as RFC 3339 in UTC, the way PostgreSQL renders a `timestamptz` in JSON.
 pub fn format(us: i64) -> String {
     let secs = us.div_euclid(1_000_000);
     let frac = us.rem_euclid(1_000_000);
@@ -155,7 +142,6 @@ mod tests {
         for bad in [
             "",
             "nope",
-            // Words and forms PostgreSQL reads as times.
             "now",
             "tomorrow",
             "infinity",
@@ -170,7 +156,6 @@ mod tests {
             "2030-01-01T00:00:00,5Z",
             "2030-01-01T00:00:00.Z",
             "2030-01-01T00:00:00X",
-            // No such date, time or offset.
             "2030-00-01T00:00:00Z",
             "2030-13-01T00:00:00Z",
             "2030-01-00T00:00:00Z",
@@ -181,11 +166,9 @@ mod tests {
             "2030-01-01T00:00:61Z",
             "2030-01-01T00:00:00+24:00",
             "2030-01-01T00:00:00+00:60",
-            // Outside the years 1 to 9999 in UTC.
             "0000-12-31T23:59:59Z",
             "0001-01-01T00:00:00+00:01",
             "9999-12-31T23:59:59-00:01",
-            // Not ASCII.
             "2030-01-01T00:00:00+\u{1f600}",
             "2030-01-01T00:00:0\u{e9}Z",
             "\u{662}030-01-01T00:00:00Z",

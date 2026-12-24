@@ -1,12 +1,7 @@
-//! [`fireweed_dsl::Executor`] for [`TursoExecutor`] and [`Session`]. Calls block on
-//! file I/O, fsync and, for `durable`, on shipping, so each runs on Tokio's
-//! blocking pool.
-
 use fireweed_dsl::{Applied, BoxFuture, Error, Executor, Program, Response, Result, Schema, Swept};
 
 use crate::{Session, TursoExecutor};
 
-/// Runs `f` with `s` on the blocking pool.
 fn blocking<T: Send + 'static>(
     s: Session,
     f: impl FnOnce(Session) -> Result<T> + Send + 'static,
@@ -18,8 +13,6 @@ fn blocking<T: Send + 'static>(
     })
 }
 
-/// Implements `Executor` for a type whose `session()` gives the session the
-/// calls run on.
 macro_rules! executor {
     ($t:ty) => {
         impl Executor for $t {
@@ -80,7 +73,6 @@ macro_rules! executor {
     };
 }
 
-// Each call runs on a new session, on the engine's clock.
 executor!(TursoExecutor);
 
 impl Session {
@@ -89,5 +81,4 @@ impl Session {
     }
 }
 
-// Each call runs with this session's clock setting.
 executor!(Session);

@@ -1,10 +1,4 @@
 //! Checks schemas and resolves programs against them (API-008).
-//!
-//! [`schema`] validates a schema, [`change`] checks that a new schema only
-//! adds to an old one, and [`resolve`] checks a program and returns typed
-//! statements with every parameter replaced by its value. Each resolved
-//! statement carries the declaration of the object it addresses, so an
-//! executor needs nothing else from the schema to lower it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,7 +6,6 @@ use serde_json::Value;
 
 use crate::*;
 
-/// Program limits (API-008 §Limits).
 pub const MAX_STATEMENTS: usize = 64;
 pub const MAX_ROWS: usize = 1_000;
 pub const MAX_CLAIM: u32 = 1_000;
@@ -20,13 +13,10 @@ pub const MAX_UPDATE: u32 = 10_000;
 pub const MAX_SELECT: u32 = 10_000;
 pub const DEFAULT_UPDATE_LIMIT: u32 = 1_000;
 pub const MAX_PROGRAM_BYTES: usize = 8 << 20;
-/// Programs per `execute_batch` (API-008 §Limits).
 pub const MAX_BATCH: usize = 64;
 /// Rows one `sweep` call may delete or rewrite per object; a larger batch does
 /// at most this many and reports the number done, so callers sweep again.
 pub const MAX_SWEEP_BATCH: u32 = 10_000;
-
-// ------------------------------------------------------------------ names
 
 pub fn valid_name(n: &str) -> bool {
     let b = n.as_bytes();
@@ -37,9 +27,6 @@ pub fn valid_name(n: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
 }
 
-/// Space and tenant ids are any non-empty UTF-8 string (API-008 §Names).
-/// Executors key storage on the pair, so an empty id is refused before it
-/// can alias another space.
 pub fn space_ids(tenant: &str, space: &str) -> Result<()> {
     if tenant.is_empty() {
         return Err(Error::Invalid("the tenant id is empty".into()));
@@ -50,7 +37,6 @@ pub fn space_ids(tenant: &str, space: &str) -> Result<()> {
     Ok(())
 }
 
-/// A queue's system columns.
 pub const QUEUE_COLUMNS: &[(&str, FieldType)] = &[
     ("id", FieldType::Int),
     ("key", FieldType::Text),
@@ -66,9 +52,6 @@ pub const QUEUE_COLUMNS: &[(&str, FieldType)] = &[
     ("body", FieldType::Json),
 ];
 
-/// A table's system columns (all reserved on sequenced tables; keyed tables may
-/// declare a user field named `id`, which is stored in `f_id` and shadows the
-/// internal row id in DSL expressions).
 pub const TABLE_COLUMNS: &[(&str, FieldType)] = &[
     ("id", FieldType::Int),
     ("version", FieldType::Int),
@@ -77,7 +60,6 @@ pub const TABLE_COLUMNS: &[(&str, FieldType)] = &[
     ("expires_at", FieldType::Timestamp),
 ];
 
-/// System columns always reserved on keyed tables.
 pub const KEYED_TABLE_SYSTEM_COLUMNS: &[(&str, FieldType)] = &[
     ("version", FieldType::Int),
     ("created_at", FieldType::Timestamp),
@@ -85,9 +67,6 @@ pub const KEYED_TABLE_SYSTEM_COLUMNS: &[(&str, FieldType)] = &[
     ("expires_at", FieldType::Timestamp),
 ];
 
-// ----------------------------------------------------------------- schema
-
-/// Validates a schema on its own.
 pub fn schema(s: &Schema) -> Result<()> {
     if s.version < 1 {
         return invalid("schema version starts at 1");
@@ -134,7 +113,6 @@ pub fn schema(s: &Schema) -> Result<()> {
         if !valid_name(&r.name) || !reads.insert((&r.name, r.version)) {
             return invalid(format!("read {} version {}", r.name, r.version));
         }
-        // Check the read's select with a stand-in value for each parameter.
         let params = r
             .params
             .iter()
@@ -183,7 +161,6 @@ fn sample(t: FieldType) -> Value {
     }
 }
 
-/// Checks that `new` only adds to `old` (API-008 §Changing a schema).
 pub fn change(old: &Schema, new: &Schema) -> Result<()> {
     if new.version <= old.version {
         return invalid("a changed schema needs a higher version");
@@ -233,8 +210,6 @@ fn kept_fields(
     old: &BTreeMap<String, FieldDecl>,
     new: &BTreeMap<String, FieldDecl>,
 ) -> Result<()> {
-    // An index on a live object would block its writes while it builds, so
-    // indexes come only with new objects.
     for (n, o) in old {
         match new.get(n) {
             Some(f) if f == o => {}
@@ -249,29 +224,24 @@ fn kept_fields(
     Ok(())
 }
 
-// --------------------------------------------------------- resolved forms
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Queue,
     Table,
 }
 
-/// A queue a statement addresses, with its declaration.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QueueObj {
     pub name: String,
     pub decl: QueueDecl,
 }
 
-/// A table a statement addresses, with its declaration.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TableObj {
     pub name: String,
     pub decl: TableDecl,
 }
 
-/// The object a statement addresses.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Obj {
     Queue(QueueObj),
@@ -293,7 +263,6 @@ impl Obj {
         }
     }
 
-    /// The object's declared fields.
     pub fn fields(&self) -> &BTreeMap<String, FieldDecl> {
         match self {
             Obj::Queue(q) => &q.decl.fields,
@@ -326,13 +295,9 @@ pub struct Column {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Operand {
     Column(Column),
-    /// A literal or a parameter's value; may be null.
     Literal(Value, FieldType),
-    /// The request time plus an offset in milliseconds.
     Now(i64),
-    /// A value inside a queue item's body.
     Path(Vec<String>, FieldType),
-    /// A per-item parameter in `settle` or `renew` (`set` / `body`).
     ItemParam(String, FieldType),
 }
 
@@ -366,8 +331,6 @@ pub enum RPred {
     Contains(Operand, Operand),
     IsNull(Operand),
     NotNull(Operand),
-    /// Rows of another object match: each `(inner column, outer operand)`
-    /// pair is an equality, and `filter` is over the inner object.
     Exists {
         obj: Obj,
         matches: Vec<(Column, Operand)>,
@@ -375,16 +338,13 @@ pub enum RPred {
     },
 }
 
-/// The value assigned to a field.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     Operand(Operand),
     Add(Operand, Operand),
     Sub(Operand, Operand),
     Coalesce(Operand, Operand),
-    /// Add these values to the field's own set.
     SetAdd(Operand),
-    /// Remove these values from the field's own set.
     SetRemove(Operand),
 }
 
@@ -396,16 +356,12 @@ pub enum RPatch {
     Replace(Operand),
 }
 
-/// Rows addressed by key.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Keys {
-    /// Queue client keys.
     Queue(Vec<String>),
-    /// Table keys: one value per key field, in key order.
     Table(Vec<Vec<Operand>>),
 }
 
-/// Rows addressed by a write or guard: every given part must match.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Selection {
     pub filter: Option<RPred>,
@@ -437,9 +393,75 @@ pub struct RSelect {
     pub obj: Obj,
     pub filter: Option<RPred>,
     pub output: Output,
-    /// Output name, descending.
     pub order_by: Vec<(String, bool)>,
+    pub seek: Option<RSeek>,
     pub limit: u32,
+}
+
+/// The index an ordered seek reads.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SeekIndex {
+    Id,
+    Key,
+    Field(String),
+}
+
+struct SeekOrder {
+    cols: Vec<Column>,
+    desc: bool,
+    index: SeekIndex,
+    tied: bool,
+}
+
+/// A checked `seek`: the total order, the index that serves it, and the position to continue after.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RSeek {
+    /// The order's columns, ending in the unique tiebreak.
+    pub cols: Vec<Column>,
+    pub desc: bool,
+    /// One value per column; none for the first page.
+    pub after: Option<Vec<Value>>,
+    /// The first column is a declared field that may be null.
+    pub nullable_first: bool,
+    pub index: SeekIndex,
+}
+
+/// One ordered range of a seek page, read in order until the page has `limit` rows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeekSegment {
+    /// `Some(true)`: only rows where the first column is null; `Some(false)`: only rows where it is not.
+    pub nulls: Option<bool>,
+    /// The tuple the rows must follow.
+    pub after: Option<Vec<Value>>,
+}
+
+impl RSeek {
+    /// The ranges to read, in order; a nullable first column splits the order into a null range and a non-null range.
+    pub fn segments(&self) -> Vec<SeekSegment> {
+        if !self.nullable_first {
+            return vec![SeekSegment {
+                nulls: None,
+                after: self.after.clone(),
+            }];
+        }
+        let null = |after: Option<&Vec<Value>>| SeekSegment {
+            nulls: Some(true),
+            after: after.map(|a| vec![a[a.len() - 1].clone()]),
+        };
+        let non_null = |after: Option<&Vec<Value>>| SeekSegment {
+            nulls: Some(false),
+            after: after.cloned(),
+        };
+        let at_null = self.after.as_ref().is_some_and(|a| a[0].is_null());
+        match (self.desc, &self.after, at_null) {
+            (false, None, _) => vec![non_null(None), null(None)],
+            (false, Some(a), false) => vec![non_null(Some(a)), null(None)],
+            (false, Some(a), true) => vec![null(Some(a))],
+            (true, None, _) => vec![null(None), non_null(None)],
+            (true, Some(a), true) => vec![null(Some(a)), non_null(None)],
+            (true, Some(a), false) => vec![non_null(Some(a))],
+        }
+    }
 }
 
 /// A queue row to insert. Values are literals.
@@ -479,7 +501,6 @@ pub struct RClaim {
     pub eligible_at: Option<Operand>,
 }
 
-/// A resolved item reference in `settle` or `renew`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RLeaseItem {
     pub id: i64,
@@ -562,30 +583,60 @@ pub enum RStatement {
     SetPaused(RSetPaused),
 }
 
+impl RStatement {
+    /// The object a write statement changes, whose revision it moves; none for a read or an assert.
+    pub fn written(&self) -> Option<&str> {
+        match self {
+            RStatement::InsertQueue(s) => Some(&s.queue.name),
+            RStatement::InsertTable(s) => Some(&s.table.name),
+            RStatement::Claim(s) => Some(&s.queue.name),
+            RStatement::Settle(s) => Some(&s.queue.name),
+            RStatement::Renew(s) => Some(&s.queue.name),
+            RStatement::Update(s) => Some(s.obj.name()),
+            RStatement::Delete(s) => Some(s.obj.name()),
+            RStatement::SetPaused(s) => Some(&s.queue.name),
+            RStatement::Assert(_) | RStatement::Select(_) => None,
+        }
+    }
+}
+
+/// The objects a select or page reads: its own, and every object its `where` looks into.
+pub fn read_objects(s: &RSelect) -> BTreeSet<String> {
+    fn pred(p: &RPred, out: &mut BTreeSet<String>) {
+        match p {
+            RPred::And(ps) | RPred::Or(ps) => ps.iter().for_each(|p| pred(p, out)),
+            RPred::Not(b) => pred(b, out),
+            RPred::Exists { obj, filter, .. } => {
+                out.insert(obj.name().to_owned());
+                if let Some(f) = filter {
+                    pred(f, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = BTreeSet::from([s.obj.name().to_owned()]);
+    if let Some(f) = &s.filter {
+        pred(f, &mut out);
+    }
+    out
+}
+
 /// A checked program.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Resolved {
     pub statements: Vec<RStatement>,
-    /// True if any statement writes.
     pub writes: bool,
 }
 
-// -------------------------------------------------------------- resolving
-
-/// What an executor needs from a program before it opens the space: how to
-/// find its request record and whether the request has expired.
+/// What an executor needs from a program before it opens the space.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
-    /// SHA-256 of the program's canonical JSON, hex: present only when the
-    /// program carries a `request_id` (ADR-027 D72).
+    /// SHA-256 of the program's canonical JSON, hex (ADR-027 D72).
     pub fingerprint: Option<String>,
-    /// `issued_at` in microseconds since the Unix epoch. Always present with
-    /// a request id.
     pub issued_at: Option<i64>,
 }
 
-/// The program's [`Request`]. Checks program size once and computes the
-/// SHA-256 fingerprint only when `request_id` is present (ADR-027 D72).
 pub fn request(p: &Program) -> Result<Request> {
     use sha2::Digest;
     if p.request_id.as_deref() == Some("") {
@@ -608,7 +659,6 @@ pub fn request(p: &Program) -> Result<Request> {
     })
 }
 
-/// A request id comes with an `issued_at`, and `issued_at` is a timestamp.
 fn issued_at(p: &Program) -> Result<Option<i64>> {
     match &p.issued_at {
         None if p.request_id.is_some() => invalid("a request_id needs issued_at"),
@@ -620,7 +670,6 @@ fn issued_at(p: &Program) -> Result<Option<i64>> {
     }
 }
 
-/// Checks `p` against `s` and resolves it.
 pub fn resolve(s: &Schema, p: &Program) -> Result<Resolved> {
     let canonical = serde_json::to_vec(p).map_err(|e| Error::Invalid(e.to_string()))?;
     if canonical.len() > MAX_PROGRAM_BYTES {
@@ -629,8 +678,6 @@ pub fn resolve(s: &Schema, p: &Program) -> Result<Resolved> {
     resolve_checked(s, p)
 }
 
-/// Checks `p` against `s` and resolves it without re-serializing `p`, when
-/// [`request`] has already checked its byte size.
 pub fn resolve_checked(s: &Schema, p: &Program) -> Result<Resolved> {
     if p.statements.is_empty() || p.statements.len() > MAX_STATEMENTS {
         return invalid("a program has 1 to 64 statements");
@@ -650,8 +697,6 @@ pub fn resolve_checked(s: &Schema, p: &Program) -> Result<Resolved> {
             Error::Invalid(m) => Error::Invalid(format!("statement {i}: {m}")),
             other => other,
         })?;
-        // A sequenced insert holds its table's counter row until commit, so it
-        // comes after every other write (API-008 §Tables).
         let is_seq = matches!(&r, RStatement::InsertTable(i) if i.table.decl.sequenced);
         if sequenced && st.writes() && !is_seq {
             return invalid(format!(
@@ -666,7 +711,6 @@ pub fn resolve_checked(s: &Schema, p: &Program) -> Result<Resolved> {
 
 type Params = BTreeMap<String, Value>;
 
-/// Name resolution for one object.
 struct Ctx<'a> {
     schema: &'a Schema,
     obj: Obj,
@@ -723,7 +767,6 @@ impl Ctx<'_> {
         invalid(format!("{} has no field {name:?}", self.obj.name()))
     }
 
-    /// The statement's queue, or an error if it addresses a table.
     fn queue(&self) -> Result<QueueObj> {
         self.obj
             .queue()
@@ -731,7 +774,6 @@ impl Ctx<'_> {
             .ok_or_else(|| Error::Invalid(format!("{} is not a queue", self.obj.name())))
     }
 
-    /// Columns with an index (API-008 §Index rule).
     fn indexed(&self, c: &Column) -> bool {
         match &self.obj {
             Obj::Queue(_) => {
@@ -756,7 +798,6 @@ impl Ctx<'_> {
             .ok_or_else(|| Error::Invalid(format!("no param {n:?}")))
     }
 
-    /// An operand that carries its own type, or `None` if it needs one.
     fn typed(&self, v: &Value, first: bool) -> Result<Option<Operand>> {
         if first && let Value::String(name) = v {
             return Ok(Some(Operand::Column(self.column(name)?)));
@@ -813,7 +854,6 @@ impl Ctx<'_> {
         Ok(None)
     }
 
-    /// An operand of a known type.
     fn operand(&self, v: &Value, ty: FieldType) -> Result<Operand> {
         if let Some(o) = self.typed(v, false)? {
             if o.ty() != ty {
@@ -914,7 +954,6 @@ impl Ctx<'_> {
                     let col = inner.column(k)?;
                     matches.push((col.clone(), self.operand(v, col.ty)?));
                 }
-                // The lookup itself must use an index of the inner object.
                 if !matches.iter().any(|(c, _)| inner.indexed(c)) {
                     return invalid(format!(
                         "exists in {}: match an indexed field (API-008 §Index rule)",
@@ -961,8 +1000,6 @@ impl Ctx<'_> {
         Ok(RPred::Cmp(op, a, b))
     }
 
-    /// `set` assignments. `schedule` lets an `update` on unleased queue items
-    /// set `priority`, `due_at` and `state` (API-008 §update).
     fn assignments(
         &self,
         set: &BTreeMap<String, Value>,
@@ -1180,9 +1217,6 @@ impl Ctx<'_> {
         Ok(sel)
     }
 
-    /// True if `p` has an access term: equality, `in` or `contains` between
-    /// an indexed column and a value (API-008 §Index rule). Ranges don't
-    /// count: a range alone can match the whole object.
     fn has_access(&self, p: &RPred) -> bool {
         let on_index = |o: &Operand| matches!(o, Operand::Column(c) if self.indexed(c));
         let value = |o: &Operand| !matches!(o, Operand::Column(_) | Operand::Path(..));
@@ -1197,9 +1231,6 @@ impl Ctx<'_> {
 }
 
 impl Ctx<'_> {
-    /// True if one btree index holds every column in `cols`, so an aggregate
-    /// over them reads only that index (API-008 §Index rule). A queue's
-    /// `state` is computed from `state`, `due_at` and `attempts`.
     fn covered(&self, cols: &[&Column]) -> bool {
         let mut need = BTreeSet::new();
         for c in cols {
@@ -1220,9 +1251,6 @@ impl Ctx<'_> {
             .any(|ix| need.iter().all(|c| ix.contains(c)))
     }
 
-    /// The columns of each full btree index on the object (API-008
-    /// §PostgreSQL executor). An expiring table has none that cover its
-    /// rows, because every read also tests `expires_at`.
     fn btree_indexes(&self) -> Vec<Vec<String>> {
         let mut out = vec![vec!["id".to_string()]];
         let skip = match &self.obj {
@@ -1250,8 +1278,283 @@ impl Ctx<'_> {
     }
 }
 
-/// Adds the columns `p` reads to `out`. False if it reads something no index
-/// can hold: a body path or another object.
+impl Ctx<'_> {
+    fn seek_indexes(&self) -> Vec<(Vec<String>, bool, SeekIndex)> {
+        let mut out = vec![(vec!["id".to_string()], true, SeekIndex::Id)];
+        let (declared_skip, key) = match &self.obj {
+            Obj::Queue(_) => (None, None),
+            Obj::Table(TableObj { decl: t, .. }) => {
+                if t.expire_after_write.is_some() {
+                    return vec![];
+                }
+                let key = (!t.key.is_empty())
+                    .then(|| t.key.iter().map(|k| format!("f_{k}")).collect::<Vec<_>>());
+                (t.key.first(), key)
+            }
+        };
+        if let Some(k) = key {
+            out.push((k, true, SeekIndex::Key));
+        }
+        for (f, d) in self.declared() {
+            if d.index && d.ty != FieldType::TextSet && Some(f) != declared_skip {
+                out.push((
+                    vec![format!("f_{f}"), "id".into()],
+                    true,
+                    SeekIndex::Field(f.clone()),
+                ));
+            }
+        }
+        out
+    }
+
+    fn seek_order(
+        &self,
+        order_by: &[(String, bool)],
+        bound: &BTreeSet<String>,
+    ) -> Result<SeekOrder> {
+        let Some((_, desc)) = order_by.first() else {
+            return invalid("seek needs order_by");
+        };
+        let desc = *desc;
+        if order_by.iter().any(|(_, d)| *d != desc) {
+            return Err(Error::UnservableOrder(
+                "a seek order runs in one direction: every order_by field ascending or every one descending"
+                    .into(),
+            ));
+        }
+        let mut cols = order_by
+            .iter()
+            .map(|(n, _)| self.column(n))
+            .collect::<Result<Vec<_>>>()?;
+        let physical = |c: &Column| {
+            if c.system {
+                c.name.clone()
+            } else {
+                format!("f_{}", c.name)
+            }
+        };
+        let tie = Column {
+            name: "id".into(),
+            system: true,
+            ty: FieldType::Int,
+        };
+        let names = |cols: &[Column]| cols.iter().map(&physical).collect::<Vec<_>>();
+        let indexes = self.seek_indexes();
+        let tail_of = |ix: &[String], want: &[String]| {
+            ix.len() >= want.len()
+                && ix[ix.len() - want.len()..] == *want
+                && ix[..ix.len() - want.len()]
+                    .iter()
+                    .all(|b| bound.contains(b))
+        };
+        let ends_unique = |cols: &[Column]| {
+            let p = names(cols);
+            indexes
+                .iter()
+                .any(|(ix, unique, _)| *unique && tail_of(ix, &p))
+        };
+        let tied = !ends_unique(&cols);
+        if tied {
+            if cols.iter().any(|c| c.system && c.name == "id") {
+                return Err(Error::UnservableOrder(
+                    "id must be the last order_by field".into(),
+                ));
+            }
+            cols.push(tie);
+        }
+        let want = names(&cols);
+        let leading: BTreeSet<String> = self
+            .btree_indexes()
+            .into_iter()
+            .filter_map(|ix| ix.into_iter().next())
+            .filter(|c| bound.contains(c))
+            .collect();
+        let served = indexes
+            .into_iter()
+            .filter(|(ix, _, _)| tail_of(ix, &want) && leading.iter().all(|c| ix.contains(c)))
+            .max_by_key(|(ix, _, _)| ix.len());
+        let Some((_, _, index)) = served else {
+            return Err(Error::UnservableOrder(format!(
+                "no index serves order_by {}{} as an ordered seek (API-008 §Seek paging)",
+                order_by
+                    .iter()
+                    .map(|(n, _)| n.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                if leading.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " under where {}",
+                        leading.iter().cloned().collect::<Vec<_>>().join(", ")
+                    )
+                }
+            )));
+        };
+        Ok(SeekOrder {
+            cols,
+            desc,
+            index,
+            tied,
+        })
+    }
+
+    fn seek(
+        &self,
+        judged: SeekOrder,
+        after: &Option<Vec<Value>>,
+        output: &Output,
+    ) -> Result<RSeek> {
+        let SeekOrder {
+            cols,
+            desc,
+            index,
+            tied,
+        } = judged;
+        let Output::Fields(fields) = output else {
+            return invalid("page takes fields, not aggregate");
+        };
+        if tied && self.declared().contains_key("id") {
+            return invalid("seek orders by the row id as a tiebreak: rename the field id");
+        }
+        for c in &cols {
+            if matches!(c.ty, FieldType::Json | FieldType::TextSet) {
+                return invalid(format!(
+                    "order_by {} cannot sort a {:?} field",
+                    c.name, c.ty
+                ));
+            }
+            if !fields
+                .iter()
+                .any(|f| f.name == c.name && f.system == c.system)
+            {
+                return invalid(format!(
+                    "seek returns the key of each row: {} must be in fields",
+                    c.name
+                ));
+            }
+        }
+        let nullable_first = !cols[0].system && !matches!(index, SeekIndex::Key);
+        let after = after
+            .as_ref()
+            .map(|a| {
+                if a.len() != cols.len() {
+                    return invalid(format!(
+                        "seek after has {} values; the order has {}",
+                        a.len(),
+                        cols.len()
+                    ));
+                }
+                a.iter()
+                    .zip(&cols)
+                    .enumerate()
+                    .map(|(i, (v, c))| match self.operand(v, c.ty)? {
+                        Operand::Literal(Value::Null, _) if i > 0 || !nullable_first => {
+                            invalid(format!("seek after: {} is never null", c.name))
+                        }
+                        Operand::Literal(v, _) => Ok(v),
+                        _ => invalid("seek after values are literals or params"),
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+        Ok(RSeek {
+            cols,
+            desc,
+            after,
+            nullable_first,
+            index,
+        })
+    }
+}
+
+fn eq_bound(p: &RPred, out: &mut BTreeSet<String>) {
+    let value = |o: &Operand| {
+        !matches!(
+            o,
+            Operand::Column(_) | Operand::Path(..) | Operand::Literal(Value::Null, _)
+        )
+    };
+    match p {
+        RPred::And(ps) => ps.iter().for_each(|p| eq_bound(p, out)),
+        RPred::Cmp(CmpOp::Eq, Operand::Column(c), b) if value(b) => {
+            out.insert(if c.system {
+                c.name.clone()
+            } else {
+                format!("f_{}", c.name)
+            });
+        }
+        _ => {}
+    }
+}
+
+fn raw_eq_bound(c: &Ctx<'_>, p: &Pred, out: &mut BTreeSet<String>) {
+    match p {
+        Pred::And(ps) => ps.iter().for_each(|p| raw_eq_bound(c, p, out)),
+        Pred::Eq(args) => {
+            let [a, b] = args.as_slice() else { return };
+            let name = match a {
+                Value::String(n) => n.as_str(),
+                Value::Object(m) if m.len() == 1 => match m.get("field").and_then(Value::as_str) {
+                    Some(n) => n,
+                    None => return,
+                },
+                _ => return,
+            };
+            let Ok(col) = c.column(name) else { return };
+            let other_is_value = match c.operand(b, col.ty) {
+                Ok(o) => !matches!(
+                    o,
+                    Operand::Column(_) | Operand::Path(..) | Operand::Literal(Value::Null, _)
+                ),
+                Err(_) => false,
+            };
+            if other_is_value {
+                out.insert(if col.system {
+                    col.name
+                } else {
+                    format!("f_{}", col.name)
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+fn time_driven(p: &RPred, obj: &Obj) -> Option<&'static str> {
+    fn operand(o: &Operand, obj: &Obj) -> Option<&'static str> {
+        match o {
+            Operand::Now(_) => Some("now"),
+            Operand::Column(c) if c.system && c.name == "state" && obj.kind() == Kind::Queue => {
+                Some("a queue's state")
+            }
+            _ => None,
+        }
+    }
+    match p {
+        RPred::And(ps) | RPred::Or(ps) => ps.iter().find_map(|p| time_driven(p, obj)),
+        RPred::Not(b) => time_driven(b, obj),
+        RPred::Cmp(_, a, b) | RPred::Contains(a, b) => operand(a, obj).or_else(|| operand(b, obj)),
+        RPred::In(a, vs) => operand(a, obj).or_else(|| vs.iter().find_map(|v| operand(v, obj))),
+        RPred::IsNull(a) | RPred::NotNull(a) => operand(a, obj),
+        RPred::Exists {
+            obj: inner,
+            matches,
+            filter,
+        } => {
+            if matches!(inner, Obj::Table(t) if t.decl.expire_after_write.is_some()) {
+                return Some("a lookup into a table with expire_after_write");
+            }
+            matches
+                .iter()
+                .find_map(|(c, v)| {
+                    operand(&Operand::Column(c.clone()), inner).or_else(|| operand(v, obj))
+                })
+                .or_else(|| filter.as_ref().and_then(|f| time_driven(f, inner)))
+        }
+    }
+}
+
 fn pred_columns<'p>(p: &'p RPred, out: &mut Vec<&'p Column>) -> bool {
     fn op<'p>(o: &'p Operand, out: &mut Vec<&'p Column>) -> bool {
         match o {
@@ -1273,8 +1576,6 @@ fn pred_columns<'p>(p: &'p RPred, out: &mut Vec<&'p Column>) -> bool {
     }
 }
 
-/// True for a claim filter made only of `not exists` lookups: it skips the
-/// few items it excludes, so it needs no access term of its own.
 fn exclusion_only(p: &RPred) -> bool {
     match p {
         RPred::Not(b) => matches!(**b, RPred::Exists { .. }),
@@ -1307,9 +1608,6 @@ fn path(v: &Value) -> Result<Vec<String>> {
     Ok(parts)
 }
 
-/// Checks a literal against a type and returns the value to run with: a
-/// timestamp in UTC to the microsecond, anything else unchanged. Null fits
-/// every type.
 fn literal(v: Value, ty: FieldType) -> Result<Value> {
     let ok = match (ty, &v) {
         (_, Value::Null) | (FieldType::Json, _) => true,
@@ -1455,8 +1753,6 @@ fn statement(s: &Schema, st: &Statement, params: &Params) -> Result<RStatement> 
                     None => None,
                     Some(p) => {
                         let p = c.pred(p)?;
-                        // A claim filter must narrow through an index too, or
-                        // a rare value walks the whole claim index.
                         if !c.has_access(&p) && !exclusion_only(&p) {
                             return invalid(
                                 "a claim's where needs an access term (API-008 §Index rule)",
@@ -1615,6 +1911,7 @@ fn statement(s: &Schema, st: &Statement, params: &Params) -> Result<RStatement> 
             })
         }
         Statement::Select(sel) => RStatement::Select(resolve_select(s, sel, params)?),
+        Statement::Page(p) => RStatement::Select(resolve_page(s, p, params)?),
         Statement::Read(r) => {
             let decl = s
                 .reads
@@ -1677,10 +1974,52 @@ fn queue_row(c: &Ctx<'_>, r: &BTreeMap<String, Value>) -> Result<QueueRow> {
     Ok(row)
 }
 
-/// Resolves a `select` (also used for declared reads).
 pub fn resolve_select(s: &Schema, sel: &Select, params: &Params) -> Result<RSelect> {
+    resolve_select_after(s, sel, None, params)
+}
+
+fn resolve_page(s: &Schema, p: &Page, params: &Params) -> Result<RSelect> {
+    let sel = Select {
+        from: p.from.clone(),
+        filter: p.filter.clone(),
+        fields: p.fields.clone(),
+        aggregate: BTreeMap::new(),
+        group_by: vec![],
+        order_by: p.order_by.clone(),
+        limit: p.limit,
+    };
+    resolve_select_after(s, &sel, Some(&p.after), params)
+}
+
+fn resolve_select_after(
+    s: &Schema,
+    sel: &Select,
+    after: Option<&Option<Vec<Value>>>,
+    params: &Params,
+) -> Result<RSelect> {
     let c = ctx(s, &sel.from, params)?;
-    let filter = sel.filter.as_ref().map(|p| c.pred(p)).transpose()?;
+    let filter = sel.filter.as_ref().map(|p| c.pred(p));
+    let judged = after
+        .map(|_| {
+            let mut bound = BTreeSet::new();
+            match &filter {
+                Some(Ok(p)) => eq_bound(p, &mut bound),
+                Some(Err(_)) => {
+                    if let Some(p) = &sel.filter {
+                        raw_eq_bound(&c, p, &mut bound);
+                    }
+                }
+                None => {}
+            }
+            let order: Vec<(String, bool)> = sel
+                .order_by
+                .iter()
+                .map(|o| (o.field.clone(), o.desc))
+                .collect();
+            c.seek_order(&order, &bound)
+        })
+        .transpose()?;
+    let filter = filter.transpose()?;
     let output = match (sel.fields.is_empty(), sel.aggregate.is_empty()) {
         (false, true) => {
             if !sel.group_by.is_empty() {
@@ -1716,10 +2055,13 @@ pub fn resolve_select(s: &Schema, sel: &Select, params: &Params) -> Result<RSele
         Output::Fields(cols) => cols,
         Output::Aggregate { group_by, .. } => group_by,
     };
-    let order_by = sel
+    let order_by: Vec<(String, bool)> = sel
         .order_by
         .iter()
         .map(|o| {
+            if after.is_some() {
+                return Ok((o.field.clone(), o.desc));
+            }
             let Some(col) = output_columns.iter().find(|col| col.name == o.field) else {
                 return invalid(format!(
                     "order_by {} is not in the output as a field",
@@ -1727,8 +2069,6 @@ pub fn resolve_select(s: &Schema, sel: &Select, params: &Params) -> Result<RSele
                 ));
             };
             match col.ty {
-                // The backends disagree on any order over JSON values, so a
-                // whole field has no sort; same for a text set.
                 FieldType::Json => {
                     return invalid(format!("order_by {} cannot sort a json field", o.field));
                 }
@@ -1740,10 +2080,20 @@ pub fn resolve_select(s: &Schema, sel: &Select, params: &Params) -> Result<RSele
             Ok((o.field.clone(), o.desc))
         })
         .collect::<Result<_>>()?;
-    // An access term bounds the rows read. Without one, an aggregate may
-    // still run if a single index holds every column it reads.
+    let seek = judged
+        .zip(after)
+        .map(|(judged, after)| c.seek(judged, after, &output))
+        .transpose()?;
+    if seek.is_some()
+        && let Some(why) = filter.as_ref().and_then(|p| time_driven(p, &c.obj))
+    {
+        return invalid(format!(
+            "a page's where can't read {why}: its rows would change with the clock while the \
+             revision stood still (API-008 §Seek paging)"
+        ));
+    }
     let access = filter.as_ref().is_some_and(|p| c.has_access(p));
-    if !access {
+    if !access && !(seek.is_some() && filter.is_none()) {
         let mut cols = vec![];
         let readable = filter.as_ref().is_none_or(|p| pred_columns(p, &mut cols));
         let covered = match &output {
@@ -1770,6 +2120,7 @@ pub fn resolve_select(s: &Schema, sel: &Select, params: &Params) -> Result<RSele
         filter,
         output,
         order_by,
+        seek,
         limit: limit(Some(sel.limit), 1, MAX_SELECT)?,
     })
 }

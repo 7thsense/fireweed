@@ -1,6 +1,3 @@
-//! The microsite's example documents (docs/site/examples/src), included
-//! unchanged. Every one is listed in docs/site/_meta/example-manifest.yaml.
-
 macro_rules! docs {
     ($($name:ident = $path:literal;)*) => {
         $(pub const $name: &str = include_str!(concat!("../../../docs/site/examples/src/", $path));)*

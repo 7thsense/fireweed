@@ -1,6 +1,3 @@
-//! [`PgExecutor`]: the PostgreSQL executor behind [`fireweed_dsl::Executor`],
-//! over a small pool of connections.
-
 use std::future::Future;
 use std::sync::Mutex;
 
@@ -15,11 +12,8 @@ type Connect = Box<
         + Sync,
 >;
 
-/// The PostgreSQL executor as a [`fireweed_dsl::Executor`]. Each call takes
-/// an idle connection, or opens one, and gives it back when the call
-/// finishes. A call that is dropped part way drops its connection instead,
-/// so no connection with an open transaction is reused. Connections are
-/// opened on demand; at most `max_idle` are kept between calls.
+/// The PostgreSQL executor as a [`fireweed_dsl::Executor`]. A call that is
+/// dropped part way drops its connection, so no open transaction is reused.
 pub struct PgExecutor {
     connect: Connect,
     idle: Mutex<Vec<Client>>,
@@ -102,8 +96,6 @@ impl Executor for PgExecutor {
         expected: Option<i64>,
     ) -> BoxFuture<'a, Result<Applied>> {
         Box::pin(async move {
-            // Refused before a connection is taken, so a cold pool with a
-            // failing connector still reports the invalid id (API-008 §Names).
             check::space_ids(tenant, space)?;
             let mut c = self.take().await?;
             let r = crate::apply_schema(&mut c, tenant, space, schema, expected).await;
@@ -188,9 +180,6 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// A pool whose connector fails fast (nothing listens on port 1) and
-    /// counts every attempt, so a call that reaches for a connection first
-    /// is observable.
     fn cold_pool() -> (PgExecutor, Arc<AtomicUsize>) {
         let attempts = Arc::new(AtomicUsize::new(0));
         let counter = attempts.clone();
@@ -210,9 +199,6 @@ mod tests {
         (exec, attempts)
     }
 
-    /// API-008 §Names: an empty tenant or space id is `Error::Invalid` even
-    /// when the pool is cold and its connector would fail, so the refusal
-    /// never depends on storage being reachable.
     #[tokio::test]
     async fn empty_ids_are_refused_before_connecting() {
         let (exec, attempts) = cold_pool();

@@ -327,6 +327,7 @@
       },
       "queue_policy": {
         "type": "object",
+        "description": "Per-effect policy. It attaches to one set or delete effect as that effect's extensions[\"fireweed.actions\"] payload; there is no action-level or program-level default. A set effect accepts leased skip, preserve or break (default skip); a delete effect accepts skip or any (default any, but a delete that targets a queue must state it). step_by is not lowered yet and is refused.",
         "additionalProperties": false,
         "required": [
           "kind"

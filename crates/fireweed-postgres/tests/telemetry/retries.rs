@@ -168,8 +168,6 @@ async fn batch_savepoint_cleanup_error_aborts_whole_batch() {
 #[tokio::test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn catalog_lookup_retries_the_whole_batch_and_schema_trigger_has_unknown_cause() {
-    // The fixtures replace catalog objects, so keep them away from the
-    // catalog used by other tests and run the assertions after dropping it.
     let url = Pg::require().url;
     let admin = connect(&url).await;
     let db = space("telemetry-catalog");
@@ -184,8 +182,6 @@ async fn catalog_lookup_retries_the_whole_batch_and_schema_trigger_has_unknown_c
     apply_schema(&mut c, TENANT, "first", &schema, None)
         .await
         .unwrap();
-    // A trigger can raise 55P03 during a schema write even with a Fireweed
-    // lock timeout configured. Use timeout-shaped text to guard against matching it.
     c.batch_execute(
         "CREATE FUNCTION fireweed.fail_schema() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
@@ -214,7 +210,6 @@ async fn catalog_lookup_retries_the_whole_batch_and_schema_trigger_has_unknown_c
     )
     .await
     .unwrap();
-    // Unrecorded reads reuse the loaded schema and skip open_space.
     let programs = [from_yaml(
         "statements:\n  - select: {from: work, where: {eq: [key, sentinel-key]}, fields: [key], limit: 1}\n"
     ).unwrap()];

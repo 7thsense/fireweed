@@ -1,29 +1,10 @@
 #!/usr/bin/env bash
-# Builds `fireweed` once and runs queue.py for every config × ITEMS × WORKERS
-# × CLAIMS, appending CSV rows to $OUT.
-#
-#   scripts/perf/run.sh ["CONFIG [NAME=VALUE]..."]...
-#
-# Each argument names a file in scripts/perf/configs (without .yaml) and
-# values for its ${NAME}s. The default is turso, turso-ship with
-# SHIP_MS=10 PUT_DELAY_MS=0, and postgres when FIREWEED_PG_TEST_URL is set.
-# Payloads default to the §3.8 sizes (400 B item body, 1 KB audit row); set
-# PAYLOAD=200 AUDIT_PAYLOAD=0 to compare with older runs. Durable claims run
-# with DURABLE_WORKERS (default "4 8") instead of WORKERS. A durable run in
-# which a claim downgrades or errors prints a row with status "failed" and a
-# FAILED line; DURABLE_WAIT_MS=<ms> in a turso-ship config shortens the wait.
-# A B5 sweep (durable rows use 4 and 8 workers):
-#
-#   CLAIMS="tracked durable" scripts/perf/run.sh \
-#     "turso-ship SHIP_MS=10 PUT_DELAY_MS=0" "turso-ship SHIP_MS=10 PUT_DELAY_MS=40" \
-#     "turso-ship SHIP_MS=100 PUT_DELAY_MS=0" "turso-ship SHIP_MS=100 PUT_DELAY_MS=40"
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
 ITEMS="${ITEMS:-10000 100000}"
 WORKERS="${WORKERS:-1 4}"
-# Durable claims need several workers: one measures latency, not throughput.
 DURABLE_WORKERS="${DURABLE_WORKERS:-4 8}"
 CLAIMS="${CLAIMS:-tracked}"
 SPACES="${SPACES:-1}"
