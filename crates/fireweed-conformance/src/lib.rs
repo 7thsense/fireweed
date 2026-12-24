@@ -234,6 +234,8 @@ macro_rules! suite {
             invalid_body_timestamps_cannot_match_claims,
             null_patches_keep_the_body,
             patches_apply_in_order,
+            patches_index_arrays,
+            pointer_keys_are_literal,
             sweep_deletes_what_retention_expired,
             priority_desc_and_eligible_at,
             fenced_renew_updates_only_under_a_live_lease,

@@ -1596,6 +1596,28 @@ statements:
     assert_eq!(rows(&r, 1), vec![json!({"body": {"x": null, "y": null}})]);
 }
 
+pub fn pointer_keys_are_literal<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "literalkeys");
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: k1
+statements:
+  - insert: {into: work, rows: [{key: p1, body: {'a"b': 1, ab: 2}}, {key: p2, body: {'a\b': 5, ab: 6}}]}
+  - update: {target: work, keys: [p1], body: [{set: '/a"b', value: 9}]}
+  - select: {from: work, where: {eq: [key, p1]}, fields: [body], limit: 1}
+  - update: {target: work, keys: [p2], body: [{set: '/a\b', value: 7}]}
+  - select: {from: work, where: {and: [{eq: [key, p2]}, {eq: [{path: '/a\b', type: int}, 7]}, {eq: [{path: /ab, type: int}, 6]}]}, aggregate: {n: count}, limit: 1}
+  - update: {target: work, keys: [p2], body: [{remove: '/a\b'}]}
+  - select: {from: work, where: {eq: [key, p2]}, fields: [body], limit: 1}
+"#,
+    );
+    assert_eq!(rows(&r, 2), vec![json!({"body": {"a\"b": 9, "ab": 2}})]);
+    assert_eq!(rows(&r, 4), vec![json!({"n": 1})]);
+    assert_eq!(rows(&r, 6), vec![json!({"body": {"ab": 6}})]);
+}
+
 /// `set` reads the item as it was. Then each patch reads what `set` and the
 /// patches before it left, and not its own effect.
 pub fn patches_apply_in_order<E: Harness>(e: &E) {
@@ -1695,6 +1717,134 @@ pub fn patches_apply_in_order<E: Harness>(e: &E) {
             );
         }
     }
+}
+
+pub fn patches_index_arrays<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "indexarrays");
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: ia
+statements:
+  - insert: {into: work, rows: [{key: a, body: {items: [alpha, beta]}}, {key: b, body: {items: [alpha, beta]}}, {key: c, body: {items: [[a], [b]]}}, {key: d, body: {items: {"0": 1}}}]}
+  - update: {target: work, keys: [a], body: [{set: /items/0, value: g}]}
+  - select: {from: work, where: {eq: [key, a]}, fields: [body], limit: 1}
+  - update: {target: work, keys: [b], body: [{remove: /items/0}]}
+  - select: {from: work, where: {eq: [key, b]}, fields: [body], limit: 1}
+  - select: {from: work, where: {and: [{eq: [key, c]}, {eq: [{path: /items/0/0, type: text}, a]}]}, aggregate: {n: count}, limit: 1}
+  - update: {target: work, keys: [c], body: [{append: /items/0, value: z}]}
+  - select: {from: work, where: {eq: [key, c]}, fields: [body], limit: 1}
+  - update: {target: work, keys: [d], body: [{set: /items/0, value: 2}]}
+  - select: {from: work, where: {eq: [key, d]}, fields: [body], limit: 1}
+  - insert: {into: work, rows: [{key: e, body: {items: [alpha, beta]}}]}
+  - select: {from: work, where: {and: [{eq: [key, e]}, {eq: [{path: /items/0, type: text}, alpha]}]}, aggregate: {n: count}, limit: 1}
+  - update: {target: work, keys: [e], body: [{set: /items/2, value: tail}]}
+  - select: {from: work, where: {eq: [key, e]}, fields: [body], limit: 1}
+"#,
+    );
+    assert_eq!(rows(&r, 2), vec![json!({"body": {"items": ["g", "beta"]}})]);
+    assert_eq!(rows(&r, 4), vec![json!({"body": {"items": ["beta"]}})]);
+    assert_eq!(rows(&r, 5), vec![json!({"n": 1})]);
+    assert_eq!(
+        rows(&r, 7),
+        vec![json!({"body": {"items": [["a", "z"], ["b"]]}})]
+    );
+    assert_eq!(rows(&r, 9), vec![json!({"body": {"items": {"0": 2}}})]);
+    assert_eq!(rows(&r, 11), vec![json!({"n": 1})]);
+    assert_eq!(
+        rows(&r, 13),
+        vec![json!({"body": {"items": ["alpha", "beta", "tail"]}})]
+    );
+
+    for (i, patch) in [
+        json!({"set": "/items/x", "value": 1}),
+        json!({"set": "/items/x/y", "value": 1}),
+        json!({"set": "/items/01", "value": 1}),
+        json!({"set": "/items/-1/y", "value": 1}),
+        json!({"remove": "/items/x"}),
+        json!({"remove": "/items/01/y"}),
+        json!({"append": "/items/x", "value": 1}),
+        json!({"append": "/items/+1/y", "value": 1}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bad = try_run(
+            &mut c,
+            &sp,
+            &json!({
+                "request_id": format!("ib{i}"),
+                "statements": [
+                    {"update": {"target": "work", "keys": ["a"], "body": [{"set": "/items/0", "value": "rollback"}]}},
+                    {"update": {"target": "work", "keys": ["a"], "body": [patch]}}
+                ]
+            })
+            .to_string(),
+        );
+        assert!(matches!(bad, Err(Error::Invalid(_))), "{patch}: {bad:?}");
+    }
+    let r = run(
+        &mut c,
+        &sp,
+        "request_id: ic\nstatements:\n  - select: {from: work, where: {eq: [key, a]}, fields: [body], limit: 1}\n",
+    );
+    assert_eq!(rows(&r, 0), vec![json!({"body": {"items": ["g", "beta"]}})]);
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: id
+statements:
+  - update: {target: work, keys: [e], body: [{set: /items/99, value: far}, {append: /items/99, value: appended}, {remove: /items/99999999999999999999}]}
+  - select: {from: work, where: {eq: [key, e]}, fields: [body], limit: 1}
+  - insert:
+      into: work
+      rows:
+        - {key: f, body: {items: [[[[[old]]]]]}}
+        - {key: g, body: {items: {"0": {"1": {"2": {"3": {"4": old}}}}}}}
+        - {key: h, body: {items: [8, {other: true}]}}
+  - update: {target: work, keys: [f], body: [{set: /items/0/0/0/0/0, value: deep}, {set: /items/0/0/0/1, value: four}]}
+  - select: {from: work, where: {and: [{eq: [key, f]}, {eq: [{path: /items/0/0/0/0/0, type: text}, deep]}, {eq: [{path: /items/0/0/0/1, type: text}, four]}]}, fields: [body], limit: 1}
+  - update: {target: work, keys: [g], body: [{set: /items/0/1/2/3/4, value: deep}, {set: /items/01/value, value: literal}]}
+  - select: {from: work, where: {and: [{eq: [key, g]}, {eq: [{path: /items/0/1/2/3/4, type: text}, deep]}, {eq: [{path: /items/01/value, type: text}, literal]}]}, fields: [body], limit: 1}
+  - update:
+      target: work
+      keys: [h]
+      body:
+        - {set: /items/0/child/0, value: scalar_parent}
+        - {append: /items/1/new/log, value: missing_parent}
+        - {set: /items/2/child, value: end_parent}
+        - {set: /items/100/child, value: skipped}
+        - {set: /missing/0/1, value: object_parents}
+  - select: {from: work, where: {eq: [key, h]}, fields: [body], limit: 1}
+  - select: {from: work, where: {and: [{eq: [key, h]}, {eq: [{path: /items/01/new/log/0, type: text}, missing_parent]}]}, aggregate: {n: count}, limit: 1}
+  - select: {from: work, where: {and: [{eq: [key, h]}, {eq: [{path: /items/-1/child, type: text}, end_parent]}]}, aggregate: {n: count}, limit: 1}
+"#,
+    );
+    assert_eq!(
+        rows(&r, 1),
+        vec![json!({"body": {"items": ["alpha", "beta", "tail", "far", ["appended"]]}})]
+    );
+    assert_eq!(
+        rows(&r, 4),
+        vec![json!({"body": {"items": [[[[["deep"], "four"]]]]}})]
+    );
+    assert_eq!(
+        rows(&r, 6),
+        vec![
+            json!({"body": {"items": {"0": {"1": {"2": {"3": {"4": "deep"}}}}, "01": {"value": "literal"}}}})
+        ]
+    );
+    assert_eq!(
+        rows(&r, 8),
+        vec![json!({"body": {
+            "items": [{"child": {"0": "scalar_parent"}}, {"other": true, "new": {"log": ["missing_parent"]}}, {"child": "end_parent"}],
+            "missing": {"0": {"1": "object_parents"}}
+        }})]
+    );
+    assert_eq!(rows(&r, 9), vec![json!({"n": 0})]);
+    assert_eq!(rows(&r, 10), vec![json!({"n": 0})]);
 }
 
 /// An insert takes over a past-retention or expired key before any sweep runs.

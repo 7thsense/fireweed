@@ -62,6 +62,8 @@ fn unavailable(e: impl std::fmt::Display) -> DataPlaneError {
     DataPlaneError::Unavailable(e.to_string())
 }
 
+pub const INVALID_ARRAY_INDEX_PATH: &str = "fireweed-invalid-array-index";
+
 #[cfg(feature = "probe")]
 #[derive(Debug, Default)]
 pub struct ScanProbe {
@@ -485,9 +487,15 @@ impl Db {
             st.bind_at(NonZero::new(i + 1).expect("1-based"), val)
                 .map_err(unavailable)?;
         }
-        let rows = st
-            .run_collect_rows()
-            .map_err(|e| unavailable(format!("{e}: {sql}")));
+        let rows = st.run_collect_rows().map_err(|e| match &e {
+            turso_core::LimboError::ParseError(message)
+                if message == &format!("bad JSON path: '{INVALID_ARRAY_INDEX_PATH}'") =>
+            {
+                fireweed_dsl::Error::Invalid("a JSON array path requires a canonical index".into())
+                    .into()
+            }
+            _ => unavailable(format!("{e}: {sql}")),
+        });
         #[cfg(feature = "probe")]
         if let Some(probe) = probe {
             let m = st.metrics();

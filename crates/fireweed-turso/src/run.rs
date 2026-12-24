@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::lower;
 
 use crate::ddl::claim_index;
-use crate::lower::{ACTIVE, Obj, Q, canon, decode, json_path, merge_ok, timestamp, to_val};
+use crate::lower::{ACTIVE, Obj, Q, Reach, canon, decode, merge_ok, path_expr, timestamp, to_val};
 use crate::sql::{Db, V, Val};
 
 #[derive(Default)]
@@ -502,18 +502,22 @@ impl Run<'_> {
         if ids.is_empty() || patches.is_empty() {
             return Ok(());
         }
-        let b = format!("coalesce({}.{col_sql}, '{{}}')", ob.alias);
-        let with_parents = |q: &mut Q, path: &[String]| {
-            let whens: String = (1..path.len())
-                .map(|i| {
-                    let pp = q.text(json_path(&path[..i]));
-                    format!(" WHEN json_type({b}, {pp}) <> 'object' THEN json_set({b}, {pp}, json('{{}}'))")
-                })
-                .collect();
+        let doc = format!("{}.{col_sql}", ob.alias);
+        let b = format!("coalesce({doc}, '{{}}')");
+        let writable =
+            format!("CASE WHEN json_type({doc}) IN ('object', 'array') THEN {doc} ELSE '{{}}' END");
+        let with_parents = |q: &mut Q, path: &[String]| -> String {
+            let mut whens = String::new();
+            for i in 1..path.len() {
+                let pp = path_expr(q, &writable, &path[..i], Reach::Read);
+                whens.push_str(&format!(
+                    " WHEN json_type({writable}, {pp}) NOT IN ('object', 'array') THEN json_set({writable}, {pp}, json('{{}}'))"
+                ));
+            }
             if whens.is_empty() {
-                b.clone()
+                writable.clone()
             } else {
-                format!("CASE{whens} ELSE {b} END")
+                format!("CASE{whens} ELSE {writable} END")
             }
         };
         for p in patches {
@@ -521,20 +525,20 @@ impl Run<'_> {
             match p {
                 RPatch::Set(path, v) => {
                     let base = with_parents(&mut q, path);
-                    let pp = q.text(json_path(path));
+                    let pp = path_expr(&mut q, &writable, path, Reach::Write);
                     let v = ob.json_operand(&mut q, v)?;
                     q.sql = format!("{col_sql} = json_set({base}, {pp}, {v})");
                 }
                 RPatch::Remove(path) => {
-                    let pp = q.text(json_path(path));
+                    let pp = path_expr(&mut q, &b, path, Reach::Remove);
                     q.sql = format!("{col_sql} = json_remove({b}, {pp})");
                 }
                 RPatch::Append(path, v, keep) => {
                     let base = with_parents(&mut q, path);
-                    let pp = q.text(json_path(path));
+                    let pp = path_expr(&mut q, &writable, path, Reach::Write);
                     let v = ob.json_operand(&mut q, v)?;
                     let arr = format!(
-                        "(CASE WHEN json_type({b}, {pp}) = 'array' THEN json_extract({b}, {pp}) ELSE '[]' END)"
+                        "(CASE WHEN json_type({writable}, {pp}) = 'array' THEN json_extract({writable}, {pp}) ELSE '[]' END)"
                     );
                     let app = format!("json_insert({arr}, '$[#]', {v})");
                     let new = match keep {

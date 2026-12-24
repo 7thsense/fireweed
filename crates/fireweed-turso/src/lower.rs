@@ -136,12 +136,66 @@ pub fn decode(v: &V, ty: FieldType) -> Result<Value> {
     })
 }
 
-pub fn json_path(p: &[String]) -> String {
-    let mut s = String::from("$");
-    for part in p {
-        s.push_str(&format!(".\"{}\"", part.replace('"', "")));
+#[derive(Clone, Copy, PartialEq)]
+pub enum Reach {
+    Read,
+    Remove,
+    Write,
+}
+
+fn is_index(s: &str) -> bool {
+    s == "0" || (!s.is_empty() && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn path_key(seg: &str) -> String {
+    format!(".\"{}\"", seg.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+pub fn path_expr(q: &mut Q, doc: &str, p: &[String], reach: Reach) -> String {
+    if reach == Reach::Read && !p.iter().any(|seg| is_index(seg)) {
+        let path = p.iter().fold(String::from("$"), |mut path, seg| {
+            path.push_str(&path_key(seg));
+            path
+        });
+        return q.text(path);
     }
-    s
+
+    let steps: Vec<Value> = p
+        .iter()
+        .map(|seg| {
+            let index = is_index(seg).then(|| seg.parse::<i32>().unwrap_or(i32::MAX));
+            serde_json::json!([path_key(seg), index])
+        })
+        .collect();
+    let steps = q.list(steps);
+    let end = p.len();
+    let index = "(s.value ->> 1)";
+    let invalid = if reach == Reach::Read {
+        "NULL".into()
+    } else {
+        format!(
+            "json_type('{{}}', '{}')",
+            crate::sql::INVALID_ARRAY_INDEX_PATH
+        )
+    };
+    let at = format!("'[' || {index} || ']'");
+    let at = if reach == Reach::Write {
+        format!(
+            "CASE WHEN i + 1 = {end} AND {index} >= json_array_length(j, prefix) \
+             THEN '[#]' ELSE {at} END"
+        )
+    } else {
+        at
+    };
+    format!(
+        "(WITH RECURSIVE walk(i, j, prefix) AS (\
+             SELECT 0, {doc}, '$' UNION ALL \
+             SELECT i + 1, j, prefix || CASE WHEN json_type(j, prefix) = 'array' THEN \
+                 CASE WHEN {index} IS NULL THEN {invalid} ELSE {at} END \
+                 ELSE s.value ->> 0 END \
+             FROM walk JOIN json_each({steps}) AS s ON s.key = i \
+         ) SELECT prefix FROM walk WHERE i = {end})"
+    )
 }
 
 fn body_timestamp(alias: &str, path: &str) -> String {
@@ -305,8 +359,8 @@ impl<'a> Obj<'a> {
                 format!("({n} + {})", q.int(off.saturating_mul(1000)))
             }
             Operand::Path(p, t) => {
-                let path = q.text(json_path(p));
                 let a = &self.alias;
+                let path = path_expr(q, &format!("{a}.body"), p, Reach::Read);
                 match t {
                     FieldType::Json => format!("({a}.body -> {path})"),
                     FieldType::Text => format!("CAST({a}.body ->> {path} AS TEXT)"),
