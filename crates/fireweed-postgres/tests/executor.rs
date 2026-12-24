@@ -1226,7 +1226,7 @@ async fn refused_flush_record_fails_only_the_durable_program() {
             "CREATE ROLE {role} LOGIN PASSWORD '{password}'; \
              GRANT USAGE ON SCHEMA fireweed, fws_{id} TO {role}; \
              GRANT SELECT ON fireweed.spaces TO {role}; \
-             GRANT SELECT, INSERT, UPDATE ON fws_{id}.fw_requests, fws_{id}.q_work TO {role}; \
+             GRANT SELECT, INSERT, UPDATE ON fws_{id}.fw_requests, fws_{id}.q_work, fws_{id}.fw_revision TO {role}; \
              GRANT USAGE ON SEQUENCE fws_{id}.q_work_id_seq, fws_{id}.fw_versions TO {role};"
         ))
         .await
