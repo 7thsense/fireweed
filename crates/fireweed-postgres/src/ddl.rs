@@ -1,32 +1,11 @@
-//! DDL: the catalog, and the tables and indexes a space schema needs
-//! (API-008 §The PostgreSQL executor).
-//!
-//! Queue and table DDL is written as UMF's `umf.tables` compiler renders the
-//! same objects (API-009), so the two produce identical catalogs: text columns
-//! use `COLLATE "C"`, and partial-index predicates use UMF's spelling.
-
 use fireweed_dsl::{FieldDecl, FieldType, QueueDecl, Schema, TableDecl};
 
-/// The catalog revision carried inside [`catalog`]'s `fireweed.json_set`
-/// body. Bump it whenever any catalog function body changes:
-/// `apply_schema` reads the tag back from `pg_proc.prosrc`, so a database
-/// whose installed bodies predate the bump gets its catalog reinstalled by
-/// the next `apply_schema`. Unlike a separate marker function, an older build
-/// reinstalling its own bodies drops the tag along the way, so the next
-/// fixed-build apply notices the stale catalog instead of skipping the
-/// upgrade.
 pub(crate) const CATALOG_REVISION: &str = "fireweed-catalog-revision-2";
 
-/// The SHA-256 of [`catalog`]'s SQL, recorded beside [`CATALOG_REVISION`].
-/// A test pins it (no database needed): any change to the catalog SQL must
-/// come with a revision bump so installed catalogs are reinstalled, and an
-/// updated digest here. See `catalog_sql_hash_pins_the_revision`.
 #[cfg(test)]
 pub(crate) const CATALOG_SQL_SHA256: &str =
     "086ba3406fa817e73eef42be2fe7bcb217415e2fcfadb5ae4fbc2989dffb9cbb";
 
-/// The catalog up to the opening of `fireweed.json_set`'s body; [`catalog`]
-/// splices the revision tag in right after it.
 const CATALOG_HEAD: &str = r#"
 CREATE SCHEMA IF NOT EXISTS fireweed;
 CREATE TABLE IF NOT EXISTS fireweed.spaces (
@@ -108,7 +87,6 @@ END $$;
 CREATE OR REPLACE FUNCTION fireweed.json_set(j jsonb, p text[], v jsonb) RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $$
 "#;
 
-/// The catalog from `fireweed.json_set`'s declarations onward.
 const CATALOG_TAIL: &str = r#"DECLARE i int; n int; cont jsonb; seg text;
 BEGIN
   j := coalesce(j, '{}'::jsonb);
@@ -146,7 +124,6 @@ CREATE OR REPLACE FUNCTION fireweed.json_append(j jsonb, p text[], v jsonb, keep
 $$;
 "#;
 
-/// Objects shared by every space. Idempotent; run under the catalog lock.
 pub fn catalog() -> String {
     format!(
         "{CATALOG_HEAD}-- {CATALOG_REVISION}: catalog revision; apply_schema reinstalls the catalog whenever the\n-- installed json_set body lacks this tag.\n{CATALOG_TAIL}"
@@ -177,8 +154,6 @@ pub fn column_type(t: FieldType) -> &'static str {
     }
 }
 
-/// A field's index. A btree index carries `id`, so a selection on the field
-/// steps through it in id order (API-008 §update).
 fn index(table: &str, field: &str, f: &FieldDecl) -> String {
     if f.ty == FieldType::TextSet {
         format!("CREATE INDEX ON {table} USING gin (\"f_{field}\");\n")
@@ -266,8 +241,35 @@ CREATE INDEX ON {t} (expires_at) WHERE NOT (expires_at IS NULL);
     sql
 }
 
-/// DDL for a new space.
+pub fn revision(schema: &str, s: &Schema) -> String {
+    let mut sql = revision_table(schema);
+    sql.push_str(&revision_rows(schema, s).unwrap_or_default());
+    sql
+}
+
+pub fn revision_table(schema: &str) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS \"{schema}\".fw_revision (obj text COLLATE \"C\" PRIMARY KEY, n bigint NOT NULL);\n"
+    )
+}
+
+pub fn revision_rows(schema: &str, s: &Schema) -> Option<String> {
+    let names: Vec<String> = s
+        .queues
+        .keys()
+        .chain(s.tables.keys())
+        .map(|n| format!("('{}', 0)", n.replace('\'', "''")))
+        .collect();
+    (!names.is_empty()).then(|| {
+        format!(
+            "INSERT INTO \"{schema}\".fw_revision (obj, n) VALUES {} ON CONFLICT DO NOTHING;\n",
+            names.join(", ")
+        )
+    })
+}
+
 pub fn create(schema: &str, s: &Schema) -> String {
+    let revision_table = revision(schema, s);
     let mut sql = format!(
         "CREATE SCHEMA \"{schema}\";
 CREATE TABLE \"{schema}\".fw_requests (
@@ -277,6 +279,7 @@ CREATE TABLE \"{schema}\".fw_requests (
   issued_at timestamptz NOT NULL);
 CREATE INDEX ON \"{schema}\".fw_requests (issued_at);
 CREATE SEQUENCE \"{schema}\".fw_versions;
+{revision_table}
 CREATE TABLE \"{schema}\".fw_queue_state (queue text PRIMARY KEY, paused boolean NOT NULL);
 CREATE TABLE \"{schema}\".fw_sequences (tbl text PRIMARY KEY, last bigint NOT NULL);
 "
@@ -290,10 +293,8 @@ CREATE TABLE \"{schema}\".fw_sequences (tbl text PRIMARY KEY, last bigint NOT NU
     sql
 }
 
-/// DDL that takes a space from `old` to `new`, which only adds (checked by
-/// `fireweed_dsl::check::change`).
 pub fn change(schema: &str, old: &Schema, new: &Schema) -> String {
-    let mut sql = String::new();
+    let mut sql = revision(schema, new);
     for (n, q) in &new.queues {
         match old.queues.get(n) {
             None => sql.push_str(&queue(schema, n, q)),
@@ -314,8 +315,6 @@ fn fields(
     old: &std::collections::BTreeMap<String, FieldDecl>,
     new: &std::collections::BTreeMap<String, FieldDecl>,
 ) -> String {
-    // New fields on an existing object are unindexed (checked), so adding one
-    // is a catalog-only ALTER that doesn't rewrite or scan the table.
     new.iter()
         .filter(|(f, _)| !old.contains_key(*f))
         .map(|(f, d)| {
@@ -331,11 +330,6 @@ fn fields(
 mod tests {
     use super::*;
 
-    /// The catalog SQL is pinned by the digest recorded beside the revision:
-    /// when [`catalog`] changes without [`CATALOG_REVISION`] being bumped,
-    /// databases that already have the old bodies would keep them forever,
-    /// because apply_schema reads the tag back from pg_proc.prosrc and skips
-    /// the reinstall. Needs no database.
     #[test]
     fn catalog_sql_hash_pins_the_revision() {
         use sha2::Digest;

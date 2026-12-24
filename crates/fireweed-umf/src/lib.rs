@@ -1,18 +1,5 @@
 //! Fireweed space schemas as UMF core 0.10 documents (API-009, ADR-027
 //! question 39).
-//!
-//! A space is one UMF module. Each queue and table is a core Record whose
-//! members are its system columns and declared fields. Its physical table is
-//! a `umf.tables` declaration (UMF CONTRACT-081). The queue, table and read
-//! semantics that UMF core doesn't have are the module's `fireweed.space`
-//! extension payload, registered through `umf-codegen`'s registry.
-//!
-//! [`export`] writes the canonical document for an API-008 [`Schema`].
-//! [`load`] reads a document back: UMF validates it, including this
-//! extension's semantics; the [`Schema`] is derived from it; and the document
-//! must match the canonical export of that schema, so its `umf.tables`
-//! declaration always describes the tables the executor creates.
-//! [`deployment`] compiles UMF's PostgreSQL 18 DDL for those tables.
 
 #![forbid(unsafe_code)]
 
@@ -29,27 +16,19 @@ use serde_json::{Map, Value as Json, json};
 use umf_codegen::{CodegenEngine, CodegenResources};
 use umf_core::{Capabilities, Context, Diagnostic, SemanticContext, Severity, Utf16};
 
-/// The extension's identity and version.
 pub const EXTENSION_ID: &str = "fireweed.space";
 pub const EXTENSION_VERSION: &str = "0.1.0";
-/// The extension package registered with UMF.
 pub const PACKAGE: &str = include_str!("../schemas/fireweed-space-0.1.0.package.json");
-/// The registry token Fireweed's host capabilities answer for.
 pub const TOKEN: u64 = 0x0f17_ee0d;
 
-/// The `fireweed.actions` extension's identity and version (ADR-028).
 pub const ACTIONS_EXTENSION_ID: &str = "fireweed.actions";
 pub const ACTIONS_EXTENSION_VERSION: &str = "0.1.0";
-/// The `fireweed.actions` extension package registered with UMF.
 pub const ACTIONS_EXTENSION_PACKAGE: &str =
     include_str!("../schemas/fireweed-actions-0.1.0.package.json");
-/// The registry token Fireweed's host capabilities answer for `fireweed.actions`.
 pub const ACTIONS_TOKEN: u64 = 0x0f17_ee0e;
 
-/// A queue table's fill factor (API-008 §Queues).
 pub const QUEUE_FILLFACTOR: u32 = 80;
 
-/// One problem in a document: a code, a JSON pointer and a message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Problem {
     pub code: String,
@@ -66,7 +45,6 @@ pub enum Error {
 }
 
 impl Error {
-    /// The problem codes, for tests and logs.
     pub fn codes(&self) -> Vec<&str> {
         match self {
             Error::Invalid(ps) => ps.iter().map(|p| p.code.as_str()).collect(),
@@ -114,9 +92,7 @@ fn umf_error(e: umf_core::EngineError) -> Error {
 /// [`Schema`], so a loaded document reports them for its re-export.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Names {
-    /// The UMF document id.
     pub document: String,
-    /// The module id, which is also its namespace.
     pub module: String,
 }
 
@@ -129,9 +105,6 @@ impl Default for Names {
     }
 }
 
-// ------------------------------------------------------------------ export
-
-/// A Fireweed field type's core meaning and native column type.
 struct Mapping {
     scalar: Option<&'static str>,
     facets: Option<Json>,
@@ -179,15 +152,11 @@ fn type_name(t: FieldType) -> &'static str {
     }
 }
 
-/// One column of an object's table.
 struct Column {
-    /// The field name programs use.
     name: String,
-    /// The native column name.
     column: String,
     ty: FieldType,
     required: bool,
-    /// Assigned by the executor: an identity column.
     identity: bool,
     merge: Option<MergeRule>,
     allowed: Option<&'static [&'static str]>,
@@ -195,8 +164,6 @@ struct Column {
 
 const QUEUE_STATES: &[&str] = &["pending", "leased", "complete", "failed"];
 
-/// Queue system columns as the executor creates them (API-008 §Queues),
-/// including the internal `lease_token`.
 fn queue_columns() -> Vec<Column> {
     let sys = |name: &str, ty, required| Column {
         name: name.into(),
@@ -224,10 +191,6 @@ fn queue_columns() -> Vec<Column> {
     ]
 }
 
-/// Table system columns (API-008 §Tables). When a keyed table declares a user
-/// field named `id` (stored in `f_id`), the internal identity column keeps SQL
-/// name `id` while its UMF field element is named `fw_id` to avoid colliding
-/// with `<table_name>.id`.
 fn table_columns(has_user_id: bool) -> Vec<Column> {
     TABLE_COLUMNS
         .iter()
@@ -273,7 +236,6 @@ fn item_id(object: &str, field: &str) -> String {
     format!("{object}.{field}.item")
 }
 
-/// The index name for `suffix` on `table`, within PostgreSQL's 63 bytes.
 fn index_name(table: &str, suffix: &str) -> String {
     use sha2::Digest;
     let name = format!("{table}_{suffix}");
@@ -296,7 +258,6 @@ struct Object<'a> {
     name: &'a str,
     queue: bool,
     columns: Vec<Column>,
-    /// Declared fields with an index of their own.
     indexed: Vec<(&'a str, FieldType)>,
     key: &'a [String],
     priority: PriorityOrder,
@@ -524,7 +485,6 @@ pub fn export(s: &Schema, names: &Names) -> Json {
             name: n,
             queue: false,
             columns,
-            // The first key field leads the key's unique index already.
             indexed: t
                 .fields
                 .iter()
@@ -620,8 +580,6 @@ pub fn export(s: &Schema, names: &Names) -> Json {
     })
 }
 
-// ------------------------------------------------------------------ derive
-
 fn pointer_escape(s: &str) -> String {
     s.replace('~', "~0").replace('/', "~1")
 }
@@ -703,8 +661,6 @@ fn object<'a>(v: Option<&'a Json>, path: &str) -> Result<&'a Map<String, Json>> 
         .ok_or_else(|| problem("FIREWEED_SHAPE", path, "expected an object"))
 }
 
-/// An object's declared fields: its Record's members after the system
-/// columns, with their types, merge rules and (from `umf.tables`) indexes.
 fn declared_fields(
     module: &Json,
     object: &str,
@@ -846,8 +802,6 @@ pub fn derive(doc: &Json) -> Result<(Schema, Names)> {
             })
             .unwrap_or_default();
         let mut fields = declared_fields(module, n, TABLE_COLUMNS.len(), &p)?;
-        // The key's unique index leads with its first field, so that field is
-        // indexed even though it has no index of its own.
         if let Some(first) = key.first().and_then(|k| fields.get_mut(k)) {
             first.index = true;
         }
@@ -895,7 +849,6 @@ pub fn derive(doc: &Json) -> Result<(Schema, Names)> {
     Ok((schema, names))
 }
 
-/// Members a document may add without changing its meaning.
 const DESCRIPTIVE: &[&str] = &["description", "title", "aliases", "examples"];
 
 fn interpreted(v: &Json) -> Json {
@@ -911,7 +864,6 @@ fn interpreted(v: &Json) -> Json {
     }
 }
 
-/// The first JSON pointer at which two values differ.
 fn first_difference(a: &Json, b: &Json, path: &str) -> Option<String> {
     match (a, b) {
         (Json::Object(x), Json::Object(y)) => x.keys().chain(y.keys()).find_map(|k| {
@@ -930,8 +882,6 @@ fn first_difference(a: &Json, b: &Json, path: &str) -> Option<String> {
         (l, r) => (l != r).then(|| path.to_string()),
     }
 }
-
-// -------------------------------------------------------------- UMF bridge
 
 pub(crate) fn to_umf(v: &Json) -> Result<umf_core::Value> {
     let text = serde_json::to_string(v).map_err(|e| Error::Umf(e.to_string()))?;
@@ -1021,12 +971,10 @@ fn diagnostics(v: &Json) -> Vec<Problem> {
         .unwrap_or_default()
 }
 
-/// A loaded space document.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Loaded {
     pub schema: Schema,
     pub names: Names,
-    /// The document as read.
     pub document: Json,
 }
 
@@ -1040,7 +988,6 @@ pub fn load(resources: &CodegenResources, text: &str) -> Result<Loaded> {
     load_value(resources, doc)
 }
 
-/// [`load`] for an already parsed document.
 pub fn load_value(resources: &CodegenResources, doc: Json) -> Result<Loaded> {
     let engine = CodegenEngine::new(resources);
     let inspection = engine

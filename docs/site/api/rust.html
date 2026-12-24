@@ -93,7 +93,7 @@
             directly on an executor. The host installs a process-wide subscriber so
             events from Turso worker threads are captured; Fireweed installs none.</p>
           <pre><code>[dependencies]
-fireweed = { version = "0.44", features = ["telemetry"] }
+fireweed = { version = "0.46", features = ["telemetry"] }
 tracing-subscriber = "0.3"</code></pre>
           <pre><code>// At host startup, before opening an executor:
 tracing_subscriber::fmt().init();</code></pre>

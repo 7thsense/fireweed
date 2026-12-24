@@ -1,31 +1,6 @@
 #!/usr/bin/env python3
 """Queue throughput through the `fireweed` command (Turso-queue plan §3.8,
-gates B1, B2 and B5). Prints one CSV row; --header prints the header.
-
-Fills a queue with --items items in inserts of 1,000 (B1). Then --workers
-concurrent workers each claim --batch items and settle them `complete` with
-one audit row per item in the same program, until the queue is empty (B2).
-Every program is `tracked`; with --claims durable, claims are `durable` and
-wait for the log to ship (B5). The durability each claim reached comes back in
-the response. A durable run in which any claim reached less than `durable` or
-failed (for example `DurabilityPending` after `durable_wait_ms`) prints its row
-with status `failed` and exits 1, and so does a run that settles fewer items
-than it filled. Use 4 or more workers for durable runs (the default): one
-worker measures claim latency, not throughput.
-
-Payloads follow the §3.8 gate: an item body of --payload bytes (default 400,
-Snorri's state head) and an audit row with --audit-payload bytes of detail
-(default 1024). `--payload 200 --audit-payload 0` reproduces older runs.
-
---config is a backend config for `fireweed` (see scripts/perf/configs) in
-which $dir is a fresh directory for this run, removed afterwards, and other
-${NAME}s come from --set NAME=VALUE or the environment. Latencies are the
-executor's time for each claim and settle program.
-
-    queue.py --fireweed target/release/fireweed --config configs/turso.yaml \
-        [--set NAME=VALUE]... [--items 20000] [--batch 100] [--workers 1|4] \
-        [--payload 400] [--audit-payload 1024] [--claims tracked|durable]
-"""
+gates B1, B2 and B5). Prints one CSV row; --header prints the header."""
 
 import argparse
 import asyncio
@@ -41,7 +16,6 @@ import sys
 import tempfile
 import time
 
-# New columns are appended: a bench wrapper parses rows by position.
 HEADER = (
     "config,claims,items,batch,workers,fill_s,pass_s,items_per_s,"
     "claim_p50_ms,claim_p99_ms,settle_p50_ms,settle_p99_ms,"
@@ -50,7 +24,6 @@ HEADER = (
     "db_bytes_per_item,ship_bytes_per_item,bytes_per_item"
 )
 
-# Defaults for ${NAME}s that only some configs use, so the others needn't set them.
 KNOB_DEFAULTS = {"DURABLE_WAIT_MS": "10000"}
 
 SCHEMA = {
@@ -79,8 +52,6 @@ class ProgramError(Exception):
 
 
 class Fireweed:
-    """A running `fireweed` with requests matched to responses by id."""
-
     def __init__(self, proc, space):
         self.proc, self.space = proc, space
         self.ids = itertools.count()
@@ -107,8 +78,6 @@ class Fireweed:
         return r
 
     async def execute(self, statements, durability="tracked", space=None):
-        """Runs a program; returns its results, the executor's time in µs and
-        the durability it reached."""
         program = {
             "request_id": f"r{next(self.ids)}",
             "issued_at": datetime.datetime.now(datetime.UTC).isoformat(),
@@ -122,8 +91,6 @@ class Fireweed:
 
 
 class Claims:
-    """What the claim programs reached, across workers."""
-
     def __init__(self):
         self.us, self.programs, self.durable = [], 0, 0
         self.downgraded, self.errors, self.first_problem = 0, 0, None
@@ -133,8 +100,6 @@ class Claims:
 
 
 async def worker(fw, a, claims, settle_us, space):
-    """Claims and settles until the queue is empty; returns items settled. A
-    durable claim that errors or reaches less than `durable` ends the worker."""
     done = 0
     claim = {"claim": {"from": "work", "limit": a.batch, "lease": "5m", "worker": "w"}}
     detail = "d" * a.audit_payload
@@ -194,7 +159,6 @@ async def fill_space(fw, space, count, payload):
 
 
 def proc_write_bytes(pid):
-    """Total bytes written by `pid` from Linux /proc/<pid>/io (`wchar`), or None."""
     p = pathlib.Path(f"/proc/{pid}/io")
     if not p.exists():
         return None
@@ -215,7 +179,6 @@ def dir_bytes(path):
 
 
 async def measure(a, config, run_dir):
-    """Returns the problems found and the CSV row (without its config label)."""
     prefix = f"perf_{os.getpid()}_{int(time.time())}"
     spaces = [f"{prefix}_{s}" for s in range(a.spaces)]
     proc = await asyncio.create_subprocess_exec(

@@ -3,34 +3,6 @@
 //! `umf.actions.insert/1`, `umf.actions.read/1`, `umf.actions.patch/1`, and
 //! `umf.actions.merge/1`) and Fireweed's `fireweed.actions` (`0.1.0`) host
 //! extension (ADR-028, API-010).
-//!
-//! Fireweed's executors (`fireweed-postgres` and `fireweed-turso`) evaluate
-//! guards in-database inside one transaction, enforce a 5-minute future-skew
-//! bound and a persisted monotonic receipt horizon, support bounded `where`
-//! updates, deletes, and JSON patches with key-ordered `on_limit: step`
-//! (`step_by: key`), enforce monotonic field merge rules (`add_only` and
-//! `non_decreasing`), execute bounded queries and declared reads with
-//! cross-record `exists` lookups, and stage transactional emissions atomically
-//! with business writes.
-//!
-//! Per ADR-028, hot-path schema compilation and action lowering operate
-//! directly on the typed serde IR exposed by [`umf_codegen::actions::ir`]
-//! without walking UTF-16 `umf_core::Value` trees per transaction.
-//!
-//! This module provides:
-//! - Re-exports of [`ir`] and all seven portable profile constants plus
-//!   registration-time UMF validators.
-//! - Executor capability declarations ([`pg_capabilities`],
-//!   [`turso_capabilities`]) and capability admission ([`check_admission`]).
-//! - Typed schema compilation from [`ir::RecordDecl`] and [`ir::ReadDecl`]
-//!   ([`schema_from_record_decls`], plus JSON convenience wrappers
-//!   [`schema_from_records`] and [`schema_from_records_with_reads`]).
-//! - Direct typed lowering from [`ir::ActionDoc`] + [`ir::InvokeRequest`]
-//!   ([`lower_action_doc`], [`lower_action`]) and unified Fireweed extension
-//!   programs ([`FireweedActionProgram`], [`FireweedEffect`],
-//!   [`lower_fireweed_action`]).
-//! - Response decoding ([`decode_action_response`]) producing per-effect
-//!   results, step cursors, emitted message IDs, and rejection diagnostics.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -51,20 +23,14 @@ pub use umf_codegen::actions::tx_v2::{
     derive_emit_message_id, parse_utc_rfc3339_ms,
 };
 
-use crate::{Error, Problem, Result, problem, to_umf};
+use crate::{Error, Problem, Result, pointer_escape, problem, to_umf};
 
-/// Capability name for transactional outbox emission (`umf.actions.emit/1`).
 pub const CAP_TRANSACTIONAL_EMIT: &str = "transactional_emit";
-/// Capability name for bounded step pagination (`on_limit: step`).
 pub const CAP_ON_LIMIT_STEP: &str = "on_limit_step";
-/// Capability name for monotonic field merge rules (`umf.actions.merge/1`).
 pub const CAP_MERGE_RULES: &str = "merge_rules";
 
-/// Transactional outbox table name used by [`lower_action_doc`] for `emit` effects.
 pub const OUTBOX_TABLE: &str = "outbox";
 
-/// Fireweed's future-skew bound for `issued_at` (5 minutes), enforced by both
-/// `fireweed-postgres` (`fireweed.open_space`) and `fireweed-turso`.
 pub const FUTURE_SKEW_MS: i64 = 300_000;
 
 fn base_profiles() -> BTreeSet<String> {
@@ -91,11 +57,6 @@ fn base_capabilities() -> BTreeSet<String> {
 
 /// Capabilities declared by `fireweed-postgres` (`PgExecutor`) for a space
 /// whose `request_retention` is `retention_ms` milliseconds.
-///
-/// PostgreSQL runs DSL programs at `READ COMMITTED` with in-database guard
-/// evaluation and row-level locking on matched rows (`MatchedRows`). Actions
-/// that require `Serializable` isolation or full `Predicate` phantom protection
-/// are refused at admission unless executed under a stronger executor.
 pub fn pg_capabilities(retention_ms: i64) -> ExecutorCapabilities {
     ExecutorCapabilities {
         isolation: IsolationLevel::ReadCommitted,
@@ -111,10 +72,6 @@ pub fn pg_capabilities(retention_ms: i64) -> ExecutorCapabilities {
 
 /// Capabilities declared by `fireweed-turso` (`TursoExecutor`) for a space
 /// whose `request_retention` is `retention_ms` milliseconds.
-///
-/// `TursoExecutor` serializes every program for a space behind a single local
-/// writer on MVCC storage, giving `Serializable` isolation, in-database guard
-/// evaluation, and `Predicate`-level phantom protection within the space.
 pub fn turso_capabilities(retention_ms: i64) -> ExecutorCapabilities {
     ExecutorCapabilities {
         isolation: IsolationLevel::Serializable,
@@ -142,7 +99,6 @@ fn tx_error(e: umf_core::EngineError, fallback_path: &str) -> Error {
     }])
 }
 
-/// Validates whether `executor` admits an action with `requirements`.
 pub fn check_admission(
     executor: &ExecutorCapabilities,
     requirements: &ActionRequirements,
@@ -151,14 +107,10 @@ pub fn check_admission(
         .map_err(|e| tx_error(e, ""))
 }
 
-/// Parses a strict UTC RFC 3339 `issued_at` timestamp ending in `Z` into epoch
-/// milliseconds (`CONTRACT-911`).
 pub fn parse_issued_at_ms(text: &str, path: &str) -> Result<i64> {
     parse_utc_rfc3339_ms(text, path).map_err(|e| tx_error(e, path))
 }
 
-/// Validates a `umf.actions.sets/1` `where` predicate against `indexed_fields`
-/// (`CONTRACT-912`).
 pub fn validate_sets_where(
     predicate: &Json,
     indexed_fields: &BTreeSet<String>,
@@ -169,8 +121,6 @@ pub fn validate_sets_where(
         .map_err(|e| tx_error(e, path))
 }
 
-/// Validates a `umf.actions.sets/1` effect (`set`, `delete`, or `assert`)
-/// against `indexed_fields` (`CONTRACT-912`).
 pub fn validate_sets_effect(
     effect: &Json,
     indexed_fields: &BTreeSet<String>,
@@ -181,8 +131,6 @@ pub fn validate_sets_effect(
         .map_err(|e| tx_error(e, path))
 }
 
-/// Validates a `umf.actions.emit/1` effect against `declared_channels`
-/// (`CONTRACT-913`).
 pub fn validate_emit_effect(
     effect: &Json,
     declared_channels: &BTreeSet<String>,
@@ -193,14 +141,12 @@ pub fn validate_emit_effect(
         .map_err(|e| tx_error(e, path))
 }
 
-/// Validates a `umf.actions.insert/1` batch `insert` effect (`CONTRACT-914`).
 pub fn validate_insert_effect(effect: &Json, allow_merge: bool, path: &str) -> Result<()> {
     let val = to_umf(effect)?;
     umf_codegen::actions::tx_v2::validate_insert_effect(&val, allow_merge, path)
         .map_err(|e| tx_error(e, path))
 }
 
-/// Validates a `umf.actions.read/1` bounded `select` effect (`CONTRACT-915`).
 pub fn validate_select_effect(
     effect: &Json,
     indexed_fields: &BTreeSet<String>,
@@ -211,13 +157,11 @@ pub fn validate_select_effect(
         .map_err(|e| tx_error(e, path))
 }
 
-/// Validates a `umf.actions.read/1` declared `read` effect (`CONTRACT-915`).
 pub fn validate_read_effect(effect: &Json, path: &str) -> Result<()> {
     let val = to_umf(effect)?;
     umf_codegen::actions::tx_v2::validate_read_effect(&val, path).map_err(|e| tx_error(e, path))
 }
 
-/// Validates a `umf.actions.patch/1` JSON field `patch` effect (`CONTRACT-916`).
 pub fn validate_patch_effect(
     effect: &Json,
     indexed_fields: &BTreeSet<String>,
@@ -228,17 +172,11 @@ pub fn validate_patch_effect(
         .map_err(|e| tx_error(e, path))
 }
 
-/// Validates a field merge rule declaration against `umf.actions.merge/1`
-/// (`CONTRACT-917`).
 pub fn validate_merge_rule(field_type: &str, rule: &str, path: &str) -> Result<()> {
     umf_codegen::actions::tx_v2::validate_merge_rule(field_type, rule, path)
         .map_err(|e| tx_error(e, path))
 }
 
-/// Returns the set of indexed field names for a Fireweed table in `schema`,
-/// matching API-008 §Index rule: the leading `key` field, every declared field
-/// with `index: true`, and system `id` when not shadowed by a declared user
-/// field named `id`.
 pub fn indexed_fields_for_table(schema: &Schema, table: &str) -> Option<BTreeSet<String>> {
     let decl = schema.tables.get(table)?;
     let mut fields = BTreeSet::new();
@@ -270,9 +208,6 @@ fn indexed_fields_for_object(schema: &Schema, name: &str) -> Option<BTreeSet<Str
     Some(fields)
 }
 
-/// Normalizes a UMF read identifier into a Fireweed-valid snake_case read name
-/// (`^[a-z][a-z0-9_]{0,47}$`). Names that are already valid Fireweed
-/// identifiers are returned unchanged.
 pub fn normalize_read_name(name: &str) -> String {
     if fireweed_dsl::check::valid_name(name) {
         return name.to_owned();
@@ -314,8 +249,6 @@ pub fn normalize_read_name(name: &str) -> String {
     }
     out
 }
-
-// ------------------------------------------------------------------ schema
 
 fn map_field_type(ty: ir::FieldType) -> FieldType {
     match ty {
@@ -616,14 +549,6 @@ fn schema_from_record_decls_inner(
     Ok(schema)
 }
 
-/// Compiles a Fireweed [`Schema`] directly from typed [`ir::RecordDecl`] and
-/// [`ir::ReadDecl`] declarations without intermediate UTF-16 `umf_core::Value`
-/// conversion.
-///
-/// Preserves monotonic `merge` rules (`add_only`, `non_decreasing`),
-/// secondary indexes from both `RecordDecl.fields` and `indexed_fields`,
-/// declared `key` columns (including native user `id` fields), declared
-/// `ReadDecl`s, and the optional transactional outbox table ([`OUTBOX_TABLE`]).
 pub fn schema_from_record_decls(
     records: &BTreeMap<String, ir::RecordDecl>,
     reads: &[ir::ReadDecl],
@@ -761,9 +686,6 @@ fn parse_indexed_fields_json(
     }
 }
 
-/// Convenience JSON wrapper around [`schema_from_record_decls`] that also
-/// accepts optional declared `reads` JSON (including explicit
-/// `select.record` / `select.from` bindings).
 pub fn schema_from_records_with_reads(
     records: &Json,
     reads: Option<&Json>,
@@ -807,8 +729,6 @@ pub fn schema_from_records_with_reads(
     )
 }
 
-/// Convenience JSON wrapper around [`schema_from_record_decls`] for UMF record
-/// declarations without declared reads.
 pub fn schema_from_records(
     records: &Json,
     indexed_fields: Option<&Json>,
@@ -818,10 +738,6 @@ pub fn schema_from_records(
     schema_from_records_with_reads(records, None, indexed_fields, retention_ms, include_outbox)
 }
 
-// --------------------------------------------------------------- requirements
-
-/// Computes [`ActionRequirements`] directly from typed [`ir::ActionDoc`]s,
-/// top-level `profiles`, and `required_capabilities`.
 pub fn action_requirements_for_docs(
     profiles: &[String],
     required_capabilities: &[String],
@@ -888,9 +804,6 @@ pub fn action_requirements_for_docs(
     }
 }
 
-/// Extracts [`ActionRequirements`] from a UMF action or fixture JSON document
-/// containing `profiles`, optional `required_capabilities`, and either
-/// `action`, `actions` (map), or top-level `effects`.
 pub fn action_requirements(doc: &Json) -> Result<ActionRequirements> {
     let profiles: Vec<String> = doc
         .get("profiles")
@@ -949,9 +862,6 @@ pub fn action_requirements(doc: &Json) -> Result<ActionRequirements> {
     ))
 }
 
-// --------------------------------------------------------------- expressions
-
-/// Resolves `{"input": "<name>"}` value expressions against a `BTreeMap` of inputs.
 pub fn resolve_input_expr(
     expr: &Json,
     inputs: &BTreeMap<String, Json>,
@@ -984,15 +894,12 @@ pub fn resolve_input_expr(
     Ok(expr.clone())
 }
 
-/// Resolves `{"input": "<name>"}` value expressions against a JSON map of inputs.
 pub fn resolve_expr(expr: &Json, inputs: &Map<String, Json>, path: &str) -> Result<Json> {
     let btree: BTreeMap<String, Json> =
         inputs.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     resolve_input_expr(expr, &btree, path)
 }
 
-/// Rewrites `{"input": "<name>"}` to `{"param": "<name>"}` inside declared read
-/// templates, leaving existing `{"param": ...}` references unchanged.
 fn rewrite_inputs_to_params(expr: &Json) -> Json {
     match expr {
         Json::Object(obj) => {
@@ -1011,8 +918,6 @@ fn rewrite_inputs_to_params(expr: &Json) -> Json {
         other => other.clone(),
     }
 }
-
-// --------------------------------------------------------------- lowering
 
 fn lower_pred_inner(
     pred: &ir::ActionPred,
@@ -1149,8 +1054,6 @@ fn lower_pred_inner(
     }
 }
 
-/// Lowers a typed [`ir::ActionPred`] directly into a Fireweed [`Pred`],
-/// resolving `{"input": "..."}` expressions against `inputs`.
 pub fn lower_action_pred(
     pred: &ir::ActionPred,
     inputs: &BTreeMap<String, Json>,
@@ -1159,7 +1062,6 @@ pub fn lower_action_pred(
     lower_pred_inner(pred, Some(inputs), path)
 }
 
-/// Lowers a JSON UMF `sets/1` / `read/1` predicate into a Fireweed [`Pred`].
 pub fn lower_predicate(pred: &Json, inputs: &Map<String, Json>, path: &str) -> Result<Pred> {
     let typed: ir::ActionPred = serde_json::from_value(pred.clone())
         .map_err(|e| problem("UMF_ACTION_PRED", path, e.to_string()))?;
@@ -1168,7 +1070,6 @@ pub fn lower_predicate(pred: &Json, inputs: &Map<String, Json>, path: &str) -> R
     lower_action_pred(&typed, &btree, path)
 }
 
-/// Lowers a typed [`ir::ActionExpect`] into a Fireweed [`Expect`].
 pub fn lower_action_expect(exp: &ir::ActionExpect) -> Expect {
     Expect {
         on_unmet: match exp.on_unmet {
@@ -1180,8 +1081,6 @@ pub fn lower_action_expect(exp: &ir::ActionExpect) -> Expect {
     }
 }
 
-/// Lowers a UMF `expect` JSON block (`{min?, max?, on_unmet?}`) into a Fireweed
-/// [`Expect`].
 pub fn lower_expect(exp: &Json, path: &str) -> Result<Expect> {
     let typed: ir::ActionExpect = serde_json::from_value(exp.clone())
         .map_err(|e| problem("UMF_ACTION_EXPECT", path, e.to_string()))?;
@@ -1212,8 +1111,6 @@ fn is_valid_json_pointer(ptr: &str) -> bool {
     true
 }
 
-/// Lowers a typed [`ir::PatchOp`] (`umf.actions.patch/1`) into a Fireweed
-/// [`Patch`], resolving `{"input": "..."}` expressions against `inputs`.
 pub fn lower_patch_op(
     op: &ir::PatchOp,
     inputs: &BTreeMap<String, Json>,
@@ -1335,7 +1232,6 @@ fn lower_select_spec(
     })
 }
 
-/// Validates a typed `expect` block on the hot path without `to_umf`.
 fn validate_typed_expect(
     exp: &ir::ActionExpect,
     on_limit: ir::OnLimit,
@@ -1364,8 +1260,6 @@ fn validate_typed_expect(
     Ok(())
 }
 
-/// Validates a typed `where`-addressed predicate against `indexed_fields` on
-/// the hot path without `to_umf`.
 fn validate_typed_where(
     pred: &ir::ActionPred,
     indexed_fields: &BTreeSet<String>,
@@ -1383,8 +1277,6 @@ fn validate_typed_where(
     Ok(())
 }
 
-/// Builds a lexicographic key-order resume predicate (`key > cursor`) for a
-/// keyed table's declared key columns.
 fn key_cursor_predicate(key_cols: &[String], cursor: &Json, path: &str) -> Result<Pred> {
     if key_cols.is_empty() {
         return Err(problem(
@@ -1491,31 +1383,20 @@ fn lower_key_arg(
 /// Parameters for one invocation of a UMF `umf.actions.tx/2` action.
 #[derive(Clone, Debug)]
 pub struct Invocation<'a> {
-    /// Caller idempotency key (mapped to Fireweed `request_id`).
     pub caller_key: &'a str,
-    /// Strict UTC RFC 3339 timestamp ending in `Z` (mapped to Fireweed `issued_at`).
     pub issued_at: &'a str,
-    /// Action input bindings referenced by `{"input": "..."}` expressions.
     pub inputs: &'a Map<String, Json>,
-    /// Optional key-order resume cursor returned by the previous `on_limit: step`
-    /// invocation (`StepOutcome.last`).
     pub cursor: Option<&'a Json>,
-    /// Optional Fireweed commit durability level.
     pub durability: Option<Durability>,
 }
 
 /// Result of lowering a UMF action invocation to a Fireweed [`Program`].
 #[derive(Clone, Debug)]
 pub struct ActionLowering {
-    /// The Fireweed DSL program to pass to [`fireweed_dsl::Executor::execute`].
     pub program: Program,
-    /// Effect IDs aligned 1:1 with `program.statements`.
     pub effect_ids: Vec<String>,
-    /// `(statement_index, derived_message_id)` for every `emit` effect.
     pub emit_messages: Vec<(usize, String)>,
-    /// Statement indices of effects lowered with `on_limit: step`.
     pub step_statements: Vec<usize>,
-    /// Resolved UMF key values per row for non-emit `insert` statements.
     pub insert_keys: BTreeMap<usize, Vec<Json>>,
 }
 
@@ -1565,13 +1446,28 @@ impl<'a> LowerCtx<'a> {
         ))
     }
 
-    fn lower_portable_effect(&mut self, idx: usize, eff: &ir::ActionEffect) -> Result<()> {
+    fn lower_portable_effect(
+        &mut self,
+        idx: usize,
+        eff: &ir::ActionEffect,
+        leased: Option<EffectLeased>,
+    ) -> Result<()> {
         let epath = format!("/action/effects/{idx}");
         let eff_id = if eff.id().is_empty() {
             format!("effect-{idx}")
         } else {
             eff.id().to_owned()
         };
+
+        if leased.is_some()
+            && !matches!(eff, ir::ActionEffect::Set(_) | ir::ActionEffect::Delete(_))
+        {
+            return Err(problem(
+                "QUEUE_POLICY_INVALID",
+                format!("{epath}/extensions/fireweed.actions"),
+                "a leased policy applies to set and delete effects only",
+            ));
+        }
 
         match eff {
             ir::ActionEffect::Insert(e) => {
@@ -1722,6 +1618,7 @@ impl<'a> LowerCtx<'a> {
                     (None, Some(p))
                 };
                 let expect = e.expect.as_ref().map(lower_action_expect);
+                let leased = update_leased(leased, table_opt.is_some(), &epath)?;
                 self.statements.push(Statement::Update(Update {
                     target: e.record.clone(),
                     filter,
@@ -1730,7 +1627,7 @@ impl<'a> LowerCtx<'a> {
                     set,
                     body: Vec::new(),
                     patches: BTreeMap::new(),
-                    leased: LeasedPolicy::Skip,
+                    leased,
                     limit: e.limit,
                     on_limit,
                     step_by,
@@ -1817,12 +1714,13 @@ impl<'a> LowerCtx<'a> {
                     (None, Some(p))
                 };
                 let expect = e.expect.as_ref().map(lower_action_expect);
+                let leased = delete_leased(leased, table_opt.is_some(), &epath)?;
                 self.statements.push(Statement::Delete(Delete {
                     target: e.record.clone(),
                     filter,
                     ids: None,
                     keys,
-                    leased: DeleteLeasedPolicy::Any,
+                    leased,
                     limit: e.limit,
                     on_limit,
                     step_by,
@@ -2120,6 +2018,12 @@ impl<'a> LowerCtx<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct LowerOptions<'a> {
+    durability: Option<Durability>,
+    leased: &'a [Option<EffectLeased>],
+}
+
 fn lower_action_doc_inner(
     schema: &Schema,
     action: &ir::ActionDoc,
@@ -2127,8 +2031,9 @@ fn lower_action_doc_inner(
     issued_at: Option<&str>,
     inputs: &BTreeMap<String, Json>,
     cursor: CursorArg<'_>,
-    durability: Option<Durability>,
+    options: LowerOptions<'_>,
 ) -> Result<ActionLowering> {
+    let LowerOptions { durability, leased } = options;
     if let Some(ts) = issued_at {
         parse_issued_at_ms(ts, "/issued_at")?;
     } else if caller_key.is_some() {
@@ -2160,7 +2065,7 @@ fn lower_action_doc_inner(
     };
 
     for (idx, eff) in action.effects.iter().enumerate() {
-        ctx.lower_portable_effect(idx, eff)?;
+        ctx.lower_portable_effect(idx, eff, leased.get(idx).copied().flatten())?;
     }
 
     let program = Program {
@@ -2183,9 +2088,6 @@ fn lower_action_doc_inner(
 /// Lowers a typed [`ir::ActionDoc`] and [`ir::InvokeRequest`] directly into a
 /// Fireweed [`Program`] and response-decoding metadata with zero UTF-16
 /// `umf_core::Value` conversion on the hot path.
-///
-/// Supports all eight portable UMF effect kinds: `insert`, `set`, `delete`,
-/// `assert`, `emit`, `select`, `read`, and `patch`.
 pub fn lower_action_doc(
     schema: &Schema,
     action: &ir::ActionDoc,
@@ -2202,17 +2104,24 @@ pub fn lower_action_doc(
         invoke.issued_at.as_deref(),
         &invoke.inputs,
         cursor,
-        None,
+        LowerOptions {
+            durability: None,
+            leased: &[],
+        },
     )
 }
 
-/// Convenience JSON wrapper around [`lower_action_doc`] accepting an action
-/// JSON object and [`Invocation`].
 pub fn lower_action(
     schema: &Schema,
     action: &Json,
     invocation: &Invocation<'_>,
 ) -> Result<ActionLowering> {
+    refuse_queue_policy(action, "/action")?;
+    let effects = action.get("effects").and_then(Json::as_array);
+    let mut leased = Vec::new();
+    for (i, effect) in effects.into_iter().flatten().enumerate() {
+        leased.push(effect_leased(effect, &format!("/action/effects/{i}"))?);
+    }
     let mut normalized = action.clone();
     if let Some(obj) = normalized.as_object_mut()
         && !obj.contains_key("id")
@@ -2237,17 +2146,240 @@ pub fn lower_action(
         Some(invocation.issued_at),
         &inputs,
         cursor,
-        invocation.durability,
+        LowerOptions {
+            durability: invocation.durability,
+            leased: &leased,
+        },
     )
 }
 
-// ------------------------------------------------ fireweed.actions extension
+fn is_queue_policy(value: &Json) -> bool {
+    value.get("kind").and_then(Json::as_str) == Some("queue_policy")
+}
+
+fn is_queue_policy_extension(key: &str, payload: &Json) -> bool {
+    matches!(key, "queue_policy" | "leased")
+        || is_queue_policy(payload)
+        || ["queue_policy", "leased", "step_by"]
+            .iter()
+            .any(|member| payload.get(member).is_some())
+}
+
+fn misplaced_queue_policy(path: &str) -> Error {
+    problem(
+        "QUEUE_POLICY_INVALID",
+        path,
+        "a queue policy is accepted only in a set or delete effect's extensions.\"fireweed.actions\"",
+    )
+}
+
+fn refuse_queue_policy(value: &Json, path: &str) -> Result<()> {
+    let at = if is_queue_policy(value) {
+        "/kind"
+    } else if value.get("queue_policy").is_some() {
+        "/queue_policy"
+    } else if value
+        .pointer("/extensions/fireweed.actions")
+        .is_some_and(is_queue_policy)
+    {
+        "/extensions/fireweed.actions"
+    } else {
+        if value.get("leased").is_some() {
+            return Err(misplaced_queue_policy(&format!("{path}/leased")));
+        }
+        if let Some(extensions) = value.get("extensions").and_then(Json::as_object)
+            && let Some((key, _)) = extensions
+                .iter()
+                .find(|(key, payload)| is_queue_policy_extension(key, payload))
+        {
+            return Err(misplaced_queue_policy(&format!(
+                "{path}/extensions/{}",
+                pointer_escape(key)
+            )));
+        }
+        return Ok(());
+    };
+    Err(problem(
+        "QUEUE_POLICY_UNSUPPORTED",
+        format!("{path}{at}"),
+        "queue_policy is supported only on individual set or delete effects through \
+         extensions.\"fireweed.actions\"",
+    ))
+}
+
+/// The `leased` policy of one `set` or `delete` effect, read from the typed
+/// `extensions."fireweed.actions"` payload
+/// `{"kind": "queue_policy", "leased": ...}` on that effect (ADR-028 §3).
+///
+/// `set` accepts `skip`, `preserve` and `break`; `delete` accepts `skip` and
+/// `any`, as API-008 does for `update` and `delete`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffectLeased {
+    Skip,
+    Preserve,
+    Break,
+    Any,
+}
+
+impl EffectLeased {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Skip => "skip",
+            Self::Preserve => "preserve",
+            Self::Break => "break",
+            Self::Any => "any",
+        }
+    }
+}
+
+fn effect_leased(effect: &Json, path: &str) -> Result<Option<EffectLeased>> {
+    let unsupported = |at: &str| {
+        problem(
+            "QUEUE_POLICY_UNSUPPORTED",
+            format!("{path}{at}"),
+            "queue_policy is not lowered here: set leased on a set or delete effect through \
+             extensions.\"fireweed.actions\"; step_by is not supported yet",
+        )
+    };
+    let invalid =
+        |at: &str, message: &str| problem("QUEUE_POLICY_INVALID", format!("{path}{at}"), message);
+    let kind = effect.get("kind").and_then(Json::as_str);
+    if kind == Some("queue_policy") {
+        return Err(unsupported("/kind"));
+    }
+    if effect.get("queue_policy").is_some() {
+        return Err(unsupported("/queue_policy"));
+    }
+    if effect.get("leased").is_some() {
+        return Err(misplaced_queue_policy(&format!("{path}/leased")));
+    }
+    let Some(extensions) = effect.get("extensions").and_then(Json::as_object) else {
+        return Ok(None);
+    };
+    for (key, payload) in extensions {
+        if key != "fireweed.actions"
+            && (key.starts_with("fireweed.act") || is_queue_policy_extension(key, payload))
+        {
+            return Err(misplaced_queue_policy(&format!(
+                "{path}/extensions/{}",
+                pointer_escape(key)
+            )));
+        }
+    }
+    let Some(payload) = extensions.get("fireweed.actions") else {
+        return Ok(None);
+    };
+    let at = "/extensions/fireweed.actions";
+    let Some(payload) = payload
+        .as_object()
+        .filter(|p| p.get("kind").and_then(Json::as_str) == Some("queue_policy"))
+    else {
+        return Err(invalid(
+            at,
+            "an effect's fireweed.actions payload must be an object with kind queue_policy",
+        ));
+    };
+    if let Some(key) = payload
+        .keys()
+        .find(|k| !matches!(k.as_str(), "kind" | "leased" | "step_by"))
+    {
+        return Err(invalid(
+            &format!("{at}/{key}"),
+            "unknown queue_policy member; expected leased",
+        ));
+    }
+    if payload.contains_key("step_by") {
+        return Err(unsupported(&format!("{at}/step_by")));
+    }
+    let Some(value) = payload.get("leased") else {
+        return Err(unsupported(at));
+    };
+    let accepted: &[(&str, EffectLeased)] = match kind {
+        Some("set") => &[
+            ("skip", EffectLeased::Skip),
+            ("preserve", EffectLeased::Preserve),
+            ("break", EffectLeased::Break),
+        ],
+        Some("delete") => &[("skip", EffectLeased::Skip), ("any", EffectLeased::Any)],
+        _ => {
+            return Err(invalid(
+                at,
+                "a leased policy applies to set and delete effects only",
+            ));
+        }
+    };
+    value
+        .as_str()
+        .and_then(|v| accepted.iter().find(|(name, _)| *name == v))
+        .map(|(_, leased)| Some(*leased))
+        .ok_or_else(|| {
+            let names: Vec<&str> = accepted.iter().map(|(n, _)| *n).collect();
+            problem(
+                "QUEUE_POLICY_INVALID",
+                format!("{path}{at}/leased"),
+                format!(
+                    "leased on a {} effect must be one of {names:?}",
+                    kind.unwrap_or_default()
+                ),
+            )
+        })
+}
+
+fn update_leased(leased: Option<EffectLeased>, on_table: bool, path: &str) -> Result<LeasedPolicy> {
+    if leased.is_some() && on_table {
+        return Err(leased_on_table(path));
+    }
+    match leased {
+        None | Some(EffectLeased::Skip) => Ok(LeasedPolicy::Skip),
+        Some(EffectLeased::Preserve) => Ok(LeasedPolicy::Preserve),
+        Some(EffectLeased::Break) => Ok(LeasedPolicy::Break),
+        Some(EffectLeased::Any) => Err(problem(
+            "QUEUE_POLICY_INVALID",
+            format!("{path}/extensions/fireweed.actions/leased"),
+            "leased any is not accepted on a set effect",
+        )),
+    }
+}
+
+fn delete_leased(
+    leased: Option<EffectLeased>,
+    on_table: bool,
+    path: &str,
+) -> Result<DeleteLeasedPolicy> {
+    if leased.is_some() && on_table {
+        return Err(leased_on_table(path));
+    }
+    match leased {
+        None if !on_table => Err(problem(
+            "QUEUE_POLICY_REQUIRED",
+            format!("{path}/extensions/fireweed.actions"),
+            "a delete that targets a queue must state its leased policy (skip or any) in \
+             extensions.\"fireweed.actions\"",
+        )),
+        None | Some(EffectLeased::Any) => Ok(DeleteLeasedPolicy::Any),
+        Some(EffectLeased::Skip) => Ok(DeleteLeasedPolicy::Skip),
+        Some(EffectLeased::Preserve | EffectLeased::Break) => Err(problem(
+            "QUEUE_POLICY_INVALID",
+            format!("{path}/extensions/fireweed.actions/leased"),
+            "leased on a delete effect must be skip or any",
+        )),
+    }
+}
+
+fn leased_on_table(path: &str) -> Error {
+    problem(
+        "QUEUE_POLICY_INVALID",
+        format!("{path}/extensions/fireweed.actions/leased"),
+        "leased applies to queues only; this effect targets a table",
+    )
+}
 
 /// One effect in a [`FireweedActionProgram`]: either a portable UMF
 /// [`ir::ActionEffect`] or a Fireweed `fireweed.actions` queue/lease effect.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FireweedEffect {
     Portable(ir::ActionEffect),
+    PortableLeased(ir::ActionEffect, EffectLeased),
     Claim(Claim),
     Settle(Settle),
     Renew(Renew),
@@ -2260,8 +2392,10 @@ impl FireweedEffect {
     /// queue statements that carry no explicit `id`).
     pub fn id(&self, index: usize) -> String {
         match self {
-            Self::Portable(e) if !e.id().is_empty() => e.id().to_owned(),
-            Self::Portable(_) => format!("effect-{index}"),
+            Self::Portable(e) | Self::PortableLeased(e, _) if !e.id().is_empty() => {
+                e.id().to_owned()
+            }
+            Self::Portable(_) | Self::PortableLeased(..) => format!("effect-{index}"),
             Self::Claim(c) => format!("claim-{}-{index}", c.from),
             Self::Settle(s) => format!("settle-{}-{index}", s.queue),
             Self::Renew(r) => format!("renew-{}-{index}", r.queue),
@@ -2270,10 +2404,8 @@ impl FireweedEffect {
         }
     }
 
-    /// Parses a [`FireweedEffect`] from JSON, dispatching `claim`, `settle`,
-    /// `renew`, `pause`, and `resume` to Fireweed's typed DSL structs and all
-    /// portable kinds to [`ir::ActionEffect`].
     pub fn from_json(value: &Json) -> Result<Self> {
+        let leased = effect_leased(value, "")?;
         let obj = value
             .as_object()
             .ok_or_else(|| problem("UMF_ACTION", "", "effect must be a JSON object"))?;
@@ -2316,12 +2448,14 @@ impl FireweedEffect {
             _ => {
                 let eff: ir::ActionEffect = serde_json::from_value(value.clone())
                     .map_err(|e| problem("UMF_ACTION", "", e.to_string()))?;
-                Ok(Self::Portable(eff))
+                Ok(match leased {
+                    Some(leased) => Self::PortableLeased(eff, leased),
+                    None => Self::Portable(eff),
+                })
             }
         }
     }
 
-    /// Serializes this [`FireweedEffect`] to a JSON value.
     pub fn to_json(&self) -> Json {
         let with_kind = |kind: &str, mut val: Json| {
             if let Some(obj) = val.as_object_mut() {
@@ -2331,11 +2465,21 @@ impl FireweedEffect {
         };
         match self {
             Self::Portable(e) => serde_json::to_value(e).expect("ActionEffect serializes"),
+            Self::PortableLeased(e, leased) => {
+                let mut val = serde_json::to_value(e).expect("ActionEffect serializes");
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "extensions".to_owned(),
+                        json!({"fireweed.actions": {
+                            "kind": "queue_policy",
+                            "leased": leased.as_str(),
+                        }}),
+                    );
+                }
+                val
+            }
             Self::Claim(c) => {
                 let mut val = serde_json::to_value(c).expect("Claim serializes");
-                // The `fireweed.actions` schema requires `queue` (with
-                // `additionalProperties: false`); `from` is fireweed-dsl's
-                // internal field name and must never reach the wire.
                 if let Some(obj) = val.as_object_mut()
                     && let Some(from) = obj.remove("from")
                 {
@@ -2362,9 +2506,6 @@ impl FireweedEffect {
     }
 }
 
-/// Unified UMF-native Fireweed action program (`fireweed.actions` `0.1.0`)
-/// composing portable `umf.actions.*` effects with Fireweed queue/lease
-/// operations and engine durability tiers in one transactional program.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FireweedActionProgram {
     pub id: String,
@@ -2374,8 +2515,8 @@ pub struct FireweedActionProgram {
 }
 
 impl FireweedActionProgram {
-    /// Parses a [`FireweedActionProgram`] from JSON.
     pub fn from_json(value: &Json) -> Result<Self> {
+        refuse_queue_policy(value, "")?;
         let obj = value
             .as_object()
             .ok_or_else(|| problem("UMF_ACTION", "", "program must be a JSON object"))?;
@@ -2412,7 +2553,6 @@ impl FireweedActionProgram {
         })
     }
 
-    /// Serializes this [`FireweedActionProgram`] to a JSON value.
     pub fn to_json(&self) -> Json {
         let mut obj = Map::new();
         obj.insert("id".to_owned(), Json::String(self.id.clone()));
@@ -2536,7 +2676,10 @@ pub fn lower_fireweed_action(
         let epath = format!("/effects/{idx}");
         match eff {
             FireweedEffect::Portable(portable) => {
-                ctx.lower_portable_effect(idx, portable)?;
+                ctx.lower_portable_effect(idx, portable, None)?;
+            }
+            FireweedEffect::PortableLeased(portable, leased) => {
+                ctx.lower_portable_effect(idx, portable, Some(*leased))?;
             }
             FireweedEffect::Claim(c) => {
                 let filter = c
@@ -2641,8 +2784,6 @@ pub fn lower_fireweed_action(
         insert_keys: ctx.insert_keys,
     })
 }
-
-// --------------------------------------------------------------- decoding
 
 /// Decoded pagination result for one `on_limit: step` effect.
 #[derive(Clone, Debug, PartialEq)]
@@ -2775,6 +2916,13 @@ pub fn decode_action_response(
                         results.push(json!({
                             "effect": effect_id,
                             "rows": rows,
+                        }));
+                    }
+                    StatementResult::Page { rows, revision } => {
+                        results.push(json!({
+                            "effect": effect_id,
+                            "rows": rows,
+                            "revision": revision,
                         }));
                     }
                     StatementResult::Claim(_) | StatementResult::LeaseItems(_) => {

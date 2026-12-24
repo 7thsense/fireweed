@@ -1,18 +1,4 @@
 #!/usr/bin/env python3
-"""Stage the microsite for GitHub Pages.
-
-Published layout (https://<org>.github.io/<repo>/):
-
-  <out>/
-    index.html          # redirect → site/
-    .nojekyll
-    site/               # from docs/site
-
-The site links to repository files outside docs/site by their GitHub URLs,
-so the staged tree is docs/site alone. Every relative href in the staged
-HTML must resolve inside it.
-"""
-
 from __future__ import annotations
 
 import re
@@ -42,7 +28,6 @@ REDIRECT = """<!doctype html>
 
 
 def validate_staged_links(out: Path) -> list[str]:
-    """Filesystem link check for staged site HTML (relative links only)."""
     errors: list[str] = []
     site = (out / "site").resolve()
     for page in (out / "site").rglob("*.html"):

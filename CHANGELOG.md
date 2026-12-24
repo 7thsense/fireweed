@@ -8,6 +8,70 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 ## [Unreleased]
 
+## [0.46.0] - 2026-12-24
+
+- `fireweed`: added `upgrade_postgres_revision(config, runtime_roles)` and `PostgresRevisionUpgrade`, which run `fireweed_postgres::upgrade_revision` over the connection a `PostgresConfig` describes, with the same `url`, `sslmode` and `tls` rules as `open`. A caller that depends only on `fireweed` can now run the 0.45.0 upgrade step.
+- `fireweed-umf` accepts a `leased` policy on a portable `set` or `delete` effect as
+  `extensions."fireweed.actions" = {"kind": "queue_policy", "leased": ...}` on that
+  effect, and nowhere else: `set` takes `skip`, `preserve` or `break` (default `skip`),
+  `delete` takes `skip` or `any`. A bare `leased` member, `extensions.queue_policy`, a
+  payload without its `kind`, a misspelling, or a value the kind does not accept is
+  refused with `QUEUE_POLICY_INVALID`. A portable `delete` that targets a queue must state
+  its policy, or it is refused with `QUEUE_POLICY_REQUIRED`. `step_by` is still refused
+  with `QUEUE_POLICY_UNSUPPORTED`.
+- `fireweed-umf` now refuses `queue_policy` in an action or action program with
+  `QUEUE_POLICY_UNSUPPORTED`. A `queue_policy` member or extension payload was
+  previously dropped and the program ran without it.
+
+## [0.45.0] - 2026-12-23
+
+- `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`: added the `page` statement, a
+  keyset page of rows after a key tuple in a total order (the `order_by` fields, then the row
+  `id`), with a cost that does not grow with depth. A page returns `{rows, revision}`. An order
+  no stored index serves as an ordered seek is refused with `Error::UnservableOrder`, and the
+  order is judged before every other fault of the page. There is no offset. A page whose
+  `where` reads `now`, a queue's `state`, or an expiring table through a lookup is refused
+  (`Error::Invalid`): its rows would change with the clock while the revision stood still.
+- Release gate, `page` revision. The revision is per object: a counter for each queue and table,
+  moved once, last, by each committing transaction that writes that object (a bulk load moves it
+  once per transaction, not per row). A page reports the revision of the objects it reads, summed
+  (its table, and any object its `where` looks into). Queue claims, settles and writes to other
+  tables of the space do not move a table's revision, so a workflow queue kept in the space of an
+  audience table does not make the audience's pages stale; a committed write to the table does,
+  whether or not it matched a row. A page inside a writing transaction reports the pending
+  revision (committed plus one for each object it reads that the transaction wrote); a write to
+  an object after a page that read its pending revision is refused. On PostgreSQL a page runs at
+  REPEATABLE READ and reads the counters with its rows in one snapshot.
+  **Upgrading PostgreSQL is a stop-the-world step, in this order:** drain or stop every
+  writer of the old build, run `fireweed_postgres::upgrade_revision(client, runtime_roles)` as
+  the schema owner, then start the new build. An old writer that slips through after the
+  upgrade fails closed: its unqualified bump reaches every counter of a multi-object space,
+  fails its exactly-one-row check and rolls back, so no counter changes. The upgrade waits out
+  an old writer's in-flight transaction on a space (the table rename takes an exclusive
+  lock). It creates
+  `fw_revision` and seeds a counter for every queue and table of every existing space, and grants
+  `SELECT` and `UPDATE` on it to the runtime roles; it is idempotent and changes no schema
+  version. Without it, an untouched existing space fails its first page or write. A Turso space
+  needs nothing. A Turso store made before the per-object counters carries its one space-wide
+  revision into each object's counter on first use, so an old cursor's revision is not
+  reused for a different state. A page on a space with no visible counter row for an object it reads, and a
+  write whose bump does not update exactly one row, fail (the write rolls back) instead of
+  reading or skipping it; a committed write statement moves the object's revision by one even
+  when it matches no row on both engines; `upgrade_revision` validates role names before it
+  looks for a catalog.
+- `fireweed-turso`: a `page` seek is a real index range (PostgreSQL keeps its tuple
+  comparison, which it seeks as a range). The position `(a, b) > (x, y)` is
+  read as `a = x AND b > y`, then `a > x`, not a tuple filter from the start of the index, and
+  the order has no `NULLS` clause where Turso would sort the range; a page reads about its
+  size in index entries at any depth, in key, id and `index: true` orders, ascending or
+  descending.
+- `fireweed-dsl`: when a page's order is judged against a `where` that fails to resolve,
+  each top-level conjunct `eq [column, operand]` binds the column only if its operand
+  resolves to a non-null value; a null (including `{value: null}` or a null parameter) or
+  unresolvable operand binds nothing, and another conjunct's fault does not unbind a valid one.
+  Still to come, outside this crate: Snorri's ordered table API and propagation of the
+  revision; Cayce's binding of query, position and the audience/stops pair to a cursor, with a
+  stale cursor mapped to a 409 `audience_changed`.
 - `fireweed-postgres`: `fireweed.json_set` keeps array parents, so patch paths
   can set and append through array elements instead of replacing the array with
   `{}`. An array index past the end appends at the next index, like
@@ -24,6 +88,13 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
   lock timeout. Every other `57014` or `55P03` reports `cancel_cause_unknown`
   with limit 0, including statement timeouts configured by Fireweed. See
   API-008 for the event schema and boundaries.
+- Measured evidence for the `page` statement, measured on 7ee9ab97 on bragi (a shared host,
+  load 13 to 20; one run each). The replay test passed 20 of 20 times. Turso, one million rows:
+  zero wrong rows and zero order violations across one million rows; the walk-only peak memory
+  was 59 MB against the 500 MB budget and the walk took 3.7 s. The seed peak, stated separately
+  because seeding is not the bounded measurement, was 782 MB. PostgreSQL 18.7, one million rows:
+  zero wrong rows and zero order violations across one million rows; the backend peak memory was
+  162 MB and the walk took 13.2 s.
 
 ## [0.44.0] - 2026-12-16
 
