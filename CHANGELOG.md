@@ -9,6 +9,17 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 ## [Unreleased]
 
 - `fireweed`: added `upgrade_postgres_revision(config, runtime_roles)` and `PostgresRevisionUpgrade`, which run `fireweed_postgres::upgrade_revision` over the connection a `PostgresConfig` describes, with the same `url`, `sslmode` and `tls` rules as `open`. A caller that depends only on `fireweed` can now run the 0.45.0 upgrade step.
+- `fireweed-umf` accepts a `leased` policy on a portable `set` or `delete` effect as
+  `extensions."fireweed.actions" = {"kind": "queue_policy", "leased": ...}` on that
+  effect, and nowhere else: `set` takes `skip`, `preserve` or `break` (default `skip`),
+  `delete` takes `skip` or `any`. A bare `leased` member, `extensions.queue_policy`, a
+  payload without its `kind`, a misspelling, or a value the kind does not accept is
+  refused with `QUEUE_POLICY_INVALID`. A portable `delete` that targets a queue must state
+  its policy, or it is refused with `QUEUE_POLICY_REQUIRED`. `step_by` is still refused
+  with `QUEUE_POLICY_UNSUPPORTED`.
+- `fireweed-umf` now refuses `queue_policy` in an action or action program with
+  `QUEUE_POLICY_UNSUPPORTED`. A `queue_policy` member or extension payload was
+  previously dropped and the program ran without it.
 
 ## [0.45.0] - 2026-12-23
 
