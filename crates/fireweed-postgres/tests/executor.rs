@@ -1349,21 +1349,6 @@ async fn refused_flush_record_fails_only_the_durable_program() {
     );
 }
 
-/// A durable write must not inherit `synchronous_commit = off` from its role
-/// or the server (API-008 §Durability): the transaction raises it to `on`
-/// when it is off, so the commit itself waits for the WAL flush and reports
-/// `durable` only once the insert is on disk. The test runs as a role pinned
-/// to `synchronous_commit = off`: with the writer left at its normal cadence
-/// and the rest of the binary serialized, the unflushed tail survives the
-/// moment the commit returns unless the commit itself forced the flush.
-||||||| 2b52a1256
-/// A durable write must not inherit `synchronous_commit = off` from its role
-/// or the server (API-008 §Durability): the transaction raises it to `on`
-/// when it is off, so the commit itself waits for the WAL flush and reports
-/// `durable` only once the insert is on disk. The test runs as a role pinned
-/// to `synchronous_commit = off`: with the writer left at its normal cadence
-/// and the rest of the binary serialized, the unflushed tail survives the
-/// moment the commit returns unless the commit itself forced the flush.
 #[tokio::test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn durable_write_does_not_inherit_synchronous_commit_off() {
