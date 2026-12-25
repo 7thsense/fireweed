@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use fireweed_dsl::check::{
-    Agg, Column, Expr, Keys, Kind, Obj as DslObj, Operand, Output, QueueObj, RClaim, RInsertQueue,
-    RInsertTable, RLeaseItem, RPatch, RPred, RSeek, RSelect, RStatement, RUpdate, Resolved,
-    SeekIndex, Selection, TableObj,
+    Agg, Column, Expr, Keys, Kind, ListAction, Obj as DslObj, Operand, Output, QueueObj, RClaim,
+    RDue, RInsertQueue, RInsertTable, RLeaseItem, RList, RListItem, RPatch, RPred, RSeek, RSelect,
+    RStatement, RUpdate, Resolved, SeekIndex, Selection, TableObj,
 };
 use fireweed_dsl::exec::{StatementOutcome as Outcome, unmet, with_met};
 use fireweed_dsl::{
@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::lower;
 
-use crate::ddl::claim_index;
+use crate::ddl::{claim_index, queue_table};
 use crate::lower::{ACTIVE, Obj, Q, Reach, canon, decode, merge_ok, path_expr, timestamp, to_val};
 use crate::sql::{Db, V, Val};
 
@@ -186,6 +186,53 @@ fn row_json(cols: &[(String, String, FieldType)], row: &[V]) -> Result<Value> {
     Ok(Value::Object(m))
 }
 
+fn plain_sets(assigned: &[(Column, String)]) -> Vec<String> {
+    let one = |(c, v): &(Column, String)| format!("{} = {v}", Obj::col_name(c));
+    assigned.iter().map(one).collect()
+}
+
+fn schedule_sets(
+    ob: &Obj<'_>,
+    assigned: &[(Column, String)],
+    leased: LeasedPolicy,
+    now: &str,
+) -> Vec<String> {
+    let mut sets = plain_sets(assigned);
+    if ob.kind != Kind::Queue {
+        return sets;
+    }
+    let a = &ob.alias;
+    let system = |name: &str| assigned.iter().find(|(c, _)| c.system && c.name == name);
+    if let Some((_, state)) = system("state") {
+        sets.push(format!(
+            "finished_at = CASE {state} WHEN 'pending' THEN NULL ELSE {now} END"
+        ));
+    }
+    if leased != LeasedPolicy::Preserve {
+        let exh = ob.exhausted();
+        let lapsed = format!("({a}.state = 'leased' AND {a}.due_at <= {now})");
+        if system("state").is_none() {
+            sets.push(format!(
+                "state = (CASE WHEN {a}.state <> 'leased' THEN {a}.state \
+                 WHEN {lapsed} AND {exh} THEN 'failed' ELSE 'pending' END)"
+            ));
+            sets.push(format!(
+                "finished_at = CASE WHEN {lapsed} AND {exh} THEN {a}.due_at ELSE {a}.finished_at END"
+            ));
+        }
+        if system("due_at").is_none() {
+            sets.push(format!(
+                "due_at = (CASE WHEN {a}.state = 'leased' AND {a}.due_at > {now} THEN {now} ELSE {a}.due_at END)"
+            ));
+        }
+    }
+    if leased != LeasedPolicy::Preserve || system("state").is_some() {
+        sets.push("lease_token = NULL".into());
+        sets.push("lease_owner = NULL".into());
+    }
+    sets
+}
+
 fn revision_counter(object: &str) -> String {
     format!("revision:{object}")
 }
@@ -214,6 +261,8 @@ impl Run<'_> {
             RStatement::InsertQueue(i) => self.insert_queue(i),
             RStatement::InsertTable(i) => self.insert_table(i),
             RStatement::Claim(c) => self.claim(c),
+            RStatement::Lock(d) => self.lock(d),
+            RStatement::List(l) => self.list(l),
             RStatement::Settle(st) => {
                 let ob = Obj::queue(&st.queue, "").for_write();
                 let mut q = Q::new(self.now);
@@ -596,16 +645,8 @@ impl Run<'_> {
         Ok(())
     }
 
-    fn claim(&mut self, c: &RClaim) -> Result<Outcome> {
-        let RClaim {
-            queue: o,
-            limit,
-            lease_ms,
-            worker,
-            filter,
-            eligible_at,
-        } = c;
-        let (limit, lease_ms) = (*limit, *lease_ms);
+    fn due_items(&mut self, d: &RDue) -> Result<Vec<i64>> {
+        let o = &d.queue;
         let paused = self
             .db
             .query_opt(
@@ -616,23 +657,29 @@ impl Run<'_> {
             .transpose()?
             .unwrap_or(0);
         if paused != 0 {
-            return Ok(Outcome::Done(json!([])));
+            return Ok(vec![]);
         }
         let ob = Obj::queue(o, "o");
         let mut q = Q::new(self.now);
         let now = q.now();
-        let (elig, bound) = match eligible_at {
+        let (elig, bound) = match &d.eligible_at {
             Some(e) => {
                 let e = ob.operand(&mut q, e)?;
                 (e.clone(), format!("max({e}, {now})"))
             }
             None => (now.clone(), now.clone()),
         };
-        let filt = match filter {
+        let mut filt = match &d.filter {
             Some(p) => format!(" AND {}", ob.pred(&mut q, p)?),
             None => String::new(),
         };
-        let hint = match filter {
+        if !d.held.is_empty() {
+            let held = q.bind(ids_json(&d.held));
+            filt.push_str(&format!(
+                " AND o.id NOT IN (SELECT value FROM json_each({held}))"
+            ));
+        }
+        let hint = match &d.filter {
             None => Some(claim_index(&o.name)),
             Some(p) if exclusion_only(p) => Some(claim_index(&o.name)),
             Some(p) => ob.access_index(p),
@@ -645,7 +692,7 @@ impl Run<'_> {
         } else {
             ""
         };
-        let n = q.int(limit as i64);
+        let n = q.int(d.limit as i64);
         q.sql = format!(
             "SELECT o.id FROM \"{t}\" AS o{hint} WHERE o.state IN {ACTIVE} AND o.due_at <= {bound} \
              AND (CASE WHEN o.state = 'pending' THEN o.due_at <= {elig} ELSE o.due_at <= {now} AND NOT ({exh}) END){filt} \
@@ -653,29 +700,225 @@ impl Run<'_> {
             t = ob.table,
             exh = ob.exhausted(),
         );
-        let ids: Vec<i64> = self
-            .query(&q)?
-            .iter()
-            .map(|r| r[0].int())
-            .collect::<std::result::Result<_, _>>()?;
+        self.query(&q)?.iter().map(|r| Ok(r[0].int()?)).collect()
+    }
+
+    fn lock(&mut self, d: &RDue) -> Result<Outcome> {
+        let ids = self.due_items(d)?;
+        let mut by_id = self.items_by_id(&d.queue, &ids)?;
+        let items = ids.iter().filter_map(|id| by_id.remove(id)).collect();
+        Ok(Outcome::Done(Value::Array(items)))
+    }
+
+    fn items_by_id(&mut self, queue: &QueueObj, ids: &[i64]) -> Result<BTreeMap<i64, Value>> {
+        let cols = item_columns(queue);
+        let exprs: Vec<String> = cols.iter().map(|(_, s, _)| format!("o.{s}")).collect();
+        let rows = self.db.query(
+            &format!(
+                "SELECT {} FROM \"{}\" AS o WHERE o.id IN (SELECT value FROM json_each(?1))",
+                exprs.join(", "),
+                queue_table(&queue.name)
+            ),
+            &[ids_json(ids)],
+        )?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            out.insert(row[0].int()?, row_json(&cols, &row)?);
+        }
+        Ok(out)
+    }
+
+    fn list(&mut self, l: &RList) -> Result<Outcome> {
+        let slots = &l.params;
+        let slot_map: HashMap<ItemParamSlot, usize> = slots.iter().cloned().zip(0..).collect();
+        let columns = |from: usize| -> String {
+            let one = |(k, (_, ty)): (usize, &ItemParamSlot)| {
+                format!(
+                    ", CAST(j.value ->> {} AS {}) AS p{k}",
+                    from + k,
+                    sqlite_cast(*ty)
+                )
+            };
+            slots.iter().enumerate().map(one).collect()
+        };
+        let params = |it: &RListItem| -> Result<Vec<Val>> {
+            slots
+                .iter()
+                .map(|(name, ty)| to_val(&it.params[name], *ty))
+                .collect()
+        };
+
+        let ob = Obj::new(&l.obj, "o").with_item_params(&slot_map);
+        let mut q = Q::new(self.now);
+        let now = q.now();
+        let mut fits = vec![ob.live(&mut q)];
+        if let Some(p) = &l.filter {
+            fits.push(ob.pred(&mut q, p)?);
+        }
+        for (c, e) in l.required() {
+            fits.push(format!("{} IS NOT NULL", ob.assign(&mut q, c, e)?));
+        }
+        for (c, e, rule) in l.merge_rules() {
+            let new = ob.assign(&mut q, c, e)?;
+            fits.push(merge_ok(rule, &ob.col(&mut q, c), &new));
+        }
+        if let ListAction::Defer { due } = &l.action {
+            fits.push(format!("{} IS NOT NULL", ob.operand(&mut q, due)?));
+        }
+        fits.push(match &l.action {
+            ListAction::Change { leased } if *leased != LeasedPolicy::Skip => "1".into(),
+            ListAction::Change { .. } if ob.kind == Kind::Table => "1".into(),
+            ListAction::Change { .. } => format!("NOT (o.state = 'leased' AND o.due_at > {now})"),
+            _ => format!(
+                "(o.state = 'pending' OR (o.state = 'leased' AND NOT (o.due_at <= {now} AND {})))",
+                ob.exhausted()
+            ),
+        });
+        let rows = l.items.iter().enumerate().map(|(n, it)| {
+            let mut row = vec![Val::I(n as i64)];
+            for (v, c) in it.at.iter().zip(&l.by) {
+                row.push(to_val(v, c.ty)?);
+            }
+            row.extend(params(it)?);
+            Ok(row)
+        });
+        let rows = q.bind(rows_json(&rows.collect::<Result<Vec<_>>>()?)?);
+        let mut at = String::new();
+        let mut on = vec![];
+        for (i, c) in l.by.iter().enumerate() {
+            at.push_str(&format!(
+                ", CAST(j.value ->> {} AS {}) AS at_{i}",
+                i + 1,
+                sqlite_cast(c.ty)
+            ));
+            on.push(format!("o.{} = i.at_{i}", Obj::col_name(c)));
+        }
+        let hint = match l.by.as_slice() {
+            [c] if c.system && c.name == "id" => String::new(),
+            _ => format!(" INDEXED BY \"{}_key\"", ob.table),
+        };
+        q.sql = format!(
+            "SELECT i.ord, o.id FROM (SELECT j.value ->> 0 AS ord{at}{p} FROM json_each({rows}) AS j) AS i \
+             CROSS JOIN \"{t}\" AS o{hint} ON {on} WHERE {fits}",
+            p = columns(1 + l.by.len()),
+            t = ob.table,
+            on = on.join(" AND "),
+            fits = fits.join(" AND "),
+        );
+        let mut found: Vec<(usize, i64)> = vec![];
+        for r in self.query(&q)? {
+            found.push((r[0].int()? as usize, r[1].int()?));
+        }
+        let mut out = vec![json!({"changed": false}); l.items.len()];
+        if found.is_empty() {
+            return Ok(Outcome::Done(Value::Array(out)));
+        }
+
+        let ob = Obj::new(&l.obj, "").for_write().with_item_params(&slot_map);
+        let mut q = Q::new(self.now);
+        let now = q.now();
+        let mut assigned = vec![];
+        for (c, e) in &l.set {
+            assigned.push((c.clone(), ob.assign(&mut q, c, e)?));
+        }
+        let version = self.version()?;
+        let mut sets = vec![
+            format!("version = {}", q.int(version)),
+            format!("updated_at = {now}"),
+        ];
+        let free = "lease_token = NULL, lease_owner = NULL";
+        match &l.action {
+            ListAction::Mark { lease_ms, worker } => {
+                let until = q.int(self.now.saturating_add(lease_ms.saturating_mul(1000)));
+                sets.push(format!(
+                    "state = 'leased', lease_token = lower(hex(randomblob(16))), \
+                     lease_owner = {}, due_at = {until}",
+                    q.text(worker)
+                ));
+            }
+            ListAction::Defer { due } => {
+                let due = ob.operand(&mut q, due)?;
+                sets.push(format!("state = 'pending', due_at = {due}, {free}"));
+            }
+            ListAction::Finish { outcome } => {
+                let outcome = ob.operand(&mut q, outcome)?;
+                sets.push(format!(
+                    "state = CASE {outcome} WHEN 'fail' THEN 'failed' ELSE 'complete' END, \
+                     finished_at = {now}, {free}"
+                ));
+            }
+            ListAction::Change { .. } => {
+                if let Some(ttl) = l.obj.table().and_then(|t| t.decl.expire_after_write) {
+                    let ttl = q.int(ttl.0.saturating_mul(1000));
+                    sets.push(format!("expires_at = ({now} + {ttl})"));
+                }
+            }
+        }
+        sets.extend(match &l.action {
+            ListAction::Change { leased } => schedule_sets(&ob, &assigned, *leased, &now),
+            _ => plain_sets(&assigned),
+        });
+        let rows = found.iter().map(|(n, id)| {
+            let mut row = vec![Val::I(*id)];
+            row.extend(params(&l.items[*n])?);
+            Ok(row)
+        });
+        let rows = rows_json(&rows.collect::<Result<Vec<_>>>()?)?;
+        let p = q.bind(rows.clone());
+        q.sql = format!(
+            "UPDATE \"{t}\" SET {sets} FROM (SELECT j.value ->> 0 AS id{cols} FROM json_each({p}) AS j) AS i \
+             WHERE \"{t}\".id = i.id{returning}",
+            t = ob.table,
+            sets = sets.join(", "),
+            cols = columns(1),
+            returning = match &l.action {
+                ListAction::Mark { .. } =>
+                    format!(" RETURNING \"{t}\".id, \"{t}\".lease_token", t = ob.table),
+                _ => String::new(),
+            },
+        );
+        let mut tokens: HashMap<i64, String> = HashMap::new();
+        for r in self.query(&q)? {
+            tokens.insert(r[0].int()?, r[1].text()?.to_owned());
+        }
+        let ids: Vec<i64> = found.iter().map(|(_, id)| *id).collect();
+        let values = (!slots.is_empty()).then_some((slots.as_slice(), &rows));
+        self.patch_column(&ob, "body", &l.body, &ids, values)?;
+        for (col, ps) in &l.patches {
+            self.patch_column(&ob, &Obj::col_name(col), ps, &ids, values)?;
+        }
+        let fields = Self::set_fields(&ob, &l.set);
+        self.reindex_sets(&ob, &fields, &ids)?;
+        for (n, id) in found {
+            out[n] = json!({"changed": true, "id": id, "version": version});
+            if let Some(token) = tokens.remove(&id) {
+                out[n]["token"] = json!(token);
+            }
+        }
+        Ok(Outcome::Done(Value::Array(out)))
+    }
+
+    fn claim(&mut self, c: &RClaim) -> Result<Outcome> {
+        let o = &c.due.queue;
+        let ids = self.due_items(&c.due)?;
         if ids.is_empty() {
             return Ok(Outcome::Done(json!([])));
         }
         let version = self.version()?;
         let cols = item_columns(o);
         let returning: Vec<&str> = cols.iter().map(|(_, s, _)| s.as_str()).collect();
-        let until = self.now + lease_ms.saturating_mul(1000);
+        let until = self.now + c.lease_ms.saturating_mul(1000);
         let sql = format!(
             "UPDATE \"{}\" SET state = 'leased', lease_token = lower(hex(randomblob(16))), lease_owner = ?1, \
              due_at = ?2, attempts = attempts + 1, version = ?3, updated_at = ?4 \
              WHERE id IN (SELECT value FROM json_each(?5)) RETURNING {}, lease_token",
-            ob.table,
+            queue_table(&o.name),
             returning.join(", ")
         );
         let rows = self.db.query(
             &sql,
             &[
-                Val::T(worker.into()),
+                Val::T(c.worker.clone()),
                 Val::I(until),
                 Val::I(version),
                 Val::I(self.now),
@@ -871,66 +1114,12 @@ impl Run<'_> {
                 }
             }
         }
-        let mut sets: Vec<String> = vec![];
-        let mut state_expr = format!("{a}.state");
-        let mut due_expr = format!("{a}.due_at");
-        let mut sets_state = false;
-        let mut sets_due = false;
-        for (c, v) in &assigned {
-            if c.system && c.name == "state" {
-                sets_state = true;
-                state_expr = v.clone();
-            } else if c.system && c.name == "due_at" {
-                sets_due = true;
-                due_expr = v.clone();
-            } else {
-                sets.push(format!("{} = {v}", Obj::col_name(c)));
-            }
-        }
         let version = self.version()?;
-        sets.push(format!("version = {}", q.int(version)));
-        sets.push(format!("updated_at = {now}"));
-        if o.kind() == Kind::Queue {
-            if sets_state {
-                let pending = matches!(
-                    set.iter().find(|(c, _)| c.system && c.name == "state"),
-                    Some((_, Expr::Operand(Operand::Literal(Value::String(s), _)))) if s == "pending"
-                );
-                sets.push(format!(
-                    "finished_at = {}",
-                    if pending {
-                        "NULL".to_string()
-                    } else {
-                        now.clone()
-                    }
-                ));
-            }
-            if leased != LeasedPolicy::Preserve {
-                let exh = ob.exhausted();
-                let lapsed = format!("({a}.state = 'leased' AND {a}.due_at <= {now})");
-                sets.push("lease_token = NULL".into());
-                sets.push("lease_owner = NULL".into());
-                if !sets_state {
-                    state_expr = format!(
-                        "(CASE WHEN {a}.state <> 'leased' THEN {a}.state \
-                         WHEN {lapsed} AND {exh} THEN 'failed' ELSE 'pending' END)"
-                    );
-                    sets.push(format!(
-                        "finished_at = CASE WHEN {lapsed} AND {exh} THEN {a}.due_at ELSE {a}.finished_at END"
-                    ));
-                }
-                if !sets_due {
-                    due_expr = format!(
-                        "(CASE WHEN {a}.state = 'leased' AND {a}.due_at > {now} THEN {now} ELSE {a}.due_at END)"
-                    );
-                }
-            } else if sets_state {
-                sets.push("lease_token = NULL".into());
-                sets.push("lease_owner = NULL".into());
-            }
-            sets.push(format!("state = {state_expr}"));
-            sets.push(format!("due_at = {due_expr}"));
-        }
+        let mut sets = vec![
+            format!("version = {}", q.int(version)),
+            format!("updated_at = {now}"),
+        ];
+        sets.extend(schedule_sets(&ob, &assigned, leased, &now));
         if let Some(ttl) = o.table().and_then(|t| t.decl.expire_after_write) {
             sets.push(format!(
                 "expires_at = ({now} + {})",
@@ -1766,21 +1955,7 @@ impl Run<'_> {
 
     pub fn rehydrate_claims(&mut self, r: &Resolved, resp: &mut Response) -> Result<()> {
         for (i, queue, ids) in fireweed_dsl::exec::recorded_claims(r, resp) {
-            let cols = item_columns(queue);
-            let exprs: Vec<String> = cols.iter().map(|(_, s, _)| format!("o.{s}")).collect();
-            let rows = self.db.query(
-                &format!(
-                    "SELECT {} FROM \"{}\" AS o WHERE o.id IN (SELECT value FROM json_each(?1))",
-                    exprs.join(", "),
-                    crate::ddl::queue_table(&queue.name)
-                ),
-                &[ids_json(&ids)],
-            )?;
-            let mut current = BTreeMap::new();
-            for row in rows {
-                let v = row_json(&cols, &row)?;
-                current.insert(v["id"].as_i64().unwrap_or_default(), v);
-            }
+            let current = self.items_by_id(queue, &ids)?;
             fireweed_dsl::exec::rehydrate_claim(&mut resp.results[i], current);
         }
         Ok(())

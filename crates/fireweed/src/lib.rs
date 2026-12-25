@@ -6,7 +6,11 @@ use std::sync::Arc;
 pub use fireweed_dsl;
 use fireweed_dsl::Executor;
 pub use fireweed_dsl::time::Clock;
+#[cfg(feature = "postgres")]
+pub use fireweed_postgres::{ScopeSql, scope_sql};
 use serde::Deserialize;
+#[cfg(feature = "postgres")]
+pub use tokio_postgres;
 
 /// Which backend to open, and its settings.
 #[derive(Clone, Debug, Deserialize)]

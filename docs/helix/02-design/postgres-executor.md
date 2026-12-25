@@ -118,7 +118,10 @@ apply set a 5 s statement timeout. Schema apply also sets a 4 s lock timeout.
   `fireweed.now`. When a host supplies a clock through
   `fireweed::open_with_clock`, the executor sets `fireweed.now` locally for
   each program, batch, or sweep transaction. Transaction end clears the
-  override before the executor reuses the connection.
+  override before the executor reuses the connection. In a scope (API-008
+  §Scopes) `fireweed.now` is set again for each program, to the host's clock or
+  to `clock_timestamp()`, so a lease runs from the program that takes it and not
+  from the opening of the scope.
 - **Durability.** PostgreSQL is assumed fully replicated (ADR-027 D14).
   A transaction reporting `durable` raises `synchronous_commit` from `off`
   to `on` and preserves settings that already wait for a flush. Each program

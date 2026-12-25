@@ -23,6 +23,14 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
   When an older build puts its own catalog back after the upgrade, programs are refused again.
 - `fireweed-dsl`: added `Error::CatalogOutdated { installed, needed }` and
   `Error::PermissionDenied`. Neither is retryable.
+- `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`, `fireweed`: added scopes (API-008 §Scopes).
+  `Executor::open_scope` opens one transaction in a space. The caller runs any number of programs in
+  it and commits once, under a request id of its own, and on PostgreSQL `fireweed::scope_sql` runs the
+  host's own SQL in it. `Executor::scope_support` says what an executor offers. In a scope, `lock`
+  takes due items without storing a lease, and `mark`, `defer`, `finish` and `change` each write a
+  whole list of items in one statement and answer per item (API-008 §Statements of a scope). New
+  errors: `busy`, `not_in_scope` and `scope_ended`. Breaking for code that matches every `Error`,
+  `Statement` or `StatementResult`.
 
 - Capped `sweep` batch at `MAX_SWEEP_BATCH` (10,000) rows per object per call on
   both executors; a larger batch does at most that many and reports the number

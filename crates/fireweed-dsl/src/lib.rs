@@ -6,10 +6,12 @@ pub mod check;
 mod doc;
 pub mod exec;
 mod executor;
+mod scope;
 pub mod time;
 
 pub use doc::*;
 pub use executor::{BoxFuture, Executor, QueueAddress, Swept};
+pub use scope::{Opened, Scope, ScopeLimits, ScopeOptions, ScopeSupport};
 
 /// Errors that change nothing and are not recorded (API-008 §Transactions).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +45,9 @@ pub enum Error {
     },
     PermissionDenied(String),
     Unavailable(String),
+    Busy,
+    NotInScope(String),
+    ScopeEnded,
 }
 
 impl std::fmt::Display for Error {
@@ -73,6 +78,12 @@ impl std::fmt::Display for Error {
             ),
             Error::PermissionDenied(m) => write!(f, "permission denied: {m}"),
             Error::Unavailable(m) => write!(f, "unavailable: {m}"),
+            Error::Busy => write!(
+                f,
+                "busy: another transaction held on for longer than the limit"
+            ),
+            Error::NotInScope(m) => write!(f, "not in a scope: {m}"),
+            Error::ScopeEnded => write!(f, "the scope has ended"),
         }
     }
 }
@@ -96,6 +107,9 @@ impl Error {
             Error::CatalogOutdated { .. } => "catalog_outdated",
             Error::PermissionDenied(_) => "permission_denied",
             Error::Unavailable(_) => "unavailable",
+            Error::Busy => "busy",
+            Error::NotInScope(_) => "not_in_scope",
+            Error::ScopeEnded => "scope_ended",
         }
     }
 
@@ -103,6 +117,8 @@ impl Error {
         matches!(self, Error::NotOwner)
     }
 
+    /// Another process holds the space. False for [`Error::Busy`]: there the space is served here,
+    /// and trying again is enough.
     pub fn is_busy(&self) -> bool {
         matches!(self, Error::NotOwner)
     }
@@ -115,7 +131,7 @@ impl Error {
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
-            Error::Contention | Error::RetryLater { .. } | Error::Unavailable(_)
+            Error::Contention | Error::RetryLater { .. } | Error::Unavailable(_) | Error::Busy
         )
     }
 }
