@@ -2945,38 +2945,83 @@ async fn upgrade_revision_removes_the_queue_counters_of_a_space_made_by_0_46_0()
 const OLD_SHAPE: &str = "version: 1\ntables:\n  members:\n    key: [email]\n    fields:\n      email: {type: text}\n  receipts:\n    key: [id]\n    fields:\n      id: {type: text}\n      state: {type: text}\n";
 const NEW_SHAPE: &str = "version: 1\ntables:\n  members:\n    key: [email]\n    fields:\n      email: {type: text}\n  receipts:\n    key: [id]\n    no_revision: true\n    fields:\n      id: {type: text}\n      state: {type: text}\n";
 
-async fn write_receipt_while_every_counter_is_held(
+/// A connection over a network that stalls when the client sends its COMMIT, until `resume` fires.
+async fn client_that_stalls_before_its_commit(
+    cfg: &tokio_postgres::Config,
+    stalled: tokio::sync::oneshot::Sender<()>,
+    resume: tokio::sync::oneshot::Receiver<()>,
+) -> Client {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const COMMIT: &[u8] = b"Q\0\0\0\x0bCOMMIT\0";
+    let tokio_postgres::config::Host::Tcp(host) = &cfg.get_hosts()[0] else {
+        panic!("FIREWEED_PG_TEST_URL names a TCP host");
+    };
+    let port = cfg.get_ports().first().copied().unwrap_or(5432);
+    let server = tokio::net::TcpStream::connect((host.as_str(), port))
+        .await
+        .unwrap();
+    let (near, far) = tokio::io::duplex(1 << 16);
+    let (mut from_server, mut to_server) = server.into_split();
+    let (mut from_client, mut to_client) = tokio::io::split(far);
+    tokio::spawn(async move { tokio::io::copy(&mut from_server, &mut to_client).await });
+    tokio::spawn(async move {
+        let mut gate = Some((stalled, resume));
+        let mut buf = vec![0; 1 << 16];
+        while let Ok(n @ 1..) = from_client.read(&mut buf).await {
+            if buf[..n].windows(COMMIT.len()).any(|w| w == COMMIT)
+                && let Some((stalled, resume)) = gate.take()
+            {
+                let _ = stalled.send(());
+                let _ = resume.await;
+            }
+            if to_server.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+        }
+    });
+    let (c, conn) = cfg.connect_raw(near, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    c
+}
+
+/// Whether a write of one row commits while the transaction that wrote another row of `table` is
+/// still open.
+async fn commits_beside_an_open_writer(
     cfg: &tokio_postgres::Config,
     c: &mut Client,
     sp: &str,
     table: &str,
-    id: &str,
+    key: &str,
 ) -> bool {
-    let schema = schema_of(c, sp).await;
-    let mut holder = client_of(cfg).await;
-    let tx = holder.transaction().await.unwrap();
-    tx.batch_execute(&format!("UPDATE {schema}.fw_revision SET n = n + 1"))
-        .await
-        .unwrap();
     let at: String = c
         .query_one("SELECT to_json(now()) #>> '{}'", &[])
         .await
         .unwrap()
         .get(0);
-    let p: Program = from_yaml(&format!(
-        "request_id: {id}\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: {table}, rows: [{{{key}: {id}, {state}: x}}]}}\n",
-        key = if table == "receipts" { "id" } else { "email" },
-        state = if table == "receipts" { "state" } else { "email" },
-    ))
-    .unwrap();
+    let insert = |id: &str| -> String {
+        format!(
+            "request_id: {table}-{id}\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: {table}, rows: [{{{key}: {id}}}]}}\n"
+        )
+    };
+    let limit = std::time::Duration::from_secs(20);
+    let (stalled, is_stalled) = tokio::sync::oneshot::channel();
+    let (resume, resumed) = tokio::sync::oneshot::channel();
+    let mut slow = client_that_stalls_before_its_commit(cfg, stalled, resumed).await;
+    let (slow_sp, slow_doc) = (sp.to_owned(), insert("slow"));
+    let first = tokio::spawn(async move { run_doc(&mut slow, &slow_sp, slow_doc).await });
+    tokio::time::timeout(limit, is_stalled)
+        .await
+        .expect("the first writer reaches its commit")
+        .unwrap();
+
+    let p: Program = from_yaml(&insert("quick")).unwrap();
     let mut other = client_of(cfg).await;
-    let done = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        fireweed_postgres::execute(&mut other, "t", sp, &p),
-    )
-    .await;
-    tx.rollback().await.unwrap();
-    done.is_ok()
+    let second =
+        tokio::time::timeout(limit, fireweed_postgres::execute(&mut other, "t", sp, &p)).await;
+    assert!(!first.is_finished(), "the first writer is still open");
+    resume.send(()).unwrap();
+    assert_eq!(first.await.unwrap().status, Status::Committed);
+    matches!(second, Ok(Ok(r)) if r.status == Status::Committed)
 }
 
 #[tokio::test]
@@ -2991,11 +3036,11 @@ async fn writers_of_a_table_without_a_counter_do_not_wait_for_each_other() {
         .await
         .unwrap();
     assert!(
-        write_receipt_while_every_counter_is_held(&cfg, &mut c, &sp, "receipts", "r1").await,
+        commits_beside_an_open_writer(&cfg, &mut c, &sp, "receipts", "id").await,
         "a write to the table without a counter waited for another writer"
     );
     assert!(
-        !write_receipt_while_every_counter_is_held(&cfg, &mut c, &sp, "members", "m1").await,
+        !commits_beside_an_open_writer(&cfg, &mut c, &sp, "members", "email").await,
         "the control: a write to a table with a counter waits"
     );
     drop(c);
@@ -3068,7 +3113,7 @@ async fn an_existing_space_goes_through_the_upgrade_to_a_table_without_a_counter
         Some(new.clone())
     );
     assert!(
-        write_receipt_while_every_counter_is_held(&cfg, &mut c, &sp, "receipts", "r3").await,
+        commits_beside_an_open_writer(&cfg, &mut c, &sp, "receipts", "id").await,
         "a write to the upgraded table waited for another writer"
     );
     let members: Program = from_yaml(
