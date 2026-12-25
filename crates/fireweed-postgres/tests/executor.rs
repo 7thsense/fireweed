@@ -1456,7 +1456,7 @@ async fn page_revision_advances_only_at_commit_visibility() {
     let mut c = connect().await;
     let sp = space("page-commit");
     let s: Schema = from_yaml(
-        "version: 1\nqueues:\n  jobs:\n    max_attempts: 2\n    fields:\n      rank: {type: int, index: true}\n",
+        "version: 1\ntables:\n  jobs:\n    key: [key]\n    fields:\n      key: {type: text}\n      rank: {type: int, index: true}\n",
     )
     .unwrap();
     fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
@@ -1472,8 +1472,8 @@ async fn page_revision_advances_only_at_commit_visibility() {
         .get(0);
     let insert = |key: &str, rank: i32| {
         format!(
-            "INSERT INTO \"{schema}\".q_jobs (key, state, priority, due_at, attempts, version, created_at, updated_at, f_rank)
-             VALUES ('{key}', 'pending', 0, now(), 0, nextval('\"{schema}\".fw_versions'), now(), now(), {rank})"
+            "INSERT INTO \"{schema}\".\"t_jobs\" (version, created_at, updated_at, f_key, f_rank)
+             VALUES (nextval('\"{schema}\".fw_versions'), now(), now(), '{key}', {rank})"
         )
     };
     c.batch_execute(&format!(
@@ -1675,7 +1675,7 @@ async fn pending_write_rolled_back_or_committed_between_pages() {
     let mut c = connect().await;
     let sp = space("page-pending");
     let s: Schema = from_yaml(
-        "version: 1\nqueues:\n  jobs:\n    max_attempts: 2\n    fields:\n      rank: {type: int, index: true}\n",
+        "version: 1\ntables:\n  jobs:\n    key: [key]\n    fields:\n      key: {type: text}\n      rank: {type: int, index: true}\n",
     )
     .unwrap();
     fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
@@ -1724,8 +1724,8 @@ async fn pending_write_rolled_back_or_committed_between_pages() {
         .unwrap()
         .get(0);
     tx.batch_execute(&format!(
-        "INSERT INTO \"{schema}\".q_jobs (key, state, priority, due_at, attempts, version, created_at, updated_at, f_rank)
-         VALUES ('z', 'pending', 0, now(), 0, nextval('\"{schema}\".fw_versions'), now(), now(), 0);
+        "INSERT INTO \"{schema}\".\"t_jobs\" (version, created_at, updated_at, f_key, f_rank)
+         VALUES (nextval('\"{schema}\".fw_versions'), now(), now(), 'z', 0);
          UPDATE \"{schema}\".fw_revision SET n = n + 1"
     ))
     .await
@@ -1792,7 +1792,7 @@ async fn the_revision_moves_once_and_after_the_request_records() {
     tokio::spawn(conn);
     let sp = space("page-order");
     let s: Schema = from_yaml(
-        "version: 1\nqueues:\n  jobs:\n    max_attempts: 2\n    fields:\n      rank: {type: int, index: true}\n",
+        "version: 1\ntables:\n  jobs:\n    key: [key]\n    fields:\n      key: {type: text}\n      rank: {type: int, index: true}\n",
     )
     .unwrap();
     fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
@@ -1815,7 +1815,7 @@ async fn the_revision_moves_once_and_after_the_request_records() {
            FOR EACH ROW EXECUTE FUNCTION {log}_f('request');
          CREATE TRIGGER fw_log AFTER UPDATE ON \"{schema}\".fw_revision
            FOR EACH ROW EXECUTE FUNCTION {log}_f('revision');
-         CREATE TRIGGER fw_log AFTER INSERT ON \"{schema}\".q_jobs
+         CREATE TRIGGER fw_log AFTER INSERT ON \"{schema}\".t_jobs
            FOR EACH STATEMENT EXECUTE FUNCTION {log}_f('rows');"
     ))
     .await
@@ -1905,7 +1905,7 @@ async fn upgrade_revision_serves_a_pre_counter_space_under_a_restricted_role() {
     let (obs, conn) = cfg.connect(NoTls).await.unwrap();
     tokio::spawn(conn);
     let s: Schema = from_yaml(
-        "version: 1\nqueues:\n  jobs:\n    max_attempts: 2\n    fields:\n      rank: {type: int, index: true}\n",
+        "version: 1\ntables:\n  jobs:\n    key: [key]\n    fields:\n      key: {type: text}\n      rank: {type: int, index: true}\n",
     )
     .unwrap();
     let credentials = admin
@@ -1950,8 +1950,8 @@ async fn upgrade_revision_serves_a_pre_counter_space_under_a_restricted_role() {
             .batch_execute(&format!(
                 "DROP TABLE fws_{id}.fw_revision; \
                  GRANT USAGE ON SCHEMA fws_{id} TO {role}; \
-                 GRANT SELECT, INSERT, UPDATE ON fws_{id}.fw_requests, fws_{id}.q_jobs TO {role}; \
-                 GRANT USAGE ON SEQUENCE fws_{id}.q_jobs_id_seq, fws_{id}.fw_versions TO {role};"
+                 GRANT SELECT, INSERT, UPDATE ON fws_{id}.fw_requests, fws_{id}.t_jobs TO {role}; \
+                 GRANT USAGE ON SEQUENCE fws_{id}.t_jobs_id_seq, fws_{id}.fw_versions TO {role};"
             ))
             .await
             .unwrap();
@@ -2132,7 +2132,7 @@ async fn an_unseeded_counter_refuses_pages_and_rolls_back_writes() {
     let (mut c, conn) = cfg.connect(NoTls).await.unwrap();
     tokio::spawn(conn);
     let s: Schema = from_yaml(
-        "version: 1\nqueues:\n  jobs:\n    max_attempts: 2\n    fields:\n      rank: {type: int, index: true}\n",
+        "version: 1\ntables:\n  jobs:\n    key: [key]\n    fields:\n      key: {type: text}\n      rank: {type: int, index: true}\n",
     )
     .unwrap();
     let sp = space("unseeded");
@@ -2178,7 +2178,7 @@ async fn an_unseeded_counter_refuses_pages_and_rolls_back_writes() {
         "{w:?}"
     );
     let n: i64 = c
-        .query_one(&format!("SELECT count(*) FROM fws_{id}.q_jobs"), &[])
+        .query_one(&format!("SELECT count(*) FROM fws_{id}.t_jobs"), &[])
         .await
         .unwrap()
         .get(0);
@@ -2232,7 +2232,7 @@ async fn a_write_committed_mid_page_leaves_the_page_in_one_snapshot() {
     let (mut b, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
     tokio::spawn(conn);
     let s: Schema = from_yaml(
-        "version: 1\nqueues:\n  jobs:\n    max_attempts: 2\n    fields:\n      rank: {type: int, index: true}\n",
+        "version: 1\ntables:\n  jobs:\n    key: [key]\n    fields:\n      key: {type: text}\n      rank: {type: int, index: true}\n",
     )
     .unwrap();
     let sp = space("mid-page");
@@ -2271,7 +2271,7 @@ async fn a_write_committed_mid_page_leaves_the_page_in_one_snapshot() {
         .get(0);
     let tx = b.transaction().await.unwrap();
     tx.batch_execute(&format!(
-        "LOCK TABLE fws_{id}.q_jobs IN ACCESS EXCLUSIVE MODE"
+        "LOCK TABLE fws_{id}.t_jobs IN ACCESS EXCLUSIVE MODE"
     ))
     .await
     .unwrap();
@@ -2289,7 +2289,7 @@ async fn a_write_committed_mid_page_leaves_the_page_in_one_snapshot() {
             .query_one(
                 &format!(
                     "SELECT count(*) FROM pg_locks WHERE pid = $1 AND NOT granted \
-                     AND locktype = 'relation' AND relation = 'fws_{id}.q_jobs'::regclass"
+                     AND locktype = 'relation' AND relation = 'fws_{id}.t_jobs'::regclass"
                 ),
                 &[&page_pid],
             )
@@ -2304,7 +2304,7 @@ async fn a_write_committed_mid_page_leaves_the_page_in_one_snapshot() {
     }
     assert!(blocked, "the page never waited on the row read");
     tx.batch_execute(&format!(
-        "UPDATE fws_{id}.q_jobs SET \"f_rank\" = \"f_rank\" + 10 WHERE \"f_rank\" = 1; \
+        "UPDATE fws_{id}.t_jobs SET \"f_rank\" = \"f_rank\" + 10 WHERE \"f_rank\" = 1; \
          UPDATE fws_{id}.fw_revision SET n = n + 1"
     ))
     .await
@@ -2350,7 +2350,7 @@ async fn upgrade_revision_carries_a_space_wide_counter_forward() {
     let (mut c, conn) = cfg.connect(NoTls).await.unwrap();
     tokio::spawn(conn);
     let s: Schema = from_yaml(
-        "version: 1\nqueues:\n  jobs:\n    max_attempts: 2\n    fields:\n      rank: {type: int, index: true}\ntables:\n  members:\n    key: [email]\n    fields:\n      email: {type: text}\n",
+        "version: 1\ntables:\n  other:\n    key: [email]\n    fields:\n      email: {type: text}\n  members:\n    key: [email]\n    fields:\n      email: {type: text}\n",
     )
     .unwrap();
     let sp = space("upgrade-spacewide");
@@ -2384,7 +2384,7 @@ async fn upgrade_revision_carries_a_space_wide_counter_forward() {
         .await
         .unwrap();
     let got: Vec<(String, i64)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
-    assert_eq!(got, [("jobs".into(), 7), ("members".into(), 7)]);
+    assert_eq!(got, [("members".into(), 7), ("other".into(), 7)]);
     let page: Program = from_yaml(
         "statements:\n  - page: {from: members, fields: [email], order_by: [{field: email}], limit: 10}\n",
     )
