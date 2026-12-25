@@ -8,6 +8,28 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 ## [Unreleased]
 
+- `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`: a table can be declared
+  `no_revision: true`. No write to it touches a revision counter, so on PostgreSQL
+  writers of different rows no longer wait for each other. A `page` over such a table
+  is refused with the new `Error::NoRevision` (`no_revision`), before its order is
+  judged. A page over another table may look into it with `exists`; the revision that
+  page reports does not cover it. `apply_schema` refuses to change the declaration of
+  an existing table. Breaking for Rust code that builds a `TableDecl` field by field
+  (new field `no_revision`). See API-008 §Tables.
+- **Breaking:** the PostgreSQL revision upgrade works on one named space and takes the
+  schema the space is to have. Call it once for each space; it no longer goes through
+  all spaces of the database:
+  - `fireweed_postgres::upgrade_revision(client, tenant, space, schema, runtime_roles)`,
+    before `upgrade_revision(client, runtime_roles)`;
+  - `fireweed::upgrade_postgres_revision(config, tenant, space, schema, runtime_roles)`,
+    before `upgrade_postgres_revision(config, runtime_roles)`.
+
+  `schema` may differ from the stored one only in a version that is not lower and in
+  tables that gain `no_revision`; the upgrade takes their counters away, stores `schema`
+  and keeps every row. Any other difference is `invalid`, and an unknown space is
+  `space_not_found`. Discard cursors of pages that looked into a table that loses its
+  counter. A Turso space made before the declaration is not upgraded and runs as it is.
+
 - Capped `sweep` batch at `MAX_SWEEP_BATCH` (10,000) rows per object per call on
   both executors; a larger batch does at most that many and reports the number
   done, so callers sweep again to finish: loop until `sweep` returns zero and do
