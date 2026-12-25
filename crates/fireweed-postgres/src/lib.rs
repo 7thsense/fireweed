@@ -69,11 +69,36 @@ fn reads_a_page(p: &Program) -> bool {
 }
 
 async fn begin(c: &mut Client, page: bool) -> Result<tokio_postgres::Transaction<'_>> {
-    let mut b = c.build_transaction();
-    if page {
-        b = b.isolation_level(tokio_postgres::IsolationLevel::RepeatableRead);
-    }
+    let level = if page {
+        tokio_postgres::IsolationLevel::RepeatableRead
+    } else {
+        tokio_postgres::IsolationLevel::ReadCommitted
+    };
+    let b = c.build_transaction().isolation_level(level);
     b.start().await.map_err(db)
+}
+
+async fn begin_programs<'c>(
+    c: &'c mut Client,
+    (tenant, space): (&str, &str),
+    mut settings: String,
+    paged: bool,
+    writing: bool,
+) -> std::result::Result<(Transaction<'c>, String), Attempt> {
+    if !(paged && writing) {
+        if writing {
+            settings.push_str(&share_with_retire(tenant, space));
+        }
+        return Ok((begin(c, paged).await?, settings));
+    }
+    let (id, _) = load(c, tenant, space).await?.ok_or(Error::SpaceNotFound)?;
+    let tx = begin(c, paged).await?;
+    settings.push_str(&format!(
+        " LOCK TABLE \"{}\".fw_revision IN ROW SHARE MODE;",
+        ddl::schema_name(id)
+    ));
+    tx.batch_execute(&settings).await?;
+    Ok((tx, String::new()))
 }
 
 pub(crate) async fn rows(
@@ -424,11 +449,15 @@ async fn execute_inner(
         None => SyncCommit::Leave,
     };
     for _attempt in 0..RETRIES {
-        let mut settings = setup(sync, clock)?;
-        if writes(p) {
-            settings.push_str(&share_with_retire(tenant, space));
-        }
-        let tx = begin(c, reads_a_page(p)).await?;
+        let settings = setup(sync, clock)?;
+        let begun = begin_programs(c, (tenant, space), settings, reads_a_page(p), writes(p)).await;
+        let (tx, settings) = match begun {
+            Ok(x) => x,
+            Err(a) => {
+                settle_attempt(a, "execute", _attempt + 2)?;
+                continue;
+            }
+        };
         match program(
             &tx,
             (tenant, space),
@@ -558,12 +587,17 @@ async fn execute_batch_inner(
         } else {
             SyncCommit::Leave
         };
-        let mut settings = setup(sync, clock)?;
-        if pending.iter().any(|&i| writes(&programs[i])) {
-            settings.push_str(&share_with_retire(tenant, space));
-        }
+        let settings = setup(sync, clock)?;
         let paged = pending.iter().any(|&i| reads_a_page(&programs[i]));
-        let tx = begin(c, paged).await?;
+        let writing = pending.iter().any(|&i| writes(&programs[i]));
+        let begun = begin_programs(c, (tenant, space), settings, paged, writing).await;
+        let (tx, settings) = match begun {
+            Ok(x) => x,
+            Err(a) => {
+                settle_attempt(a, "execute_batch", _attempt + 2)?;
+                continue;
+            }
+        };
         let sp = match load_in_tx(&tx, tenant, space, &settings).await {
             Ok(Some(sp)) => sp,
             Ok(None) => return Err(Error::SpaceNotFound),
@@ -1097,8 +1131,7 @@ async fn retire_in(
     if progress.retired.deleted == 0 {
         return Ok(progress);
     }
-    let lock_key = retire_lock_key(tenant, space);
-    run::hold_off_writers(tx, &sp, lock_key, &checks, &progress.written).await?;
+    run::hold_off_writers(tx, &sp, retire_lock_key(tenant, space)).await?;
     run::refuse_unfinished(tx, &sp, &checks).await?;
     run::bump_revision(tx, &sp.schema_name, &progress.written).await?;
     tx.batch_execute(FORCE_SYNC_ON).await?;

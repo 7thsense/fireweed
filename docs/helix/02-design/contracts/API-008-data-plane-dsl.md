@@ -735,7 +735,8 @@ offset; a `page` with an `offset` is refused by the parser.
   audience's pages stale.
   The new value becomes visible only when the transaction commits, and
   writers of one table take its counter's lock in commit order. On
-  PostgreSQL a transaction with a `page` runs at REPEATABLE READ, so the
+  PostgreSQL a transaction with a `page` runs at REPEATABLE READ (every other
+  one at READ COMMITTED, whatever default the server or role sets), so the
   revision and every row range of the page come from one snapshot: a page
   that reports revision N holds exactly what was committed up to N. On Turso
   the space has one writer, and the counters are written with the
@@ -1126,13 +1127,13 @@ retention. The caller invokes it when it closes the run.
   program, in the same or another queue of the type, therefore keeps the run
   unfinished throughout. A program that commits an item while a call runs
   either makes the call fail with `Unfinished` and remove nothing, or takes
-  effect after it: its item and the rows it inserted are kept. A program that
-  takes effect after it also reads after it, so no item is committed on the
-  strength of a row the call removed. On PostgreSQL a call that has rows to
-  remove therefore holds off the writing programs of the space during its last
-  check and its commit. It waits at most 500 ms for those already running, then
-  starts over, and fails with `Error::Contention` after five tries. Read-only
-  programs never wait for it.
+  effect after it: its item and the rows it inserted are kept. A writing
+  program that takes effect after it also reads after it, with a `select` or a
+  `page`, so nothing is committed on the strength of a row the call removed.
+  On PostgreSQL a call that has rows to remove therefore holds off the writing
+  programs of the space during its last check and its commit. It waits at most
+  one second for those already running, then starts over, and fails with
+  `Error::Contention` after five tries. Read-only programs never wait for it.
 - **Bounded steps.** One call is one transaction. It checks every queue again
   and deletes at most `batch` rows (1 to 10,000) from each object of the type.
   It returns `Retired { deleted, more }`; the caller repeats the same call

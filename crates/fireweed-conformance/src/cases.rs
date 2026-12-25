@@ -4948,6 +4948,60 @@ pub fn retire_never_takes_the_audience_a_new_item_was_based_on<E: Harness>(e: &E
     assert_eq!(retire_counts(&mut c, &sp, "a"), [0, 0, 0, 0, 0]);
 }
 
+pub fn a_program_after_a_retire_never_reads_what_it_removed<E: Harness>(e: &E) {
+    let mut c = e.connect();
+    let sp = space("retire-page");
+    let s: Schema = from_yaml(RETIRE_SCHEMA).unwrap();
+    c.apply_schema(TENANT, &sp, &s, None).unwrap();
+    let mut worker = e.connect();
+    let space = sp.clone();
+    let (start, rounds) = std::sync::mpsc::channel::<u64>();
+    let (report, answers) = std::sync::mpsc::channel();
+    let work = std::thread::spawn(move || {
+        for i in rounds {
+            let doc = format!(
+                "request_id: note{i}\ndurability: fire_and_forget\nstatements:\n  - page: {{from: audience, where: {{eq: [campaign, a]}}, fields: [email], order_by: [{{field: email}}], limit: 10}}\n{}  - insert: {{into: notes, rows: [{{name: n{i}}}]}}\n",
+                "  - select: {from: chunks, where: {eq: [run, 1]}, fields: [chunk], limit: 1}\n"
+                    .repeat(6),
+            );
+            let r = try_run(&mut worker, &space, &doc);
+            report.send(r.map(|r| page_of(&r, 0).0)).unwrap();
+        }
+    });
+    for i in 0..200 {
+        run(
+            &mut c,
+            &sp,
+            &format!(
+                "request_id: row{i}\ndurability: fire_and_forget\nstatements:\n  - insert: {{into: audience, rows: [{{campaign: a, email: m{i}}}]}}\n"
+            ),
+        );
+        start.send(i).unwrap();
+        std::thread::sleep(std::time::Duration::from_micros(i % 20 * 150));
+        let retired = c.retire(TENANT, &sp, "campaign", &json!("a"), 100);
+        let note = run(
+            &mut c,
+            &sp,
+            &format!(
+                "statements:\n  - select: {{from: notes, where: {{eq: [name, n{i}]}}, fields: [name], limit: 1}}\n"
+            ),
+        );
+        let read = answers.recv().unwrap();
+        match (&retired, &read) {
+            (Ok(_), Ok(read)) if rows(&note, 0).is_empty() => {
+                assert!(
+                    read.is_empty(),
+                    "round {i}: the note was committed after the retire returned, from {read:?}"
+                );
+            }
+            (Ok(_) | Err(Error::Contention), Ok(_) | Err(Error::Contention)) => {}
+            other => panic!("round {i}: {other:?}"),
+        }
+    }
+    drop(start);
+    work.join().unwrap();
+}
+
 const AUDIENCE_SCHEMA: &str = r#"
 version: 1
 queues:

@@ -259,6 +259,15 @@ suite!(
 
 #[test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
+fn retire_keeps_its_promise_where_the_default_isolation_is_repeatable_read() {
+    let mut pg = Pg::require();
+    pg.session = vec!["SET default_transaction_isolation = 'repeatable read'".into()];
+    fireweed_conformance::cases::retire_never_takes_the_audience_of_work_still_open(&pg);
+    fireweed_conformance::cases::retire_never_takes_the_audience_a_new_item_was_based_on(&pg);
+}
+
+#[test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
 fn timestamp_grammar_holds_with_standard_conforming_strings_off() {
     let pg = Pg {
         url: std::env::var("FIREWEED_PG_TEST_URL")
