@@ -1289,9 +1289,9 @@ async fn refused_flush_record_fails_only_the_durable_program() {
     fn refused(what: &str, r: &fireweed_dsl::Result<fireweed_dsl::Response>) {
         match r {
             Err(e) => {
-                let m = format!("{e:?}");
+                let m = e.to_string();
                 assert!(
-                    m.contains("pg_logical_emit_message") || m.contains("permission denied"),
+                    m.contains("42501: permission denied for function pg_logical_emit_message"),
                     "{what}: unexpected error: {m}"
                 );
             }
