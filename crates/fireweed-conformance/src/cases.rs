@@ -4681,6 +4681,88 @@ pub fn retire_moves_only_the_revision_of_what_it_removed<E: Harness>(e: &E) {
     assert_eq!(audience(&mut c).1, r2, "a repeat changes nothing");
 }
 
+/// A worker opens a send with its audience row and hands it on from one queue to the
+/// other while the operator keeps calling retire: until the last item is settled, the
+/// audience row must be there.
+pub fn retire_never_takes_the_audience_of_work_still_open<E: Harness>(e: &E) {
+    let mut c = e.connect();
+    let sp = space("retire-race");
+    let s: Schema = from_yaml(RETIRE_SCHEMA).unwrap();
+    c.apply_schema(TENANT, &sp, &s, None).unwrap();
+    let mut worker = e.connect();
+    let space = sp.clone();
+    let work = std::thread::spawn(move || {
+        let c = &mut worker;
+        let claim = |c: &mut E::Conn, queue: &str| {
+            let r = run(
+                c,
+                &space,
+                &format!(
+                    "durability: fire_and_forget\nstatements:\n  - claim: {{from: {queue}, where: {{eq: [campaign, a]}}, limit: 1, lease: 30s, worker: w}}\n"
+                ),
+            );
+            let it = &rows(&r, 0)[0];
+            format!(
+                "{{id: {}, token: \"{}\"}}",
+                it["id"],
+                it["token"].as_str().unwrap()
+            )
+        };
+        let audience_is_there = |c: &mut E::Conn, i: usize, when: &str| {
+            let r = run(
+                c,
+                &space,
+                &format!(
+                    "statements:\n  - select: {{from: audience, where: {{and: [{{eq: [campaign, a]}}, {{eq: [email, m{i}]}}]}}, fields: [email], limit: 1}}\n"
+                ),
+            );
+            assert_eq!(rows(&r, 0).len(), 1, "round {i}, {when}");
+        };
+        for i in 0..100 {
+            run(
+                c,
+                &space,
+                &format!(
+                    "request_id: open{i}\ndurability: fire_and_forget\nstatements:\n  - insert: {{into: sends, rows: [{{key: s{i}, campaign: a}}]}}\n  - insert: {{into: audience, rows: [{{campaign: a, email: m{i}}}]}}\n"
+                ),
+            );
+            audience_is_there(c, i, "the send is pending");
+            let item = claim(c, "sends");
+            run(
+                c,
+                &space,
+                &format!(
+                    "request_id: hand{i}\ndurability: fire_and_forget\nstatements:\n  - settle: {{queue: sends, outcome: complete, items: [{item}]}}\n  - insert: {{into: jobs, rows: [{{key: j{i}, campaign: a}}]}}\n"
+                ),
+            );
+            audience_is_there(c, i, "the job is pending");
+            let item = claim(c, "jobs");
+            run(
+                c,
+                &space,
+                &format!(
+                    "durability: fire_and_forget\nstatements:\n  - settle: {{queue: jobs, outcome: complete, items: [{item}]}}\n"
+                ),
+            );
+        }
+    });
+    while !work.is_finished() {
+        match c.retire(TENANT, &sp, "campaign", &json!("a"), 100) {
+            Ok(_) | Err(Error::Unfinished { .. } | Error::Contention) => {}
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    if let Err(p) = work.join() {
+        std::panic::resume_unwind(p);
+    }
+    while c
+        .retire(TENANT, &sp, "campaign", &json!("a"), 100)
+        .unwrap()
+        .more
+    {}
+    assert_eq!(retire_counts(&mut c, &sp, "a"), [0, 0, 0, 0, 0]);
+}
+
 const AUDIENCE_SCHEMA: &str = r#"
 version: 1
 queues:

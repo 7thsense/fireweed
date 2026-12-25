@@ -1031,9 +1031,15 @@ async fn retire_in(
         .await?
         .ok_or(Error::SpaceNotFound)?;
     let mut progress = fireweed_dsl::retire::Progress::default();
-    for st in &fireweed_dsl::retire::plan(&sp.schema, kind, value, batch)? {
+    let (checks, deletes): (Vec<_>, Vec<_>) =
+        fireweed_dsl::retire::plan(&sp.schema, kind, value, batch)?
+            .into_iter()
+            .partition(|st| matches!(st, check::RStatement::Select(_)));
+    run::refuse_unfinished(tx, &sp, &checks).await?;
+    for st in &deletes {
         progress.record(st, run::statement(tx, &sp, st).await?)?;
     }
+    run::refuse_unfinished(tx, &sp, &checks).await?;
     run::bump_revision(tx, &sp.schema_name, &progress.written).await?;
     tx.batch_execute(FORCE_SYNC_ON).await?;
     Ok(progress)

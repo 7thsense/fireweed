@@ -1100,8 +1100,15 @@ retention. The caller invokes it when it closes the run.
   `leased` item for the value, by effective state (§Time). Otherwise the call
   removes nothing and fails with `Error::Unfinished { queue }`. A type the
   schema does not declare fails with `Error::UnknownRetireType`.
-- **Bounded steps.** One call is one transaction. It checks every queue again,
-  then deletes at most `batch` rows (1 to 10,000) from each object of the type.
+- **Atomic with the work.** The check reads all queues of the type at one
+  moment, and the call removes rows only if the work is still finished after
+  its deletes. A worker that settles an item and inserts its successor in one
+  program, in the same or another queue of the type, therefore keeps the run
+  unfinished throughout. A program that commits an item while a call runs
+  either makes the call fail with `Unfinished` and remove nothing, or takes
+  effect after it: its item and the rows it inserted are kept.
+- **Bounded steps.** One call is one transaction. It checks every queue again
+  and deletes at most `batch` rows (1 to 10,000) from each object of the type.
   It returns `Retired { deleted, more }`; the caller repeats the same call
   while `more` is true.
 - **Idempotent.** It takes no `request_id`. A repeat after a crash or an
@@ -1113,9 +1120,10 @@ retention. The caller invokes it when it closes the run.
 - **After it.** Reads no longer see the rows, and their keys are free: an
   insert with the key of a retired item is a new item. Request records stay
   until `request_retention`.
-- **Stop writing to the run first.** An item inserted while a call runs can
-  commit after that call's check. The item is kept, and the next call answers
-  `Unfinished`, but table rows removed before it are gone.
+- **Close the run first.** Once its work is finished, a run can be retired at
+  any moment. A worker that settles the last item in one program and inserts
+  the successor in a later one leaves the run finished in between, and an item
+  inserted into a finished run does not bring back rows retired before it.
 - **Page revision.** A call that removes rows from an object moves that
   object's revision by one, as any committed write does; an object that lost
   nothing keeps its revision. Retiring queue items therefore leaves every
