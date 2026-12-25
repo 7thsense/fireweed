@@ -34,13 +34,10 @@ pub enum Error {
     RetryLater {
         after_ms: u64,
     },
-    /// The database's PostgreSQL catalog is older than this build needs; run `upgrade_revision`.
-    /// `installed` is 0 for a catalog from before revisions were recorded.
     CatalogOutdated {
         installed: i64,
         needed: i64,
     },
-    /// The database role lacks a right the call needs; the message names it.
     PermissionDenied(String),
     Unavailable(String),
 }
