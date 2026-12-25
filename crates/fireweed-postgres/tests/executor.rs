@@ -2017,9 +2017,14 @@ async fn upgrade_revision_serves_a_pre_counter_space_under_a_restricted_role() {
         version_of(sp_write.clone()).await,
     ];
 
-    let first = fireweed_postgres::upgrade_revision(&mut admin, &[role.as_str()])
-        .await
-        .unwrap();
+    let mut first = fireweed_postgres::RevisionUpgrade::default();
+    for (sp, _, _) in &spaces {
+        let one = fireweed_postgres::upgrade_revision(&mut admin, "t", sp, &s, &[role.as_str()])
+            .await
+            .unwrap();
+        first.spaces += one.spaces;
+        first.created += one.created;
+    }
     assert!(
         first.created >= 2 && first.spaces >= first.created,
         "{first:?}"
@@ -2107,9 +2112,14 @@ async fn upgrade_revision_serves_a_pre_counter_space_under_a_restricted_role() {
     );
     assert_eq!(counter(format!("fws_{id_write}")).await, 1);
 
-    let again = fireweed_postgres::upgrade_revision(&mut admin, &[role.as_str()])
-        .await
-        .unwrap();
+    let mut again = fireweed_postgres::RevisionUpgrade::default();
+    for (sp, _, _) in &spaces {
+        let one = fireweed_postgres::upgrade_revision(&mut admin, "t", sp, &s, &[role.as_str()])
+            .await
+            .unwrap();
+        again.spaces += one.spaces;
+        again.created += one.created;
+    }
     assert_eq!(again.created, 0, "{again:?}");
     assert_eq!(counter(format!("fws_{id_page}")).await, 1);
     assert_eq!(counter(format!("fws_{id_write}")).await, 1);
@@ -2118,7 +2128,9 @@ async fn upgrade_revision_serves_a_pre_counter_space_under_a_restricted_role() {
         .unwrap();
     assert_eq!(r.results[0]["revision"].as_i64(), Some(1));
 
-    let nobody = fireweed_postgres::upgrade_revision(&mut admin, &["fw_no_such_role"]).await;
+    let nobody =
+        fireweed_postgres::upgrade_revision(&mut admin, "t", &sp_page, &s, &["fw_no_such_role"])
+            .await;
     assert!(
         matches!(nobody, Err(fireweed_dsl::Error::Invalid(_))),
         "{nobody:?}"
@@ -2198,7 +2210,7 @@ async fn an_unseeded_counter_refuses_pages_and_rolls_back_writes() {
         .unwrap()
         .get(0);
     assert_eq!(n, 1, "and no request record");
-    fireweed_postgres::upgrade_revision(&mut c, &[])
+    fireweed_postgres::upgrade_revision(&mut c, "t", &sp, &s, &[])
         .await
         .unwrap();
     let r = fireweed_postgres::execute(&mut c, "t", &sp, &page)
@@ -2214,12 +2226,13 @@ async fn an_unseeded_counter_refuses_pages_and_rolls_back_writes() {
     cfg.dbname(&db);
     let (mut fresh, conn) = cfg.connect(NoTls).await.unwrap();
     tokio::spawn(conn);
-    let nobody = fireweed_postgres::upgrade_revision(&mut fresh, &["fw_no_such_role"]).await;
+    let nobody =
+        fireweed_postgres::upgrade_revision(&mut fresh, "t", &sp, &s, &["fw_no_such_role"]).await;
     assert!(
         matches!(nobody, Err(fireweed_dsl::Error::Invalid(_))),
         "{nobody:?}"
     );
-    let none = fireweed_postgres::upgrade_revision(&mut fresh, &[])
+    let none = fireweed_postgres::upgrade_revision(&mut fresh, "t", &sp, &s, &[])
         .await
         .unwrap();
     assert_eq!(none, Default::default());
@@ -2381,7 +2394,7 @@ async fn upgrade_revision_carries_a_space_wide_counter_forward() {
     ))
     .await
     .unwrap();
-    let up = fireweed_postgres::upgrade_revision(&mut c, &[])
+    let up = fireweed_postgres::upgrade_revision(&mut c, "t", &sp, &s, &[])
         .await
         .unwrap();
     assert!(up.created >= 2, "{up:?}");
@@ -2417,7 +2430,7 @@ async fn upgrade_revision_carries_a_space_wide_counter_forward() {
         .await
         .unwrap();
     assert_eq!(r.results[0]["revision"].as_i64(), Some(8));
-    let again = fireweed_postgres::upgrade_revision(&mut c, &[])
+    let again = fireweed_postgres::upgrade_revision(&mut c, "t", &sp, &s, &[])
         .await
         .unwrap();
     assert_eq!(again.created, 0, "{again:?}");
@@ -2883,7 +2896,7 @@ async fn upgrade_revision_removes_the_queue_counters_of_a_space_made_by_0_46_0()
     ))
     .await
     .unwrap();
-    let up = fireweed_postgres::upgrade_revision(&mut c, &[])
+    let up = fireweed_postgres::upgrade_revision(&mut c, "t", &sp, &s, &[])
         .await
         .unwrap();
     assert_eq!((up.created, up.removed), (0, 1), "{up:?}");
@@ -2892,7 +2905,7 @@ async fn upgrade_revision_removes_the_queue_counters_of_a_space_made_by_0_46_0()
         [("members".to_string(), 3)],
         "the table keeps its counter"
     );
-    let again = fireweed_postgres::upgrade_revision(&mut c, &[])
+    let again = fireweed_postgres::upgrade_revision(&mut c, "t", &sp, &s, &[])
         .await
         .unwrap();
     assert_eq!((again.created, again.removed), (0, 0), "{again:?}");
@@ -2929,6 +2942,157 @@ async fn upgrade_revision_removes_the_queue_counters_of_a_space_made_by_0_46_0()
         (1, 4)
     );
     assert_eq!(read_page(&mut c, &sp, &page("jobs", "rank")).await, (1, 0));
+    drop(c);
+    drop_own_db(&pg.url, &db_name).await;
+}
+
+const OLD_SHAPE: &str = "version: 1\ntables:\n  members:\n    key: [email]\n    fields:\n      email: {type: text}\n  receipts:\n    key: [id]\n    fields:\n      id: {type: text}\n      state: {type: text}\n";
+const NEW_SHAPE: &str = "version: 1\ntables:\n  members:\n    key: [email]\n    fields:\n      email: {type: text}\n  receipts:\n    key: [id]\n    no_revision: true\n    fields:\n      id: {type: text}\n      state: {type: text}\n";
+
+async fn write_receipt_while_every_counter_is_held(
+    cfg: &tokio_postgres::Config,
+    c: &mut Client,
+    sp: &str,
+    table: &str,
+    id: &str,
+) -> bool {
+    let schema = schema_of(c, sp).await;
+    let mut holder = client_of(cfg).await;
+    let tx = holder.transaction().await.unwrap();
+    tx.batch_execute(&format!("UPDATE {schema}.fw_revision SET n = n + 1"))
+        .await
+        .unwrap();
+    let at: String = c
+        .query_one("SELECT to_json(now()) #>> '{}'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let p: Program = from_yaml(&format!(
+        "request_id: {id}\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: {table}, rows: [{{{key}: {id}, {state}: x}}]}}\n",
+        key = if table == "receipts" { "id" } else { "email" },
+        state = if table == "receipts" { "state" } else { "email" },
+    ))
+    .unwrap();
+    let mut other = client_of(cfg).await;
+    let done = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        fireweed_postgres::execute(&mut other, "t", sp, &p),
+    )
+    .await;
+    tx.rollback().await.unwrap();
+    done.is_ok()
+}
+
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn writers_of_a_table_without_a_counter_do_not_wait_for_each_other() {
+    let pg = Pg::require();
+    let (db_name, cfg) = own_db(&pg.url, "no_counter_writers").await;
+    let mut c = client_of(&cfg).await;
+    let sp = space("no-counter-writers");
+    let s: Schema = from_yaml(NEW_SHAPE).unwrap();
+    fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
+        .await
+        .unwrap();
+    assert!(
+        write_receipt_while_every_counter_is_held(&cfg, &mut c, &sp, "receipts", "r1").await,
+        "a write to the table without a counter waited for another writer"
+    );
+    assert!(
+        !write_receipt_while_every_counter_is_held(&cfg, &mut c, &sp, "members", "m1").await,
+        "the control: a write to a table with a counter waits"
+    );
+    drop(c);
+    drop_own_db(&pg.url, &db_name).await;
+}
+
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn an_existing_space_goes_through_the_upgrade_to_a_table_without_a_counter() {
+    let pg = Pg::require();
+    let (db_name, cfg) = own_db(&pg.url, "no_counter_upgrade").await;
+    let mut c = client_of(&cfg).await;
+    let sp = space("no-counter-upgrade");
+    let old: Schema = from_yaml(OLD_SHAPE).unwrap();
+    let new: Schema = from_yaml(NEW_SHAPE).unwrap();
+    fireweed_postgres::apply_schema(&mut c, "t", &sp, &old, None)
+        .await
+        .unwrap();
+    let at: String = c
+        .query_one("SELECT to_json(now()) #>> '{}'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    run_doc(
+        &mut c,
+        &sp,
+        format!("request_id: seed\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: receipts, rows: [{{id: r1, state: new}}, {{id: r2, state: new}}]}}\n  - insert: {{into: members, rows: [{{email: a}}]}}\n"),
+    )
+    .await;
+    let refused = fireweed_postgres::apply_schema(&mut c, "t", &sp, &new, Some(1)).await;
+    assert!(
+        refused.is_err(),
+        "apply_schema doesn't change a table's declaration"
+    );
+
+    let page: Program = from_yaml(
+        "statements:\n  - page: {from: receipts, fields: [id], order_by: [{field: id}], limit: 10}\n",
+    )
+    .unwrap();
+    fireweed_postgres::execute(&mut c, "t", &sp, &page)
+        .await
+        .expect("before the upgrade the table can be paged");
+
+    let first = fireweed_postgres::upgrade_revision(&mut c, "t", &sp, &new, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        (first.spaces, first.created, first.removed),
+        (1, 0, 1),
+        "{first:?}"
+    );
+    let r = fireweed_postgres::execute(&mut c, "t", &sp, &page).await;
+    assert!(
+        matches!(r, Err(fireweed_dsl::Error::NoRevision(_))),
+        "{r:?}"
+    );
+    let rows = run_doc(
+        &mut c,
+        &sp,
+        "statements:\n  - select: {from: receipts, fields: [id], order_by: [{field: id}], limit: 10}\n".into(),
+    )
+    .await;
+    assert_eq!(
+        rows.results[0].as_array().unwrap().len(),
+        2,
+        "the rows are still there"
+    );
+    assert_eq!(
+        fireweed_postgres::get_schema(&c, "t", &sp).await.unwrap(),
+        Some(new.clone())
+    );
+    assert!(
+        write_receipt_while_every_counter_is_held(&cfg, &mut c, &sp, "receipts", "r3").await,
+        "a write to the upgraded table waited for another writer"
+    );
+    let members: Program = from_yaml(
+        "statements:\n  - page: {from: members, fields: [email], order_by: [{field: email}], limit: 10}\n",
+    )
+    .unwrap();
+    fireweed_postgres::execute(&mut c, "t", &sp, &members)
+        .await
+        .expect("the other table still pages");
+
+    let second = fireweed_postgres::upgrade_revision(&mut c, "t", &sp, &new, &[])
+        .await
+        .unwrap();
+    assert_eq!((second.created, second.removed), (0, 0), "{second:?}");
+    let missing =
+        fireweed_postgres::upgrade_revision(&mut c, "t", "no-such-space", &new, &[]).await;
+    assert!(
+        matches!(missing, Err(fireweed_dsl::Error::SpaceNotFound)),
+        "{missing:?}"
+    );
     drop(c);
     drop_own_db(&pg.url, &db_name).await;
 }

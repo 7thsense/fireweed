@@ -18,6 +18,8 @@ pub enum Error {
     /// The document doesn't parse, or the program doesn't check against the schema.
     Invalid(String),
     UnservableOrder(String),
+    /// A `page` over a table declared without a revision counter.
+    NoRevision(String),
     SpaceNotFound,
     SpaceLimitReached {
         limit: u32,
@@ -45,6 +47,7 @@ impl std::fmt::Display for Error {
         match self {
             Error::Invalid(m) => write!(f, "invalid: {m}"),
             Error::UnservableOrder(m) => write!(f, "unservable order: {m}"),
+            Error::NoRevision(m) => write!(f, "no revision: {m}"),
             Error::SpaceNotFound => write!(f, "space not found"),
             Error::SpaceLimitReached { limit } => {
                 write!(
@@ -73,6 +76,7 @@ impl Error {
         match self {
             Error::Invalid(_) => "invalid",
             Error::UnservableOrder(_) => "unservable_order",
+            Error::NoRevision(_) => "no_revision",
             Error::SpaceNotFound => "space_not_found",
             Error::SpaceLimitReached { .. } => "space_limit_reached",
             Error::SchemaConflict { .. } => "schema_conflict",
@@ -128,6 +132,7 @@ mod tests {
         for (e, code) in [
             (Error::Invalid("x".into()), "invalid"),
             (Error::UnservableOrder("x".into()), "unservable_order"),
+            (Error::NoRevision("x".into()), "no_revision"),
             (Error::SpaceNotFound, "space_not_found"),
             (
                 Error::SpaceLimitReached { limit: 512 },

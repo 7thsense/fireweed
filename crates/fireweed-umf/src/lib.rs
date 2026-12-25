@@ -814,6 +814,7 @@ pub fn derive(doc: &Json) -> Result<(Schema, Names)> {
                     None => None,
                     v => Some(ms(v, &format!("{p}/expireAfterWrite"))?),
                 },
+                no_revision: false,
                 fields,
             },
         );

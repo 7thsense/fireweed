@@ -4779,6 +4779,90 @@ pub fn the_revision_moves_with_any_committed_write_statement<E: Harness>(e: &E) 
     assert_eq!(revision_of(&mut c, &sp).1, last);
 }
 
+const NO_COUNTER_SCHEMA: &str = r#"
+version: 1
+tables:
+  members:
+    key: [tenant, email]
+    fields:
+      tenant: {type: text}
+      email: {type: text}
+  receipts:
+    key: [id]
+    no_revision: true
+    fields:
+      id: {type: text}
+      state: {type: text}
+"#;
+
+pub fn a_table_without_a_counter_is_written_but_not_paged<E: Harness>(e: &E) {
+    let mut c = e.connect();
+    let sp = space("no-counter");
+    let s: Schema = from_yaml(NO_COUNTER_SCHEMA).unwrap();
+    c.apply_schema(TENANT, &sp, &s, None).unwrap();
+    run(
+        &mut c,
+        &sp,
+        "request_id: nc-seed\nstatements:\n  - insert: {into: receipts, rows: [{id: r1, state: new}, {id: r2, state: new}]}\n  - insert: {into: members, rows: [{tenant: t, email: a}]}\n",
+    );
+    let refused = try_run(
+        &mut c,
+        &sp,
+        "statements:\n  - page: {from: receipts, fields: [id], order_by: [{field: id}], limit: 10}\n",
+    );
+    assert!(matches!(refused, Err(Error::NoRevision(_))), "{refused:?}");
+    run(
+        &mut c,
+        &sp,
+        "request_id: nc-upd\nstatements:\n  - update: {target: receipts, where: {eq: [id, r1]}, set: {state: sent}}\n  - insert: {into: receipts, rows: [{id: r3, state: new}]}\n  - delete: {target: receipts, where: {eq: [id, r2]}}\n",
+    );
+    let r = run(
+        &mut c,
+        &sp,
+        "statements:\n  - select: {from: receipts, where: {eq: [id, r1]}, fields: [state], limit: 10}\n  - select: {from: receipts, where: {eq: [id, r2]}, fields: [state], limit: 10}\n  - select: {from: receipts, where: {eq: [id, r3]}, fields: [state], limit: 10}\n",
+    );
+    assert_eq!(rows(&r, 0)[0]["state"], "sent");
+    assert!(rows(&r, 1).is_empty(), "the deleted receipt is gone");
+    assert_eq!(rows(&r, 2)[0]["state"], "new");
+}
+
+pub fn a_page_notices_its_table_changing_also_when_it_looks_into_an_uncounted_one<E: Harness>(
+    e: &E,
+) {
+    let mut c = e.connect();
+    let sp = space("no-counter-exists");
+    let s: Schema = from_yaml(NO_COUNTER_SCHEMA).unwrap();
+    c.apply_schema(TENANT, &sp, &s, None).unwrap();
+    let page = "statements:\n  - page: {from: members, where: {and: [{eq: [tenant, t]}, {not: {exists: {in: receipts, match: {id: {field: email}}}}}]}, fields: [tenant, email], order_by: [{field: tenant}, {field: email}], limit: 10}\n";
+    run(
+        &mut c,
+        &sp,
+        "request_id: ne-seed\nstatements:\n  - insert: {into: members, rows: [{tenant: t, email: a}]}\n",
+    );
+    let (_, r0) = page_of(&run(&mut c, &sp, page), 0);
+    run(
+        &mut c,
+        &sp,
+        "request_id: ne-receipt\nstatements:\n  - insert: {into: receipts, rows: [{id: a, state: new}]}\n",
+    );
+    let (seen, r1) = page_of(&run(&mut c, &sp, page), 0);
+    assert!(seen.is_empty(), "the receipt hides the member: {seen:?}");
+    assert_eq!(
+        r1, r0,
+        "a write to the table without a counter moves no revision"
+    );
+    run(
+        &mut c,
+        &sp,
+        "request_id: ne-member\nstatements:\n  - insert: {into: members, rows: [{tenant: t, email: b}]}\n",
+    );
+    let (_, r2) = page_of(&run(&mut c, &sp, page), 0);
+    assert!(
+        r2 > r1,
+        "a change of the paged table is noticed: {r1} then {r2}"
+    );
+}
+
 pub fn a_tables_revision_ignores_queue_and_other_table_writes<E: Harness>(e: &E) {
     let (mut c, sp) = audience_setup(e, "page-table-rev");
     let members = |c: &mut E::Conn| {

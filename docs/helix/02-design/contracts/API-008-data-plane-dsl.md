@@ -152,6 +152,19 @@ A table holds keyed or sequenced rows. Every row has system columns `id`,
 `version` (from the space's monotonic version sequence), `created_at`,
 `updated_at` and, when `expire_after_write` is set, `expires_at`.
 
+- **Tables without a revision counter.** A table declared `no_revision: true`
+  has no revision counter: no write to it touches one, on either engine, so
+  writers of different rows never wait for each other on a counter. A `page`
+  whose `from` is such a table is refused with `no_revision`, as nobody could
+  notice a change of it. A `page` over another table may read it in an
+  `exists`; the revision that page reports covers the tables the page reads
+  that have a counter, not the one without. Every other table keeps its
+  counter. `no_revision` is part of how a table is declared, so `apply_schema`
+  refuses to change it on an existing table. In a PostgreSQL space that exists,
+  `upgrade_revision` makes the change (§Upgrading a PostgreSQL deployment). A
+  Turso space made before this declaration is not upgraded and runs as it is;
+  a new Turso space has the new shape.
+
 - **Keyed tables** declare `key: [field, …]`. Key fields are non-null and
   uniquely identify a live row. Because declared columns are stored separately
   (`f_<name>`), a keyed table may declare a user field named `id` (for example
@@ -776,15 +789,23 @@ offset; a `page` with an `offset` is refused by the parser.
   granted the space's tables one by one has no grant on a table made later.
   **The upgrade is a stop-the-world step, in this order:** (1) drain or stop
   every writer of the old build; (2) call
-  `fireweed_postgres::upgrade_revision(client, runtime_roles)` as the role
-  that owns the space schemas; (3) start the new build. Call it again after an
-  `apply_schema` that adds a space or changes a pre-counter one. For every space it creates the
+  `fireweed_postgres::upgrade_revision(client, tenant, space, schema, runtime_roles)`
+  (`fireweed::upgrade_postgres_revision` takes the configuration instead of
+  the client) as the role that owns the space schemas, once for each space,
+  with the schema the space is to have; (3) start the new build. Call it again
+  after an `apply_schema` that adds a space or changes a pre-counter one. For
+  the named space it creates the
   `fw_revision` table if it is missing and seeds one counter at 0 for each
-  table of the space's stored schema that has none, removes the counter rows
-  of queues (a space made by 0.46.0 has them), and grants
-  `SELECT` and `UPDATE` on it (not `INSERT`) to each runtime role; it changes
-  no schema version, and a repeat leaves a counter and its grants as they
-  are. `apply_schema` seeds the counter of a table it adds, and none for a queue, so a space made
+  table of `schema` that has none and is not declared `no_revision`, removes
+  the counter rows of queues (a space made by 0.46.0 has them) and of tables
+  `schema` declares `no_revision`, and grants
+  `SELECT` and `UPDATE` on it (not `INSERT`) to each runtime role. `schema`
+  may differ from the stored one only in a version that is not lower and in
+  tables that gain `no_revision`; anything else is `invalid`, and so is a
+  table that would get its counter back. The upgrade stores `schema` as the
+  space's schema, so rows and tables stay as they are and no space is
+  recreated, and a repeat changes nothing. A name that is no space is
+  `space_not_found`. `apply_schema` seeds the counter of a table it adds, and none for a queue, so a space made
   by this build needs no upgrade.
   It validates the role names first, so a database with no catalog yet still
   refuses an unknown role. A space with the old one-row counter is converted
@@ -920,6 +941,7 @@ committed (§Transactions and request ids):
 |-------|------------|---------|
 | `invalid` | No | Schema/program validation failure (carries reason). |
 | `unservable_order` | No | A `page` whose order no stored index serves as an ordered seek (§`page`). |
+| `no_revision` | No | A `page` over a table declared `no_revision` (§Tables). |
 | `space_not_found` | No | Space does not exist. |
 | `space_limit_reached` | No | PostgreSQL only: `apply_schema` would create a space in a database that already holds 512. Nothing is created. Existing spaces keep working and can still change their schemas. |
 | `schema_conflict` | No | `expected` version did not match current schema version. |

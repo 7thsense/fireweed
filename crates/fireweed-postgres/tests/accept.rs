@@ -266,10 +266,10 @@ fn upgrade_revision_on_a_pre_counter_million_row_space() {
             )
             .unwrap();
         },
-        |c: &mut PgConn| {
+        |c: &mut PgConn, sp: &str, s: &fireweed_dsl::Schema| {
             c.rt.block_on(async {
                 let mut cl = c.c();
-                fireweed_postgres::upgrade_revision(&mut cl, &[])
+                fireweed_postgres::upgrade_revision(&mut cl, "t", sp, s, &[])
                     .await
                     .map(|_| ())
                     .map_err(|e| e.to_string())
