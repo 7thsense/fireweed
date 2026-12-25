@@ -268,7 +268,6 @@ macro_rules! suite {
             page_seeks_a_unique_key_prefix_and_an_equality_prefix,
             page_unservable_orders_are_refused_before_other_errors,
             page_revision_changes_when_a_write_commits_between_pages,
-            sweeps_of_paged_queue_rows_move_the_revision,
             the_revision_moves_with_any_committed_write_statement,
             a_tables_revision_ignores_queue_and_other_table_writes,
             queue_work_on_another_connection_does_not_stale_a_table_walk,

@@ -1689,7 +1689,6 @@ impl Run<'_> {
             ),
             &[Val::I(version), ids_json(&ids)],
         )?;
-        self.bump_revision([&queue.to_owned()])?;
         Ok(ids.len() as u64)
     }
 
@@ -1716,11 +1715,7 @@ impl Run<'_> {
             .iter()
             .map(|r| r[0].int())
             .collect::<std::result::Result<_, _>>()?;
-        let gone = self.delete_rows(&ob, &ids)?;
-        if gone > 0 {
-            self.bump_revision([&queue.to_owned()])?;
-        }
-        Ok(gone)
+        self.delete_rows(&ob, &ids)
     }
 
     pub fn sweep_expired(&mut self, table: &str, limit: i64) -> Result<u64> {

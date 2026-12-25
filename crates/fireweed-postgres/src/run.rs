@@ -1146,8 +1146,6 @@ pub async fn sweep(
 ) -> std::result::Result<Swept, Attempt> {
     let mut out = Swept::default();
     let mut work: Vec<(bool, String, String, Option<i64>)> = vec![];
-    let mut owners: Vec<&str> = vec![];
-    let mut queue_work = 0;
     let pick = |t: &str, cond: &str, id: &str| {
         format!("SELECT {id} FROM {t} o WHERE {cond} LIMIT $1::text::bigint FOR UPDATE SKIP LOCKED")
     };
@@ -1176,7 +1174,6 @@ pub async fn sweep(
             ),
             None,
         ));
-        owners.push(name);
         let done = aged("finished_at");
         work.push((
             false,
@@ -1184,8 +1181,6 @@ pub async fn sweep(
             format!("DELETE FROM {t} o USING s WHERE o.id = s.id AND {done}"),
             Some(decl.retention.0),
         ));
-        owners.push(name);
-        queue_work = work.len();
     }
     for (name, decl) in &sp.schema.tables {
         if decl.expire_after_write.is_none() {
@@ -1220,8 +1215,7 @@ pub async fn sweep(
         format!("DELETE FROM {r} o USING s WHERE o.request_id = s.request_id AND {old}"),
         None,
     ));
-    let mut moved = std::collections::BTreeSet::new();
-    for (i, (leases, sel, sql, bound)) in work.into_iter().enumerate() {
+    for (leases, sel, sql, bound) in work {
         let mut params = vec![Some(batch.to_string())];
         params.extend(bound.map(|b| Some(b.to_string())));
         let q = Q {
@@ -1236,11 +1230,7 @@ pub async fn sweep(
         } else {
             out.deleted += n;
         }
-        if n > 0 && i < queue_work {
-            moved.insert(owners[i].to_owned());
-        }
     }
-    bump_revision(tx, &sp.schema_name, &moved).await?;
     Ok(out)
 }
 

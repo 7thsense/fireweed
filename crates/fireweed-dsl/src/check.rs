@@ -254,6 +254,13 @@ impl Obj {
         }
     }
 
+    pub fn table_name(&self) -> Option<&str> {
+        match self {
+            Obj::Queue(_) => None,
+            Obj::Table(t) => Some(&t.name),
+        }
+    }
+
     pub fn kind(&self) -> Kind {
         match self {
             Obj::Queue(_) => Kind::Queue,
@@ -582,30 +589,31 @@ pub enum RStatement {
 }
 
 impl RStatement {
-    /// The object a write statement changes, whose revision it moves; none for a read or an assert.
     pub fn written(&self) -> Option<&str> {
         match self {
-            RStatement::InsertQueue(s) => Some(&s.queue.name),
             RStatement::InsertTable(s) => Some(&s.table.name),
-            RStatement::Claim(s) => Some(&s.queue.name),
-            RStatement::Settle(s) => Some(&s.queue.name),
-            RStatement::Renew(s) => Some(&s.queue.name),
-            RStatement::Update(s) => Some(s.obj.name()),
-            RStatement::Delete(s) => Some(s.obj.name()),
-            RStatement::SetPaused(s) => Some(&s.queue.name),
-            RStatement::Assert(_) | RStatement::Select(_) => None,
+            RStatement::Update(s) => s.obj.table_name(),
+            RStatement::Delete(s) => s.obj.table_name(),
+            RStatement::InsertQueue(_)
+            | RStatement::Claim(_)
+            | RStatement::Settle(_)
+            | RStatement::Renew(_)
+            | RStatement::SetPaused(_)
+            | RStatement::Assert(_)
+            | RStatement::Select(_) => None,
         }
     }
 }
 
-/// The objects a select or page reads: its own, and every object its `where` looks into.
 pub fn read_objects(s: &RSelect) -> BTreeSet<String> {
     fn pred(p: &RPred, out: &mut BTreeSet<String>) {
         match p {
             RPred::And(ps) | RPred::Or(ps) => ps.iter().for_each(|p| pred(p, out)),
             RPred::Not(b) => pred(b, out),
             RPred::Exists { obj, filter, .. } => {
-                out.insert(obj.name().to_owned());
+                if let Some(t) = obj.table_name() {
+                    out.insert(t.to_owned());
+                }
                 if let Some(f) = filter {
                     pred(f, out);
                 }
@@ -613,7 +621,10 @@ pub fn read_objects(s: &RSelect) -> BTreeSet<String> {
             _ => {}
         }
     }
-    let mut out = BTreeSet::from([s.obj.name().to_owned()]);
+    let mut out = BTreeSet::new();
+    if let Some(t) = s.obj.table_name() {
+        out.insert(t.to_owned());
+    }
     if let Some(f) = &s.filter {
         pred(f, &mut out);
     }
