@@ -3055,7 +3055,7 @@ async fn an_existing_space_goes_through_the_upgrade_to_a_table_without_a_counter
     let rows = run_doc(
         &mut c,
         &sp,
-        "statements:\n  - select: {from: receipts, fields: [id], order_by: [{field: id}], limit: 10}\n".into(),
+        "statements:\n  - select: {from: receipts, where: {in: [id, [r1, r2]]}, fields: [id], limit: 10}\n".into(),
     )
     .await;
     assert_eq!(
