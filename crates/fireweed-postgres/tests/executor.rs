@@ -2567,6 +2567,16 @@ async fn a_database_takes_512_spaces_and_refuses_more_even_when_created_at_once(
         tokio::spawn(conn);
         c
     }
+    async fn schemas(c: &Client) -> Vec<String> {
+        let rows = c
+            .query(
+                "SELECT nspname::text FROM pg_namespace WHERE nspname !~ '^pg_' ORDER BY 1",
+                &[],
+            )
+            .await
+            .unwrap();
+        rows.iter().map(|r| r.get(0)).collect()
+    }
     let pg = Pg::require();
     let (name, cfg) = own_db(&pg.url, "space_limit").await;
     let small: Schema =
@@ -2578,6 +2588,7 @@ async fn a_database_takes_512_spaces_and_refuses_more_even_when_created_at_once(
             .await
             .unwrap();
     }
+    let before = schemas(&c).await.len();
 
     let mut racers = vec![];
     for i in 0..12 {
@@ -2601,9 +2612,13 @@ async fn a_database_takes_512_spaces_and_refuses_more_even_when_created_at_once(
         let stored = get_schema(&c, "t", sp).await.unwrap();
         assert_eq!(stored.is_some(), r.is_ok(), "{sp}");
     }
+    let at_limit = schemas(&c).await;
+    assert_eq!(at_limit.len(), before + 3, "refused spaces left schemas");
 
     let next = apply_schema(&mut c, "other", "s513", &small, None).await;
+    assert_eq!(next.as_ref().unwrap_err().code(), "space_limit_reached");
     assert_eq!(next, Err(full));
+    assert_eq!(schemas(&c).await, at_limit, "a refused space left a schema");
     assert_eq!(get_schema(&c, "other", "s513").await, Ok(None));
 
     let reopened = apply_schema(&mut c, "t", "s508", &small, None).await;
