@@ -18,7 +18,6 @@ pub enum Error {
     /// The document doesn't parse, or the program doesn't check against the schema.
     Invalid(String),
     UnservableOrder(String),
-    /// A `page` over a table declared without a revision counter.
     NoRevision(String),
     SpaceNotFound,
     SpaceLimitReached {
