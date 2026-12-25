@@ -284,7 +284,7 @@ macro_rules! suite {
             page_order_is_judged_before_every_other_fault,
             spaces_are_listed_once_with_any_tenant_and_id,
             a_refused_schema_makes_no_space,
-            range_pages_read_exactly_the_rows_inside_in_key_order,
+            range_pages_read_exactly_the_rows_inside_in_id_order,
             range_pages_go_on_through_writes_between_pages,
             range_pages_refuse_other_columns_and_unindexed_filters,
             range_pages_of_a_composite_key_go_on_through_writes,

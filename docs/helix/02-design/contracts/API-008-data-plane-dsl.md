@@ -638,8 +638,7 @@ offset; a `page` with an `offset` is refused by the parser.
   `name`, because it would walk the `name` index and discard rows. When no
   index serves the order, the statement is refused with
   `Error::UnservableOrder` (wire code `unservable_order`), and the executor
-  emits no statement for it that orders by anything but the index. The one
-  exception is a range page of a keyed table on PostgreSQL (Range pages, below). What the
+  emits no statement for it that orders by anything but the index. What the
   executor guarantees is the statement it emits: a keyset predicate and an
   `ORDER BY` that are the index's own columns and direction, with a `LIMIT`.
   Which plan the database runs for it is the planner's choice. The
@@ -682,36 +681,33 @@ offset; a `page` with an `offset` is refused by the parser.
   equalities that fix the index prefix are residual filters on that
   range, so rows they exclude are read and skipped.
 - **Range pages.** A `page` whose `where` is only range bounds on one
-  `index: true` field, the field that leads `order_by`, is served without an
-  equality: `where: {and: [{ge: [tier, 2]}, {lt: [tier, 5]}]}` with
-  `order_by: [tier, email]`. On a table with a key the rows come in the order
-  of that field, then the key. `order_by` may name the field alone or with the
-  first key fields: the key fields it leaves out are added at its end, in key
-  order and without the range field, where another page adds `id`. They belong
-  to the position: they must be in `fields`, and `after` has a value for each.
-  `order_by: [tier, id]` is refused there, `unservable_order`: rows of one value
-  would come in the order they were added. A queue, or a table without a key, orders by the field and then the row `id`. A range
-  excludes rows with a null field, so the page has no null segment and `after`
-  takes no null.
+  `index: true` field, the field that leads `order_by`, is an ordinary page:
+  `where: {and: [{ge: [tier, 2]}, {lt: [tier, 5]}]}` with `order_by: [tier]`
+  or `order_by: [tier, id]`. The rows come in the order of that field and then
+  the row `id`, as every other page does. The `(field, id)` index serves the
+  bounds, the order and the continuation. `order_by` names the range field
+  alone, or the field and `id`. Key fields after a field that is not part of
+  the key are `unservable_order`, as for any order that no index serves:
+  `order_by: [tier, email]` on a table whose key is `email` is refused. A
+  range on the first field of the key, with the key as the order, is served
+  by the key's own index. A range excludes rows with a null field, so the
+  page has no null segment and `after` takes no null. A page inside a scope
+  is refused, as every page is.
 
   A range on another column than the one that leads the order, a range mixed
-  with other conditions, an empty `and`, a filter on a column without an index,
-  and the order `[tier, email]` without a range are refused, `invalid` or
+  with other conditions, an empty `and`, a filter on a column without an
+  index, and an order no index serves are refused, `invalid` or
   `unservable_order` as for any page. A range alone stays `invalid` on a
   `select`, `update`, `delete`, `assert` or `claim`.
 
-  **What a range page reads.** Turso stores one more index for each
-  `index: true` field of a keyed table that does not lead the key, `(field, key
-  fields)`, and creates it when it opens a space that lacks it. PostgreSQL
-  stores none: an index entry there is limited to about 2,700 bytes, and
-  one of a field and a key together would refuse rows that each of them alone
-  takes. Its page reads the `(field, id)` index inside the range and orders the
-  rows of one value by key: first the rows of the value `after` stands in, then
-  the values behind it. The page runs with `enable_sort = off`, so PostgreSQL
-  takes that index and not the key index, on which it would pass over rows
-  outside the range. So a page costs up to the number of rows that share its
-  values, all inside the range, whatever the table holds beyond that. Every
-  PostgreSQL space serves range pages without an upgrade.
+  **What a range page reads.** The statement every page gets: a keyset
+  predicate and an `ORDER BY` that are the index's own columns and direction,
+  with a `LIMIT`. The range bounds sit on the leading column of the
+  `(field, id)` index, or of the key's index when the order is the key. No
+  second index, no sort, and no planner setting. The cost depends neither on
+  the rows outside the range nor on how many rows share a value. There is no
+  upgrade step, and a long row is not refused: no index holds a field and a
+  key together.
 - **Indexes the order check does not offer.** A seek is served by `id`, a
   table's unique key, and the `(field, id)` index of each `index: true`
   field that is not a text set (a table's first key field has no such index;

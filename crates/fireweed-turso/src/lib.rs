@@ -1405,22 +1405,6 @@ fn upgrade_layout(db: &mut Db) -> Result<()> {
             return Err(e.into());
         }
     }
-    for (name, decl) in &schema.tables {
-        let t = ddl::table_table(name);
-        for (index, create) in ddl::field_key_indexes(&t, decl) {
-            let current = db.query_opt(
-                "SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?1",
-                &[Val::T(index)],
-            )?;
-            if current.is_none() {
-                db.begin_ddl()?;
-                if let Err(e) = db.batch(&create).and_then(|()| db.batch("COMMIT")) {
-                    let _ = db.batch("ROLLBACK");
-                    return Err(e.into());
-                }
-            }
-        }
-    }
     Ok(())
 }
 

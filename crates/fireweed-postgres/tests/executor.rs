@@ -3244,6 +3244,7 @@ async fn a_range_page_takes_no_longer_when_the_table_holds_more_outside_the_rang
     use std::time::Duration;
     const INSIDE: usize = 20_000;
     const OUTSIDE: usize = 300_000;
+    const TIES: usize = 200_000;
     let pg = Pg::require();
     let (name, cfg) = own_db(&pg.url, "range_cost").await;
     let (mut c, conn) = cfg.connect(NoTls).await.unwrap();
@@ -3252,18 +3253,24 @@ async fn a_range_page_takes_no_longer_when_the_table_holds_more_outside_the_rang
         "version: 1\ntables:\n  members:\n    key: [email]\n    fields: {email: {type: text}, tier: {type: int, index: true}}\n",
     )
     .unwrap();
-    let row =
-        |lead: &str, i: usize, tier: i64| json!({"email": format!("{lead}{i:06}"), "tier": tier});
-    let inside: Vec<Value> = (0..INSIDE)
-        .map(|i| row(if i % 2 == 0 { "a" } else { "z" }, i, 2))
-        .collect();
-    let outside: Vec<Value> = (0..OUTSIDE).map(|i| row("m", i, 1)).collect();
+    let email_of = |i: usize| {
+        let lead = if i.is_multiple_of(2) { "a" } else { "z" };
+        format!("{lead}{i:06}")
+    };
+    let row = |email: String, tier: i64| json!({"email": email, "tier": tier});
+    let inside: Vec<Value> = (0..INSIDE).map(|i| row(email_of(i), 2)).collect();
+    let outside: Vec<Value> = (0..OUTSIDE).map(|i| row(format!("m{i:06}"), 1)).collect();
+    let ties: Vec<Value> = (0..TIES).map(|i| row(format!("t{i:06}"), 2)).collect();
     let now: String = c
         .query_one("SELECT to_json(now()) #>> '{}'", &[])
         .await
         .unwrap()
         .get(0);
-    for (sp, parts) in [("small", vec![&inside]), ("large", vec![&outside, &inside])] {
+    for (sp, parts) in [
+        ("small", vec![inside.as_slice()]),
+        ("large", vec![outside.as_slice(), inside.as_slice()]),
+        ("ties", vec![ties.as_slice()]),
+    ] {
         fireweed_postgres::apply_schema(&mut c, "t", sp, &schema, None)
             .await
             .unwrap();
@@ -3275,36 +3282,79 @@ async fn a_range_page_takes_no_longer_when_the_table_holds_more_outside_the_rang
     }
     c.batch_execute("ANALYZE").await.unwrap();
 
-    let last_a = format!("a{:06}", INSIDE - 2);
-    let first_z = format!("z{:06}", INSIDE - 1);
     let bounds = json!({"and": [{"ge": ["tier", 2]}, {"le": ["tier", 2]}]});
-    for (desc, after, next) in [
-        (false, None, "a000000"),
-        (false, Some(&last_a), "z000001"),
-        (true, None, first_z.as_str()),
-        (true, Some(&"z000001".to_string()), last_a.as_str()),
-    ] {
-        let mut page = json!({"from": "members", "where": bounds, "fields": ["email", "tier"],
-            "order_by": [{"field": "tier", "desc": desc}], "limit": 100});
-        if let Some(email) = after {
-            page["after"] = json!([2, email]);
-        }
-        let doc = json!({"statements": [{"page": page}]}).to_string();
+    let id_of = |before: usize, i: usize| (before + i + 1) as i64;
+    let spots = [
+        (false, None, 0usize),
+        (false, Some(INSIDE - 2), INSIDE - 1),
+        (true, None, INSIDE - 1),
+        (true, Some(1), 0),
+    ];
+    for (desc, after_i, next_i) in spots {
         let mut fastest = [Duration::MAX; 2];
         for _ in 0..12 {
-            for (sp, best) in ["small", "large"].into_iter().zip(&mut fastest) {
+            for (n, (sp, before)) in [("small", 0usize), ("large", OUTSIDE)]
+                .into_iter()
+                .enumerate()
+            {
+                let mut page = json!({"from": "members", "where": bounds, "fields": ["email", "tier", "id"],
+                    "order_by": [{"field": "tier", "desc": desc}, {"field": "id", "desc": desc}], "limit": 100});
+                if let Some(i) = after_i {
+                    page["after"] = json!([2, id_of(before, i)]);
+                }
+                let doc = json!({"statements": [{"page": page}]}).to_string();
                 let start = std::time::Instant::now();
-                let r = run_doc(&mut c, sp, doc.clone()).await;
-                *best = start.elapsed().min(*best);
+                let r = run_doc(&mut c, sp, doc).await;
+                fastest[n] = start.elapsed().min(fastest[n]);
                 let rows = r.results[0]["rows"].as_array().unwrap();
-                assert_eq!((rows.len(), &rows[0]["email"]), (100, &json!(next)));
+                assert_eq!(
+                    (rows.len(), &rows[0]["email"], rows[0]["id"].as_i64()),
+                    (100, &json!(email_of(next_i)), Some(id_of(before, next_i)))
+                );
             }
         }
         assert!(
             fastest[1] < fastest[0] * 4,
-            "desc={desc} after={after:?}: {fastest:?} without and with rows outside the range"
+            "desc={desc} after={after_i:?}: {fastest:?} without and with rows outside the range"
         );
     }
+    let mut tie_best = [Duration::MAX; 2];
+    for _ in 0..12 {
+        for (n, (sp, after_id, next_email, next_id)) in [
+            (
+                "small",
+                INSIDE as i64 / 2,
+                email_of(INSIDE / 2),
+                id_of(0, INSIDE / 2),
+            ),
+            (
+                "ties",
+                TIES as i64 / 2,
+                format!("t{:06}", TIES / 2),
+                id_of(0, TIES / 2),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let page = json!({"from": "members", "where": bounds, "fields": ["email", "tier", "id"],
+                "order_by": [{"field": "tier"}, {"field": "id"}], "limit": 100,
+                "after": [2, after_id]});
+            let doc = json!({"statements": [{"page": page}]}).to_string();
+            let start = std::time::Instant::now();
+            let r = run_doc(&mut c, sp, doc).await;
+            tie_best[n] = start.elapsed().min(tie_best[n]);
+            let rows = r.results[0]["rows"].as_array().unwrap();
+            assert_eq!(
+                (rows.len(), &rows[0]["email"], rows[0]["id"].as_i64()),
+                (100, &json!(next_email), Some(next_id))
+            );
+        }
+    }
+    assert!(
+        tie_best[1] < tie_best[0] * 4,
+        "a page of one shared value: {tie_best:?} for {INSIDE} and {TIES} rows"
+    );
     drop(c);
     drop_own_db(&pg.url, &name).await;
 }

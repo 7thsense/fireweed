@@ -407,14 +407,12 @@ pub struct RSelect {
     pub limit: u32,
 }
 
-/// The index an ordered seek reads. `FieldKey` is the order `(field, key fields)` of a range page
-/// of a keyed table: Turso stores it as an index, PostgreSQL orders the rows of each value.
+/// The index an ordered seek reads.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SeekIndex {
     Id,
     Key,
     Field(String),
-    FieldKey(String),
 }
 
 struct SeekOrder {
@@ -1557,29 +1555,6 @@ impl Ctx<'_> {
         out
     }
 
-    fn range_order(&self, lead: &Column) -> Option<(Vec<Column>, SeekIndex)> {
-        let Obj::Table(TableObj { decl: t, .. }) = &self.obj else {
-            return None;
-        };
-        if t.expire_after_write.is_some()
-            || t.key.is_empty()
-            || matches!(lead.ty, FieldType::Json | FieldType::TextSet)
-        {
-            return None;
-        }
-        let index = if t.key[0] == lead.name {
-            SeekIndex::Key
-        } else {
-            SeekIndex::FieldKey(lead.name.clone())
-        };
-        let rest = t.key.iter().filter(|k| **k != lead.name).map(|k| Column {
-            name: k.clone(),
-            system: false,
-            ty: t.fields[k].ty,
-        });
-        Some((std::iter::once(lead.clone()).chain(rest).collect(), index))
-    }
-
     fn seek_order(
         &self,
         order_by: &[(String, bool)],
@@ -1603,26 +1578,6 @@ impl Ctx<'_> {
         let ranged = !cols[0].system
             && self.indexed(&cols[0])
             && filter.is_some_and(|p| range_only(p, &cols[0]));
-        if ranged && let Some((keyed, index)) = self.range_order(&cols[0]) {
-            if !keyed.starts_with(&cols) {
-                return Err(Error::UnservableOrder(format!(
-                    "a range page of a table with a key is ordered by {}: order_by names the \
-                     first of these fields, or all (API-008 §page, Range pages)",
-                    keyed
-                        .iter()
-                        .map(|c| c.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )));
-            }
-            return Ok(SeekOrder {
-                cols: keyed,
-                desc,
-                index,
-                tied: false,
-                ranged,
-            });
-        }
         let physical = |c: &Column| {
             if c.system {
                 c.name.clone()
@@ -1766,17 +1721,6 @@ impl Ctx<'_> {
             ranged,
         })
     }
-}
-
-/// The key fields that follow `field` in the `(field, key)` index of a keyed table; none
-/// when the table has no key or `field` leads it, as the key index serves that order.
-pub fn keyed_tail(field: &str, key: &Option<Vec<String>>) -> Option<Vec<String>> {
-    let key = key.as_ref()?;
-    let physical = format!("f_{field}");
-    if key.first() == Some(&physical) {
-        return None;
-    }
-    Some(key.iter().filter(|k| **k != physical).cloned().collect())
 }
 
 fn range_only(p: &RPred, column: &Column) -> bool {
