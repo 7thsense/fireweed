@@ -93,12 +93,15 @@ impl std::fmt::Debug for Opened {
 }
 
 /// An open transaction in one space. The first error or rejection ends it, and a scope that ends
-/// without a successful [`commit`](Scope::commit) stores nothing. Dropping a scope, or a call on
-/// it part way, rolls it back.
+/// without a [`commit`](Scope::commit) stores nothing. Dropping a scope, or an `execute` part
+/// way, rolls it back.
 ///
 /// `commit` stores the work together with the caller's answer and returns the durability reached.
-/// After `unavailable` or `not_owner` from it the outcome is unknown: open the scope again with
-/// the same options. After any other error nothing is stored.
+/// Dropping a `commit` part way does not take it back: the work may be stored, now or a little
+/// later. After such a drop, and after `unavailable` or `not_owner` from `commit`, the outcome is
+/// unknown: open the scope again with the same options, the same `request_id` and `digest` above
+/// all. That answers [`Opened::Stored`] if the work was stored and [`Opened::Fresh`] if it was
+/// not. After any other error nothing is stored.
 pub trait Scope: Any + Send {
     fn execute<'a>(&'a mut self, program: &'a Program) -> BoxFuture<'a, Result<Response>>;
 

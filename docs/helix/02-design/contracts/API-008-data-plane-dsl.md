@@ -1094,8 +1094,9 @@ match executor.open_scope(tenant, space, &options).await? {
 - **All or nothing.** The first error and the first rejected program end the
   scope, and nothing of it is stored, the rejection included. Later calls
   answer `scope_ended`. There is no savepoint per program. `rollback()`,
-  dropping the scope and dropping a call part way end it too. Fireweed does
-  not repeat a scope by itself: after `contention` or `busy` the caller opens
+  dropping the scope and dropping an `execute` or a statement of the host part
+  way end it too. A `commit` that is dropped part way may still be stored (see
+  the lost answer below). Fireweed does not repeat a scope by itself: after `contention` or `busy` the caller opens
   it again.
 - **Programs** need no `request_id`, whatever they write. A program that
   carries a `request_id` or a `durability` is refused with `not_in_scope`,
@@ -1126,7 +1127,8 @@ match executor.open_scope(tenant, space, &options).await? {
   `request_id_conflict`. Age and retention are as in §Transactions and request
   ids, so a caller that keeps trying has until `request_retention` is over.
 - **A lost answer to the commit.** After `unavailable` or `not_owner` from
-  `commit` nobody can tell by looking whether it was stored: the first
+  `commit`, and after a `commit` that the caller dropped part way (a timeout, a
+  cancelled task), nobody can tell by looking whether it was stored: the first
   transaction may still be committing. Open the scope again with the same
   options. It waits for the first one, up to `lock_wait`. If that one was
   stored, the answer is `Opened::Stored` with the stored answer. If it was not,

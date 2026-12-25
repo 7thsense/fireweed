@@ -77,6 +77,45 @@ pub async fn all(e: Store) {
     the_same_number_waits_for_the_first_scope(&e).await;
     a_scope_refuses_what_it_cannot_take(&e).await;
     an_idle_scope_is_rolled_back(&e).await;
+    a_commit_dropped_part_way_is_settled_by_opening_again(&e).await;
+}
+
+async fn a_commit_dropped_part_way_is_settled_by_opening_again(e: &Store) {
+    let sp = new_space(e, "scope-drop").await;
+    let mut expected = vec![];
+    for wait in [0, 0, 1, 2, 5, 10] {
+        let mut o = options(&format!("m/{}", expected.len()));
+        o.limits.lock_wait = Duration::from_secs(20);
+        let mut s = open(e, &sp, &o).await;
+        s.execute(&insert(&o.request_id)).await.unwrap();
+        let commit = s.commit(json!("first"));
+        let _ = tokio::time::timeout(Duration::from_millis(wait), commit).await;
+        let answer = match e.open_scope(TENANT, &sp, &o).await.unwrap() {
+            Opened::Stored { answer, .. } => {
+                assert_eq!(answer, json!("first"));
+                answer
+            }
+            Opened::Fresh(mut s) => {
+                s.execute(&insert(&o.request_id)).await.unwrap();
+                s.commit(json!("second")).await.unwrap();
+                json!("second")
+            }
+        };
+        match e.open_scope(TENANT, &sp, &o).await.unwrap() {
+            Opened::Stored { answer: a, .. } => assert_eq!(a, answer),
+            Opened::Fresh(_) => panic!("a stored scope would run again"),
+        }
+        let other = ScopeOptions {
+            digest: "digest-2".into(),
+            ..o.clone()
+        };
+        assert_eq!(
+            e.open_scope(TENANT, &sp, &other).await.unwrap_err(),
+            Error::RequestIdConflict
+        );
+        expected.push(o.request_id);
+    }
+    assert_eq!(keys(e, &sp).await, expected);
 }
 
 async fn programs_are_stored_together(e: &Store) {
