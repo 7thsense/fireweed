@@ -1316,20 +1316,66 @@ impl Session {
         })
     }
 
+    /// Expires lapsed leases and deletes what retention has expired, committing
+    /// in chunks of at most 1,000 rows. An error can leave earlier chunks
+    /// committed without returning their count; call again to continue
+    /// (API-008 §Time).
     pub fn blocking_sweep(&self, tenant: &str, space: &str, batch: u32) -> Result<Swept> {
         check::space_ids(tenant, space)?;
+        let batch = i64::from(batch.min(check::MAX_SWEEP_BATCH));
         let key = SpaceKey::new(tenant, space);
-        let (out, _) =
-            self.transaction(&key, false, true, true, false, move |db, now, counters| {
-                let schema = load_schema(db)?.0;
-                let mut run = Run {
-                    db,
-                    schema: &schema,
-                    now,
-                    counters,
-                };
-                Ok((run.sweep(batch as i64, schema.request_retention.0)?, false))
-            })?;
+        let (schema, _) = self.transaction(&key, false, false, false, false, |db, _, _| {
+            Ok((load_schema(db)?.0, false))
+        })?;
+        let mut steps = Vec::new();
+        for name in schema.queues.keys() {
+            steps.push((Sweep::Leases, name.clone()));
+            steps.push((Sweep::Finished, name.clone()));
+        }
+        for (name, decl) in &schema.tables {
+            if decl.expire_after_write.is_some() {
+                steps.push((Sweep::Expired, name.clone()));
+            }
+        }
+        steps.push((Sweep::Requests, String::new()));
+        let mut out = Swept::default();
+        for (step, name) in steps {
+            let mut left = batch;
+            loop {
+                let limit = left.min(run::SWEEP_CHUNK);
+                if limit == 0 && step != Sweep::Requests {
+                    break;
+                }
+                let name = name.clone();
+                let (done, _) =
+                    self.transaction(&key, false, true, true, false, move |db, now, counters| {
+                        let schema = load_schema(db)?.0;
+                        let mut run = Run {
+                            db,
+                            schema: &schema,
+                            now,
+                            counters,
+                        };
+                        let n = match step {
+                            Sweep::Leases => run.sweep_leases(&name, limit)?,
+                            Sweep::Finished => run.sweep_finished(&name, limit)?,
+                            Sweep::Expired => run.sweep_expired(&name, limit)?,
+                            Sweep::Requests => {
+                                run.sweep_requests(limit, schema.request_retention.0)?
+                            }
+                        };
+                        Ok((n, false))
+                    })?;
+                match step {
+                    Sweep::Leases => out.expired_leases += done,
+                    _ => out.deleted += done,
+                }
+                left -= limit;
+                if done < limit as u64 || left == 0 {
+                    break;
+                }
+            }
+        }
         #[cfg(feature = "telemetry")]
         telemetry::sweep(&out);
         Ok(out)
@@ -1427,6 +1473,14 @@ fn asked_durability(p: &Program) -> Option<Durability> {
     } else {
         None
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sweep {
+    Leases,
+    Finished,
+    Expired,
+    Requests,
 }
 
 fn load_schema(db: &mut Db) -> Result<(Schema, Option<i64>)> {
