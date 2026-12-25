@@ -881,7 +881,6 @@ impl Session {
         if self.shared.abandoned.load(Ordering::Acquire) {
             return Err(Error::Unavailable("the engine was abandoned".into()));
         }
-        // Held to the end for a space that is not open, so no call finds its files locked.
         let spaces = lock(&self.shared.spaces);
         if let Some(h) = spaces.get(key).cloned() {
             drop(spaces);
@@ -904,7 +903,6 @@ impl Session {
             Err(std::fs::TryLockError::WouldBlock) => return Ok(true),
             Err(std::fs::TryLockError::Error(e)) => return Err(io(e)),
         }
-        // An interrupted restore: the log holds the space, its database is not whole.
         if dir.join("space.db.restoring").exists() {
             return Ok(true);
         }

@@ -403,13 +403,12 @@ pub struct RSelect {
     pub limit: u32,
 }
 
-/// The index an ordered seek reads.
+/// The index an ordered seek reads; `FieldKey` is a keyed table's `(field, key fields)` index.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SeekIndex {
     Id,
     Key,
     Field(String),
-    /// A keyed table's `(field, key fields)` index: the order is the field, then the key.
     FieldKey(String),
 }
 
@@ -1497,8 +1496,6 @@ pub fn keyed_tail(field: &str, key: &Option<Vec<String>>) -> Option<Vec<String>>
     Some(key.iter().filter(|k| **k != physical).cloned().collect())
 }
 
-/// True when `p` holds only range bounds (`gt`, `ge`, `lt`, `le`) on `column`, an indexed
-/// declared field, each against a value.
 fn range_only(p: &RPred, column: &Column) -> bool {
     let value = |o: &Operand| !matches!(o, Operand::Column(_) | Operand::Path(..));
     match p {

@@ -347,7 +347,6 @@ mod tests {
     }
 }
 
-/// The `(field, key fields)` indexes of a keyed table.
 pub(crate) fn field_key_indexes(table: &str, d: &TableDecl) -> String {
     let key = (!d.key.is_empty()).then(|| d.key.iter().map(|k| format!("f_{k}")).collect());
     let mut sql = String::new();
