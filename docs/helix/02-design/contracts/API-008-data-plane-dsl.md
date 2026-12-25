@@ -689,8 +689,8 @@ offset; a `page` with an `offset` is refused by the parser.
   first key fields: the key fields it leaves out are added at its end, in key
   order and without the range field, where another page adds `id`. They belong
   to the position: they must be in `fields`, and `after` has a value for each.
-  `order_by: [tier, id]` names `id` itself and is ordered by it. A queue, or a
-  table without a key, orders by the field and then the row `id`. A range
+  `order_by: [tier, id]` is refused there, `unservable_order`: rows of one value
+  would come in the order they were added. A queue, or a table without a key, orders by the field and then the row `id`. A range
   excludes rows with a null field, so the page has no null segment and `after`
   takes no null.
 
@@ -706,11 +706,12 @@ offset; a `page` with an `offset` is refused by the parser.
   stores none: an index entry there is limited to about 2,700 bytes, and
   one of a field and a key together would refuse rows that each of them alone
   takes. Its page reads the `(field, id)` index inside the range and orders the
-  rows of one value by key: first the rest of the value `after` stands in, for
-  which PostgreSQL may walk the key index instead, then the values behind it.
-  So a page costs up to the number of rows that share its value, whatever the
-  range or the table holds beyond that. Every PostgreSQL space serves range
-  pages without an upgrade.
+  rows of one value by key: first the rows of the value `after` stands in, then
+  the values behind it. The page runs with `enable_sort = off`, so PostgreSQL
+  takes that index and not the key index, on which it would pass over rows
+  outside the range. So a page costs up to the number of rows that share its
+  values, all inside the range, whatever the table holds beyond that. Every
+  PostgreSQL space serves range pages without an upgrade.
 - **Indexes the order check does not offer.** A seek is served by `id`, a
   table's unique key, and the `(field, id)` index of each `index: true`
   field that is not a text set (a table's first key field has no such index;
@@ -1128,14 +1129,18 @@ list, and so does a PostgreSQL database without Fireweed's catalog.
   stored schema; a directory that a failed creation left (no schema, or no
   database) is not a space. Each engine writes into the lock file of a
   directory it holds whether the directory holds a space. A directory marked so
-  is listed without a look; the database of any other that nobody holds is read
-  and closed again. The space is not acquired, and calls of this engine that run
-  at the same time are not refused. A space that another process or a later
-  owner holds is listed, and a creation that failed there is not.
-- The list is complete or the call fails with `unavailable`, naming the
-  directory: when a directory cannot be read, or when another engine holds one
-  for a second without a mark (one that is opening it for the first time, or an
-  older build).
+  is listed without a look; the files of any other that nobody holds, such as
+  one an older build made, are read without a change to them, and the lock file
+  is marked. No space is acquired or opened again, and calls of this engine that
+  run at the same time are not refused. Who owns a space does not matter: one
+  that another process or a later owner holds is listed, and a creation that
+  failed there is not.
+- The list is complete and names only spaces that were created, or the call
+  fails with `unavailable`, naming the directory: when a directory cannot be
+  read, when a restore from the shipped log was interrupted in one without a
+  mark (open it by its address, which finishes the restore), or when another
+  engine holds one for a second without a mark (one that is opening it for the
+  first time, or an older build).
 - A local engine that ships its log lists the spaces of its own directory only.
   A space that exists only in the shipped log, and has not been opened here, is
   not named: the log store has no catalog, and the call must not open spaces.
