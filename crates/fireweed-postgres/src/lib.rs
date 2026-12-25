@@ -744,20 +744,22 @@ async fn load_in_tx(
 ) -> std::result::Result<Option<Space>, Attempt> {
     let params: [(&(dyn ToSql + Sync), Type); 2] = [(&tenant, Type::TEXT), (&space, Type::TEXT)];
     let select = format!(
-        "SELECT id, schema_doc::text, {} FROM fireweed.spaces WHERE tenant = $1 AND space = $2",
+        "SELECT s.id, s.schema_doc::text, c.installed FROM (SELECT {} AS installed) c \
+         LEFT JOIN fireweed.spaces s ON s.tenant = $1 AND s.space = $2",
         ddl::INSTALLED_REVISION
     );
-    let (_, row) = match futures::try_join!(
+    let (_, r) = match futures::try_join!(
         pg_query!(tx.batch_execute(setup), Load),
-        pg_query!(tx.query_typed_opt(&select, &params), Load),
+        pg_query!(tx.query_typed_one(&select, &params), Load),
     ) {
         Ok(x) => x,
         Err(e) if missing_catalog(&e) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let Some(r) = row else { return Ok(None) };
     check_catalog(r.get(2))?;
-    let id: i64 = r.get(0);
+    let Some(id) = r.get::<_, Option<i64>>(0) else {
+        return Ok(None);
+    };
     let schema: Schema = serde_json::from_str(r.get::<_, &str>(1))
         .map_err(|e| Attempt::Failed(Error::Unavailable(format!("stored schema: {e}"))))?;
     Ok(Some(Space {
@@ -864,10 +866,10 @@ async fn program(
             Err(e) if missing_catalog(&e) => return Err(Attempt::Failed(Error::SpaceNotFound)),
             Err(e) => return Err(e.into()),
         };
+        check_catalog(row.get(6))?;
         let Some(id) = row.get::<_, Option<i64>>(0) else {
             return Err(Attempt::Failed(Error::SpaceNotFound));
         };
-        check_catalog(row.get(6))?;
         if row.get::<_, bool>(5) {
             return Err(Attempt::Failed(Error::RequestExpired));
         }

@@ -172,9 +172,19 @@ async fn an_older_catalog_is_refused_until_the_upgrade_call_installs_the_new_one
     outdated(run(&mut c, future).await);
     let batch: Vec<Program> = [READ, &set].map(|p| from_yaml(p).unwrap()).into();
     outdated(execute_batch(&mut c, "t", "s", &batch).await);
+    for p in &batch {
+        outdated(execute(&mut c, "t", "absent", p).await);
+    }
+    outdated(execute_batch(&mut c, "t", "absent", &batch).await);
 
     let done = upgrade_revision(&mut c, &[]).await.unwrap();
     assert_eq!(done.catalog_revision, needed);
+    for p in &batch {
+        let absent = execute(&mut c, "t", "absent", p).await;
+        assert_eq!(absent, Err(Error::SpaceNotFound));
+    }
+    let absent = execute_batch(&mut c, "t", "absent", &batch).await;
+    assert_eq!(absent, Err(Error::SpaceNotFound));
     let read = run(&mut c, READ).await.unwrap();
     assert_eq!(
         read.results[0],
