@@ -1204,30 +1204,36 @@ async fn durable_write_does_not_inherit_synchronous_commit_off() {
 
     let (mut admin, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
     tokio::spawn(conn);
-    let sp = space("sync-off");
-    let s: Schema = from_yaml(SCHEMA).unwrap();
-    fireweed_postgres::apply_schema(&mut admin, "t", &sp, &s, None)
-        .await
-        .unwrap();
-    let id: i64 = admin
-        .query_one(
-            "SELECT id FROM fireweed.spaces WHERE tenant = 't' AND space = $1",
-            &[&sp],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    let credentials = admin
-        .query_one(
-            "SELECT pg_catalog.replace(pg_catalog.gen_random_uuid()::text, '-', ''), \
+    let previous_override;
+    let previous_effective;
+    {
+        let restore = RestoreWalWriterDelay::raise(&url, &admin).await;
+        previous_override = restore.previous_override.clone();
+        previous_effective = restore.previous_effective.clone();
+        let sp = space("sync-off");
+        let s: Schema = from_yaml(SCHEMA).unwrap();
+        fireweed_postgres::apply_schema(&mut admin, "t", &sp, &s, None)
+            .await
+            .unwrap();
+        let id: i64 = admin
+            .query_one(
+                "SELECT id FROM fireweed.spaces WHERE tenant = 't' AND space = $1",
+                &[&sp],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        let credentials = admin
+            .query_one(
+                "SELECT pg_catalog.replace(pg_catalog.gen_random_uuid()::text, '-', ''), \
              pg_catalog.gen_random_uuid()::text",
-            &[],
-        )
-        .await
-        .unwrap();
-    let role = format!("fw_sync_off_{}", credentials.get::<_, &str>(0));
-    let password: &str = credentials.get(1);
-    admin
+                &[],
+            )
+            .await
+            .unwrap();
+        let role = format!("fw_sync_off_{}", credentials.get::<_, &str>(0));
+        let password: &str = credentials.get(1);
+        admin
         .batch_execute(&format!(
             "CREATE ROLE {role} LOGIN PASSWORD '{password}'; \
              ALTER ROLE {role} SET synchronous_commit = off; \
@@ -1238,63 +1244,74 @@ async fn durable_write_does_not_inherit_synchronous_commit_off() {
         ))
         .await
         .expect("create the synchronous-commit-off role and grant test access");
-    let _restore = RestoreSyncOff {
-        url: url.clone(),
-        role: role.clone(),
-    };
+        let _restore = RestoreSyncOff {
+            url: url.clone(),
+            role: role.clone(),
+        };
 
-    let mut cfg: tokio_postgres::Config = url.parse().unwrap();
-    cfg.user(&role).password(password);
-    let (mut c, conn) = cfg
-        .connect(NoTls)
-        .await
-        .expect("connect as the sync-off role");
-    tokio::spawn(conn);
-    let sync: String = c
-        .query_one("SHOW synchronous_commit", &[])
-        .await
-        .unwrap()
-        .get(0);
-    assert_eq!(
-        sync, "off",
-        "the role must inherit synchronous_commit = off for this test to mean anything"
-    );
+        let mut cfg: tokio_postgres::Config = url.parse().unwrap();
+        cfg.user(&role).password(password);
+        let (mut c, conn) = cfg
+            .connect(NoTls)
+            .await
+            .expect("connect as the sync-off role");
+        tokio::spawn(conn);
+        let sync: String = c
+            .query_one("SHOW synchronous_commit", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            sync, "off",
+            "the role must inherit synchronous_commit = off for this test to mean anything"
+        );
 
-    let at: String = admin
-        .query_one("SELECT to_json(now()) #>> '{}'", &[])
-        .await
-        .unwrap()
-        .get(0);
+        let at: String = admin
+            .query_one("SELECT to_json(now()) #>> '{}'", &[])
+            .await
+            .unwrap()
+            .get(0);
 
-    let write: Program = from_yaml(&format!(
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let (insert_pos, _flush_before, _key) =
+            unflushed_fire_and_forget(&mut c, "t", &sp, &at, "sync-pre1", "kf1").await;
+        let write: Program = from_yaml(&format!(
         "request_id: sync-1\nissued_at: \"{at}\"\ndurability: durable\nstatements:\n  - insert: {{into: work, rows: [{{key: k1}}]}}\n"
     ))
     .unwrap();
-    let rr = fireweed_postgres::execute(&mut c, "t", &sp, &write)
-        .await
-        .unwrap();
-    assert_eq!(rr.status, Status::Committed);
-    assert!(rr.committed_at_least(fireweed_dsl::Durability::Durable));
-    let (insert_pos, flush_after) = positions(&admin).await;
-    assert!(
-        lsn(&flush_after) >= lsn(&insert_pos),
-        "the durable write reported durable with the tail unflushed: {flush_after} < {insert_pos}"
-    );
+        let rr = fireweed_postgres::execute(&mut c, "t", &sp, &write)
+            .await
+            .unwrap();
+        assert_eq!(rr.status, Status::Committed);
+        assert!(rr.committed_at_least(fireweed_dsl::Durability::Durable));
+        let (_, flush_after) = positions(&admin).await;
+        assert!(
+            lsn(&flush_after) >= lsn(&insert_pos),
+            "the durable write reported durable with the tail unflushed: {flush_after} < {insert_pos}"
+        );
 
-    let write2: Program = from_yaml(&format!(
+        let (insert_pos2, _flush_before2, _key2) =
+            unflushed_fire_and_forget(&mut c, "t", &sp, &at, "sync-pre2", "kf2").await;
+        let write2: Program = from_yaml(&format!(
         "request_id: sync-2\nissued_at: \"{at}\"\ndurability: durable\nstatements:\n  - insert: {{into: work, rows: [{{key: k2}}]}}\n"
     ))
     .unwrap();
-    let out = fireweed_postgres::execute_batch(&mut c, "t", &sp, &[write2])
-        .await
-        .unwrap();
-    let rr2 = out.into_iter().next().unwrap().unwrap();
-    assert_eq!(rr2.status, Status::Committed);
-    assert!(rr2.committed_at_least(fireweed_dsl::Durability::Durable));
-    let (insert_pos2, flush_after2) = positions(&admin).await;
-    assert!(
-        lsn(&flush_after2) >= lsn(&insert_pos2),
-        "the durable batch reported durable with the tail unflushed: {flush_after2} < {insert_pos2}"
+        let out = fireweed_postgres::execute_batch(&mut c, "t", &sp, &[write2])
+            .await
+            .unwrap();
+        let rr2 = out.into_iter().next().unwrap().unwrap();
+        assert_eq!(rr2.status, Status::Committed);
+        assert!(rr2.committed_at_least(fireweed_dsl::Durability::Durable));
+        let (_, flush_after2) = positions(&admin).await;
+        assert!(
+            lsn(&flush_after2) >= lsn(&insert_pos2),
+            "the durable batch reported durable with the tail unflushed: {flush_after2} < {insert_pos2}"
+        );
+    }
+    wait_for_wal_writer_delay(&admin, &previous_effective).await;
+    assert_eq!(
+        RestoreWalWriterDelay::override_value(&admin).await,
+        previous_override
     );
 }
 
@@ -1363,6 +1380,8 @@ async fn durable_commits_do_not_trust_search_path_equality() {
             .unwrap()
             .get(0);
 
+        let (insert_pos, _flush_before, _key) =
+            unflushed_fire_and_forget(&mut c, "t", &sp, &at, "shadow-pre1", "kf1").await;
         let write: Program = from_yaml(&format!(
             "request_id: shadow-1\nissued_at: \"{at}\"\ndurability: durable\nstatements:\n  - insert: {{into: work, rows: [{{key: k1}}]}}\n"
         ))
@@ -1372,12 +1391,14 @@ async fn durable_commits_do_not_trust_search_path_equality() {
             .unwrap();
         assert_eq!(rr.status, Status::Committed);
         assert!(rr.committed_at_least(fireweed_dsl::Durability::Durable));
-        let (insert_pos, flush_after) = positions(&admin).await;
+        let (_, flush_after) = positions(&admin).await;
         assert!(
             lsn(&flush_after) >= lsn(&insert_pos),
             "the durable write trusted the shadowed equality: {flush_after} < {insert_pos}"
         );
 
+        let (insert_pos2, _flush_before2, _key2) =
+            unflushed_fire_and_forget(&mut c, "t", &sp, &at, "shadow-pre2", "kf2").await;
         let write2: Program = from_yaml(&format!(
             "request_id: shadow-2\nissued_at: \"{at}\"\ndurability: durable\nstatements:\n  - insert: {{into: work, rows: [{{key: k2}}]}}\n"
         ))
@@ -1388,7 +1409,7 @@ async fn durable_commits_do_not_trust_search_path_equality() {
         let rr2 = out.into_iter().next().unwrap().unwrap();
         assert_eq!(rr2.status, Status::Committed);
         assert!(rr2.committed_at_least(fireweed_dsl::Durability::Durable));
-        let (insert_pos2, flush_after2) = positions(&admin).await;
+        let (_, flush_after2) = positions(&admin).await;
         assert!(
             lsn(&flush_after2) >= lsn(&insert_pos2),
             "the durable batch trusted the shadowed equality: {flush_after2} < {insert_pos2}"
