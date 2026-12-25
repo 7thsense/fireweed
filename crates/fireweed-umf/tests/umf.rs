@@ -101,6 +101,42 @@ fn codes(e: &fireweed_umf::Error) -> Vec<String> {
 }
 
 #[test]
+fn paging_an_exported_table_without_a_counter_stays_refused() {
+    let source: Schema = from_yaml(
+        "version: 1\ntables:\n  receipts:\n    key: [id]\n    no_revision: true\n    fields:\n      id: {type: text}\n",
+    )
+    .unwrap();
+    let text = serde_json::to_string(&export(&source, &Names::default())).unwrap();
+    let loaded = load(umf(), &text).unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "fireweed-umf-norev-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let engine = fireweed_turso::TursoExecutor::open(fireweed_turso::Config::new(&dir)).unwrap();
+    let session = engine.session();
+    session
+        .blocking_apply_schema("t", "imported", &loaded.schema, None)
+        .unwrap();
+    let page: fireweed_dsl::Program = from_yaml(
+        "statements:\n  - page: {from: receipts, fields: [id], order_by: [{field: id}], limit: 10}\n",
+    )
+    .unwrap();
+    let refused = session.blocking_execute("t", "imported", &page);
+    drop(session);
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        matches!(refused, Err(fireweed_dsl::Error::NoRevision(_))),
+        "{refused:?}"
+    );
+}
+
+#[test]
 fn export_then_load_returns_the_schema() {
     for (name, s) in schemas() {
         fireweed_dsl::check::schema(&s).unwrap();

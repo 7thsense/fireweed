@@ -136,6 +136,9 @@
           "sequenced": {
             "type": "boolean"
           },
+          "noRevision": {
+            "type": "boolean"
+          },
           "expireAfterWrite": {
             "type": "integer",
             "minimum": 0

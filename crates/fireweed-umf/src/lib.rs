@@ -527,6 +527,9 @@ pub fn export(s: &Schema, names: &Names) -> Json {
         .iter()
         .map(|(n, t)| {
             let mut v = json!({"record": reference(module, n), "sequenced": t.sequenced});
+            if t.no_revision {
+                v["noRevision"] = json!(true);
+            }
             if let Some(d) = t.expire_after_write {
                 v["expireAfterWrite"] = json!(d.0);
             }
@@ -814,7 +817,7 @@ pub fn derive(doc: &Json) -> Result<(Schema, Names)> {
                     None => None,
                     v => Some(ms(v, &format!("{p}/expireAfterWrite"))?),
                 },
-                no_revision: false,
+                no_revision: t.get("noRevision").and_then(Json::as_bool).unwrap_or(false),
                 fields,
             },
         );

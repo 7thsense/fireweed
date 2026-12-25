@@ -1646,7 +1646,7 @@
                 <span><code>$id: urn:fireweed:space:0.1.0</code> · UMF core <code>0.10.0</code></span>
                 <a href="schemas/fireweed-space-0.1.0.package.json">Download package JSON →</a>
               </div>
-              <div class="table-wrap"><table class="data"><thead><tr><th><code>$defs</code> entry</th><th>Required</th><th>Properties / pattern</th><th>Constraints</th></tr></thead><tbody><tr><td><code>ref</code></td><td><code>module</code>, <code>element</code></td><td><code>module</code>, <code>element</code></td><td>—</td></tr><tr><td><code>space</code></td><td><code>kind</code>, <code>version</code>, <code>requestRetention</code>, <code>queues</code>, <code>tables</code>, <code>reads</code></td><td><code>kind</code>, <code>version</code>, <code>requestRetention</code>, <code>queues</code>, <code>tables</code>, <code>reads</code></td><td>—</td></tr><tr><td><code>queue</code></td><td><code>record</code>, <code>maxAttempts</code>, <code>retention</code>, <code>priority</code></td><td><code>record</code>, <code>maxAttempts</code>, <code>retention</code>, <code>priority</code></td><td>—</td></tr><tr><td><code>table</code></td><td><code>record</code>, <code>sequenced</code></td><td><code>record</code>, <code>sequenced</code>, <code>expireAfterWrite</code></td><td>—</td></tr><tr><td><code>read</code></td><td><code>name</code>, <code>version</code>, <code>params</code>, <code>select</code></td><td><code>name</code>, <code>version</code>, <code>params</code>, <code>select</code></td><td>—</td></tr><tr><td><code>field</code></td><td><code>kind</code>, <code>merge</code></td><td><code>kind</code>, <code>merge</code></td><td>—</td></tr></tbody></table></div>
+              <div class="table-wrap"><table class="data"><thead><tr><th><code>$defs</code> entry</th><th>Required</th><th>Properties / pattern</th><th>Constraints</th></tr></thead><tbody><tr><td><code>ref</code></td><td><code>module</code>, <code>element</code></td><td><code>module</code>, <code>element</code></td><td>—</td></tr><tr><td><code>space</code></td><td><code>kind</code>, <code>version</code>, <code>requestRetention</code>, <code>queues</code>, <code>tables</code>, <code>reads</code></td><td><code>kind</code>, <code>version</code>, <code>requestRetention</code>, <code>queues</code>, <code>tables</code>, <code>reads</code></td><td>—</td></tr><tr><td><code>queue</code></td><td><code>record</code>, <code>maxAttempts</code>, <code>retention</code>, <code>priority</code></td><td><code>record</code>, <code>maxAttempts</code>, <code>retention</code>, <code>priority</code></td><td>—</td></tr><tr><td><code>table</code></td><td><code>record</code>, <code>sequenced</code></td><td><code>record</code>, <code>sequenced</code>, <code>noRevision</code>, <code>expireAfterWrite</code></td><td>—</td></tr><tr><td><code>read</code></td><td><code>name</code>, <code>version</code>, <code>params</code>, <code>select</code></td><td><code>name</code>, <code>version</code>, <code>params</code>, <code>select</code></td><td>—</td></tr><tr><td><code>field</code></td><td><code>kind</code>, <code>merge</code></td><td><code>kind</code>, <code>merge</code></td><td>—</td></tr></tbody></table></div>
             </div>
             <div class="api-panel schema-raw" id="schema-space-raw" role="tabpanel">
               <div class="schema-viewer-meta">
@@ -1791,6 +1791,9 @@
             &quot;$ref&quot;: &quot;#/$defs/ref&quot;
           },
           &quot;sequenced&quot;: {
+            &quot;type&quot;: &quot;boolean&quot;
+          },
+          &quot;noRevision&quot;: {
             &quot;type&quot;: &quot;boolean&quot;
           },
           &quot;expireAfterWrite&quot;: {
