@@ -1631,3 +1631,76 @@ fn acquire_and_release_refuse_empty_ids() {
     }
     assert!(l.open_spaces().is_empty(), "{:?}", l.open_spaces());
 }
+
+#[test]
+fn reversed_claim_filter_claims_the_same_items_as_fast() {
+    const ITEMS: usize = 20_000;
+    const CAMPAIGNS: usize = 1000;
+    const ROUNDS: usize = 5;
+    let dir = scratch("reversed-claim");
+    let mut s = TursoExecutor::open(Config::new(&dir)).unwrap().session();
+    s.set_now(Some(T0)).unwrap();
+    let schema: Schema = from_yaml(
+        r#"
+version: 1
+request_retention: 10m
+queues:
+  work:
+    max_attempts: unlimited
+    fields:
+      campaign: {type: text, index: true}
+"#,
+    )
+    .unwrap();
+    s.blocking_apply_schema("t", "s", &schema, None).unwrap();
+    for start in (0..ITEMS).step_by(1000) {
+        let rows: Vec<_> = (start..start + 1000)
+            .map(|i| {
+                json!({"key": format!("w{i:05}"),
+                       "campaign": format!("c{}", i % CAMPAIGNS)})
+            })
+            .collect();
+        let p: Program = serde_json::from_value(json!({
+            "request_id": format!("fill-{start}"), "issued_at": T0,
+            "statements": [{"insert": {"into": "work", "rows": rows}}],
+        }))
+        .unwrap();
+        s.blocking_execute("t", "s", &p).unwrap();
+    }
+    let claim = |campaign: usize, filter: serde_json::Value| -> Duration {
+        let p: Program = serde_json::from_value(json!({
+            "request_id": format!("claim-{campaign}"), "issued_at": T0,
+            "statements": [{"claim": {"from": "work", "where": filter,
+                                      "limit": 100, "lease": "60s", "worker": "w"}}],
+        }))
+        .unwrap();
+        let t = std::time::Instant::now();
+        let r = s.blocking_execute("t", "s", &p).unwrap();
+        let took = t.elapsed();
+        let keys: Vec<String> = r.results[0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["key"].as_str().unwrap().to_owned())
+            .collect();
+        let want: Vec<String> = (campaign..ITEMS)
+            .step_by(CAMPAIGNS)
+            .map(|i| format!("w{i:05}"))
+            .collect();
+        assert_eq!(keys, want, "the claim returns its campaign's items");
+        took
+    };
+    let (mut normal, mut reversed) = (Duration::MAX, Duration::MAX);
+    for round in 0..ROUNDS {
+        let (a, b) = (2 * round, 2 * round + 1);
+        normal = normal.min(claim(a, json!({"eq": ["campaign", format!("c{a}")]})));
+        reversed = reversed.min(claim(
+            b,
+            json!({"eq": [{"value": format!("c{b}")}, {"field": "campaign"}]}),
+        ));
+    }
+    assert!(
+        reversed < normal * 3,
+        "best claim took {reversed:?} with the operands reversed, {normal:?} in the normal order"
+    );
+}

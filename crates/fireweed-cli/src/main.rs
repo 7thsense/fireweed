@@ -40,7 +40,7 @@ use fireweed::Backend;
 use fireweed_dsl::{Program, Schema};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -144,6 +144,71 @@ async fn run(b: &Arc<Backend>, req: Request) -> R<Value> {
     })
 }
 
+const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+async fn read_line(
+    r: &mut (impl AsyncRead + Unpin),
+    pending: &mut Vec<u8>,
+) -> std::io::Result<Option<String>> {
+    let mut chunk = [0u8; 8192];
+    let mut scanned = pending
+        .iter()
+        .position(|&b| b == b'\n')
+        .unwrap_or(pending.len());
+    loop {
+        if let Some(pos) = pending[scanned..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|i| scanned + i)
+        {
+            let mut content: Vec<u8> = pending.drain(..=pos).collect();
+            content.pop();
+            if content.last() == Some(&b'\r') {
+                content.pop();
+            }
+            if content.len() > MAX_LINE_BYTES {
+                pending.clear();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("input line exceeds the {MAX_LINE_BYTES} byte limit"),
+                ));
+            }
+            return Ok(Some(String::from_utf8(content).map_err(|err| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, err)
+            })?));
+        }
+        let over_limit = match pending.last() {
+            Some(&b'\r') => pending.len() > MAX_LINE_BYTES + 1,
+            _ => pending.len() > MAX_LINE_BYTES,
+        };
+        if over_limit {
+            pending.clear();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("input line exceeds the {MAX_LINE_BYTES} byte limit"),
+            ));
+        }
+        let n = r.read(&mut chunk).await?;
+        if n == 0 {
+            if pending.is_empty() {
+                return Ok(None);
+            }
+            let content = std::mem::take(pending);
+            if content.len() > MAX_LINE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("input line exceeds the {MAX_LINE_BYTES} byte limit"),
+                ));
+            }
+            return Ok(Some(String::from_utf8(content).map_err(|err| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, err)
+            })?));
+        }
+        scanned = pending.len();
+        pending.extend_from_slice(&chunk[..n]);
+    }
+}
+
 async fn serve(cfg: fireweed::Config) -> R<()> {
     let backend = Arc::new(fireweed::open(&cfg)?);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
@@ -157,18 +222,28 @@ async fn serve(cfg: fireweed::Config) -> R<()> {
         }
         std::io::Result::Ok(())
     });
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    while let Some(line) = lines.next_line().await? {
-        if line.trim().is_empty() {
-            continue;
+    let mut stdin = tokio::io::stdin();
+    let mut pending: Vec<u8> = Vec::new();
+    let mut read_err = None;
+    loop {
+        match read_line(&mut stdin, &mut pending).await {
+            Ok(Some(line)) => {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let (b, tx) = (backend.clone(), tx.clone());
+                tokio::spawn(async move {
+                    let v = handle(&b, &line).await;
+                    drop(b);
+                    let _ = tx.send(v);
+                });
+            }
+            Ok(None) => break,
+            Err(err) => {
+                read_err = Some(err);
+                break;
+            }
         }
-        let (b, tx) = (backend.clone(), tx.clone());
-        tokio::spawn(async move {
-            let v = handle(&b, &line).await;
-            // Before the send, so the backend is ours once the writer ends.
-            drop(b);
-            let _ = tx.send(v);
-        });
     }
     // Each request task holds a sender; the writer ends when the last ends.
     drop(tx);
@@ -176,7 +251,10 @@ async fn serve(cfg: fireweed::Config) -> R<()> {
     Arc::into_inner(backend)
         .ok_or("a request still holds the backend")?
         .close()?;
-    Ok(())
+    match read_err {
+        Some(err) => Err(format!("reading stdin: {err}").into()),
+        None => Ok(()),
+    }
 }
 
 #[tokio::main]

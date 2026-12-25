@@ -157,7 +157,7 @@ async fn upgrade_scenario(config: PostgresConfig) {
     let (mut c, conn) = cfg.connect(NoTls).await.unwrap();
     tokio::spawn(conn);
     let schema: Schema = from_yaml(
-        "version: 1\nqueues:\n  jobs:\n    max_attempts: 2\n    fields:\n      rank: {type: int, index: true}\n",
+        "version: 1\ntables:\n  jobs:\n    key: [key]\n    fields:\n      key: {type: text}\n      rank: {type: int, index: true}\n",
     )
     .unwrap();
     fireweed_postgres::apply_schema(&mut c, "t", "s", &schema, None)

@@ -71,7 +71,7 @@ pub fn plan(s: &Schema, kind: &str, value: &Value, batch: u32) -> Result<Vec<RSt
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Progress {
     pub retired: Retired,
-    /// The objects that lost rows; the commit moves each one's revision by one.
+    /// The tables that lost rows; the commit moves each one's revision by one.
     pub written: BTreeSet<String>,
 }
 
@@ -94,8 +94,10 @@ impl Progress {
                 let n = done["matched"].as_u64().unwrap_or(0);
                 self.retired.deleted += n;
                 self.retired.more |= done["more"] == Value::Bool(true);
-                if n > 0 {
-                    self.written.insert(d.obj.name().to_owned());
+                if n > 0
+                    && let Some(table) = d.obj.table_name()
+                {
+                    self.written.insert(table.to_owned());
                 }
             }
             _ => {}
