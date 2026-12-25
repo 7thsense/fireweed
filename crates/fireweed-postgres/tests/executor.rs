@@ -1416,6 +1416,10 @@ async fn durable_write_does_not_inherit_synchronous_commit_off() {
         let restore = RestoreWalWriterDelay::raise(&url, &admin).await;
         previous_override = restore.previous_override.clone();
         previous_effective = restore.previous_effective.clone();
+        admin
+            .batch_execute("CREATE EXTENSION IF NOT EXISTS pg_walinspect")
+            .await
+            .expect("pg_walinspect (needs a superuser connection)");
         let sp = space("sync-off");
         let s: Schema = from_yaml(SCHEMA).unwrap();
         fireweed_postgres::apply_schema(&mut admin, "t", &sp, &s, None)
@@ -1479,8 +1483,7 @@ async fn durable_write_does_not_inherit_synchronous_commit_off() {
             .get(0);
 
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        let (insert_pos, _flush_before, _key) =
-            unflushed_fire_and_forget(&mut c, "t", &sp, &at, "sync-pre1", "kf1").await;
+        let from = positions(&admin).await.1;
         let write: Program = from_yaml(&format!(
         "request_id: sync-1\nissued_at: \"{at}\"\ndurability: durable\nstatements:\n  - insert: {{into: work, rows: [{{key: k1}}]}}\n"
     ))
@@ -1490,14 +1493,12 @@ async fn durable_write_does_not_inherit_synchronous_commit_off() {
             .unwrap();
         assert_eq!(rr.status, Status::Committed);
         assert!(rr.committed_at_least(fireweed_dsl::Durability::Durable));
-        let (_, flush_after) = positions(&admin).await;
         assert!(
-            lsn(&flush_after) >= lsn(&insert_pos),
-            "the durable write reported durable with the tail unflushed: {flush_after} < {insert_pos}"
+            commit_flushed(&admin, id, "k1", &from).await,
+            "the durable write returned before its own commit record was flushed"
         );
 
-        let (insert_pos2, _flush_before2, _key2) =
-            unflushed_fire_and_forget(&mut c, "t", &sp, &at, "sync-pre2", "kf2").await;
+        let from2 = positions(&admin).await.1;
         let write2: Program = from_yaml(&format!(
         "request_id: sync-2\nissued_at: \"{at}\"\ndurability: durable\nstatements:\n  - insert: {{into: work, rows: [{{key: k2}}]}}\n"
     ))
@@ -1508,10 +1509,9 @@ async fn durable_write_does_not_inherit_synchronous_commit_off() {
         let rr2 = out.into_iter().next().unwrap().unwrap();
         assert_eq!(rr2.status, Status::Committed);
         assert!(rr2.committed_at_least(fireweed_dsl::Durability::Durable));
-        let (_, flush_after2) = positions(&admin).await;
         assert!(
-            lsn(&flush_after2) >= lsn(&insert_pos2),
-            "the durable batch reported durable with the tail unflushed: {flush_after2} < {insert_pos2}"
+            commit_flushed(&admin, id, "k2", &from2).await,
+            "the durable batch returned before its own commit record was flushed"
         );
     }
     wait_for_wal_writer_delay(&admin, &previous_effective).await;
@@ -1534,6 +1534,10 @@ async fn durable_commits_do_not_trust_search_path_equality() {
         let restore = RestoreWalWriterDelay::raise(&url, &admin).await;
         previous_override = restore.previous_override.clone();
         previous_effective = restore.previous_effective.clone();
+        admin
+            .batch_execute("CREATE EXTENSION IF NOT EXISTS pg_walinspect")
+            .await
+            .expect("pg_walinspect (needs a superuser connection)");
 
         let sp = space("shadow-eq");
         let s: Schema = from_yaml(SCHEMA).unwrap();
@@ -1586,8 +1590,7 @@ async fn durable_commits_do_not_trust_search_path_equality() {
             .unwrap()
             .get(0);
 
-        let (insert_pos, _flush_before, _key) =
-            unflushed_fire_and_forget(&mut c, "t", &sp, &at, "shadow-pre1", "kf1").await;
+        let from = positions(&admin).await.1;
         let write: Program = from_yaml(&format!(
             "request_id: shadow-1\nissued_at: \"{at}\"\ndurability: durable\nstatements:\n  - insert: {{into: work, rows: [{{key: k1}}]}}\n"
         ))
@@ -1597,14 +1600,12 @@ async fn durable_commits_do_not_trust_search_path_equality() {
             .unwrap();
         assert_eq!(rr.status, Status::Committed);
         assert!(rr.committed_at_least(fireweed_dsl::Durability::Durable));
-        let (_, flush_after) = positions(&admin).await;
         assert!(
-            lsn(&flush_after) >= lsn(&insert_pos),
-            "the durable write trusted the shadowed equality: {flush_after} < {insert_pos}"
+            commit_flushed(&admin, id, "k1", &from).await,
+            "the durable write trusted the shadowed equality: its commit record was not flushed on return"
         );
 
-        let (insert_pos2, _flush_before2, _key2) =
-            unflushed_fire_and_forget(&mut c, "t", &sp, &at, "shadow-pre2", "kf2").await;
+        let from2 = positions(&admin).await.1;
         let write2: Program = from_yaml(&format!(
             "request_id: shadow-2\nissued_at: \"{at}\"\ndurability: durable\nstatements:\n  - insert: {{into: work, rows: [{{key: k2}}]}}\n"
         ))
@@ -1615,10 +1616,9 @@ async fn durable_commits_do_not_trust_search_path_equality() {
         let rr2 = out.into_iter().next().unwrap().unwrap();
         assert_eq!(rr2.status, Status::Committed);
         assert!(rr2.committed_at_least(fireweed_dsl::Durability::Durable));
-        let (_, flush_after2) = positions(&admin).await;
         assert!(
-            lsn(&flush_after2) >= lsn(&insert_pos2),
-            "the durable batch trusted the shadowed equality: {flush_after2} < {insert_pos2}"
+            commit_flushed(&admin, id, "k2", &from2).await,
+            "the durable batch trusted the shadowed equality: its commit record was not flushed on return"
         );
     }
     wait_for_wal_writer_delay(&admin, &previous_effective).await;
@@ -1626,6 +1626,24 @@ async fn durable_commits_do_not_trust_search_path_equality() {
         RestoreWalWriterDelay::override_value(&admin).await,
         previous_override
     );
+}
+
+async fn commit_flushed(admin: &Client, id: i64, key: &str, from: &str) -> bool {
+    let n: i64 = admin
+        .query_one(
+            &format!(
+                "WITH f AS (SELECT pg_catalog.pg_current_wal_flush_lsn() AS f) \
+                 SELECT pg_catalog.count(*) FROM f, public.pg_get_wal_records_info($1::pg_catalog.text::pg_catalog.pg_lsn, f.f) r \
+                 WHERE r.resource_manager = 'Transaction' AND r.record_type LIKE 'COMMIT%' \
+                 AND (r.xid::pg_catalog.text = (SELECT xmin::pg_catalog.text FROM fws_{id}.q_work WHERE key = $2) \
+                 OR r.description ~ ('\\m' || (SELECT xmin::pg_catalog.text FROM fws_{id}.q_work WHERE key = $2) || '\\M'))"
+            ),
+            &[&from, &key],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    n > 0
 }
 
 async fn unflushed_fire_and_forget(
