@@ -2475,32 +2475,125 @@ async fn upgrade_revision_carries_a_space_wide_counter_forward() {
     drop_own_db(&pg.url, &db_name).await;
 }
 
-fn transactions(c: &mut PgConn) -> i64 {
-    c.rt.block_on(async {
-        let cl = c.c();
-        cl.batch_execute("SELECT pg_stat_force_next_flush(); SELECT pg_stat_clear_snapshot();")
-            .await
-            .unwrap();
-        cl.query_one(
-            "SELECT (xact_commit + xact_rollback)::bigint FROM pg_stat_database WHERE datname = current_database()",
-            &[],
-        )
-        .await
-        .unwrap()
-        .get(0)
-    })
+#[derive(Default)]
+struct WireCount {
+    trips: std::sync::atomic::AtomicI64,
 }
 
-fn cost(c: &mut PgConn, queues: &[fireweed_dsl::QueueAddress]) -> i64 {
-    let idle = {
-        let a = transactions(c);
-        transactions(c) - a
-    };
-    let before = transactions(c);
+struct CountedStream {
+    inner: tokio::net::TcpStream,
+    count: std::sync::Arc<WireCount>,
+    startup_done: bool,
+    head: Vec<u8>,
+    skip: usize,
+}
+
+impl CountedStream {
+    fn note(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            if self.skip > 0 {
+                let n = self.skip.min(bytes.len());
+                self.skip -= n;
+                bytes = &bytes[n..];
+                continue;
+            }
+            let head_len = if self.startup_done { 5 } else { 4 };
+            let take = (head_len - self.head.len()).min(bytes.len());
+            self.head.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if self.head.len() < head_len {
+                continue;
+            }
+            let len_at = head_len - 4;
+            let len = u32::from_be_bytes(self.head[len_at..head_len].try_into().unwrap()) as usize;
+            if self.startup_done && matches!(self.head[0], b'Q' | b'S') {
+                self.count
+                    .trips
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.startup_done = true;
+            self.skip = len - 4;
+            self.head.clear();
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for CountedStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for CountedStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let polled = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = &polled {
+            self.note(&buf[..*n]);
+        }
+        polled
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+fn counted_conn(url: &str) -> (PgConn, std::sync::Arc<WireCount>) {
+    let rt = runtime();
+    let count = std::sync::Arc::new(WireCount::default());
+    let c = rt.block_on(async {
+        let cfg: tokio_postgres::Config = url.parse().unwrap();
+        let (host, port) = match (cfg.get_hosts(), cfg.get_ports()) {
+            ([tokio_postgres::config::Host::Tcp(h)], [p]) => (h.clone(), *p),
+            _ => panic!("the wire-counting connection needs one TCP host in FIREWEED_PG_TEST_URL"),
+        };
+        let inner = tokio::net::TcpStream::connect((host.as_str(), port))
+            .await
+            .expect("connect");
+        let stream = CountedStream {
+            inner,
+            count: count.clone(),
+            startup_done: false,
+            head: Vec::new(),
+            skip: 0,
+        };
+        let (c, conn) = cfg.connect_raw(stream, NoTls).await.expect("connect");
+        tokio::spawn(conn);
+        c
+    });
+    (
+        PgConn {
+            rt,
+            pg: OneConn(Mutex::new(c)),
+        },
+        count,
+    )
+}
+
+fn cost(c: &mut PgConn, count: &WireCount, queues: &[fireweed_dsl::QueueAddress]) -> i64 {
+    let before = count.trips.load(std::sync::atomic::Ordering::Relaxed);
     let got = c.next_due(queues).unwrap();
     assert_eq!(got.len(), queues.len(), "one result per queue");
     assert!(got.iter().all(|r| r.as_ref().is_ok_and(Option::is_some)));
-    transactions(c) - before - idle
+    count.trips.load(std::sync::atomic::Ordering::Relaxed) - before
 }
 
 #[test]
@@ -2508,7 +2601,7 @@ fn cost(c: &mut PgConn, queues: &[fireweed_dsl::QueueAddress]) -> i64 {
 fn next_due_takes_as_many_statements_for_fifty_queues_as_for_one() {
     use fireweed_dsl::QueueAddress;
     let pg = Pg::require();
-    let mut c = pg.connect();
+    let (mut c, count) = counted_conn(&pg.url);
     let s: Schema = from_yaml(SCHEMA).unwrap();
     let spaces: Vec<String> = (0..50).map(|i| space(&format!("budget-{i}"))).collect();
     c.set_now(Some("2030-01-01T00:00:00Z"));
@@ -2532,9 +2625,12 @@ fn next_due_takes_as_many_statements_for_fifty_queues_as_for_one() {
         .map(|sp| QueueAddress::new("t", sp, "work"))
         .collect();
     let many: Vec<_> = fifty.iter().cycle().take(250).cloned().collect();
-    assert!(cost(&mut c, &one) <= 2, "one queue");
-    assert!(cost(&mut c, &fifty) <= 2, "fifty queues");
-    assert!(cost(&mut c, &many) <= 4, "250 queues in three groups");
+    assert!(cost(&mut c, &count, &one) <= 2, "one queue");
+    assert!(cost(&mut c, &count, &fifty) <= 2, "fifty queues");
+    assert!(
+        cost(&mut c, &count, &many) <= 4,
+        "250 queues in three groups"
+    );
 }
 
 #[test]
