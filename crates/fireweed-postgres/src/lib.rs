@@ -12,7 +12,9 @@ mod telemetry;
 use fireweed_dsl::check;
 use fireweed_dsl::exec::{TxPages, pending_revision, plan_pages};
 use fireweed_dsl::time::{self, Clock};
-use fireweed_dsl::{Applied, Durability, Error, Program, Response, Result, Schema, Swept};
+use fireweed_dsl::{
+    Applied, Durability, Error, MaxAttempts, Program, QueueAddress, Response, Result, Schema, Swept,
+};
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Client, Row, Transaction};
 
@@ -974,4 +976,159 @@ async fn sweep_with_clock(
     #[cfg(feature = "telemetry")]
     telemetry::sweep(&out);
     Ok(out)
+}
+
+/// Queues one statement looks at.
+const NEXT_DUE_CHUNK: usize = 100;
+
+/// Times the same queue lookup is repeated when a space is removed between the
+/// two statements.
+const NEXT_DUE_ATTEMPTS: usize = 3;
+
+/// The earliest time a claim gets an item from each queue, in the order asked
+/// (API-008 §Next due): one statement for the schema names of the whole list,
+/// then one statement per 100 queues. It writes nothing.
+pub async fn next_due(c: &Client, queues: &[QueueAddress]) -> Result<Vec<Result<Option<String>>>> {
+    let mut out: Vec<Option<Result<Option<String>>>> = vec![None; queues.len()];
+    let mut open: Vec<usize> = Vec::new();
+    for (i, q) in queues.iter().enumerate() {
+        match check::space_ids(&q.tenant, &q.space) {
+            Ok(()) => open.push(i),
+            Err(e) => out[i] = Some(Err(e)),
+        }
+    }
+    for attempt in 0..NEXT_DUE_ATTEMPTS {
+        if open.is_empty() {
+            break;
+        }
+        let spaces = resolve_spaces(c, queues, &open).await?;
+        let mut ready: Vec<(usize, String, MaxAttempts, String)> = Vec::new();
+        for &i in &open {
+            let q = &queues[i];
+            match spaces.get(&(q.tenant.as_str(), q.space.as_str())) {
+                None => out[i] = Some(Err(Error::SpaceNotFound)),
+                Some((id, schema)) => match schema.queues.get(&q.queue) {
+                    None => {
+                        out[i] = Some(Err(Error::Invalid(format!("unknown queue {:?}", q.queue))));
+                    }
+                    Some(decl) => ready.push((
+                        i,
+                        ddl::queue_table(&ddl::schema_name(*id), &q.queue),
+                        decl.max_attempts,
+                        ddl::schema_name(*id),
+                    )),
+                },
+            }
+        }
+        open.clear();
+        for chunk in ready.chunks(NEXT_DUE_CHUNK) {
+            match due_chunk(c, queues, chunk).await {
+                Ok(times) => {
+                    for ((i, ..), t) in chunk.iter().zip(times) {
+                        out[*i] = Some(Ok(t));
+                    }
+                }
+                Err(e) if missing_object(&e) && attempt + 1 < NEXT_DUE_ATTEMPTS => {
+                    open.extend(chunk.iter().map(|(i, ..)| *i));
+                }
+                Err(e) if missing_object(&e) => {
+                    for (i, ..) in chunk {
+                        out[*i] = Some(Err(Error::SpaceNotFound));
+                    }
+                }
+                Err(e) => return Err(db(e)),
+            }
+        }
+    }
+    Ok(out
+        .into_iter()
+        .map(|r| r.expect("every queue is answered"))
+        .collect())
+}
+
+fn missing_object(e: &tokio_postgres::Error) -> bool {
+    e.code()
+        .is_some_and(|c| matches!(c.code(), "42P01" | "3F000"))
+}
+
+type Spaces<'a> = std::collections::HashMap<(&'a str, &'a str), (i64, Schema)>;
+
+async fn resolve_spaces<'a>(
+    c: &Client,
+    queues: &'a [QueueAddress],
+    open: &[usize],
+) -> Result<Spaces<'a>> {
+    let mut seen = std::collections::HashSet::new();
+    let (mut tenants, mut names): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
+    for &i in open {
+        let q = &queues[i];
+        if seen.insert((q.tenant.as_str(), q.space.as_str())) {
+            tenants.push(&q.tenant);
+            names.push(&q.space);
+        }
+    }
+    let rows = match c
+        .query_typed(
+            "SELECT s.tenant, s.space, s.id, s.schema_doc::text FROM fireweed.spaces s \
+             JOIN unnest($1::text[], $2::text[]) AS w(tenant, space) \
+             ON s.tenant = w.tenant AND s.space = w.space",
+            &[(&tenants, Type::TEXT_ARRAY), (&names, Type::TEXT_ARRAY)],
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(e) if missing_object(&e) => return Ok(Spaces::new()),
+        Err(e) => return Err(db(e)),
+    };
+    let mut found: std::collections::HashMap<(String, String), (i64, Schema)> =
+        std::collections::HashMap::new();
+    for r in rows {
+        let schema = serde_json::from_str(r.get::<_, &str>(3))
+            .map_err(|e| Error::Unavailable(format!("stored schema: {e}")))?;
+        found.insert((r.get(0), r.get(1)), (r.get(2), schema));
+    }
+    let mut out = Spaces::new();
+    for &i in open {
+        let q = &queues[i];
+        if let Some(v) = found.get(&(q.tenant.clone(), q.space.clone())) {
+            out.insert((q.tenant.as_str(), q.space.as_str()), v.clone());
+        }
+    }
+    Ok(out)
+}
+
+async fn due_chunk(
+    c: &Client,
+    queues: &[QueueAddress],
+    chunk: &[(usize, String, MaxAttempts, String)],
+) -> std::result::Result<Vec<Option<String>>, tokio_postgres::Error> {
+    let mut branches = Vec::with_capacity(chunk.len());
+    let mut params: Vec<&str> = Vec::with_capacity(chunk.len());
+    for (n, (i, table, max, schema)) in chunk.iter().enumerate() {
+        params.push(&queues[*i].queue);
+        let exhausted = match max {
+            MaxAttempts::Unlimited => "false".to_string(),
+            MaxAttempts::Count(k) => format!("o.attempts >= {k}"),
+        };
+        branches.push(format!(
+            "SELECT {n} AS n, (SELECT floor(extract(epoch FROM o.due_at) * 1000000)::bigint FROM {table} o \
+             WHERE o.state IN ('pending', 'leased') \
+             AND (o.state = 'pending' OR NOT ({exhausted})) \
+             AND NOT EXISTS (SELECT 1 FROM \"{schema}\".fw_queue_state p WHERE p.queue = ${p} AND p.paused) \
+             ORDER BY o.due_at LIMIT 1) AS due",
+            p = n + 1
+        ));
+    }
+    let typed: Vec<(&(dyn ToSql + Sync), Type)> = params
+        .iter()
+        .map(|p| (p as &(dyn ToSql + Sync), Type::TEXT))
+        .collect();
+    let rows = c.query_typed(&branches.join(" UNION ALL "), &typed).await?;
+    let mut times = vec![None; chunk.len()];
+    for r in rows {
+        let n: i32 = r.get(0);
+        let us: Option<i64> = r.get(1);
+        times[n as usize] = us.map(time::format);
+    }
+    Ok(times)
 }
