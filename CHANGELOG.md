@@ -10,6 +10,7 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 - The `fireweed` command now refuses an input line longer than 16 MiB instead
   of reading it whole; earlier requests are answered before the run fails.
+- `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`: added `Executor::next_due` (API-008 §Next due), which takes a list of queues, each named by tenant, space and queue (`QueueAddress`), and answers for each the earliest time a claim would get an item, or none. PostgreSQL answers 1 to 50 queues with two read statements and one more per further 100 queues, and writes nothing. Breaking for code that implements `Executor`.
 
 ## [0.46.0] - 2026-12-24
 

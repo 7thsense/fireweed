@@ -1,4 +1,6 @@
-use fireweed_dsl::{Applied, BoxFuture, Error, Executor, Program, Response, Result, Schema, Swept};
+use fireweed_dsl::{
+    Applied, BoxFuture, Error, Executor, Program, QueueAddress, Response, Result, Schema, Swept,
+};
 
 use crate::{Session, TursoExecutor};
 
@@ -68,6 +70,14 @@ macro_rules! executor {
             ) -> BoxFuture<'a, Result<Swept>> {
                 let (t, sp) = (tenant.to_owned(), space.to_owned());
                 blocking(self.session(), move |s| s.blocking_sweep(&t, &sp, batch))
+            }
+
+            fn next_due<'a>(
+                &'a self,
+                queues: &'a [QueueAddress],
+            ) -> BoxFuture<'a, Result<Vec<Result<Option<String>>>>> {
+                let queues = queues.to_vec();
+                blocking(self.session(), move |s| s.blocking_next_due(&queues))
             }
         }
     };

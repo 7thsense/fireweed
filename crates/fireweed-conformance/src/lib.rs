@@ -9,7 +9,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fireweed_dsl::{
-    Applied, Durability, Error, Executor, Program, Response, Result, Schema, from_yaml,
+    Applied, Durability, Error, Executor, Program, QueueAddress, Response, Result, Schema,
+    from_yaml,
 };
 use serde_json::Value;
 
@@ -66,6 +67,10 @@ pub trait Conn: Send + 'static {
     fn sweep(&mut self, tenant: &str, space: &str, batch: u32) -> Result<Swept> {
         let (rt, e) = self.executor();
         rt.block_on(e.sweep(tenant, space, batch))
+    }
+    fn next_due(&mut self, queues: &[QueueAddress]) -> Result<Vec<Result<Option<String>>>> {
+        let (rt, e) = self.executor();
+        rt.block_on(e.next_due(queues))
     }
     /// The database clock, as RFC 3339.
     fn now(&mut self) -> String;
@@ -203,6 +208,9 @@ macro_rules! suite {
     (@list [$($meta:tt)*] $make:expr) => {
         $crate::suite!(@cases [$($meta)*] $make;
             schema_changes_only_add,
+            next_due_names_the_time_a_claim_succeeds,
+            next_due_skips_what_cannot_be_claimed,
+            next_due_answers_many_queues_and_missing_spaces,
             enqueue_claim_settle,
             concurrent_claims_never_lease_an_item_twice,
             lease_expiry_reclaims_then_fails_at_max_attempts,

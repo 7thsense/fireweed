@@ -3,7 +3,9 @@ use std::sync::Mutex;
 
 use fireweed_dsl::check;
 use fireweed_dsl::time::Clock;
-use fireweed_dsl::{Applied, BoxFuture, Error, Executor, Program, Response, Result, Schema, Swept};
+use fireweed_dsl::{
+    Applied, BoxFuture, Error, Executor, Program, QueueAddress, Response, Result, Schema, Swept,
+};
 use tokio_postgres::{Client, NoTls};
 
 type Connect = Box<
@@ -167,6 +169,18 @@ impl Executor for PgExecutor {
             let mut c = self.take().await?;
             let r =
                 crate::sweep_with_clock(&mut c, tenant, space, batch, self.clock.as_ref()).await;
+            self.give(c);
+            r
+        })
+    }
+
+    fn next_due<'a>(
+        &'a self,
+        queues: &'a [QueueAddress],
+    ) -> BoxFuture<'a, Result<Vec<Result<Option<String>>>>> {
+        Box::pin(async move {
+            let c = self.take().await?;
+            let r = crate::next_due(&c, queues).await;
             self.give(c);
             r
         })
