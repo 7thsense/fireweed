@@ -13,6 +13,28 @@ pub struct Swept {
     pub deleted: u64,
 }
 
+/// One queue, named the way a program names it: tenant, space and queue.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct QueueAddress {
+    pub tenant: String,
+    pub space: String,
+    pub queue: String,
+}
+
+impl QueueAddress {
+    pub fn new(
+        tenant: impl Into<String>,
+        space: impl Into<String>,
+        queue: impl Into<String>,
+    ) -> Self {
+        Self {
+            tenant: tenant.into(),
+            space: space.into(),
+            queue: queue.into(),
+        }
+    }
+}
+
 /// A Fireweed backend; calls may run concurrently, each its own transaction; needs a Tokio runtime.
 pub trait Executor: Send + Sync {
     /// `expected` is the stored version being replaced; `None` for a new space.
@@ -51,6 +73,11 @@ pub trait Executor: Send + Sync {
         space: &'a str,
         batch: u32,
     ) -> BoxFuture<'a, Result<Swept>>;
+
+    fn next_due<'a>(
+        &'a self,
+        queues: &'a [QueueAddress],
+    ) -> BoxFuture<'a, Result<Vec<Result<Option<String>>>>>;
 }
 
 impl<E: Executor + ?Sized> Executor for std::sync::Arc<E> {
@@ -93,5 +120,11 @@ impl<E: Executor + ?Sized> Executor for std::sync::Arc<E> {
         batch: u32,
     ) -> BoxFuture<'a, Result<Swept>> {
         (**self).sweep(tenant, space, batch)
+    }
+    fn next_due<'a>(
+        &'a self,
+        queues: &'a [QueueAddress],
+    ) -> BoxFuture<'a, Result<Vec<Result<Option<String>>>>> {
+        (**self).next_due(queues)
     }
 }
