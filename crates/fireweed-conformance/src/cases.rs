@@ -1893,6 +1893,7 @@ statements:
         json!({"set": "/items/x/y", "value": 1}),
         json!({"set": "/items/01", "value": 1}),
         json!({"set": "/items/-1/y", "value": 1}),
+        json!({"set": "/items/", "value": 1}),
         json!({"remove": "/items/x"}),
         json!({"remove": "/items/01/y"}),
         json!({"append": "/items/x", "value": 1}),
@@ -1951,6 +1952,9 @@ statements:
   - select: {from: work, where: {eq: [key, h]}, fields: [body], limit: 1}
   - select: {from: work, where: {and: [{eq: [key, h]}, {eq: [{path: /items/01/new/log/0, type: text}, missing_parent]}]}, aggregate: {n: count}, limit: 1}
   - select: {from: work, where: {and: [{eq: [key, h]}, {eq: [{path: /items/-1/child, type: text}, end_parent]}]}, aggregate: {n: count}, limit: 1}
+  - insert: {into: work, rows: [{key: i, body: {items: []}}]}
+  - update: {target: work, keys: [i], body: [{set: /items/0, value: first}]}
+  - select: {from: work, where: {eq: [key, i]}, fields: [body], limit: 1}
 "#,
     );
     assert_eq!(
@@ -1976,6 +1980,7 @@ statements:
     );
     assert_eq!(rows(&r, 9), vec![json!({"n": 0})]);
     assert_eq!(rows(&r, 10), vec![json!({"n": 0})]);
+    assert_eq!(rows(&r, 13), vec![json!({"body": {"items": ["first"]}})]);
 }
 
 /// An insert takes over a past-retention or expired key before any sweep runs.
