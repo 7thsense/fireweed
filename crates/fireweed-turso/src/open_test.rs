@@ -809,13 +809,14 @@ fn acknowledged(eng: &TursoExecutor, key: &SpaceKey, epoch: u64, request: &str) 
     panic!("{request} was never acknowledged: {last:?}");
 }
 
+type Hook = Arc<dyn Fn() + Send + Sync>;
 type Opener = (
     std::thread::JoinHandle<()>,
     mpsc::Receiver<Result<(), Error>>,
 );
 
 fn held_opener(
-    hooks: &Mutex<std::collections::HashMap<SpaceKey, Arc<dyn Fn() + Send + Sync>>>,
+    hooks: &Mutex<std::collections::HashMap<SpaceKey, Hook>>,
     eng: &TursoExecutor,
     key: &SpaceKey,
     epoch: u64,
