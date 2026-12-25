@@ -57,7 +57,6 @@ struct Work {
     session: Session,
     request_id: String,
     request: ScopeRequest,
-    statement: Duration,
     idle: Duration,
     calls: Receiver<Call>,
     written: BTreeSet<String>,
@@ -185,7 +184,6 @@ impl Session {
             session: self.clone(),
             request_id: options.request_id.clone(),
             request,
-            statement: options.limits.statement,
             idle: options.limits.idle,
             calls: taken,
             written: BTreeSet::new(),
@@ -204,7 +202,6 @@ impl Session {
                 if !turn.settle(Turn::TAKEN) {
                     return Err(Error::Busy);
                 }
-                db.limit_statements(work.statement);
                 work.run(db, now, counters, move || opened.send(()).is_ok())
             },
         )?;

@@ -670,9 +670,9 @@ impl Session {
             let uncommitted = Cell::new(false);
             let r = catch_unwind(AssertUnwindSafe(|| {
                 this.ready(&key, sp, write)?;
+                sp.db().wait_turn()?;
                 let now = this.now(sp)?;
                 sp.db().set_sync(fsync)?;
-                sp.db().reset_statement_limit();
                 #[cfg(feature = "probe")]
                 {
                     sp.last_sync = Some(fsync);
@@ -843,6 +843,7 @@ impl Session {
         };
         let mut g = lock(&h);
         self.ready(&key, &mut g, false)?;
+        g.db().wait_turn()?;
         match g.db().query_opt("SELECT schema_doc FROM fw_space", &[])? {
             None => Ok(None),
             Some(r) => {
@@ -879,6 +880,7 @@ impl Session {
         };
         let mut g = lock(&h);
         self.ready(&key, &mut g, false)?;
+        g.db().wait_turn()?;
         let cache_key = (q.tenant.clone(), q.space.clone());
         let schema = match schemas.get(&cache_key) {
             Some(s) => s.clone(),
@@ -1129,6 +1131,7 @@ impl Session {
         };
         let mut g = lock(&h);
         self.ready(&key, &mut g, false)?;
+        g.db().wait_turn()?;
         let r = g.db().query_opt(
             "SELECT response FROM fw_requests WHERE request_id = ?1",
             &[Val::T(request_id.into())],

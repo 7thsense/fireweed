@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use crate::err::{DataPlaneError, DpResult};
 
-pub const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Val {
@@ -356,7 +357,6 @@ pub struct Db {
     ckpt_gate: Arc<CheckpointGate>,
     _db: Arc<turso_core::Database>,
     sync: Option<bool>,
-    timeout: Duration,
     in_call: bool,
     #[cfg(test)]
     pub fault: Option<Fault>,
@@ -425,7 +425,7 @@ impl Db {
         let conn = db
             .connect(ConnectOpts::new(SessionRole::Superuser))
             .map_err(unavailable)?;
-        conn.set_query_timeout(STATEMENT_TIMEOUT);
+        conn.set_query_timeout(Duration::ZERO);
         let ckpt_conn = db
             .connect(ConnectOpts::new(SessionRole::Superuser))
             .map_err(unavailable)?;
@@ -438,7 +438,6 @@ impl Db {
             ckpt_gate: Arc::new(CheckpointGate::new()),
             _db: db,
             sync: None,
-            timeout: STATEMENT_TIMEOUT,
             in_call: false,
             #[cfg(test)]
             fault: None,
@@ -651,6 +650,19 @@ impl Db {
         })
     }
 
+    pub fn wait_turn(&mut self) -> DpResult<()> {
+        self.wait_checkpoint_idle();
+        if !self.conn.get_auto_commit() {
+            self.rollback()?;
+        }
+        if !self.ckpt_conn.get_auto_commit() {
+            self.ckpt_conn
+                .execute("ROLLBACK")
+                .map_err(|e| unavailable(format!("{e}: ROLLBACK")))?;
+        }
+        Ok(())
+    }
+
     pub fn checkpoint(&mut self) -> DpResult<()> {
         struct Restore(Arc<FireweedStorage>, bool);
         impl Drop for Restore {
@@ -658,36 +670,22 @@ impl Db {
                 self.0.set_allow_truncate(self.1);
             }
         }
-        self.wait_checkpoint_idle();
+        self.wait_turn()?;
         let prev = self.storage.allow_truncate.swap(true, Ordering::AcqRel);
         let _restore = Restore(self.storage.clone(), prev);
         self.call(|db| {
-            db.conn.set_query_timeout(Duration::ZERO);
-            let res = db
-                .conn
+            db.conn
                 .checkpoint(turso_core::CheckpointMode::Truncate {
                     upper_bound_inclusive: None,
                 })
-                .map_err(unavailable);
-            db.conn.set_query_timeout(db.timeout);
-            res?;
+                .map_err(unavailable)?;
             Ok(())
         })
     }
 
     #[cfg(test)]
     pub fn set_query_timeout(&mut self, d: Duration) {
-        self.timeout = d;
         self.conn.set_query_timeout(d);
-    }
-
-    /// Limits the statements of one transaction; [`Db::reset_statement_limit`] ends it.
-    pub fn limit_statements(&self, d: Duration) {
-        self.conn.set_query_timeout(d);
-    }
-
-    pub fn reset_statement_limit(&self) {
-        self.conn.set_query_timeout(self.timeout);
     }
 
     pub fn begin(&mut self) -> DpResult<()> {
