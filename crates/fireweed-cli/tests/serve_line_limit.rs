@@ -122,3 +122,115 @@ fn a_slow_reader_gets_every_earlier_response_before_an_oversized_line_fails_the_
         .collect();
     assert!(answered == ids, "every request is answered once");
 }
+
+fn request_line_of(bytes: usize) -> Vec<u8> {
+    let mut line = br#"{"id": 1, "op": "get_schema", "space": "s"}"#.to_vec();
+    line.resize(bytes, b' ');
+    line
+}
+
+fn run(parts: &[&[u8]]) -> (Option<i32>, String, String) {
+    let mut cli = Cli::start();
+    let mut stdin = cli.stdin();
+    let stdout = read_all(cli.child.stdout.take().unwrap());
+    let stderr = read_all(cli.child.stderr.take().unwrap());
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            cli.exit_within(Duration::from_secs(2));
+        }
+        if stdin.write_all(part).is_err() {
+            break;
+        }
+    }
+    drop(stdin);
+    let status = cli.child.wait().unwrap();
+    (
+        status.code(),
+        stdout.join().unwrap(),
+        stderr.join().unwrap(),
+    )
+}
+
+fn assert_answered(parts: &[&[u8]]) {
+    let (code, stdout, stderr) = run(parts);
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    let responses = responses(&stdout);
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0]["id"], 1);
+    assert!(responses[0].get("ok").is_some(), "{}", responses[0]);
+}
+
+fn assert_refused_as_too_long(parts: &[&[u8]]) {
+    let (code, stdout, stderr) = run(parts);
+    assert_eq!(code, Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("exceeds the 16777216 byte limit"),
+        "{stderr}"
+    );
+    assert_eq!(stdout, "");
+}
+
+#[test]
+fn a_line_at_the_limit_is_answered() {
+    assert_answered(&[&request_line_of(MAX_LINE_BYTES), b"\n"]);
+}
+
+#[test]
+fn a_line_above_the_limit_is_refused() {
+    let mut line = request_line_of(MAX_LINE_BYTES + 1);
+    line.extend_from_slice(b"\n{\"id\": 2, \"op\": \"get_schema\", \"space\": \"s\"}\n");
+    assert_refused_as_too_long(&[&line]);
+}
+
+#[test]
+fn the_ending_of_a_crlf_line_does_not_count_against_the_limit() {
+    let mut line = request_line_of(MAX_LINE_BYTES);
+    line.extend_from_slice(b"\r\n");
+    assert_answered(&[&line]);
+}
+
+#[test]
+fn a_crlf_ending_that_arrives_in_two_writes_does_not_count_against_the_limit() {
+    let mut line = request_line_of(MAX_LINE_BYTES);
+    line.push(b'\r');
+    assert_answered(&[&line, b"\n"]);
+}
+
+#[test]
+fn an_unterminated_final_line_at_the_limit_is_answered() {
+    assert_answered(&[&request_line_of(MAX_LINE_BYTES)]);
+}
+
+#[test]
+fn an_unterminated_final_line_above_the_limit_is_refused() {
+    assert_refused_as_too_long(&[&request_line_of(MAX_LINE_BYTES + 1)]);
+}
+
+#[test]
+fn a_carriage_return_without_a_newline_counts_against_the_limit() {
+    let mut line = request_line_of(MAX_LINE_BYTES);
+    line.push(b'\r');
+    assert_refused_as_too_long(&[&line]);
+}
+
+#[test]
+fn an_oversized_line_is_refused_while_its_sender_keeps_the_input_open() {
+    let mut cli = Cli::start();
+    let mut stdin = cli.stdin();
+    let stderr = read_all(cli.child.stderr.take().unwrap());
+    let _ = stdin.write_all(&request_line_of(MAX_LINE_BYTES + 1));
+    let status = cli.exit_within(Duration::from_secs(120));
+    drop(stdin);
+    let status = status.expect("the command waits for the rest of an oversized line");
+    assert_eq!(status.code(), Some(1));
+    let stderr = stderr.join().unwrap();
+    assert!(stderr.contains("exceeds"), "stderr: {stderr}");
+}
+
+#[test]
+fn a_line_that_is_not_utf8_fails_the_run() {
+    let (code, stdout, stderr) = run(&[b"valid prefix \xff\xfe suffix\n"]);
+    assert_eq!(code, Some(1), "stderr: {stderr}");
+    assert!(stderr.contains("utf-8"), "stderr: {stderr}");
+    assert_eq!(stdout, "");
+}
