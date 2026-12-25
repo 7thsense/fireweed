@@ -554,15 +554,20 @@ decides which node writes a space and fences old writers (D15, D28):
   `BaseRef`/`DeltaRef` log object. Without a shipper, the same `Truncate`
   checkpoint instead fires at 32 MiB of local log
   (`LOCAL_TRUNCATE_BYTES`). Opening at a higher epoch replaces local
-  files from the latest base plus deltas and contiguous frames; reopening at
-  the same epoch keeps local files and ships a fresh base. Restored files
-  belong to the opener only once its `Takeover` is stored: an open that lost
-  that sequence to another commit, or stopped before it, restores again.
-  Kept local files follow the same rule when another opener's `Takeover`
-  arrived in the meantime: the stored work wins and the local files are
-  replaced. Each `Takeover` carries a random id, which the opener also records
-  beside its database, so a late upload of the host's own earlier opening does
-  not count as another opener.
+  files from the latest base plus deltas and contiguous frames. Reopening at
+  the same epoch keeps local files and ships a fresh base only when the log
+  holds nothing the local files lack; otherwise the opener restores, and the
+  stored work wins over local work that was never stored. An opener decides
+  this from `space.db.owner`, which it writes before its `Takeover`: the log
+  position its files were complete up to, and the random ids of its own
+  openings. Each `Takeover` carries such an id and each image reference a
+  number derived from it, so every object after that position is known to be
+  the host's own or another opener's. Losing the `Takeover`'s sequence to
+  another commit repeats the whole decision. A database without the record,
+  from an older version or never shipped, is kept only if its bytes contain
+  what the log holds: its local log starts with the stored frames (Turso gives
+  a log a new random salt at every truncation, so equal bytes are the same
+  log), or, with no frames stored since the image, its file equals the image.
 - **Backpressure.** When unshipped bytes exceed `max_unshipped_bytes`
   (default 64 MiB, `crates/fireweed-turso/src/ship.rs`), new writes fail with
   `retry_later { after_ms }` until the uploader catches up.

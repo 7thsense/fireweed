@@ -670,8 +670,14 @@ fn a_host_with_its_own_database_keeps_the_work_of_the_host_that_created_the_spac
         Retry,
         Reopen,
         CreatorHasTakenOver,
+        CreatorHasStoredBase,
     }
-    for case in [Case::Retry, Case::Reopen, Case::CreatorHasTakenOver] {
+    for case in [
+        Case::Retry,
+        Case::Reopen,
+        Case::CreatorHasTakenOver,
+        Case::CreatorHasStoredBase,
+    ] {
         let dir = scratch(&format!("create-race-{case:?}"));
         let store = Arc::new(DirLogStore::new(dir.join("store")));
         let key = SpaceKey::new("t", "a");
@@ -701,7 +707,15 @@ fn a_host_with_its_own_database_keeps_the_work_of_the_host_that_created_the_spac
             recv(&creating.inside);
             created
         };
-        let mut created = (case == Case::CreatorHasTakenOver).then(create);
+        let mut created =
+            matches!(case, Case::CreatorHasTakenOver | Case::CreatorHasStoredBase).then(create);
+        if case == Case::CreatorHasStoredBase {
+            creating.go.lock().unwrap().send(()).unwrap();
+            let (creating_thread, created) = created.take().unwrap();
+            recv(&created).unwrap();
+            creating_thread.join().unwrap();
+            assert_owner_keeps_writing(&creator, &key, "first");
+        }
 
         let next = shipping_engine(&dir.join("next"), store.clone());
         let held = holding_open();
@@ -718,10 +732,12 @@ fn a_host_with_its_own_database_keeps_the_work_of_the_host_that_created_the_spac
         if case == Case::Reopen {
             next.release(&key).unwrap();
         }
-        let (creating_thread, created) = created.take().unwrap_or_else(create);
-        creating.go.lock().unwrap().send(()).unwrap();
-        recv(&created).unwrap();
-        creating_thread.join().unwrap();
+        if case != Case::CreatorHasStoredBase {
+            let (creating_thread, created) = created.take().unwrap_or_else(create);
+            creating.go.lock().unwrap().send(()).unwrap();
+            recv(&created).unwrap();
+            creating_thread.join().unwrap();
+        }
         assert_owner_keeps_writing(&creator, &key, "during");
         held.go.lock().unwrap().send(()).unwrap();
         let first = recv(&opened);
@@ -739,6 +755,331 @@ fn a_host_with_its_own_database_keeps_the_work_of_the_host_that_created_the_spac
         assert!(r.replayed, "{case:?}: the creator's work was lost");
         next.release(&key).unwrap();
         assert_restores(&dir, store, &key, 2, "during");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LocalFiles {
+    None,
+    NeverShipped,
+    ClaimedAtThisEpoch,
+    ClaimedAtAnOlderEpoch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum OtherHost {
+    Absent,
+    HasTakenOver,
+    HasStoredBase,
+    HasStoredWork,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Lands {
+    BeforePreparation,
+    BeforeReservation,
+    BeforePublication,
+    AfterPublication,
+}
+
+fn open_or_create(eng: &TursoExecutor, key: &SpaceKey, epoch: u64) -> Result<(), Error> {
+    if !eng.acquire(key, epoch)? {
+        eng.session()
+            .blocking_apply_schema(&key.tenant, &key.space, &schema(), None)?;
+    }
+    Ok(())
+}
+
+fn acknowledged(eng: &TursoExecutor, key: &SpaceKey, epoch: u64, request: &str) {
+    let mut s = eng.session();
+    s.set_now(Some(T0)).unwrap();
+    let mut last = None;
+    for _ in 0..5 {
+        let r = open_or_create(eng, key, epoch).and_then(|()| {
+            s.blocking_execute(&key.tenant, &key.space, &claim_prog(request))
+                .map(drop)
+        });
+        match r {
+            Ok(()) => return,
+            Err(e) => last = Some(e),
+        }
+        let _ = eng.release(key);
+    }
+    panic!("{request} was never acknowledged: {last:?}");
+}
+
+type Opener = (
+    std::thread::JoinHandle<()>,
+    mpsc::Receiver<Result<(), Error>>,
+);
+
+fn held_opener(
+    hooks: &Mutex<std::collections::HashMap<SpaceKey, Arc<dyn Fn() + Send + Sync>>>,
+    eng: &TursoExecutor,
+    key: &SpaceKey,
+    epoch: u64,
+) -> (Opener, HoldingOpen) {
+    let mut held = holding_open();
+    let hook = std::mem::replace(&mut held.hook, Arc::new(|| {}));
+    hooks.lock().unwrap().insert(key.clone(), hook);
+    let (opening, opening_key) = (eng.clone(), key.clone());
+    let opener = spawn_result(move || open_or_create(&opening, &opening_key, epoch));
+    recv(&held.inside);
+    hooks.lock().unwrap().remove(key);
+    (opener, held)
+}
+
+fn finish_opener((thread, opened): Opener, held: &HoldingOpen) -> Result<(), Error> {
+    held.go.lock().unwrap().send(()).unwrap();
+    let r = recv(&opened);
+    thread.join().unwrap();
+    r
+}
+
+fn takeover_keeps_acknowledged_work(
+    local: LocalFiles,
+    other_host: OtherHost,
+    lands: Lands,
+    interrupted: bool,
+) {
+    const EPOCH: u64 = 2;
+    let dir = scratch(&format!(
+        "table-{local:?}-{other_host:?}-{lands:?}-{interrupted}"
+    ));
+    let store = Arc::new(DirLogStore::new(dir.join("store")));
+    let key = SpaceKey::new("t", "a");
+    let mut stored = vec![];
+
+    if local == LocalFiles::NeverShipped {
+        let own = TursoExecutor::open(Config::new(dir.join("next"))).unwrap();
+        let mut s = own.session();
+        s.set_now(Some(T0)).unwrap();
+        s.blocking_apply_schema("t", "a", &schema(), None).unwrap();
+        s.blocking_execute("t", "a", &claim_prog("own")).unwrap();
+        own.close().unwrap();
+    }
+    let next = shipping_engine(&dir.join("next"), store.clone());
+    if let Some(epoch) = match local {
+        LocalFiles::ClaimedAtThisEpoch => Some(EPOCH),
+        LocalFiles::ClaimedAtAnOlderEpoch => Some(EPOCH - 1),
+        LocalFiles::None | LocalFiles::NeverShipped => None,
+    } {
+        acknowledged(&next, &key, epoch, "own");
+        next.release(&key).unwrap();
+        stored.push("own");
+    }
+
+    let other = shipping_engine(&dir.join("other"), store.clone());
+    let mut other_opening = None;
+    match other_host {
+        OtherHost::Absent => {}
+        OtherHost::HasTakenOver => {
+            other_opening = Some(held_opener(&other.shared.fenced_hook, &other, &key, EPOCH));
+        }
+        OtherHost::HasStoredBase => {
+            open_or_create(&other, &key, EPOCH).unwrap();
+            other.shipper(&key).unwrap().flush().unwrap();
+        }
+        OtherHost::HasStoredWork => {
+            acknowledged(&other, &key, EPOCH, "before");
+            stored.push("before");
+        }
+    }
+    if interrupted {
+        let (opener, held) = held_opener(&next.shared.prepared_hook, &next, &key, EPOCH);
+        next.release(&key).unwrap();
+        let r = finish_opener(opener, &held);
+        assert!(matches!(r, Err(Error::NotOwner)), "{r:?}");
+    }
+
+    let mut other_commits = || {
+        if let Some((opener, held)) = other_opening.take() {
+            let _ = finish_opener(opener, &held);
+        }
+        acknowledged(&other, &key, EPOCH, "during");
+    };
+    match lands {
+        Lands::BeforePreparation => other_commits(),
+        Lands::BeforeReservation | Lands::BeforePublication => {
+            let hooks = if lands == Lands::BeforeReservation {
+                &next.shared.prepared_hook
+            } else {
+                &next.shared.fenced_hook
+            };
+            let (opener, held) = held_opener(hooks, &next, &key, EPOCH);
+            other_commits();
+            let _ = finish_opener(opener, &held);
+        }
+        Lands::AfterPublication => {
+            acknowledged(&next, &key, EPOCH, "after");
+            if local == LocalFiles::NeverShipped && other_host == OtherHost::Absent {
+                stored.push("own");
+            }
+            stored.push("after");
+            other_commits();
+        }
+    }
+    stored.push("during");
+    acknowledged(&next, &key, EPOCH, "last");
+    stored.push("last");
+    next.release(&key).unwrap();
+
+    for (host, epoch) in [("next", EPOCH), ("restored", EPOCH + 1)] {
+        let eng = if host == "next" {
+            next.clone()
+        } else {
+            shipping_engine(&dir.join(host), store.clone())
+        };
+        assert!(eng.acquire(&key, epoch).unwrap(), "{host}");
+        let mut s = eng.session();
+        s.set_now(Some(T0)).unwrap();
+        for request in &stored {
+            let r = s.blocking_execute("t", "a", &claim_prog(request)).unwrap();
+            assert!(r.replayed, "{host}: the work of {request} was lost");
+        }
+        eng.release(&key).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn takeovers_keep_acknowledged_work(local: LocalFiles) {
+    let mut lost = vec![];
+    for other_host in [
+        OtherHost::Absent,
+        OtherHost::HasTakenOver,
+        OtherHost::HasStoredBase,
+        OtherHost::HasStoredWork,
+    ] {
+        for lands in [
+            Lands::BeforePreparation,
+            Lands::BeforeReservation,
+            Lands::BeforePublication,
+            Lands::AfterPublication,
+        ] {
+            for interrupted in [false, true] {
+                let r = std::panic::catch_unwind(|| {
+                    takeover_keeps_acknowledged_work(local, other_host, lands, interrupted)
+                });
+                if r.is_err() {
+                    lost.push(format!(
+                        "{other_host:?}, {lands:?}, interrupted before: {interrupted}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(lost.is_empty(), "{local:?} failed:\n{}", lost.join("\n"));
+}
+
+#[test]
+fn a_host_without_local_files_keeps_acknowledged_work() {
+    takeovers_keep_acknowledged_work(LocalFiles::None);
+}
+
+#[test]
+fn a_host_with_a_database_it_never_shipped_keeps_acknowledged_work() {
+    takeovers_keep_acknowledged_work(LocalFiles::NeverShipped);
+}
+
+#[test]
+fn a_host_that_held_the_space_at_this_epoch_keeps_acknowledged_work() {
+    takeovers_keep_acknowledged_work(LocalFiles::ClaimedAtThisEpoch);
+}
+
+#[test]
+fn a_host_that_held_the_space_at_an_older_epoch_keeps_acknowledged_work() {
+    takeovers_keep_acknowledged_work(LocalFiles::ClaimedAtAnOlderEpoch);
+}
+
+struct FailingUploads {
+    inner: DirLogStore,
+    failing: AtomicBool,
+}
+
+impl LogStore for FailingUploads {
+    fn put_if_absent(&self, key: &str, body: &[u8]) -> Result<bool, String> {
+        if self.failing.load(Ordering::SeqCst) {
+            return Err("the store is unreachable".into());
+        }
+        self.inner.put_if_absent(key, body)
+    }
+
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        self.inner.get(key)
+    }
+
+    fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
+        self.inner.list(prefix)
+    }
+}
+
+#[test]
+fn work_not_yet_stored_survives_a_restart_at_the_same_epoch() {
+    for (name, from_an_older_version, stored_work) in [
+        ("restart", false, true),
+        ("restart-upgraded", true, true),
+        ("restart-upgraded-base-only", true, false),
+    ] {
+        let dir = scratch(name);
+        let key = SpaceKey::new("t", "a");
+        let store = Arc::new(FailingUploads {
+            inner: DirLogStore::new(dir.join("store")),
+            failing: AtomicBool::new(false),
+        });
+        let engine = || {
+            let mut shipping = Shipping::new(store.clone(), "handoff", Ownership::Granted);
+            shipping.interval = Duration::from_millis(2);
+            shipping.durable_wait = Duration::from_millis(50);
+            let mut cfg = Config::new(dir.join("db"));
+            cfg.shipping = Some(shipping);
+            TursoExecutor::open(cfg).unwrap()
+        };
+        let flush = |eng: &TursoExecutor| {
+            let deadline = Instant::now() + WAIT;
+            while let Err(e) = eng.shipper(&key).unwrap().flush() {
+                assert!(Instant::now() < deadline, "{name}: not stored: {e:?}");
+            }
+        };
+        let eng = engine();
+        open_or_create(&eng, &key, 1).unwrap();
+        flush(&eng);
+        let _ = eng.release(&key);
+        assert!(eng.acquire(&key, 1).unwrap());
+        flush(&eng);
+        let mut s = eng.session();
+        s.set_now(Some(T0)).unwrap();
+        if stored_work {
+            s.blocking_execute("t", "a", &claim_prog("stored")).unwrap();
+            flush(&eng);
+        }
+        store.failing.store(true, Ordering::SeqCst);
+        s.blocking_execute("t", "a", &claim_prog("local")).unwrap();
+        eng.crash();
+        store.failing.store(false, Ordering::SeqCst);
+        if from_an_older_version {
+            let space = dir
+                .join("db")
+                .join(crate::ship::hex("t"))
+                .join(crate::ship::hex("a"));
+            std::fs::remove_file(space.join("space.db.owner")).unwrap();
+        }
+
+        let eng = engine();
+        assert!(eng.acquire(&key, 1).unwrap());
+        let mut s = eng.session();
+        s.set_now(Some(T0)).unwrap();
+        let r = s.blocking_execute("t", "a", &claim_prog("local")).unwrap();
+        assert!(r.replayed, "{name}: the local work was lost");
+        flush(&eng);
+        eng.release(&key).unwrap();
+        assert_restores(
+            &dir,
+            Arc::new(DirLogStore::new(dir.join("store"))),
+            &key,
+            2,
+            "local",
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

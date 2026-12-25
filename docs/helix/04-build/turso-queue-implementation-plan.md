@@ -680,7 +680,8 @@ DUR-4 (SIGKILL) is not covered yet.
   single-engine mode with no control plane: every space at one epoch, taken over at its first
   request.
 - **A reopen at the same epoch keeps the local files** and ships a fresh base, because the local log
-  may hold commits the S3 log never got.
+  may hold commits the S3 log never got. If another host stored work the local files lack, the reopen
+  restores from the S3 log instead (ADR-027 §10).
 - **`Durable` waits outside the space lock**, so transitions keep committing while a claim waits.
 - **MinIO honours `If-None-Match: *`** (tested). Real S3 is not tested.
 

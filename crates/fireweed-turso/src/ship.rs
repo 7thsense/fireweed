@@ -633,6 +633,7 @@ struct ShipState {
 pub struct SpaceShipper {
     cfg: Shipping,
     epoch: u64,
+    opener: u64,
     log_prefix: String,
     img_prefix: String,
     db_path: PathBuf,
@@ -715,12 +716,71 @@ fn write_synced(path: &Path, bytes: &[u8]) -> DpResult<()> {
     Ok(())
 }
 
-fn unclaimed_marker(db_path: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.unclaimed", db_path.display()))
+fn image_nonce(opener: u64, generation: u64) -> u64 {
+    let mut b = [0; 16];
+    b[..8].copy_from_slice(&opener.to_le_bytes());
+    b[8..].copy_from_slice(&generation.to_le_bytes());
+    page_hash(&b)
 }
 
-fn owner_record(db_path: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.owner", db_path.display()))
+const MAX_OPENERS: usize = 64;
+
+#[derive(Default)]
+struct LocalRecord {
+    seen: u64,
+    openers: Vec<u64>,
+}
+
+impl LocalRecord {
+    fn path(db_path: &Path) -> PathBuf {
+        PathBuf::from(format!("{}.owner", db_path.display()))
+    }
+
+    fn read(db_path: &Path) -> DpResult<Self> {
+        let Some(b) = read_if_exists(&Self::path(db_path))? else {
+            return Ok(Self::default());
+        };
+        let (words, rest) = b.as_chunks::<8>();
+        let mut words = words.iter().map(|w| u64::from_le_bytes(*w));
+        Ok(match (words.next(), rest) {
+            (Some(seen), []) => Self {
+                seen,
+                openers: words.collect(),
+            },
+            _ => Self::default(),
+        })
+    }
+
+    fn write(&self, db_path: &Path) -> DpResult<()> {
+        let bytes: Vec<u8> = std::iter::once(&self.seen)
+            .chain(&self.openers)
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        replace_synced(&Self::path(db_path), &bytes)
+    }
+
+    fn opener_of(&self, o: &Obj) -> Option<u64> {
+        self.openers.iter().copied().find(|id| match o.kind {
+            Kind::Takeover => o.payload == id.to_le_bytes(),
+            _ => o.start == image_nonce(*id, o.generation),
+        })
+    }
+}
+
+struct Restored {
+    image: Vec<u8>,
+    log: Vec<u8>,
+    generation: u64,
+    since_base: u64,
+}
+
+impl Restored {
+    fn is_held_by(&self, db_path: &Path, log_path: &Path) -> DpResult<bool> {
+        if self.log.is_empty() {
+            return Ok(read_if_exists(db_path)?.as_ref() == Some(&self.image));
+        }
+        Ok(read_if_exists(log_path)?.is_some_and(|local| local.starts_with(&self.log)))
+    }
 }
 
 fn read_if_exists(path: &Path) -> DpResult<Option<Vec<u8>>> {
@@ -787,6 +847,7 @@ pub(crate) struct PreparedShipper {
     db_path: PathBuf,
     log_path: PathBuf,
     st: ShipState,
+    openers: Vec<u64>,
     pool: Arc<Pool>,
     needs_base: bool,
     took_over: bool,
@@ -795,15 +856,23 @@ pub(crate) struct PreparedShipper {
 impl PreparedShipper {
     pub(crate) fn take_over(self) -> DpResult<Option<Opened>> {
         let mut st = self.st;
+        let opener = nonce();
+        let mut openers = self.openers;
+        openers.insert(0, opener);
+        openers.truncate(MAX_OPENERS);
+        LocalRecord {
+            seen: st.next_seq,
+            openers,
+        }
+        .write(&self.db_path)?;
         let takeover = Obj {
             kind: Kind::Takeover,
             epoch: self.epoch,
             generation: st.generation,
             start: 0,
-            payload: nonce().to_le_bytes().to_vec(),
-        };
-        replace_synced(&owner_record(&self.db_path), &takeover.payload)?;
-        let takeover = takeover.encode();
+            payload: opener.to_le_bytes().to_vec(),
+        }
+        .encode();
         let key = format!("{}{:020}", self.log_prefix, st.next_seq);
         if !self
             .cfg
@@ -814,18 +883,12 @@ impl PreparedShipper {
         {
             return Ok(None);
         }
-        let unclaimed = unclaimed_marker(&self.db_path);
-        if unclaimed.exists() {
-            let parent = self.db_path.parent();
-            std::fs::remove_file(unclaimed)
-                .and_then(|()| sync_dir(parent.expect("the database path has a parent")))
-                .map_err(io_err)?;
-        }
         st.next_seq += 1;
         Ok(Some(Opened {
             shipper: Arc::new(SpaceShipper {
                 cfg: self.cfg,
                 epoch: self.epoch,
+                opener,
                 log_prefix: self.log_prefix,
                 img_prefix: self.img_prefix,
                 db_path: self.db_path,
@@ -853,7 +916,6 @@ impl SpaceShipper {
         let img_prefix = format!("{}img/", space_prefix(cfg, key));
         let log_path = PathBuf::from(format!("{}-log", db_path.display()));
         let marker = PathBuf::from(format!("{}.restoring", db_path.display()));
-        let unclaimed = unclaimed_marker(db_path);
         let fetch_image = |o: &Obj| -> DpResult<Vec<u8>> {
             let k = image_key(&img_prefix, o.epoch, o.generation, o.start);
             cfg.store
@@ -867,93 +929,65 @@ impl SpaceShipper {
             None => 0,
         };
         let mut tail = vec![];
-        let mut base = None;
         let mut newest_epoch = 0;
         for k in keys.iter().rev() {
             let o = get_obj(cfg, k)?;
             newest_epoch = newest_epoch.max(o.epoch);
-            if matches!(o.kind, Kind::Base | Kind::BaseRef) {
-                base = Some(o);
+            let is_base = matches!(o.kind, Kind::Base | Kind::BaseRef);
+            tail.push((seq_of(k)?, o));
+            if is_base {
                 break;
             }
-            tail.push(o);
         }
         tail.reverse();
         if newest_epoch > epoch {
             return Err(DataPlaneError::InstanceSuperseded);
         }
-        let has_data = base.is_some() || tail.iter().any(|o| o.kind != Kind::Takeover);
-        let owner = read_if_exists(&owner_record(db_path))?;
-        let is_foreign = |o: &Obj| o.kind == Kind::Takeover && owner.as_ref() != Some(&o.payload);
-        let superseded = || -> DpResult<bool> {
-            let Some(since) = read_if_exists(&unclaimed)? else {
-                return Ok(false);
-            };
-            let Ok(since) = <[u8; 8]>::try_from(since).map(u64::from_le_bytes) else {
-                return Ok(true);
-            };
-            for k in keys.iter().rev() {
-                if seq_of(k)? < since {
-                    break;
-                }
-                if is_foreign(&get_obj(cfg, k)?) {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
+        let has_data = tail.iter().any(|(_, o)| o.kind != Kind::Takeover);
+        let has_local = db_path.exists() && !marker.exists();
+        let mut record = if has_local {
+            LocalRecord::read(db_path)?
+        } else {
+            LocalRecord::default()
         };
-        let restore = has_data
-            && (!db_path.exists() || marker.exists() || newest_epoch < epoch || superseded()?);
+        let mut writers = vec![];
+        let mut writer = None;
+        let mut unseen = false;
+        for (seq, o) in &tail {
+            if matches!(o.kind, Kind::Takeover | Kind::Base | Kind::BaseRef) {
+                writer = record.opener_of(o);
+                writers.extend(writer);
+            }
+            unseen |= o.kind != Kind::Takeover && *seq >= record.seen && writer.is_none();
+        }
+        let same_epoch = has_local && newest_epoch == epoch;
+        let restored = if !has_data || (same_epoch && !unseen) {
+            None
+        } else {
+            let restored = Self::assemble(&tail, fetch_image)?;
+            let held = same_epoch && restored.is_held_by(db_path, &log_path)?;
+            (!held).then_some(restored)
+        };
+        let took_over = restored.is_some() && newest_epoch < epoch;
         let parent = db_path.parent().expect("the database path has a parent");
         let mut st = ShipState {
             next_seq,
             ..Default::default()
         };
-        let needs_base = if restore {
-            let base =
-                base.ok_or_else(|| DataPlaneError::Internal("the space's log has no base".into()))?;
-            let (mut image, mut log) = if base.kind == Kind::BaseRef {
-                (fetch_image(&base)?, base.payload.clone())
-            } else {
-                (base.payload.clone(), vec![])
+        let needs_base = if let Some(restored) = restored {
+            let Restored {
+                image,
+                log,
+                generation,
+                since_base,
+            } = restored;
+            record = LocalRecord {
+                seen: next_seq,
+                openers: vec![],
             };
-            let mut generation = base.generation;
-            let mut since_base = 0u64;
-            for o in &tail {
-                match o.kind {
-                    Kind::Delta | Kind::DeltaRef => {
-                        if o.kind == Kind::DeltaRef {
-                            let d = fetch_image(o)?;
-                            apply_delta(&mut image, &d)?;
-                            since_base += d.len() as u64;
-                            log = o.payload.clone();
-                        } else {
-                            apply_delta(&mut image, &o.payload)?;
-                            since_base += o.payload.len() as u64;
-                            log.clear();
-                        }
-                        generation = o.generation;
-                    }
-                    Kind::Frames => {
-                        if o.generation != generation || o.start != log.len() as u64 {
-                            return Err(DataPlaneError::Internal(format!(
-                                "the space's log is not contiguous: generation {} offset {} after {} bytes of generation {}",
-                                o.generation,
-                                o.start,
-                                log.len(),
-                                generation
-                            )));
-                        }
-                        log.extend_from_slice(&o.payload);
-                    }
-                    _ => {}
-                }
-            }
-            for m in [&marker, &unclaimed] {
-                std::fs::File::create(m)
-                    .and_then(|f| f.sync_all())
-                    .map_err(io_err)?;
-            }
+            std::fs::File::create(&marker)
+                .and_then(|f| f.sync_all())
+                .map_err(io_err)?;
             #[cfg(test)]
             fail_restore_sync(RestoreFault::MarkerSync).map_err(io_err)?;
             sync_dir(parent).map_err(io_err)?;
@@ -972,6 +1006,7 @@ impl SpaceShipper {
             #[cfg(test)]
             fail_restore_sync(RestoreFault::DirSyncAfterWrite).map_err(io_err)?;
             sync_dir(parent).map_err(io_err)?;
+            record.write(db_path)?;
             #[cfg(test)]
             if take_restore_fault(RestoreFault::MarkerUnlink) {
                 std::fs::remove_file(&marker).unwrap();
@@ -986,18 +1021,15 @@ impl SpaceShipper {
             false
         } else {
             remove_staged(db_path);
-            if db_path.exists() {
-                let since = if !has_data && tail.last().is_some_and(is_foreign) {
-                    0
-                } else {
-                    next_seq
-                };
-                replace_synced(&unclaimed, &since.to_le_bytes())?;
+            writers.append(&mut record.openers);
+            for id in writers {
+                if !record.openers.contains(&id) {
+                    record.openers.push(id);
+                }
             }
             st.generation = tail
                 .iter()
-                .map(|o| o.generation)
-                .chain(base.map(|b| b.generation))
+                .map(|(_, o)| o.generation)
                 .max()
                 .map_or(0, |g| g + 1);
             true
@@ -1015,9 +1047,64 @@ impl SpaceShipper {
             db_path: db_path.to_owned(),
             log_path,
             st,
+            openers: record.openers,
             pool: uploader.pool.clone(),
             needs_base,
-            took_over: restore && newest_epoch < epoch,
+            took_over,
+        })
+    }
+
+    fn assemble(
+        tail: &[(u64, Obj)],
+        fetch_image: impl Fn(&Obj) -> DpResult<Vec<u8>>,
+    ) -> DpResult<Restored> {
+        let base = tail
+            .first()
+            .map(|(_, o)| o)
+            .filter(|o| matches!(o.kind, Kind::Base | Kind::BaseRef))
+            .ok_or_else(|| DataPlaneError::Internal("the space's log has no base".into()))?;
+        let (mut image, mut log) = if base.kind == Kind::BaseRef {
+            (fetch_image(base)?, base.payload.clone())
+        } else {
+            (base.payload.clone(), vec![])
+        };
+        let mut generation = base.generation;
+        let mut since_base = 0u64;
+        for (_, o) in &tail[1..] {
+            match o.kind {
+                Kind::Delta | Kind::DeltaRef => {
+                    if o.kind == Kind::DeltaRef {
+                        let d = fetch_image(o)?;
+                        apply_delta(&mut image, &d)?;
+                        since_base += d.len() as u64;
+                        log = o.payload.clone();
+                    } else {
+                        apply_delta(&mut image, &o.payload)?;
+                        since_base += o.payload.len() as u64;
+                        log.clear();
+                    }
+                    generation = o.generation;
+                }
+                Kind::Frames => {
+                    if o.generation != generation || o.start != log.len() as u64 {
+                        return Err(DataPlaneError::Internal(format!(
+                            "the space's log is not contiguous: generation {} offset {} after {} bytes of generation {}",
+                            o.generation,
+                            o.start,
+                            log.len(),
+                            generation
+                        )));
+                    }
+                    log.extend_from_slice(&o.payload);
+                }
+                _ => {}
+            }
+        }
+        Ok(Restored {
+            image,
+            log,
+            generation,
+            since_base,
         })
     }
 
@@ -1228,7 +1315,7 @@ impl SpaceShipper {
         st.read_off = 0;
         st.imaging = true;
         let generation = st.generation;
-        let nonce = nonce();
+        let nonce = image_nonce(self.opener, generation);
         let n = self.enqueue(
             &mut st,
             Work::Image {
