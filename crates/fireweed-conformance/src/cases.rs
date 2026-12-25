@@ -4760,6 +4760,70 @@ pub fn retire_never_takes_the_audience_of_work_still_open<E: Harness>(e: &E) {
     assert_eq!(retire_counts(&mut c, &sp, "a"), [0, 0, 0, 0, 0]);
 }
 
+pub fn retire_never_takes_the_audience_a_new_item_was_based_on<E: Harness>(e: &E) {
+    let mut c = e.connect();
+    let sp = space("retire-reopen");
+    let s: Schema = from_yaml(RETIRE_SCHEMA).unwrap();
+    c.apply_schema(TENANT, &sp, &s, None).unwrap();
+    let mut worker = e.connect();
+    let space = sp.clone();
+    let work = std::thread::spawn(move || {
+        let c = &mut worker;
+        for i in 0..200 {
+            run(
+                c,
+                &space,
+                &format!(
+                    "request_id: row{i}\ndurability: fire_and_forget\nstatements:\n  - insert: {{into: audience, rows: [{{campaign: a, email: m{i}}}]}}\n"
+                ),
+            );
+            let look = format!(
+                "  - select: {{from: audience, where: {{and: [{{eq: [campaign, a]}}, {{eq: [email, m{i}]}}]}}, fields: [email], limit: 1}}\n"
+            );
+            let page = "  - page: {from: audience, where: {eq: [campaign, a]}, fields: [email], order_by: [{field: email}], limit: 1000}\n";
+            let paged = i % 2 == 1;
+            let r = run(
+                c,
+                &space,
+                &format!(
+                    "request_id: reopen{i}\ndurability: fire_and_forget\nstatements:\n{}{}  - insert: {{into: jobs, rows: [{{key: j{i}, campaign: a}}]}}\n",
+                    if paged { page } else { &look },
+                    "  - select: {from: notes, where: {eq: [campaign, a]}, fields: [name], limit: 1}\n".repeat(i % 8),
+                ),
+            );
+            let email = json!(format!("m{i}"));
+            let found = if paged {
+                page_of(&r, 0).0.iter().any(|r| r["email"] == email)
+            } else {
+                !rows(&r, 0).is_empty()
+            };
+            if found {
+                let now = run(c, &space, &format!("statements:\n{look}"));
+                assert_eq!(rows(&now, 0).len(), 1, "round {i}: the job is pending");
+            }
+            finish(c, &space, "jobs", "a", "complete");
+        }
+    });
+    let mut pause = 0;
+    while !work.is_finished() {
+        pause = (pause + 1) % 5;
+        std::thread::sleep(std::time::Duration::from_millis(pause));
+        match c.retire(TENANT, &sp, "campaign", &json!("a"), 100) {
+            Ok(_) | Err(Error::Unfinished { .. } | Error::Contention) => {}
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    if let Err(p) = work.join() {
+        std::panic::resume_unwind(p);
+    }
+    while c
+        .retire(TENANT, &sp, "campaign", &json!("a"), 100)
+        .unwrap()
+        .more
+    {}
+    assert_eq!(retire_counts(&mut c, &sp, "a"), [0, 0, 0, 0, 0]);
+}
+
 const AUDIENCE_SCHEMA: &str = r#"
 version: 1
 queues:

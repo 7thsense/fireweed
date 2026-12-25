@@ -27,6 +27,8 @@ const RETRIES: usize = 5;
 
 const SCHEMA_LOCK_TIMEOUT_MS: u64 = 4_000;
 
+const RETIRE_LOCK_TIMEOUT_MS: u64 = 500;
+
 fn db(e: tokio_postgres::Error) -> Error {
     db_with_scope(
         e,
@@ -392,7 +394,10 @@ async fn execute_inner(
         None => SyncCommit::Leave,
     };
     for _attempt in 0..RETRIES {
-        let settings = setup(sync, clock)?;
+        let mut settings = setup(sync, clock)?;
+        if writes(p) {
+            settings.push_str(&share_with_retire(tenant, space));
+        }
         let tx = begin(c, reads_a_page(p)).await?;
         match program(
             &tx,
@@ -523,7 +528,10 @@ async fn execute_batch_inner(
         } else {
             SyncCommit::Leave
         };
-        let settings = setup(sync, clock)?;
+        let mut settings = setup(sync, clock)?;
+        if pending.iter().any(|&i| writes(&programs[i])) {
+            settings.push_str(&share_with_retire(tenant, space));
+        }
         let paged = pending.iter().any(|&i| reads_a_page(&programs[i]));
         let tx = begin(c, paged).await?;
         let sp = match load_in_tx(&tx, tenant, space, &settings).await {
@@ -628,7 +636,7 @@ const FORCE_SYNC_ON: &str = concat!(
 );
 
 fn achieved_durability(p: &Program) -> Option<Durability> {
-    if p.request_id.is_none() && !p.statements.iter().any(fireweed_dsl::Statement::writes) {
+    if p.request_id.is_none() && !writes(p) {
         return match p.durability {
             Some(Durability::Durable) => Some(Durability::Durable),
             _ => None,
@@ -657,6 +665,24 @@ fn setup(sync: SyncCommit, clock: Option<&Clock>) -> Result<String> {
         SyncCommit::ForceOn | SyncCommit::Leave => {}
     }
     clock_setting(s, clock)
+}
+
+fn writes(p: &Program) -> bool {
+    p.statements.iter().any(fireweed_dsl::Statement::writes)
+}
+
+fn share_with_retire(tenant: &str, space: &str) -> String {
+    format!(
+        " SELECT pg_catalog.pg_advisory_xact_lock_shared({});",
+        retire_lock_key(tenant, space)
+    )
+}
+
+fn retire_lock_key(tenant: &str, space: &str) -> i64 {
+    let bytes = ["fireweed retire", tenant, space].join("\0");
+    bytes.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    }) as i64
 }
 
 fn clock_setting(mut settings: String, clock: Option<&Clock>) -> Result<String> {
@@ -1039,6 +1065,11 @@ async fn retire_in(
     for st in &deletes {
         progress.record(st, run::statement(tx, &sp, st).await?)?;
     }
+    if progress.written.is_empty() {
+        return Ok(progress);
+    }
+    let lock_key = retire_lock_key(tenant, space);
+    run::hold_off_writers(tx, &sp, lock_key, &checks, &progress.written).await?;
     run::refuse_unfinished(tx, &sp, &checks).await?;
     run::bump_revision(tx, &sp.schema_name, &progress.written).await?;
     tx.batch_execute(FORCE_SYNC_ON).await?;

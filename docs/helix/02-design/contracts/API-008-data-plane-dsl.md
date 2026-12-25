@@ -1106,7 +1106,13 @@ retention. The caller invokes it when it closes the run.
   program, in the same or another queue of the type, therefore keeps the run
   unfinished throughout. A program that commits an item while a call runs
   either makes the call fail with `Unfinished` and remove nothing, or takes
-  effect after it: its item and the rows it inserted are kept.
+  effect after it: its item and the rows it inserted are kept. A program that
+  takes effect after it also reads after it, so no item is committed on the
+  strength of a row the call removed. On PostgreSQL a call that has rows to
+  remove therefore holds off the writing programs of the space during its last
+  check and its commit. It waits at most 500 ms for those already running, then
+  starts over, and fails with `Error::Contention` after five tries. Read-only
+  programs never wait for it.
 - **Bounded steps.** One call is one transaction. It checks every queue again
   and deletes at most `batch` rows (1 to 10,000) from each object of the type.
   It returns `Retired { deleted, more }`; the caller repeats the same call

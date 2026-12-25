@@ -707,6 +707,41 @@ pub(crate) async fn refuse_unfinished(
     }
 }
 
+pub(crate) async fn hold_off_writers(
+    tx: &Transaction<'_>,
+    sp: &Space,
+    lock_key: i64,
+    checks: &[RStatement],
+    written: &std::collections::BTreeSet<String>,
+) -> std::result::Result<(), Attempt> {
+    let lock = format!(
+        "SET LOCAL lock_timeout = '{}ms'; SELECT pg_catalog.pg_advisory_xact_lock({lock_key})",
+        crate::RETIRE_LOCK_TIMEOUT_MS,
+    );
+    if let Err(e) = tx.batch_execute(&lock).await {
+        return Err(match e.code() {
+            Some(c) if c.code() == "55P03" => Attempt::Retry {
+                #[cfg(feature = "telemetry")]
+                detail: None,
+            },
+            _ => e.into(),
+        });
+    }
+    let same = format!(
+        "UPDATE \"{}\".fw_revision SET n = n WHERE obj = $1",
+        sp.schema_name
+    );
+    for st in checks {
+        if let RStatement::Select(s) = st
+            && !written.contains(s.obj.name())
+        {
+            tx.execute_typed(same.as_str(), &[(&s.obj.name(), Type::TEXT)])
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn bump_revision(
     tx: &Transaction<'_>,
     schema_name: &str,

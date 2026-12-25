@@ -258,6 +258,7 @@ macro_rules! suite {
             retire_refuses_unfinished_work_and_unknown_types,
             retire_moves_only_the_revision_of_what_it_removed,
             retire_never_takes_the_audience_of_work_still_open,
+            retire_never_takes_the_audience_a_new_item_was_based_on,
             priority_desc_and_eligible_at,
             fenced_renew_updates_only_under_a_live_lease,
             renew_patches_fenced_and_version_checked,
