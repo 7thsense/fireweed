@@ -175,7 +175,7 @@ pub fn catalog() -> String {
     format!(
         "{CATALOG}DO $do$ BEGIN
   EXECUTE (SELECT pg_catalog.format('CREATE OR REPLACE FUNCTION fireweed.catalog_revision() RETURNS bigint LANGUAGE sql IMMUTABLE AS %L',
-      'SELECT {CATALOG_REVISION}::bigint /* json_set ' || {JSON_SET_DIGEST} || ' */')
+      'SELECT revision FROM (VALUES ({CATALOG_REVISION}::bigint, ''' || {JSON_SET_DIGEST} || ''')) c (revision, json_set)')
     FROM pg_catalog.pg_proc s
     WHERE s.oid = 'fireweed.json_set(jsonb,text[],jsonb)'::pg_catalog.regprocedure);
 END $do$;
