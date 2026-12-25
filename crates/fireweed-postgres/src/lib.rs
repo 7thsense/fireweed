@@ -302,6 +302,7 @@ pub struct RevisionUpgrade {
     pub spaces: u64,
     /// Counters that were missing and got created: at 0, or, for a space-wide counter carried from before, at its old value.
     pub created: u64,
+    pub removed: u64,
 }
 
 /// Gives every existing space the per-object revision counters a `page` reads, and the runtime roles the access they need.
@@ -396,6 +397,16 @@ pub async fn upgrade_revision(c: &mut Client, runtime_roles: &[&str]) -> Result<
                 Some(sql) => tx.execute(sql.as_str(), &[]).await.map_err(db)?,
                 None => 0,
             };
+        if !stored.queues.is_empty() {
+            let queues: Vec<&String> = stored.queues.keys().collect();
+            out.removed += tx
+                .execute(
+                    format!("DELETE FROM \"{schema}\".fw_revision WHERE obj = ANY($1)").as_str(),
+                    &[&queues],
+                )
+                .await
+                .map_err(db)?;
+        }
         if !grantees.is_empty() {
             tx.batch_execute(&format!(
                 "GRANT SELECT, UPDATE ON \"{schema}\".fw_revision TO {grantees}"
@@ -997,8 +1008,6 @@ fn settle_attempt(a: Attempt, _operation: &'static str, _next_attempt: usize) ->
     }
 }
 
-/// Writes back time-driven state and deletes what retention has expired, at most
-/// `batch` rows per object (API-008 §Time). Rows other transactions hold are skipped.
 pub async fn sweep(c: &mut Client, tenant: &str, space: &str, batch: u32) -> Result<Swept> {
     sweep_with_clock(c, tenant, space, batch, None).await
 }
@@ -1011,6 +1020,7 @@ async fn sweep_with_clock(
     clock: Option<&Clock>,
 ) -> Result<Swept> {
     check::space_ids(tenant, space)?;
+    let batch = batch.min(check::MAX_SWEEP_BATCH);
     let (id, schema) = load(c, tenant, space).await?.ok_or(Error::SpaceNotFound)?;
     let sp = Space {
         id,

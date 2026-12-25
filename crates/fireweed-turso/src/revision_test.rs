@@ -10,7 +10,7 @@ const T0: &str = "2030-01-01T00:00:00Z";
 
 fn schema() -> Schema {
     from_yaml(
-        "version: 1\nrequest_retention: 10m\nqueues:\n  jobs:\n    max_attempts: 2\n    fields:\n      rank: {type: int, index: true}\n",
+        "version: 1\nrequest_retention: 10m\ntables:\n  jobs:\n    key: [key]\n    fields:\n      key: {type: text}\n      rank: {type: int, index: true}\n",
     )
     .unwrap()
 }
@@ -175,7 +175,7 @@ fn an_old_shape_store_carries_its_revision_into_each_object() {
     let dir = scratch("revision-oldshape");
     let two = || -> Schema {
         from_yaml(
-            "version: 1\nrequest_retention: 10m\nqueues:\n  jobs:\n    max_attempts: 2\n    fields:\n      rank: {type: int, index: true}\n  mail:\n    max_attempts: 2\n    fields:\n      rank: {type: int, index: true}\n",
+            "version: 1\nrequest_retention: 10m\ntables:\n  jobs:\n    key: [key]\n    fields:\n      key: {type: text}\n      rank: {type: int, index: true}\n  mail:\n    key: [key]\n    fields:\n      key: {type: text}\n      rank: {type: int, index: true}\n",
         )
         .unwrap()
     };

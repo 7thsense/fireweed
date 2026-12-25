@@ -77,7 +77,7 @@
             <tr><td><code>get_schema(tenant, space) -&gt; Option&lt;Schema&gt;</code></td><td>The stored schema of a space.</td></tr>
             <tr><td><code>execute(tenant, space, &amp;Program) -&gt; Response</code></td><td>Runs a program as one transaction. On PostgreSQL, retries a deadlock up to 5 times, then fails with <code>Contention</code>.</td></tr>
             <tr><td><code>execute_batch(tenant, space, &amp;[Program]) -&gt; Vec&lt;Result&lt;Response&gt;&gt;</code></td><td>Runs up to 64 independent programs in one transaction with one commit, each under its own savepoint. Results come back in order.</td></tr>
-            <tr><td><code>sweep(tenant, space, batch: u32) -&gt; Swept</code></td><td>Writes back lapsed leases and deletes what retention has expired, at most <code>batch</code> rows per object.</td></tr>
+            <tr><td><code>sweep(tenant, space, batch: u32) -&gt; Swept</code></td><td>Writes back lapsed leases and deletes what retention has expired, at most <code>batch</code> rows per object, capped at 10,000 (<code>MAX_SWEEP_BATCH</code>) per call; a larger batch reports the number done so callers can sweep again.</td></tr>
           </tbody>
         </table></div>
         <div class="prose">
