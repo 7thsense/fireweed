@@ -156,19 +156,40 @@ CREATE OR REPLACE FUNCTION fireweed.json_append(j jsonb, p text[], v jsonb, keep
 $$;
 "#;
 
-pub(crate) const INSTALLED_REVISION: &str = "coalesce(
-    pg_catalog.substring((SELECT prosrc FROM pg_catalog.pg_proc
-        WHERE oid = pg_catalog.to_regprocedure('fireweed.json_set(jsonb,text[],jsonb)')),
-      'fireweed-catalog-revision-([0-9]+)')::bigint,
-    pg_catalog.substring((SELECT prosrc FROM pg_catalog.pg_proc
-        WHERE oid = pg_catalog.to_regprocedure('fireweed.catalog_revision()')),
-      '[0-9]+')::bigint,
-    0)";
+const JSON_SET_DIGEST: &str =
+    "pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(s.prosrc, 'UTF8')), 'hex')";
+
+pub(crate) fn installed_revision() -> String {
+    format!(
+        "coalesce((SELECT coalesce(
+    pg_catalog.substring(s.prosrc, 'fireweed-catalog-revision-([0-9]+)')::bigint,
+    CASE WHEN pg_catalog.strpos(r.prosrc, {JSON_SET_DIGEST}) > 0
+      THEN pg_catalog.substring(r.prosrc, '[0-9]+')::bigint END)
+  FROM pg_catalog.pg_proc s LEFT JOIN pg_catalog.pg_proc r
+    ON r.oid = pg_catalog.to_regprocedure('fireweed.catalog_revision()')
+  WHERE s.oid = pg_catalog.to_regprocedure('fireweed.json_set(jsonb,text[],jsonb)')), 0)"
+    )
+}
 
 pub fn catalog() -> String {
     format!(
-        "{CATALOG}CREATE OR REPLACE FUNCTION fireweed.catalog_revision() RETURNS bigint LANGUAGE sql IMMUTABLE AS $$ SELECT {CATALOG_REVISION}::bigint $$;\n"
+        "{CATALOG}DO $do$ BEGIN
+  EXECUTE (SELECT pg_catalog.format('CREATE OR REPLACE FUNCTION fireweed.catalog_revision() RETURNS bigint LANGUAGE sql IMMUTABLE AS %L',
+      'SELECT {CATALOG_REVISION}::bigint /* json_set ' || {JSON_SET_DIGEST} || ' */')
+    FROM pg_catalog.pg_proc s
+    WHERE s.oid = 'fireweed.json_set(jsonb,text[],jsonb)'::pg_catalog.regprocedure);
+END $do$;
+"
     )
+}
+
+pub fn catalog_functions() -> Vec<&'static str> {
+    CATALOG
+        .split("CREATE OR REPLACE FUNCTION fireweed.")
+        .skip(1)
+        .filter_map(|f| f.split('(').next())
+        .chain(["catalog_revision"])
+        .collect()
 }
 
 pub fn schema_name(space_id: i64) -> String {

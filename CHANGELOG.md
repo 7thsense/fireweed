@@ -18,7 +18,9 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
   the catalog of the build where it is missing or older, then restore the counters, in one
   transaction. The result has a new field, `catalog_revision`. A role that may not replace the
   catalog gets `Error::PermissionDenied` with the missing right, and nothing changes. Neither
-  call, nor `apply_schema`, puts an older catalog over a newer one.
+  call, nor `apply_schema`, puts an older catalog over a newer one. The call also grants the
+  runtime roles `EXECUTE` on the catalog's functions, for databases that give `PUBLIC` none.
+  When an older build puts its own catalog back after the upgrade, programs are refused again.
 - `fireweed-dsl`: added `Error::CatalogOutdated { installed, needed }` and
   `Error::PermissionDenied`. Neither is retryable.
 

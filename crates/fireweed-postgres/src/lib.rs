@@ -146,7 +146,7 @@ fn denied(needs: &str, e: tokio_postgres::Error) -> Error {
 
 async fn install_catalog(tx: &Transaction<'_>) -> Result<i64> {
     let installed: i64 = tx
-        .query_one(&format!("SELECT {}", ddl::INSTALLED_REVISION), &[])
+        .query_one(&format!("SELECT {}", ddl::installed_revision()), &[])
         .await
         .map_err(|e| {
             denied(
@@ -169,6 +169,28 @@ async fn install_catalog(tx: &Transaction<'_>) -> Result<i64> {
         )
     })?;
     Ok(ddl::CATALOG_REVISION)
+}
+
+async fn grant_catalog(tx: &Transaction<'_>, grantees: &str) -> Result<()> {
+    let functions: String = tx
+        .query_one(
+            "SELECT string_agg(oid::pg_catalog.regprocedure::text, ', ') FROM pg_catalog.pg_proc \
+             WHERE pronamespace = 'fireweed'::pg_catalog.regnamespace AND proname = ANY($1)",
+            &[&ddl::catalog_functions()],
+        )
+        .await
+        .map_err(db)?
+        .get(0);
+    tx.batch_execute(&format!(
+        "GRANT EXECUTE ON FUNCTION {functions} TO {grantees}"
+    ))
+    .await
+    .map_err(|e| {
+        denied(
+            "granting the runtime roles EXECUTE on the catalog functions needs ownership of them",
+            e,
+        )
+    })
 }
 
 /// Creates a space, or changes its schema (API-008 §Changing a schema).
@@ -294,7 +316,8 @@ pub struct RevisionUpgrade {
 }
 
 /// Installs this build's catalog where it is missing or older, then gives every existing space the
-/// per-object revision counters a `page` reads, and the runtime roles the access they need, in one transaction.
+/// per-object revision counters a `page` reads, and the runtime roles the access they need to the
+/// counters and to the catalog's functions, in one transaction.
 /// Idempotent: run it once, as the owner of the `fireweed` schema, before the new build takes traffic.
 /// Fails with [`Error::PermissionDenied`], changing nothing, when the role may not replace the catalog.
 pub async fn upgrade_revision(c: &mut Client, runtime_roles: &[&str]) -> Result<RevisionUpgrade> {
@@ -336,6 +359,9 @@ pub async fn upgrade_revision(c: &mut Client, runtime_roles: &[&str]) -> Result<
         .map(|r| format!("\"{}\"", r.replace('"', "\"\"")))
         .collect::<Vec<_>>()
         .join(", ");
+    if !grantees.is_empty() {
+        grant_catalog(&tx, &grantees).await?;
+    }
     let mut out = RevisionUpgrade {
         catalog_revision,
         ..RevisionUpgrade::default()
@@ -778,7 +804,7 @@ async fn load_in_tx(
     let select = format!(
         "SELECT s.id, s.schema_doc::text, c.installed FROM (SELECT {} AS installed) c \
          LEFT JOIN fireweed.spaces s ON s.tenant = $1 AND s.space = $2",
-        ddl::INSTALLED_REVISION
+        ddl::installed_revision()
     );
     let (_, r) = match futures::try_join!(
         pg_query!(tx.batch_execute(setup), Load),
@@ -878,7 +904,7 @@ async fn program(
             "SELECT o.space_id, o.schema_doc, o.fingerprint, o.response, o.fresh, o.expired, c.installed \
              FROM (SELECT {} AS installed OFFSET 0) c, \
              LATERAL fireweed.open_space($1, $2, CASE WHEN c.installed >= {} THEN $3 END, $4, $5::timestamptz) o",
-            ddl::INSTALLED_REVISION,
+            ddl::installed_revision(),
             ddl::CATALOG_REVISION
         );
         let open_params: [(&(dyn ToSql + Sync), Type); 5] = [

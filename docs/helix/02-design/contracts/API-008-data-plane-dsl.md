@@ -798,13 +798,17 @@ offset; a `page` with an `offset` is refused by the parser.
   older catalog under the same rights. The result's `catalog_revision` is the
   revision now installed. A role without `CREATE` on the database or
   ownership of the catalog gets `Error::PermissionDenied`, which names the
-  missing right, and nothing changes.
+  missing right, and nothing changes. The call grants each runtime role
+  `EXECUTE` on the catalog's functions, so programs also run in a database
+  that gives `PUBLIC` no default `EXECUTE`. `apply_schema` knows no runtime
+  roles and grants nothing: in such a database, call `upgrade_revision` after
+  an `apply_schema` that installed the catalog.
   A program that meets a catalog older than its build needs is refused with
   `Error::CatalogOutdated { installed, needed }`, reads and writes alike, and
   nothing is stored; `installed` is 0 for a catalog from before revisions were
-  recorded. A build of 0.45.0 or 0.46.0 that runs `apply_schema` after the
+  recorded. A build of 0.46.0 or earlier that runs `apply_schema` after the
   upgrade puts its own catalog back, and the new build refuses programs again
-  until the call is repeated. Call it again after an
+  until the call is repeated or the new build runs `apply_schema`. Call it again after an
   `apply_schema` that adds a space or changes a pre-counter one. For every space it creates the
   `fw_revision` table if it is missing and seeds one counter at 0 for each
   table of the space's stored schema that has none, removes the counter rows

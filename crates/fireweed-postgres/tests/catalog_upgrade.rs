@@ -50,6 +50,25 @@ CREATE OR REPLACE FUNCTION fireweed.json_append(j jsonb, p text[], v jsonb, keep
 $$;
 "#;
 
+const REVISION_0: &str = r#"
+CREATE OR REPLACE FUNCTION fireweed.json_set(j jsonb, p text[], v jsonb) RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE i int;
+BEGIN
+  j := coalesce(j, '{}'::jsonb);
+  FOR i IN 1 .. coalesce(array_length(p, 1), 0) - 1 LOOP
+    IF jsonb_typeof(j #> p[1:i]) IS DISTINCT FROM 'object' THEN
+      j := jsonb_set(j, p[1:i], '{}'::jsonb, true);
+    END IF;
+  END LOOP;
+  RETURN jsonb_set(j, p, v, true);
+END $$;
+CREATE OR REPLACE FUNCTION fireweed.json_append(j jsonb, p text[], v jsonb, keep int) RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$
+  SELECT fireweed.json_set(j, p, CASE WHEN keep IS NULL THEN a
+    ELSE jsonb_path_query_array(a, '$[$from to last]', jsonb_build_object('from', greatest(jsonb_array_length(a) - keep, 0))) END)
+  FROM (SELECT CASE WHEN jsonb_typeof(j #> p) = 'array' THEN j #> p ELSE '[]'::jsonb END || jsonb_build_array(v) AS a) x
+$$;
+"#;
+
 const READ: &str = "statements:\n  - select: {from: work, where: {and: [{eq: [key, a]}, {eq: [{path: /items/1, type: text}, beta]}]}, fields: [body], limit: 1}\n";
 const BODY: &str =
     "statements:\n  - select: {from: work, where: {eq: [key, a]}, fields: [body], limit: 1}\n";
@@ -136,17 +155,18 @@ async fn items(c: &mut Client) -> serde_json::Value {
 }
 
 fn outdated<T: std::fmt::Debug>(r: Result<T>) -> i64 {
+    outdated_at(2, r)
+}
+
+fn outdated_at<T: std::fmt::Debug>(revision: i64, r: Result<T>) -> i64 {
     let e = r.expect_err("an older catalog must be refused");
-    let Error::CatalogOutdated {
-        installed: 2,
-        needed,
-    } = e
-    else {
+    let Error::CatalogOutdated { installed, needed } = e else {
         panic!("{e:?}");
     };
+    assert_eq!(installed, revision);
     let text = e.to_string();
     assert!(
-        text.contains("revision 2")
+        text.contains(&format!("revision {revision}"))
             && text.contains(&needed.to_string())
             && text.contains("upgrade_revision"),
         "{text}"
@@ -287,16 +307,107 @@ async fn an_older_build_that_puts_its_catalog_back_is_noticed() {
 
 #[tokio::test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn a_build_from_before_revisions_that_puts_its_catalog_back_is_noticed() {
+    let (db, mut c) = Db::at_revision_2().await;
+    let needed = upgrade_revision(&mut c, &[])
+        .await
+        .unwrap()
+        .catalog_revision;
+    let set = write(
+        &c,
+        "r1",
+        "update: {target: work, keys: [a], body: [{set: /items/9, value: gamma}]}",
+    )
+    .await;
+
+    c.batch_execute(REVISION_0).await.unwrap();
+    outdated_at(0, run(&mut c, READ).await);
+    outdated_at(0, run(&mut c, &set).await);
+    let batch: Vec<Program> = [READ, &set].map(|p| from_yaml(p).unwrap()).into();
+    outdated_at(0, execute_batch(&mut c, "t", "s", &batch).await);
+
+    let done = upgrade_revision(&mut c, &[]).await.unwrap();
+    assert_eq!(done.catalog_revision, needed);
+    let r = run(&mut c, &set).await.unwrap();
+    assert!(r.status == Status::Committed && !r.replayed, "{r:?}");
+    assert_eq!(items(&mut c).await, json!(["alpha", "beta", "gamma"]));
+
+    c.batch_execute(REVISION_0).await.unwrap();
+    outdated_at(0, run(&mut c, READ).await);
+    let schema: Schema = from_yaml(SCHEMA).unwrap();
+    apply_schema(&mut c, "t", "s", &schema, None).await.unwrap();
+    assert_eq!(items(&mut c).await, json!(["alpha", "beta", "gamma"]));
+    db.drop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn a_runtime_role_runs_body_path_programs_after_the_upgrade_without_public_execute() {
+    let (mut db, mut c) = Db::at_revision_2().await;
+    let role = space("runtime");
+    let schema: String = c
+        .query_one("SELECT 'fws_' || id FROM fireweed.spaces", &[])
+        .await
+        .unwrap()
+        .get(0);
+    c.batch_execute(&format!(
+        "CREATE ROLE \"{role}\" LOGIN; \
+         ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC; \
+         REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA fireweed FROM PUBLIC; \
+         GRANT USAGE ON SCHEMA fireweed, {schema} TO \"{role}\"; \
+         GRANT SELECT ON fireweed.spaces TO \"{role}\"; \
+         GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA fireweed TO \"{role}\"; \
+         GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {schema} TO \"{role}\"; \
+         GRANT USAGE ON ALL SEQUENCES IN SCHEMA {schema} TO \"{role}\""
+    ))
+    .await
+    .unwrap();
+    db.role = Some(role.clone());
+    let mut runtime = connect(db.config.clone().user(&role)).await;
+    outdated(run(&mut runtime, READ).await);
+
+    upgrade_revision(&mut c, &[&role]).await.unwrap();
+    let read = run(&mut runtime, READ).await.unwrap();
+    assert_eq!(
+        read.results[0],
+        json!([{"body": {"items": ["alpha", "beta"]}}])
+    );
+    for (id, patch) in [
+        ("r1", "{set: /items/9, value: gamma}"),
+        ("r2", "{append: /tags, value: new}"),
+        ("r3", "{remove: /items/0}"),
+    ] {
+        let statement = format!("update: {{target: work, keys: [a], body: [{patch}]}}");
+        let program = write(&runtime, id, &statement).await;
+        let r = run(&mut runtime, &program).await.unwrap();
+        assert_eq!(r.status, Status::Committed, "{r:?}");
+    }
+    assert_eq!(
+        run(&mut runtime, BODY).await.unwrap().results[0][0]["body"],
+        json!({"items": ["beta", "gamma"], "tags": ["new"]})
+    );
+    drop(runtime);
+    db.drop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn the_upgrade_call_installs_the_catalog_on_an_empty_database_and_keeps_a_newer_one() {
     let db = Db::create().await;
     let mut c = connect(&db.config).await;
     let first = upgrade_revision(&mut c, &[]).await.unwrap();
-    assert!(first.spaces == 0 && first.catalog_revision > 2, "{first:?}");
+    assert!(
+        first.spaces == 0 && first.created == 0 && first.removed == 0,
+        "{first:?}"
+    );
+    assert!(first.catalog_revision > 2, "{first:?}");
     assert_eq!(run(&mut c, READ).await, Err(Error::SpaceNotFound));
 
-    c.batch_execute(
-        "CREATE OR REPLACE FUNCTION fireweed.catalog_revision() RETURNS bigint LANGUAGE sql IMMUTABLE AS $$ SELECT 1000::bigint $$",
-    )
+    c.batch_execute(&format!(
+        "DO $do$ BEGIN EXECUTE replace(pg_get_functiondef('fireweed.catalog_revision()'::regprocedure), \
+         '{}::bigint', '1000::bigint'); END $do$",
+        first.catalog_revision
+    ))
     .await
     .unwrap();
     let schema: Schema = from_yaml(SCHEMA).unwrap();
