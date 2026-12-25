@@ -292,7 +292,7 @@ impl Obj {
         format!("{} = {}", Self::col_name(c), self.assigned(q, c, e))
     }
 
-    fn assigned(&self, q: &mut Q, c: &Column, e: &Expr) -> String {
+    pub fn assigned(&self, q: &mut Q, c: &Column, e: &Expr) -> String {
         let me = self.col(c);
         match e {
             Expr::Operand(o) => self.operand(q, o),
