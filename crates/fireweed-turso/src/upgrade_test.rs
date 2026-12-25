@@ -139,7 +139,6 @@ fn an_old_layout_space_is_upgraded_on_open() {
     assert!(claim(&s, "c4", 10).is_empty());
 }
 
-/// The indexes of one queue table, current layout names only.
 fn indexes_of(path: &Path, table: &str) -> Vec<String> {
     let mut db = Db::open(
         path,
@@ -162,8 +161,6 @@ fn indexes_of(path: &Path, table: &str) -> Vec<String> {
     v
 }
 
-/// Seeds pending rows straight into SQL — far faster than the queue DSL —
-/// in small transactions, each well under the statement budget.
 fn seed_pending(path: &Path, rows: u64) {
     const T0_MS: i64 = 1_893_456_000_000;
     let mut db = Db::open(
@@ -172,7 +169,6 @@ fn seed_pending(path: &Path, rows: u64) {
         None,
     )
     .unwrap();
-    // Test-only bulk load: an fsync per commit would dominate the runtime.
     db.set_sync(false).unwrap();
     let mut i = 0;
     while i < rows {
@@ -201,8 +197,6 @@ fn seed_pending(path: &Path, rows: u64) {
     }
 }
 
-/// Turns queue tables back into a pre-v0.40.0 layout: the old `claim_at`
-/// column and `_claim`/`_fin` indexes, no current ones.
 fn downgrade_to_old_layout(path: &Path, tables: &[&str]) {
     let mut db = Db::open(
         path,
@@ -211,23 +205,25 @@ fn downgrade_to_old_layout(path: &Path, tables: &[&str]) {
     )
     .unwrap();
     db.set_sync(false).unwrap();
-    db.begin_ddl().unwrap();
-    for t in tables {
-        for s in [
-            format!("DROP INDEX {t}_done"),
-            format!("DROP INDEX {t}_due"),
-            format!("ALTER TABLE {t} ADD COLUMN claim_at INTEGER"),
-            format!("UPDATE {t} SET claim_at = due_at"),
-            format!("CREATE INDEX {t}_claim ON {t} (claim_at, priority, id)"),
-            format!("CREATE INDEX {t}_fin ON {t} (finished_at)"),
-        ] {
-            db.batch(&s).unwrap();
+    db.run_unbounded(|db| {
+        db.begin_ddl()?;
+        for t in tables {
+            for s in [
+                format!("DROP INDEX {t}_done"),
+                format!("DROP INDEX {t}_due"),
+                format!("ALTER TABLE {t} ADD COLUMN claim_at INTEGER"),
+                format!("UPDATE {t} SET claim_at = due_at"),
+                format!("CREATE INDEX {t}_claim ON {t} (claim_at, priority, id)"),
+                format!("CREATE INDEX {t}_fin ON {t} (finished_at)"),
+            ] {
+                db.batch(&s)?;
+            }
         }
-    }
-    db.batch("COMMIT").unwrap();
+        db.batch("COMMIT")
+    })
+    .unwrap();
 }
 
-/// Restores any injected statement timeout when the test ends, even on panic.
 struct RestoreBudget;
 impl Drop for RestoreBudget {
     fn drop(&mut self) {
@@ -235,12 +231,6 @@ impl Drop for RestoreBudget {
     }
 }
 
-/// Reproduces the v0.40.0 defect at small scale: the layout upgrade builds
-/// its indexes under the per-statement timeout, so a big backlog cuts the
-/// `CREATE INDEX` off ("Database is busy") and every later operation on the
-/// space fails. The timeout is injected at millisecond level here, so a
-/// modest backlog reproduces what millions of rows did in production; the
-/// upgrade must run outside that budget and complete.
 #[test]
 fn layout_upgrade_outlives_a_tiny_statement_timeout() {
     let dir = std::env::temp_dir().join(format!(
@@ -257,20 +247,12 @@ fn layout_upgrade_outlives_a_tiny_statement_timeout() {
         s.blocking_apply_schema("t", "s", &schema, None).unwrap();
     }
     let path = space_db(&dir);
-    // A backlog large enough that a single index build takes longer than
-    // the injected budget: without the unbounded upgrade, the per-statement
-    // timeout cuts it off even if the total upgrade time is the only thing
-    // that exceeds the budget.
     seed_pending(&path, 20_000);
     downgrade_to_old_layout(&path, &["q_work"]);
-    // Spaces open lazily on first use; the session must be created before
-    // the injection so the upgrade is what runs under the short budget.
     let s = open(&dir);
     {
         let _restore = RestoreBudget;
         crate::sql::set_injected_statement_timeout(Some(std::time::Duration::from_millis(20)));
-        // First use opens the space: the layout upgrade must outlive the
-        // cutoff-prone budget and the queue must serve normally afterwards.
         assert_eq!(claim(&s, "c1", 3).len(), 3);
     }
     assert_eq!(
@@ -279,9 +261,6 @@ fn layout_upgrade_outlives_a_tiny_statement_timeout() {
     );
 }
 
-/// An interrupted upgrade retries safely on the next open: a queue whose
-/// indexes already landed is skipped, the remaining queue is still built,
-/// and the space serves normally afterwards.
 #[test]
 fn an_interrupted_upgrade_resumes_on_the_next_open() {
     let dir = std::env::temp_dir().join(format!(
@@ -309,8 +288,6 @@ fn an_interrupted_upgrade_resumes_on_the_next_open() {
     }
     let path = space_db(&dir);
     downgrade_to_old_layout(&path, &["q_work", "q_relay"]);
-    // Simulate an interruption half-way through: the first queue's
-    // transaction committed before the process died, the second never ran.
     {
         let mut db = Db::open(
             &path,
@@ -338,8 +315,6 @@ fn an_interrupted_upgrade_resumes_on_the_next_open() {
             "q_relay_state"
         ]
     );
-    // The next open finishes the job on first use and leaves the completed
-    // queue alone.
     let s = open(&dir);
     assert_eq!(claim_from(&s, "relay", "c1", 5), ["r1"]);
     assert_eq!(claim(&s, "c2", 5), ["w1"]);

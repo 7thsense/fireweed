@@ -16,8 +16,6 @@ use crate::ship::{DirLogStore, LogStore, Ownership, Shipping};
 use crate::{Config, SpaceKey, TursoExecutor};
 
 const T0: &str = "2030-01-01T00:00:00Z";
-/// Every channel wait in these tests gives up after this, so a deadlock
-/// fails the test rather than hanging the suite.
 const WAIT: Duration = Duration::from_secs(30);
 
 fn scratch(name: &str) -> std::path::PathBuf {
@@ -40,8 +38,6 @@ fn claim_prog(id: &str) -> Program {
     .unwrap()
 }
 
-/// Waits on a channel end, failing the test rather than hanging on a
-/// deadlock.
 fn recv<T>(rx: &mpsc::Receiver<T>) -> T {
     recv_for(rx, WAIT)
 }
@@ -51,8 +47,6 @@ fn recv_for<T>(rx: &mpsc::Receiver<T>, wait: Duration) -> T {
         .unwrap_or_else(|e| panic!("test deadlocked or ran too long: {e}"))
 }
 
-/// Sends `work`'s result back over a channel so the test can wait for it
-/// with a bound instead of joining forever.
 fn spawn_result<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> (std::thread::JoinHandle<()>, mpsc::Receiver<T>) {
@@ -63,10 +57,6 @@ fn spawn_result<T: Send + 'static>(
     (h, rx)
 }
 
-/// A hook that tells the test it has started running inside an open, then
-/// blocks there until the test lets it go. Each channel end sits behind its
-/// own mutex so the closure is `Send + Sync`. The test waits on `inside`
-/// and signals through `go`.
 struct HoldingOpen {
     hook: Arc<dyn Fn() + Send + Sync>,
     inside: mpsc::Receiver<()>,
@@ -92,15 +82,12 @@ fn holding_open() -> HoldingOpen {
     }
 }
 
-/// (a) A slow open of space A does not delay a request on open space B.
 #[test]
 fn a_slow_open_does_not_delay_another_space() {
     let dir = scratch("no-delay");
     let eng = TursoExecutor::open(Config::new(&dir)).unwrap();
     let a = SpaceKey::new("t", "a");
     let b = SpaceKey::new("t", "b");
-    // Both spaces exist; A was released, so its next open goes through the
-    // hook, while B stays open and served.
     let mut s = eng.session();
     s.set_now(Some(T0)).unwrap();
     s.blocking_apply_schema("t", "b", &schema(), None).unwrap();
@@ -124,10 +111,8 @@ fn a_slow_open_does_not_delay_another_space() {
         flag.store(true, Ordering::SeqCst);
         r.is_ok()
     });
-    // The opener has reached the hook and cannot finish until signalled.
     recv(&held.inside);
 
-    // A request on B must be served while A's open is provably unfinished.
     let eng3 = eng.clone();
     let (request, request_rx) = spawn_result(move || {
         let mut s = eng3.session();
@@ -148,7 +133,6 @@ fn a_slow_open_does_not_delay_another_space() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// (b) A release of A during its open leaves A unpublished.
 #[test]
 fn a_release_during_the_open_leaves_the_space_unpublished() {
     let db_dir = scratch("revoke-db");
@@ -160,8 +144,6 @@ fn a_release_during_the_open_leaves_the_space_unpublished() {
     cfg.shipping = Some(sh);
     let eng = TursoExecutor::open(cfg).unwrap();
     let a = SpaceKey::new("t", "a");
-    // The grant exists; the space does not, so the next open is this
-    // engine's first look at it and goes through the hook.
     assert!(!eng.acquire(&a, 1).unwrap());
     assert!(eng.open_spaces().is_empty());
 
@@ -179,10 +161,6 @@ fn a_release_during_the_open_leaves_the_space_unpublished() {
             s.set_now(Some(T0)).unwrap();
             s.blocking_apply_schema("t", "a", &schema(), None)
         });
-        // The opener is inside the open and cannot proceed until signalled,
-        // so the release below runs strictly during it -- and must not wait.
-        // Spawn it with a bounded wait: on the old engine-wide lock a release
-        // waits for the held open and must fail this test instead of hanging.
         recv(&held.inside);
         let eng3 = eng.clone();
         let a3 = a.clone();
@@ -203,7 +181,6 @@ fn a_release_during_the_open_leaves_the_space_unpublished() {
         eng.open_spaces().is_empty(),
         "the revoked space was published anyway"
     );
-    // Later requests still refuse it: the grant is gone.
     let mut s = eng.session();
     s.set_now(Some(T0)).unwrap();
     let r = s.blocking_execute("t", "a", &claim_prog("c2"));
@@ -212,8 +189,6 @@ fn a_release_during_the_open_leaves_the_space_unpublished() {
     let _ = std::fs::remove_dir_all(&store_dir);
 }
 
-/// A log store that holds image uploads until released, so an old stale
-/// opener's base cannot race the assertion that only its takeover remains.
 struct ImageGate {
     inner: DirLogStore,
     gate: Arc<(Mutex<bool>, Condvar)>,
@@ -288,9 +263,6 @@ fn log_prefix(prefix: &str, key: &SpaceKey) -> String {
     )
 }
 
-/// A release during a new space's open leaves nothing in the log: no
-/// takeover record and no base queued, so the next owner on another host
-/// is not left with a takeover-only log that cannot be restored.
 #[test]
 fn a_stale_open_leaves_no_takeover_or_base_for_the_next_owner() {
     let db_dir = scratch("stale-db");
@@ -341,8 +313,6 @@ fn a_stale_open_leaves_no_takeover_or_base_for_the_next_owner() {
         gate.inner.list(&prefix).unwrap()
     );
 
-    // A new owner on another host sees an empty log: the space does not
-    // exist yet, rather than failing to restore a takeover with no base.
     let mut sh2 = Shipping::new(gate.clone(), "stale", Ownership::Granted);
     sh2.interval = Duration::from_millis(2);
     let mut cfg2 = Config::new(&new_dir);
@@ -359,9 +329,6 @@ fn a_stale_open_leaves_no_takeover_or_base_for_the_next_owner() {
     let _ = std::fs::remove_dir_all(&new_dir);
 }
 
-/// A failed opener must not remove the open guard while another opener
-/// shares or waits on it: a third caller must wait for that retry and use
-/// its result, not get a fresh guard and fail with SpaceBusy on the file lock.
 #[test]
 fn a_failed_open_keeps_the_open_guard_for_another_opener() {
     let db_dir = scratch("guard-db");
@@ -408,8 +375,6 @@ fn a_failed_open_keeps_the_open_guard_for_another_opener() {
         .unwrap()
         .insert(a.clone(), open_hook);
 
-    // B takes its guard reference before A finishes failing, so A's cleanup
-    // must leave the guard in the map for B and any later waiter C.
     let (b_guard_tx, b_guard_rx) = mpsc::channel::<()>();
     let b_guard_tx = Arc::new(Mutex::new(b_guard_tx));
     let guard_calls = Arc::new(AtomicUsize::new(0));
@@ -431,8 +396,6 @@ fn a_failed_open_keeps_the_open_guard_for_another_opener() {
         s.blocking_apply_schema("t", "a", &schema(), None)
     });
     recv(&a_in_rx);
-    // Release invalidates A's open. Ownership::All lets a later caller open
-    // the space again, which is B's retry.
     let eng_rel = eng.clone();
     let a_rel = a.clone();
     let (rel, rel_rx) = spawn_result(move || eng_rel.release(&a_rel));
@@ -456,8 +419,6 @@ fn a_failed_open_keeps_the_open_guard_for_another_opener() {
     );
     recv(&b_in_rx);
 
-    // B now holds the file lock while paused. C must share B's guard and
-    // wait; with a removed guard it would get a fresh one and report busy.
     let eng_c = eng.clone();
     let (c_thread, c_rx) = spawn_result(move || {
         let mut s = eng_c.session();
@@ -481,9 +442,6 @@ fn a_failed_open_keeps_the_open_guard_for_another_opener() {
     let _ = std::fs::remove_dir_all(&store_dir);
 }
 
-/// A newer epoch replaces the grant and invalidates an open that started at
-/// epoch 1: the old opener stands down and acquire(2) does not return the
-/// cached epoch-1 space.
 #[test]
 fn a_newer_epoch_invalidates_an_in_flight_open() {
     let db_dir = scratch("epoch-db");
@@ -525,7 +483,6 @@ fn a_newer_epoch_invalidates_an_in_flight_open() {
     let eng_acq = eng.clone();
     let a_acq = a.clone();
     let (acq, acq_rx) = spawn_result(move || eng_acq.acquire(&a_acq, 2));
-    // acquire(2) has replaced the grant and is waiting on the open guard.
     recv_for(&guard_rx, Duration::from_secs(5));
     held.go.lock().unwrap().send(()).unwrap();
 
@@ -546,9 +503,6 @@ fn a_newer_epoch_invalidates_an_in_flight_open() {
     let _ = std::fs::remove_dir_all(&store_dir);
 }
 
-/// A crash invalidates an in-flight open: it does not publish after crash
-/// returns and releases its file lock so a replacement executor can open
-/// the same directory.
 #[test]
 fn crash_invalidates_an_in_flight_open_and_releases_the_file_lock() {
     let dir = scratch("crash-open");
@@ -703,8 +657,6 @@ fn takeover_fences_the_old_writer_before_database_initialization() {
     let acquiring_key = key.clone();
     let (opener, opened) = spawn_result(move || acquiring.acquire(&acquiring_key, 2));
 
-    // The old owner wins the first sequence. The new owner must prepare
-    // again, fence it, and preserve the commit that won the race.
     recv(&prepared.inside);
     next.shared.prepared_hook.lock().unwrap().remove(&key);
     let (writer_thread, wrote) = spawn_result(move || {
@@ -850,8 +802,6 @@ fn panicking_opener_removes_its_guard() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A held open of one space must not block a cold open of another space
-/// (the test hook itself must not hold the global hook table while waiting).
 #[test]
 fn a_slow_open_does_not_delay_a_cold_open_of_another_space() {
     let dir = scratch("cold-delay");
@@ -896,8 +846,6 @@ fn a_slow_open_does_not_delay_a_cold_open_of_another_space() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The kind byte of each record in a space's log, in order: 0 is a takeover
-/// and 4 a base reference.
 fn log_kinds(store: &DirLogStore, key: &SpaceKey) -> Vec<u8> {
     store
         .list(&log_prefix("handoff", key))
@@ -910,8 +858,6 @@ fn log_kinds(store: &DirLogStore, key: &SpaceKey) -> Vec<u8> {
 const TAKEOVER: u8 = 0;
 const BASE: u8 = 4;
 
-/// Writes a space at epoch 1 from a first engine, optionally dropping a
-/// catalog table first so that the next open's initialization rebuilds it.
 fn shipped_space(
     dir: &std::path::Path,
     store: &Arc<DirLogStore>,
@@ -936,11 +882,6 @@ fn shipped_space(
     old
 }
 
-/// Opening an existing space queues a full base unless the log already
-/// holds exactly what was restored: a restore at the log's own epoch whose
-/// initialization changed nothing queues none, and one whose
-/// initialization wrote something, a takeover from a lower epoch, and kept
-/// local files each queue one.
 #[test]
 fn an_open_queues_a_base_only_when_the_log_needs_one() {
     let key = SpaceKey::new("t", "a");
@@ -958,25 +899,21 @@ fn an_open_queues_a_base_only_when_the_log_needs_one() {
         log_kinds(store, &key)
     };
 
-    // Same epoch, files restored, initialization changed nothing.
     let (dir, store, _old, before) = fresh("base-skip", false);
     let after = opened_at(&dir, &store, 1);
     assert_eq!(after[before.len()..], [TAKEOVER], "no base was needed");
     let _ = std::fs::remove_dir_all(&dir);
 
-    // Same epoch, files restored, initialization rebuilt a catalog table.
     let (dir, store, _old, before) = fresh("base-init", true);
     let after = opened_at(&dir, &store, 1);
     assert_eq!(after[before.len()..], [TAKEOVER, BASE]);
     let _ = std::fs::remove_dir_all(&dir);
 
-    // A later epoch takes the space over.
     let (dir, store, _old, before) = fresh("base-takeover", false);
     let after = opened_at(&dir, &store, 2);
     assert_eq!(after[before.len()..], [TAKEOVER, BASE]);
     let _ = std::fs::remove_dir_all(&dir);
 
-    // The same host reopens its own kept files.
     let (dir, store, _old, before) = fresh("base-kept", false);
     let again = shipping_engine(&dir.join("old"), store.clone());
     assert!(again.acquire(&key, 1).unwrap());
@@ -990,14 +927,11 @@ fn grants(eng: &TursoExecutor) -> usize {
     crate::lock(&eng.shared.grants).len()
 }
 
-/// A probe of a space that does not exist, and a released grant, leave no
-/// entry behind; a held grant keeps its entry.
 #[test]
 fn grant_entries_go_when_nothing_needs_them() {
     let dir = scratch("grant-prune");
     let store = Arc::new(DirLogStore::new(dir.join("store")));
     let eng = shipping_engine(&dir.join("db"), store);
-    // No grant: the request is refused and leaves nothing.
     for i in 0..3 {
         let mut s = eng.session();
         s.set_now(Some(T0)).unwrap();
@@ -1023,7 +957,6 @@ fn grant_entries_go_when_nothing_needs_them() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Without shipping a probe of a missing space leaves no entry either.
 #[test]
 fn a_probe_of_a_missing_space_leaves_no_grant_entry() {
     let dir = scratch("grant-missing");
@@ -1037,8 +970,6 @@ fn a_probe_of_a_missing_space_leaves_no_grant_entry() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A release during an open keeps the entry, and its revocation, until the
-/// open ends; then the entry goes.
 #[test]
 fn a_release_during_an_open_keeps_its_fence_until_the_open_ends() {
     let dir = scratch("grant-fence");
