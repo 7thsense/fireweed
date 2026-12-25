@@ -223,13 +223,21 @@ async fn a_role_that_may_not_replace_the_catalog_changes_nothing() {
         .await
         .unwrap();
     db.role = Some(role.clone());
+    let mut limited = connect(db.config.clone().user(&role)).await;
+
+    let e = upgrade_revision(&mut limited, &[]).await.unwrap_err();
+    assert!(
+        matches!(&e, Error::PermissionDenied(m) if m.contains("USAGE on the schema fireweed")),
+        "{e:?}"
+    );
+    outdated(run(&mut c, READ).await);
+
     c.batch_execute(&format!(
         "GRANT USAGE, CREATE ON SCHEMA fireweed TO \"{role}\"; \
          GRANT SELECT ON fireweed.spaces TO \"{role}\""
     ))
     .await
     .unwrap();
-    let mut limited = connect(db.config.clone().user(&role)).await;
 
     let e = upgrade_revision(&mut limited, &[]).await.unwrap_err();
     assert!(

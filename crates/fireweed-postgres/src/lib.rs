@@ -129,26 +129,39 @@ fn check_catalog(installed: i64) -> Result<()> {
     Ok(())
 }
 
+fn denied(needs: &str, e: tokio_postgres::Error) -> Error {
+    match e.as_db_error() {
+        Some(d) if d.code().code() == "42501" => {
+            Error::PermissionDenied(format!("{needs}: {}", d.message()))
+        }
+        _ => db(e),
+    }
+}
+
 async fn install_catalog(tx: &Transaction<'_>) -> Result<i64> {
     let installed: i64 = tx
         .query_one(&format!("SELECT {}", ddl::INSTALLED_REVISION), &[])
         .await
-        .map_err(db)?
+        .map_err(|e| {
+            denied(
+                "reading the installed catalog revision needs USAGE on the schema fireweed",
+                e,
+            )
+        })?
         .get(0);
     if installed >= ddl::CATALOG_REVISION {
         return Ok(installed);
     }
-    tx.batch_execute(&catalog())
-        .await
-        .map_err(|e| match e.as_db_error() {
-            Some(d) if d.code().code() == "42501" => Error::PermissionDenied(format!(
+    tx.batch_execute(&catalog()).await.map_err(|e| {
+        denied(
+            &format!(
                 "installing catalog revision {} needs CREATE on the database and ownership of \
-                 the schema fireweed and everything in it: {}",
-                ddl::CATALOG_REVISION,
-                d.message()
-            )),
-            _ => db(e),
-        })?;
+                 the schema fireweed and everything in it",
+                ddl::CATALOG_REVISION
+            ),
+            e,
+        )
+    })?;
     Ok(ddl::CATALOG_REVISION)
 }
 
