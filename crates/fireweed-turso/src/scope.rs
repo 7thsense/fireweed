@@ -83,6 +83,7 @@ impl Work {
                 .map_err(|e| Error::Unavailable(format!("stored answer: {e}")))?;
             return Ok((End::Stored(answer), true));
         }
+        self.record(db)?;
         if !opened() {
             return Err(Error::ScopeEnded);
         }
@@ -147,16 +148,23 @@ impl Work {
         Ok(response)
     }
 
-    fn store(&self, db: &mut Db, now: i64, counters: &mut Counters, answer: String) -> Result<()> {
+    fn record(&self, db: &mut Db) -> Result<()> {
         db.exec(
             "INSERT INTO fw_requests (request_id, fingerprint, response, issued_at) \
-             VALUES (?1, ?2, ?3, ?4)",
+             VALUES (?1, ?2, NULL, ?3)",
             &[
                 Val::T(self.request_id.clone()),
                 Val::T(self.request.fingerprint.clone()),
-                Val::T(answer),
                 Val::I(self.request.issued_at),
             ],
+        )?;
+        Ok(())
+    }
+
+    fn store(&self, db: &mut Db, now: i64, counters: &mut Counters, answer: String) -> Result<()> {
+        db.exec(
+            "UPDATE fw_requests SET response = ?2 WHERE request_id = ?1",
+            &[Val::T(self.request_id.clone()), Val::T(answer)],
         )?;
         publish_revision(db, now, counters, &self.written)
     }
