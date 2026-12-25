@@ -5464,7 +5464,8 @@ pub fn range_pages_read_exactly_the_rows_inside_in_key_order<E: Harness>(e: &E) 
     let (mut c, sp) = page_setup(e, "range-pages");
     let rows = range_rows(90);
     seed_members(&mut c, &sp, &rows, "rp");
-    let cases: [(&str, fn(i64) -> bool); 6] = [
+    type Case = (&'static str, fn(i64) -> bool);
+    let cases: [Case; 6] = [
         ("{ge: [tier, 2]}", |t| t >= 2),
         ("{gt: [tier, 2]}", |t| t > 2),
         ("{le: [tier, 3]}", |t| t <= 3),
