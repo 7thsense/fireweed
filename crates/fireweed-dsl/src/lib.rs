@@ -9,7 +9,7 @@ mod executor;
 pub mod time;
 
 pub use doc::*;
-pub use executor::{BoxFuture, Executor, Swept};
+pub use executor::{BoxFuture, Executor, QueueAddress, Swept};
 
 /// Errors that change nothing and are not recorded (API-008 §Transactions).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,6 +19,9 @@ pub enum Error {
     Invalid(String),
     UnservableOrder(String),
     SpaceNotFound,
+    SpaceLimitReached {
+        limit: u32,
+    },
     /// `apply_schema` with an expected version that isn't the stored one.
     SchemaConflict {
         current: Option<i64>,
@@ -43,6 +46,12 @@ impl std::fmt::Display for Error {
             Error::Invalid(m) => write!(f, "invalid: {m}"),
             Error::UnservableOrder(m) => write!(f, "unservable order: {m}"),
             Error::SpaceNotFound => write!(f, "space not found"),
+            Error::SpaceLimitReached { limit } => {
+                write!(
+                    f,
+                    "space limit reached: the store holds {limit} or more spaces"
+                )
+            }
             Error::SchemaConflict { current } => {
                 write!(f, "schema conflict (current version {current:?})")
             }
@@ -59,6 +68,23 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 impl Error {
+    /// The stable code API-008 lists for this error. Match on it, not on the `Display` text.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Error::Invalid(_) => "invalid",
+            Error::UnservableOrder(_) => "unservable_order",
+            Error::SpaceNotFound => "space_not_found",
+            Error::SpaceLimitReached { .. } => "space_limit_reached",
+            Error::SchemaConflict { .. } => "schema_conflict",
+            Error::RequestIdConflict => "request_id_conflict",
+            Error::RequestExpired => "request_expired",
+            Error::Contention => "contention",
+            Error::NotOwner => "not_owner",
+            Error::RetryLater { .. } => "retry_later",
+            Error::Unavailable(_) => "unavailable",
+        }
+    }
+
     pub fn is_superseded(&self) -> bool {
         matches!(self, Error::NotOwner)
     }
@@ -96,6 +122,29 @@ pub fn from_yaml<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_error_has_its_documented_code() {
+        for (e, code) in [
+            (Error::Invalid("x".into()), "invalid"),
+            (Error::UnservableOrder("x".into()), "unservable_order"),
+            (Error::SpaceNotFound, "space_not_found"),
+            (
+                Error::SpaceLimitReached { limit: 512 },
+                "space_limit_reached",
+            ),
+            (Error::SchemaConflict { current: None }, "schema_conflict"),
+            (Error::RequestIdConflict, "request_id_conflict"),
+            (Error::RequestExpired, "request_expired"),
+            (Error::Contention, "contention"),
+            (Error::NotOwner, "not_owner"),
+            (Error::RetryLater { after_ms: 50 }, "retry_later"),
+            (Error::Unavailable("x".into()), "unavailable"),
+        ] {
+            assert_eq!(e.code(), code);
+        }
+        assert!(!Error::SpaceLimitReached { limit: 512 }.is_retryable());
+    }
 
     #[test]
     fn errors_classify_the_same_on_every_backend() {

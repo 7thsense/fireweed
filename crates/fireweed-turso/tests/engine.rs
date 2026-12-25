@@ -893,6 +893,19 @@ fn wide_inserts_split_across_statements() {
     assert_eq!(r.results[1][0], json!({"c0": 99900, "c39": 99939}));
 }
 
+const WAIT: Duration = Duration::from_secs(2);
+
+fn drain(sh: &Arc<fireweed_turso::ship::SpaceShipper>) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while sh.flush().is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the shipper did not store its commits"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn read_only_durability_and_stale_batch_with_shipping() {
     let gate = Arc::new(Gate {
@@ -901,14 +914,10 @@ fn read_only_durability_and_stale_batch_with_shipping() {
     });
     let store: Arc<dyn LogStore> = gate.clone();
     let mut s = shipping(&store, 1);
-    s.durable_wait = Duration::from_millis(250);
+    s.durable_wait = WAIT;
     let (a, sa) = local(&scratch("a"), Some(s));
     create(&sa);
-    let sh = a.shipper(&key()).unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while sh.flush().is_err() && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    drain(&a.shipper(&key()).unwrap());
     let ins = enqueue(&sa, "i1", keys("k", 2), Some(Durability::Durable)).unwrap();
     assert!(ins.committed_at_least(Durability::Durable));
 
@@ -931,8 +940,8 @@ fn read_only_durability_and_stale_batch_with_shipping() {
     let t = std::time::Instant::now();
     let rf = sa.blocking_execute("t", "s", &read_fast).unwrap();
     assert!(
-        t.elapsed() < Duration::from_millis(150),
-        "{:?}",
+        t.elapsed() < WAIT,
+        "a read with no durability asked waited {:?}",
         t.elapsed()
     );
     assert_eq!(rf.durability, None);
@@ -949,11 +958,7 @@ fn read_only_durability_and_stale_batch_with_shipping() {
     assert!(!rd.committed_at_least(Durability::Durable));
 
     gate.hold.store(false, Ordering::SeqCst);
-    let sh = a.shipper(&key()).unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while sh.flush().is_err() && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    drain(&a.shipper(&key()).unwrap());
     let rd2 = sa.blocking_execute("t", "s", &read_dur).unwrap();
     assert_eq!(rd2.durability, Some(Durability::Durable));
     assert!(rd2.committed_at_least(Durability::Durable));
@@ -1451,14 +1456,10 @@ fn batch_waits_at_most_once_for_durable_programs() {
     });
     let store: Arc<dyn LogStore> = gate.clone();
     let mut s = shipping(&store, 1);
-    s.durable_wait = Duration::from_millis(200);
+    s.durable_wait = WAIT;
     let (a, sa) = local(&scratch("batch-wait"), Some(s));
     create(&sa);
-    let sh = a.shipper(&key()).unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while sh.flush().is_err() && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    drain(&a.shipper(&key()).unwrap());
 
     let write_prog = |id: &str, key: &str, durability: &str| -> Program {
         serde_json::from_value(json!({
@@ -1495,7 +1496,7 @@ fn batch_waits_at_most_once_for_durable_programs() {
     let out = sa.blocking_execute_batch("t", "s", &batch).unwrap();
     let elapsed = t0.elapsed();
     assert!(
-        elapsed < Duration::from_millis(700),
+        elapsed < 2 * WAIT,
         "batch waited {elapsed:?} instead of waiting at most once"
     );
     for (i, item) in out.iter().enumerate().take(6) {
@@ -1534,16 +1535,12 @@ fn batch_waits_at_most_once_for_durable_programs() {
         Some(Durability::Tracked)
     );
     assert!(
-        elapsed < Duration::from_millis(150),
+        elapsed < WAIT,
         "batch waited {elapsed:?} with no succeeding durable program"
     );
 
     gate.hold.store(false, Ordering::SeqCst);
-    let sh = a.shipper(&key()).unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while sh.flush().is_err() && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    drain(&a.shipper(&key()).unwrap());
     let out = sa
         .blocking_execute_batch(
             "t",
@@ -1630,4 +1627,77 @@ fn acquire_and_release_refuse_empty_ids() {
         );
     }
     assert!(l.open_spaces().is_empty(), "{:?}", l.open_spaces());
+}
+
+#[test]
+fn reversed_claim_filter_claims_the_same_items_as_fast() {
+    const ITEMS: usize = 20_000;
+    const CAMPAIGNS: usize = 1000;
+    const ROUNDS: usize = 5;
+    let dir = scratch("reversed-claim");
+    let mut s = TursoExecutor::open(Config::new(&dir)).unwrap().session();
+    s.set_now(Some(T0)).unwrap();
+    let schema: Schema = from_yaml(
+        r#"
+version: 1
+request_retention: 10m
+queues:
+  work:
+    max_attempts: unlimited
+    fields:
+      campaign: {type: text, index: true}
+"#,
+    )
+    .unwrap();
+    s.blocking_apply_schema("t", "s", &schema, None).unwrap();
+    for start in (0..ITEMS).step_by(1000) {
+        let rows: Vec<_> = (start..start + 1000)
+            .map(|i| {
+                json!({"key": format!("w{i:05}"),
+                       "campaign": format!("c{}", i % CAMPAIGNS)})
+            })
+            .collect();
+        let p: Program = serde_json::from_value(json!({
+            "request_id": format!("fill-{start}"), "issued_at": T0,
+            "statements": [{"insert": {"into": "work", "rows": rows}}],
+        }))
+        .unwrap();
+        s.blocking_execute("t", "s", &p).unwrap();
+    }
+    let claim = |campaign: usize, filter: serde_json::Value| -> Duration {
+        let p: Program = serde_json::from_value(json!({
+            "request_id": format!("claim-{campaign}"), "issued_at": T0,
+            "statements": [{"claim": {"from": "work", "where": filter,
+                                      "limit": 100, "lease": "60s", "worker": "w"}}],
+        }))
+        .unwrap();
+        let t = std::time::Instant::now();
+        let r = s.blocking_execute("t", "s", &p).unwrap();
+        let took = t.elapsed();
+        let keys: Vec<String> = r.results[0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["key"].as_str().unwrap().to_owned())
+            .collect();
+        let want: Vec<String> = (campaign..ITEMS)
+            .step_by(CAMPAIGNS)
+            .map(|i| format!("w{i:05}"))
+            .collect();
+        assert_eq!(keys, want, "the claim returns its campaign's items");
+        took
+    };
+    let (mut normal, mut reversed) = (Duration::MAX, Duration::MAX);
+    for round in 0..ROUNDS {
+        let (a, b) = (2 * round, 2 * round + 1);
+        normal = normal.min(claim(a, json!({"eq": ["campaign", format!("c{a}")]})));
+        reversed = reversed.min(claim(
+            b,
+            json!({"eq": [{"value": format!("c{b}")}, {"field": "campaign"}]}),
+        ));
+    }
+    assert!(
+        reversed < normal * 3,
+        "best claim took {reversed:?} with the operands reversed, {normal:?} in the normal order"
+    );
 }

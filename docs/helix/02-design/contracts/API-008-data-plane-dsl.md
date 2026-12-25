@@ -689,16 +689,21 @@ offset; a `page` with an `offset` is refused by the parser.
   the gin index of a text-set field, and the request-record index.
 
 - **Result.** An object `{rows: [...], revision: N}`. The revision is the
-  revision of the objects the page reads: its `from` table or queue, and any
-  object its `where` looks into (`exists`); for the usual page, the one table
-  it pages. An object's revision is a counter row of the space, one per queue
-  and per table, that each committing transaction which writes the object
-  advances once, last: after every statement of every program and after the
-  request records of the transaction, when it has nothing left to run
-  (`insert`, `update`, `delete`, `claim`, `settle`, `renew`, `pause`,
-  `resume`, and the sweep of queue leases and queue retention, each for the
-  object it writes). A program that writes an object, or a batch with a
-  writing program that did not reject or fail, moves that object's revision
+  revision of the tables the page reads: its `from` table, and any table
+  its `where` looks into (`exists`); for the usual page, the one table it
+  pages. **Only a table has a revision.** A table's revision is a counter row
+  of the space, one per table, that each committing transaction which writes
+  the table advances once, last: after every statement of every program and
+  after the request records of the transaction, when it has nothing left to
+  run (`insert`, `update`, `delete`, each for the table it writes). A queue
+  has no counter: no write to a queue (`insert`, `update`, `delete`, `claim`,
+  `settle`, `renew`, `pause`, `resume`, the sweep of leases and retention)
+  touches a counter row, so queue writers never wait for each other on one.
+  A page that reads a queue still seeks by key, and reports no revision for
+  the queue part: a page of only a queue reports revision 0, and a page that
+  reads a queue and a table reports the table's. **Such a page does not notice
+  changes** to the queue. A program that writes a table, or a batch with a
+  writing program that did not reject or fail, moves that table's revision
   by one however many statements and programs write it; a rejected or failed
   program moves nothing. A page that reads several objects reports the sum of
   their revisions, which changes exactly when one of them does. A write to any
@@ -706,7 +711,7 @@ offset; a `page` with an `offset` is refused by the parser.
   workflow queue kept in the space of an audience table does not make the
   audience's pages stale.
   The new value becomes visible only when the transaction commits, and
-  writers of one object take its counter's lock in commit order. On
+  writers of one table take its counter's lock in commit order. On
   PostgreSQL a transaction with a `page` runs at REPEATABLE READ, so the
   revision and every row range of the page come from one snapshot: a page
   that reports revision N holds exactly what was committed up to N. On Turso
@@ -718,7 +723,7 @@ offset; a `page` with an `offset` is refused by the parser.
   changed table is never reported as unchanged.
   **A page inside a writing transaction** reads the transaction's own rows,
   and the transaction has not moved the revision yet. It is defined to report
-  the *pending revision*: the committed revision plus one for each object it
+  the *pending revision*: the committed revision plus one for each table it
   reads that the transaction has written, which is the value the transaction
   publishes if it commits. This holds for a page after a write to what it
   reads in its program, and for a page of a batch after a program of the
@@ -731,9 +736,9 @@ offset; a `page` with an `offset` is refused by the parser.
   read its pending revision`): the page would not hold it while its revision
   already stood for it. Put the writes first, or page in another program. A
   write to an object the page did not read is not affected.
-  Because the counter is a row per object, writing transactions of one object
+  Because the counter is a row per table, writing transactions of one table
   serialize on it for the length of their commit; transactions that write
-  different objects do not. A bulk load moves it once per transaction, not per
+  different tables, or a queue, do not. A bulk load moves it once per transaction, not per
   row.
   **The revision signals more than the ordered result changing.** It moves
   for a committed write statement of any kind on the paged object: an update
@@ -745,9 +750,8 @@ offset; a `page` with an `offset` is refused by the parser.
   changed" from "the table changed" it must compare the rows or a digest, not
   the revision. It does not fire on writes to objects the page does not read
   (the page's object and any object its `where` looks into are the ones it
-  reads). Queue work is a write to its queue: claims, settles, renewals,
-  inserts and pause changes move the revision of a page that reads that
-  queue, and leave alone a page that does not.
+  reads). Queue work moves no revision: claims, settles, renewals,
+  inserts, pause changes and sweeps of a queue leave every page as it was.
   **Faults outside the checker.** A page whose wire form is malformed in type
   (`limit: 'bad'`, a scalar `after`) fails at deserialization, before any
   order is judged, and is outside the order-first rule.
@@ -776,10 +780,11 @@ offset; a `page` with an `offset` is refused by the parser.
   that owns the space schemas; (3) start the new build. Call it again after an
   `apply_schema` that adds a space or changes a pre-counter one. For every space it creates the
   `fw_revision` table if it is missing and seeds one counter at 0 for each
-  queue and table of the space's stored schema that has none, and grants
+  table of the space's stored schema that has none, removes the counter rows
+  of queues (a space made by 0.46.0 has them), and grants
   `SELECT` and `UPDATE` on it (not `INSERT`) to each runtime role; it changes
   no schema version, and a repeat leaves a counter and its grants as they
-  are. `apply_schema` seeds the counter of an object it adds, so a space made
+  are. `apply_schema` seeds the counter of a table it adds, and none for a queue, so a space made
   by this build needs no upgrade.
   It validates the role names first, so a database with no catalog yet still
   refuses an unknown role. A space with the old one-row counter is converted
@@ -799,7 +804,8 @@ offset; a `page` with an `offset` is refused by the parser.
   when it commits before the swap, so a cursor taken while one runs could be
   stale without a changed revision.
   A Turso space needs nothing: a space without the counters reads 0 and
-  starts each on its first committed write, and a store of the space-wide
+  starts each table's on its first committed write, never reads or writes a
+  queue's counter row again, and a store of the space-wide
   build carries its one `revision` row into each object's counter on first
   use, so an old cursor's revision is not reused for a different state.
   **What a consumer still has to build.** The revision is a fact about the
@@ -915,6 +921,7 @@ committed (§Transactions and request ids):
 | `invalid` | No | Schema/program validation failure (carries reason). |
 | `unservable_order` | No | A `page` whose order no stored index serves as an ordered seek (§`page`). |
 | `space_not_found` | No | Space does not exist. |
+| `space_limit_reached` | No | PostgreSQL only: `apply_schema` would create a space in a database that already holds 512. Nothing is created. Existing spaces keep working and can still change their schemas. |
 | `schema_conflict` | No | `expected` version did not match current schema version. |
 | `request_id_conflict` | No | Same `request_id` reused with a different program/fingerprint. |
 | `request_expired` | No | `issued_at` is older than the space's horizon or `request_retention`. |
@@ -967,7 +974,16 @@ Time-driven transitions are lazy predicates over stored timestamps
 - Expired table rows (`expires_at <= now`) are invisible to reads and yield
   their keys to inserts.
 - `sweep(tenant, space, batch)` materializes expired lease states and
-  deletes up to `batch` rows per object past retention/expiry/horizon.
+  deletes up to `batch` rows per object past retention/expiry/horizon, capped
+  at `MAX_SWEEP_BATCH` (10,000) rows per object per call; a larger batch does
+  at most that many and reports the number done, so callers sweep again to
+  finish. Loop until `sweep` returns zero; do not stop when the number deleted
+  is below `batch`, because a `batch` above 10,000 is clamped.
+  PostgreSQL sweeps in one transaction. Turso commits a call in chunks of at
+  most 1,000 rows, so when a Turso sweep returns an error, earlier chunks can
+  already be committed; the error does not carry how many rows they covered,
+  and no `sweep_finished` event is emitted. That work stays done, and calling
+  `sweep` again continues with what is left.
   Correctness never depends on when `sweep` runs.
 
 ## Durability
@@ -1056,11 +1072,43 @@ pub trait Executor: Send + Sync {
         programs: &'a [Program]) -> BoxFuture<'a, Result<Vec<Result<Response>>>>;
     fn sweep<'a>(&'a self, tenant: &'a str, space: &'a str, batch: u32)
         -> BoxFuture<'a, Result<Swept>>;
+    fn next_due<'a>(&'a self, queues: &'a [QueueAddress])
+        -> BoxFuture<'a, Result<Vec<Result<Option<String>>>>>;
 }
 ```
 
 Calls may run concurrently across Tokio tasks. Dropping a future mid-call
 must never leave a leaked transaction or poisoned connection.
+
+### Next due
+
+`next_due(queues)` takes a list of `QueueAddress { tenant, space, queue }` and
+answers, in the same order, the earliest time a `claim` on that queue would get
+an item, as RFC 3339, or `None`. A service that runs many campaigns asks all
+their queues in one call instead of one transaction per space.
+
+- A `pending` item counts at its `due_at`; a `leased` item counts at the end of
+  its lease (`due_at`) unless it has used up its attempts. `complete` and
+  `failed` items, and leased items at `max_attempts`, do not count.
+- A paused queue, an empty queue and a queue with nothing countable answer
+  `None`.
+- The time is the earliest `due_at` among the counted items, even when it is
+  already past: a claim made at that time (or any later time) gets an item, and
+  a claim made earlier gets none. `claim` options (`where`, `eligible_at`) are
+  not considered.
+- The answer is the eligibility seen at read time. A PostgreSQL `claim` skips
+  rows another transaction has locked, even after their due time, so a claim
+  made at or after the answer can still get nothing while those rows are held;
+  the lock holder's commit or rollback decides whether the item becomes
+  claimable.
+- The call only reads: it records no request, takes no lease and moves no
+  revision.
+- A space that does not exist answers `SpaceNotFound` for its own queues; a
+  queue its schema does not declare, or an empty tenant or space id, answers
+  `Invalid`. The other queues still get their time.
+- PostgreSQL reads the schema names of the whole list with one statement, then
+  looks at the claim index of each queue, up to 100 queues per statement: 1 or
+  50 queues cost two statements. Turso answers queue by queue.
 
 ### Runtime telemetry
 
@@ -1083,7 +1131,7 @@ SQL, user values, error text, paths, object names, and epochs.
 | `execute_batch_finished` (INFO; both) | `elapsed_us: u64`, `outcome: &str` (`ok`, `error`, `not_owner`), `program_count: u64`, `item_errors: u64` | One per normal batch return, with the same timing boundary. `ok` means the outer result succeeded; `item_errors` counts errors in its returned vector, or zero without a vector. DSL rejections are responses. |
 | `contention_retry` (WARN; PostgreSQL) | `operation: &str` (`execute`, `execute_batch`), `phase: &str` (`load`, `program`, `commit`), `sqlstate: &str` (`40001`, `40P01`), `next_attempt: u64` | A retry that will actually run; the next attempt is one-based (2–5). Batch item retries are reported after successful commit. |
 | `statement_canceled` (WARN; PostgreSQL) | `reason: &str` (`lock_timeout`, `cancel_cause_unknown`), `configured_limit_ms: u64` | Once per mapped PostgreSQL error with SQLSTATE `57014` or `55P03`. The limit is zero for `cancel_cause_unknown`. |
-| `sweep_finished` (INFO; both) | `expired_leases: u64`, `deleted: u64` | After successful sweep commit, including zero counts. |
+| `sweep_finished` (INFO; both) | `expired_leases: u64`, `deleted: u64` | After successful sweep commit, including zero counts. On Turso, after the last chunk commits; a sweep that fails part way emits none. |
 | `shipping_backlog` (DEBUG; Turso) | `unshipped_bytes: u64`, `max_unshipped_bytes: u64`, `change: &str` (`captured`, `stored`) | After a nonzero byte change and release of the ship-state lock; samples may arrive out of mutation order. |
 | `checkpoint_finished` (DEBUG; Turso) | `mode: &str` (`passive`, `truncate`), `elapsed_us: u64`, `ok: bool` | Once for the full checkpoint sequence on success or error. Shipped truncate includes capture and image queueing; upload is asynchronous. |
 | `ownership_fenced` (WARN; Turso) | `reason: &str` (`newer_owner`) | Once after a conflicting upload fences the writer, notifies waiters and releases the ship-state lock. |
@@ -1099,8 +1147,10 @@ scope of the failed statement.
 
 ### Error classification
 
-`fireweed_dsl::Error` is `#[non_exhaustive]` and exposes backend-neutral
-classifiers:
+`fireweed_dsl::Error` is `#[non_exhaustive]`. `code()` returns the stable code
+from the table in §Response and errors, such as `space_limit_reached`; the
+`Display` text is for people and may change. The backend-neutral classifiers
+are:
 - `is_retryable()` — `contention`, `retry_later`, `unavailable`: resending may
   succeed. After `unavailable`, the first send may have committed
   (§Transactions and request ids)
