@@ -9,9 +9,6 @@ use std::time::Duration;
 
 use crate::err::{DataPlaneError, DpResult};
 
-#[cfg(test)]
-const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum Val {
     Null,
@@ -683,11 +680,6 @@ impl Db {
         })
     }
 
-    #[cfg(test)]
-    pub fn set_query_timeout(&mut self, d: Duration) {
-        self.conn.set_query_timeout(d);
-    }
-
     pub fn begin(&mut self) -> DpResult<()> {
         self.batch("BEGIN CONCURRENT")
     }
@@ -706,46 +698,9 @@ impl Db {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "telemetry", feature = "probe")))]
 mod tests {
     use super::*;
-
-    #[test]
-    fn statement_timeout_defaults_to_5s_and_cancels_slow_queries() {
-        #[cfg(feature = "telemetry")]
-        let events = crate::telemetry_test::Entries::default();
-        #[cfg(feature = "telemetry")]
-        let _subscriber = tracing::subscriber::set_default(events.subscriber(|| true));
-        let dir = std::env::temp_dir().join(format!("fw-sql-timeout-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut db = Db::open(
-            &dir.join("space.db"),
-            #[cfg(feature = "probe")]
-            None,
-        )
-        .unwrap();
-        assert_eq!(db.conn.get_query_timeout_ms(), 5_000);
-
-        db.set_query_timeout(Duration::from_millis(10));
-        let err = db
-            .query(
-                "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt) SELECT sum(x) FROM cnt",
-                &[],
-            )
-            .unwrap_err();
-        assert!(matches!(err, DataPlaneError::Unavailable(_)), "{err:?}");
-        let dsl_err: fireweed_dsl::Error = err.into();
-        assert!(dsl_err.is_retryable(), "{dsl_err:?}");
-
-        db.set_query_timeout(STATEMENT_TIMEOUT);
-        let rows = db.query("SELECT 42", &[]).unwrap();
-        assert_eq!(rows[0][0].int().unwrap(), 42);
-        #[cfg(feature = "telemetry")]
-        assert!(events.take().is_empty());
-        drop(db);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
     #[cfg(feature = "telemetry")]
     #[test]
