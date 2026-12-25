@@ -2470,7 +2470,6 @@ fn transactions(c: &mut PgConn) -> i64 {
     })
 }
 
-/// Transactions the call took on the connection, beyond the two reads around it.
 fn cost(c: &mut PgConn, queues: &[fireweed_dsl::QueueAddress]) -> i64 {
     let idle = {
         let a = transactions(c);

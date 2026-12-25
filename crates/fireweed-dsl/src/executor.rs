@@ -74,13 +74,6 @@ pub trait Executor: Send + Sync {
         batch: u32,
     ) -> BoxFuture<'a, Result<Swept>>;
 
-    /// The earliest time a `claim` on each queue would get an item (API-008
-    /// §Next due), in the order asked: RFC 3339, or `None` when nothing can be
-    /// claimed (empty, every item finished or out of attempts, or paused). A time
-    /// already past means a claim gets something now. Reads only: no request
-    /// record, lease, revision or write. A space that does not exist answers
-    /// `SpaceNotFound` for its own queues; an unknown queue answers `Invalid`;
-    /// the other queues still get their time.
     fn next_due<'a>(
         &'a self,
         queues: &'a [QueueAddress],

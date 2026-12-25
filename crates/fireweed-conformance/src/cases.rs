@@ -137,7 +137,6 @@ pub fn next_due_names_the_time_a_claim_succeeds<E: Harness>(e: &E) {
     assert_eq!(claim_at(&mut c, &sp, "2030-01-01T08:59:59Z", "30s"), 0);
     assert_eq!(due(&mut c, &sp), Some(at("2030-01-01T09:00:00Z")));
     assert_eq!(claim_at(&mut c, &sp, "2030-01-01T09:00:00Z", "30s"), 1);
-    // b is leased until 09:00:30, which is now the earliest time.
     assert_eq!(due(&mut c, &sp), Some(at("2030-01-01T09:00:30Z")));
     assert_eq!(claim_at(&mut c, &sp, "2030-01-01T09:00:29Z", "30s"), 0);
     assert_eq!(claim_at(&mut c, &sp, "2030-01-01T09:00:30Z", "30s"), 1);
@@ -153,16 +152,13 @@ pub fn next_due_skips_what_cannot_be_claimed<E: Harness>(e: &E) {
             "statements:\n  - insert: {into: work, rows: [{key: a, due: \"2030-01-01T00:00:00Z\"}]}\n",
         ),
     );
-    // An overdue item names its own due time; a claim now gets it.
     c.set_now(Some("2030-01-01T05:00:00Z"));
     assert_eq!(due(&mut c, &sp), Some(at("2030-01-01T00:00:00Z")));
-    // Two claims use up the two attempts: the lease ends and nothing is left.
     assert_eq!(claim_at(&mut c, &sp, "2030-01-01T05:00:00Z", "10s"), 1);
     assert_eq!(due(&mut c, &sp), Some(at("2030-01-01T05:00:10Z")));
     assert_eq!(claim_at(&mut c, &sp, "2030-01-01T05:00:10Z", "10s"), 1);
     assert_eq!(due(&mut c, &sp), None, "attempts used up");
     assert_eq!(claim_at(&mut c, &sp, "2030-01-01T05:01:00Z", "10s"), 0);
-    // A pending item behind it is still found.
     run(
         &mut c,
         &sp,
@@ -171,13 +167,11 @@ pub fn next_due_skips_what_cannot_be_claimed<E: Harness>(e: &E) {
         ),
     );
     assert_eq!(due(&mut c, &sp), Some(at("2030-01-01T07:00:00Z")));
-    // A paused queue has no time; resuming brings it back.
     run(&mut c, &sp, &w("statements:\n  - pause: {queue: work}\n"));
     assert_eq!(due(&mut c, &sp), None);
     assert_eq!(claim_at(&mut c, &sp, "2030-01-01T08:00:00Z", "10s"), 0);
     run(&mut c, &sp, &w("statements:\n  - resume: {queue: work}\n"));
     assert_eq!(due(&mut c, &sp), Some(at("2030-01-01T07:00:00Z")));
-    // Finished items do not count.
     run(
         &mut c,
         &sp,

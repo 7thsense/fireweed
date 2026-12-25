@@ -978,7 +978,6 @@ async fn sweep_with_clock(
     Ok(out)
 }
 
-/// Queues one statement looks at.
 const NEXT_DUE_CHUNK: usize = 100;
 
 /// The earliest time a claim gets an item from each queue, in the order asked
@@ -1022,8 +1021,6 @@ pub async fn next_due(c: &Client, queues: &[QueueAddress]) -> Result<Vec<Result<
                     out[*i] = Some(Ok(t));
                 }
             }
-            // A space was removed after its name was read: one of the
-            // group is gone, so ask for each of them alone.
             Err(e) if missing_object(&e) => {
                 for item in chunk {
                     out[item.0] = Some(
