@@ -1080,6 +1080,11 @@ their queues in one call instead of one transaction per space.
   already past: a claim made at that time (or any later time) gets an item, and
   a claim made earlier gets none. `claim` options (`where`, `eligible_at`) are
   not considered.
+- The answer is the eligibility seen at read time. A PostgreSQL `claim` skips
+  rows another transaction has locked, even after their due time, so a claim
+  made at or after the answer can still get nothing while those rows are held;
+  the lock holder's commit or rollback decides whether the item becomes
+  claimable.
 - The call only reads: it records no request, takes no lease and moves no
   revision.
 - A space that does not exist answers `SpaceNotFound` for its own queues; a
