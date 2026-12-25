@@ -5377,7 +5377,7 @@ pub fn spaces_are_listed_once_with_any_tenant_and_id<E: Harness>(e: &E) {
         ("acme corp", format!("{tag}-ünï-東京")),
         ("beta/co", format!("{tag} east")),
         ("beta/co", format!("{tag}-ünï-東京")),
-        ("Ünï", format!("{tag}")),
+        ("Ünï", tag.clone()),
     ] {
         c.apply_schema(tenant, &space, &s, None).unwrap();
         made.push((tenant.to_owned(), space));
@@ -5464,16 +5464,15 @@ pub fn range_pages_read_exactly_the_rows_inside_in_key_order<E: Harness>(e: &E) 
     let (mut c, sp) = page_setup(e, "range-pages");
     let rows = range_rows(90);
     seed_members(&mut c, &sp, &rows, "rp");
-    let cases: [(&str, Box<dyn Fn(i64) -> bool>); 6] = [
-        ("{ge: [tier, 2]}", Box::new(|t| t >= 2)),
-        ("{gt: [tier, 2]}", Box::new(|t| t > 2)),
-        ("{le: [tier, 3]}", Box::new(|t| t <= 3)),
-        ("{lt: [tier, 3]}", Box::new(|t| t < 3)),
-        (
-            "{and: [{ge: [tier, 1]}, {lt: [tier, 4]}]}",
-            Box::new(|t| (1..4).contains(&t)),
-        ),
-        ("{gt: [tier, 40]}", Box::new(|t| t > 40)),
+    let cases: [(&str, fn(i64) -> bool); 6] = [
+        ("{ge: [tier, 2]}", |t| t >= 2),
+        ("{gt: [tier, 2]}", |t| t > 2),
+        ("{le: [tier, 3]}", |t| t <= 3),
+        ("{lt: [tier, 3]}", |t| t < 3),
+        ("{and: [{ge: [tier, 1]}, {lt: [tier, 4]}]}", |t| {
+            (1..4).contains(&t)
+        }),
+        ("{gt: [tier, 40]}", |t| t > 40),
     ];
     for (bound, inside) in &cases {
         for desc in [false, true] {
