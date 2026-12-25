@@ -7,7 +7,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel}
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use fireweed_dsl::check::{self, ScopeRequest};
+use fireweed_dsl::check::{self, Handles, ScopeRequest};
 use fireweed_dsl::exec::Results;
 use fireweed_dsl::{
     BoxFuture, Durability, Error, Opened, Program, Response, Result, Scope, ScopeOptions,
@@ -61,6 +61,7 @@ struct Work {
     idle: Duration,
     calls: Receiver<Call>,
     written: BTreeSet<String>,
+    handles: Handles,
 }
 
 impl Work {
@@ -126,7 +127,7 @@ impl Work {
         p: &Program,
     ) -> Result<Response> {
         let (schema, _) = cached_schema(db, counters)?;
-        let resolved = check::resolve_in_scope(&schema, p)?;
+        let resolved = check::resolve_in_scope(&schema, p, &self.handles)?;
         let mut results = Results::default();
         let mut run = Run {
             db,
@@ -141,7 +142,9 @@ impl Work {
         }
         let written = resolved.statements.iter().filter_map(|st| st.written());
         self.written.extend(written.map(str::to_owned));
-        Ok(results.response(None, None))
+        let mut response = results.response(None, None);
+        self.handles.give(&resolved, &mut response.results);
+        Ok(response)
     }
 
     fn store(&self, db: &mut Db, now: i64, counters: &mut Counters, answer: String) -> Result<()> {
@@ -178,6 +181,7 @@ impl Session {
             idle: options.limits.idle,
             calls: taken,
             written: BTreeSet::new(),
+            handles: Handles::default(),
         };
         let turn = Arc::new(Turn::default());
         let (opened, wait_open) = sync_channel::<()>(1);

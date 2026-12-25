@@ -2,8 +2,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
+use fireweed_conformance::lists::{add, changed, commit, item, lock, run};
 use fireweed_conformance::scope::{insert, keys, new_space, open, options};
-use fireweed_conformance::{TENANT, scope, space};
+use fireweed_conformance::{TENANT, lists, scope, space};
 use fireweed_dsl::{Error, Executor, Opened, Scope, ScopeOptions, ScopeSupport};
 use fireweed_postgres::{PgExecutor, scope_sql};
 use serde_json::json;
@@ -398,4 +399,105 @@ async fn the_hosts_handle_cannot_end_or_divide_the_transaction() {
     }
     assert_eq!(keys(&e, &sp).await, Vec::<String>::new());
     assert_eq!(host_rows(&c, &table).await, []);
+}
+
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn lists_in_a_scope() {
+    lists::all(Arc::new(executor())).await;
+}
+
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn two_workers_never_hold_the_same_item() {
+    let (e, c) = (executor(), client().await);
+    let sp = new_space(&e, "list-workers").await;
+    add(&e, &sp, &["a", "b", "c"]).await;
+    let of = |taken: &[(String, String)]| taken.iter().map(|t| t.0.clone()).collect::<Vec<_>>();
+
+    let mut first = open(&e, &sp, &options("m/1")).await;
+    let held = lock(&mut *first, 2).await;
+    assert_eq!(of(&held), ["a", "b"]);
+    let mut second = open(&e, &sp, &options("m/2")).await;
+    assert_eq!(of(&lock(&mut *second, 5).await), ["c"]);
+
+    let mark = json!({"mark": {"queue": "work", "lease": "1h", "worker": "w1",
+        "items": [{"handle": held[0].1}]}});
+    run(&mut *first, mark).await;
+    let pid: i32 = scope_sql(&mut *first)
+        .unwrap()
+        .query("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()[0]
+        .get(0);
+    c.execute("SELECT pg_terminate_backend($1, 5000)", &[&pid])
+        .await
+        .unwrap();
+    assert_eq!(
+        of(&lock(&mut *second, 5).await),
+        ["a", "b"],
+        "what the dead worker held is due again"
+    );
+    assert!(first.commit(json!(1)).await.is_err());
+    commit(second).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn two_lists_in_a_different_order_both_get_through() {
+    let e = executor();
+    let sp = new_space(&e, "list-order").await;
+    let keys: Vec<String> = (0..200).map(|n| format!("k{n:03}")).collect();
+    add(
+        &e,
+        &sp,
+        &keys.iter().map(String::as_str).collect::<Vec<_>>(),
+    )
+    .await;
+    let list = async |name: &str, backwards: bool, turn: usize| {
+        let mut items: Vec<_> = keys.iter().map(|k| json!({"key": k})).collect();
+        if backwards {
+            items.reverse();
+        }
+        let mut o = options(&format!("{name}/{turn}"));
+        o.limits.lock_wait = Duration::from_secs(20);
+        o.limits.statement = Duration::from_secs(20);
+        let mut s = open(&e, &sp, &o).await;
+        let change = json!({"change": {"target": "work", "items": items,
+            "set": {"step": {"add": [{"field": "step"}, 1]}}}});
+        let answer = run(&mut *s, change).await;
+        assert!(changed(&answer).iter().all(|c| *c));
+        commit(s).await;
+    };
+    for turn in 0..10 {
+        tokio::join!(list("a", false, turn), list("b", true, turn));
+    }
+    assert_eq!(item(&e, &sp, "k000").await["step"], 20);
+    assert_eq!(item(&e, &sp, "k199").await["step"], 20);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn a_list_that_waited_judges_the_item_as_it_is_now() {
+    let e = executor();
+    let sp = new_space(&e, "list-late").await;
+    add(&e, &sp, &["a", "b"]).await;
+    let mut newer = open(&e, &sp, &options("m/1")).await;
+    let held = lock(&mut *newer, 1).await;
+    let mark = json!({"mark": {"queue": "work", "lease": "1h", "worker": "w",
+        "items": [{"handle": held[0].1}], "set": {"step": 1}}});
+    run(&mut *newer, mark).await;
+
+    let mut o = options("m/2");
+    o.limits.lock_wait = Duration::from_secs(4);
+    let mut late = open(&e, &sp, &o).await;
+    let save = json!({"finish": {"queue": "work", "outcome": "fail",
+        "where": {"eq": ["step", 0]}, "items": [{"key": "a"}, {"key": "b"}]}});
+    let (answer, ()) = tokio::join!(run(&mut *late, save), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        commit(newer).await;
+    });
+    assert_eq!(changed(&answer), [false, true]);
+    commit(late).await;
+    assert_eq!(item(&e, &sp, "a").await["state"], "leased");
 }

@@ -231,7 +231,7 @@ ones' effects. The response carries one result per statement.
 | `"name"` (first operand of a comparison) | A column of the target object. |
 | literal (second operand) | A value of the other operand's type. |
 | `{field: name}` | A column, in any operand position. |
-| `{param: name}` | A program parameter, or an item's own value in `settle` and `renew` (§Items of `settle` and `renew`). |
+| `{param: name}` | A program parameter, or an item's own value in `settle` and `renew` (§Items of `settle` and `renew`) and in the lists of a scope (§Statements of a scope). |
 | `{value: v}` | Explicit literal, used where a bare object would parse as an operand (e.g., a `json` value `{param: 1}`). |
 | `{now: {}}` or `{now: "-5m"}` | The request time, optionally shifted by a signed duration. |
 | `{path: /a/b, type: text}` | Value inside a queue item's JSON `body`, read as `type`. |
@@ -840,6 +840,116 @@ resume: {queue: <queue>}
 
 Pauses or resumes claims on the named queue. Result: `{}`.
 
+### Statements of a scope
+
+Five statements run only in a scope (§Scopes); in any other program they are
+`invalid`. `lock` takes due items without storing anything. The others each
+write a whole list in one statement: `mark`, `defer` and `finish` what a `lock`
+took, `finish` and `change` any row by its key.
+
+#### `lock`
+
+```yaml
+lock:
+  from: <queue>
+  limit: 50                # 1 to 1,000
+  where: <pred>            # as in claim
+  eligible_at: <timestamp> # as in claim
+```
+
+Takes the items that a `claim` would take, in the same order, and skips what
+other transactions hold. It stores no lease, no attempt and no version: a scope
+that ends without a write to an item leaves it as it was, and the item is due
+again as soon as the scope has ended, also when its process has died. Until
+then nobody else gets it. A second `lock` in the same scope returns further
+items, never one that the scope has taken already. A program has at most one
+`lock` per queue.
+
+Result: `[{id, handle, key, attempts, priority, version, body, …}]` with every
+declared field, in claim order. A queue with a declared field named `handle`
+can't be locked. A `handle` is valid in the scope that gave it out and
+nowhere else. Any other scope refuses it with `not_in_scope`, and that ends the
+scope like every error.
+
+#### Lists
+
+```yaml
+items:
+  - {handle: "…", params: {attempt: 3}}            # an item that a lock took
+  - {key: "r1-send-1", params: {attempt: 3}}       # a queue item by its key
+  - {key: {run: "r1", chunk: 3}, params: {n: 7}}   # a table row by its key
+where: {eq: [attempt, {param: attempt}]}
+set: {attempt: {param: attempt}}
+body: [{set: /note, value: "held back"}]
+```
+
+- A list has 1 to 1,000 `items`, all by handle or all by key, none of them
+  twice. The number of statements that reach the database does not depend on
+  the number of items.
+- **Per-item values** work as in §Items of `settle` and `renew`, and `{param}`
+  reads them in `where` too.
+- **`where`** is a condition on the row itself, so it takes no `exists`. It
+  needs no indexed column.
+- **An item that does not fit** is left as it is, and the others are written.
+  An item fits if its row exists, its `where` holds, no merge rule of the table
+  is broken, and no assigned `due_at` or `priority` is null. `mark`, `defer`
+  and `finish` also need an item that is neither complete nor failed. A value
+  that cannot be computed at all, such as text in the `body` read as an `int`
+  on PostgreSQL, is an error and ends the scope.
+- **Locks.** Every list locks its rows in the order of their ids, whatever
+  the order of its items, so two lists cannot block each other. A list waits
+  for a row that another transaction holds, up to the scope's `lock_wait`, and
+  then judges the row as that transaction left it. Rows of several lists are
+  locked list by list. Scopes that write the same rows with several lists
+  should lock something of their own first, or take the lists in the same
+  order.
+- **Result:** one entry per item, in the order given:
+  `{changed: true, id, version}` or `{changed: false}`.
+- None of the four touches `attempts`.
+
+#### `mark`
+
+```yaml
+mark: {queue: <queue>, items: [{handle, params?}, …], lease: 30s, worker: w1, where?, set?, body?}
+```
+
+Leases the items: `leased`, a fresh `token`, `lease_owner = worker` and
+`due_at = now + lease`. The entry of a marked item also has its `token`, so
+that `renew` and `settle` can follow once the scope has committed. Only a
+`claim` counts an attempt. An item whose lease ended without a result is
+therefore due again and never runs out of attempts through marks.
+
+#### `defer`
+
+```yaml
+defer: {queue: <queue>, items: [{handle, params?}, …], due: {param: at}, where?, set?, body?}
+```
+
+Makes the items `pending` without a lease, each due at `due`: a time, a param,
+`now` with an offset, or a column.
+
+#### `finish`
+
+```yaml
+finish: {queue: <queue>, items: [{handle or key, params?}, …], outcome: complete, where?, set?, body?}
+```
+
+Settles the items as `complete` or `fail`. `outcome` can be a param, so one
+list can hold both. By key it needs neither a handle nor a lease, and it also
+settles an item that somebody else has leased: use `where` to say which items
+you mean, for example those of your own attempt.
+
+#### `change`
+
+```yaml
+change: {target: <queue or table>, items: [{key, params?}, …], where?, set?, body?, patches?, leased: skip}
+```
+
+Updates rows by key, with the assignments, `patches` and `leased` policy of
+[`update`](#update). Under `leased: skip` an item with a running lease does not
+fit. A finished item can be changed, and its `state` set. A key field can't be
+set, and the rows of a sequenced table have no key.
+
 ## Transactions and request ids
 
 A program runs as one atomic transaction:
@@ -993,6 +1103,10 @@ match executor.open_scope(tenant, space, &options).await? {
   the whole transaction, and a scope has none. Each program reads the clock
   once, when it starts (§Time). A program sees what the scope wrote before it.
   Its response has no `durability`; `commit` returns the level reached.
+- **Claim and write in one commit.** `lock`, `mark`, `defer`, `finish` and
+  `change` (§Statements of a scope) handle any number of items in one scope
+  with a number of statements that does not grow with them. On PostgreSQL two
+  scopes that are open at the same time never hold the same item.
 - **Isolation.** On PostgreSQL a scope runs in read committed, whatever the
   connection's default is. A caller can take a lock in one statement and see
   in the next what the holder of the lock committed.
@@ -1130,7 +1244,7 @@ never extend the wait.
 |-------|-------|
 | Statements per program | 64 |
 | Rows per `insert`; items per `settle` or `renew` | 1,000 |
-| Items per `claim` | 1,000 |
+| Items per `claim` or `lock`; items per list in a scope | 1,000 |
 | `update` and `delete` limit | 10,000 |
 | `select` limit | 10,000 |
 | Values per `in` predicate | 1,000 |
@@ -1268,6 +1382,8 @@ durability remain on `Response`.
 |-----------|---------------------------|
 | `insert` | `Insert(Vec<InsertItem>)` — `id`, optional `key`, `InsertStatus` (`Inserted`, `Exists`, `Updated`) |
 | `claim` | `Claim(Vec<ClaimItem>)` — `id`, `token` and `Option<ClaimSnapshot>` (the item's other fields); the snapshot is `None` only when a replayed claim's item no longer exists. `Response::replayed` tells a replay from a fresh grant |
+| `lock` | `Lock(Vec<LockedItem>)` — `id`, `handle` and `ClaimSnapshot` |
+| `mark`, `defer`, `finish`, `change` | `ListItems(Vec<ListItemResult>)` — `changed`, and the `id`, `version` and (from `mark`) `token` of an item that was changed |
 | `settle`, `renew` | `LeaseItems(Vec<LeaseItemResult>)` — `id`, `LeaseStatus` (`Applied` — wire `ok` — or `Stale`), and the new `version` of an item `renew` applied to |
 | `update`, `delete`, `assert` | `Affected { matched, met, more, last, last_key }` |
 | `select`, `read` | `Rows(Vec<BTreeMap<String, Value>>)` |

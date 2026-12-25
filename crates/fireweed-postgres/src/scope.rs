@@ -2,7 +2,7 @@ use std::any::Any;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use fireweed_dsl::check::{self, ScopeRequest};
+use fireweed_dsl::check::{self, Handles, ScopeRequest};
 use fireweed_dsl::exec::Results;
 use fireweed_dsl::time::Clock;
 use fireweed_dsl::{
@@ -23,6 +23,7 @@ struct PgScope {
     durability: Durability,
     clock: Option<Clock>,
     written: BTreeSet<String>,
+    handles: Handles,
 }
 
 fn attempt(a: Attempt) -> Error {
@@ -136,6 +137,7 @@ pub(crate) async fn open(
         durability,
         clock,
         written: BTreeSet::new(),
+        handles: Handles::default(),
     })))
 }
 
@@ -218,7 +220,7 @@ impl PgScope {
                      pg_catalog.clock_timestamp()::text, true)"
                 .into(),
         };
-        let resolved = check::resolve_in_scope(&self.space.schema, p)?;
+        let resolved = check::resolve_in_scope(&self.space.schema, p, &self.handles)?;
         let work = async {
             let mut results = Results::default();
             for st in &resolved.statements {
@@ -233,7 +235,9 @@ impl PgScope {
         let results = results.map_err(attempt)?;
         let written = resolved.statements.iter().filter_map(|st| st.written());
         self.written.extend(written.map(str::to_owned));
-        Ok(results.response(None, None))
+        let mut response = results.response(None, None);
+        self.handles.give(&resolved, &mut response.results);
+        Ok(response)
     }
 
     async fn store(&self, client: &Client, answer: &Value) -> Result<()> {

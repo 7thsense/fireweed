@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use fireweed_conformance::scope::{insert, keys, new_space, open, options};
-use fireweed_conformance::{TENANT, scope, space};
+use fireweed_conformance::{TENANT, lists, scope, space};
 use fireweed_dsl::{Executor, Opened};
 use fireweed_turso::ship::{DirLogStore, Ownership, Shipping};
 use fireweed_turso::{Config, TursoExecutor};
@@ -25,6 +25,11 @@ async fn scopes_without_shipping() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scopes_with_shipping() {
     scope::all(Arc::new(TursoExecutor::open(config(true)).unwrap())).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lists_in_a_scope() {
+    lists::all(Arc::new(TursoExecutor::open(config(false)).unwrap())).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
