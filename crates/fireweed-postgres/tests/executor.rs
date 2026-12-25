@@ -2729,15 +2729,13 @@ async fn a_space_limit_above_512_still_refuses_the_513th_space() {
     exec.apply_schema("t", "first", &schema, None)
         .await
         .unwrap();
+    for i in 1..512 {
+        exec.apply_schema("t", &format!("more{i}"), &schema, None)
+            .await
+            .unwrap();
+    }
     let (mut c, conn) = cfg.connect(NoTls).await.unwrap();
     tokio::spawn(conn);
-    c.batch_execute(
-        "INSERT INTO fireweed.spaces (tenant, space, version, schema_doc) \
-         SELECT 't', 'more' || i, version, schema_doc \
-         FROM fireweed.spaces, generate_series(1, 511) i",
-    )
-    .await
-    .unwrap();
     let full = Err(Error::SpaceLimitReached { limit: 512 });
     assert_eq!(exec.apply_schema("t", "extra", &schema, None).await, full);
     let r = fireweed_postgres::apply_schema_limited(&mut c, "t", "extra", &schema, None, u32::MAX)
@@ -3031,4 +3029,76 @@ async fn upgrade_revision_removes_the_queue_counters_of_a_space_made_by_0_46_0()
     assert_eq!(read_page(&mut c, &sp, &page("jobs", "rank")).await, (1, 0));
     drop(c);
     drop_own_db(&pg.url, &db_name).await;
+}
+
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn a_range_page_takes_no_longer_when_the_table_holds_more_outside_the_range() {
+    use serde_json::{Value, json};
+    use std::time::Duration;
+    const INSIDE: usize = 20_000;
+    const OUTSIDE: usize = 300_000;
+    let pg = Pg::require();
+    let (name, cfg) = own_db(&pg.url, "range_cost").await;
+    let (mut c, conn) = cfg.connect(NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let schema: Schema = from_yaml(
+        "version: 1\ntables:\n  members:\n    key: [email]\n    fields: {email: {type: text}, tier: {type: int, index: true}}\n",
+    )
+    .unwrap();
+    let row =
+        |lead: &str, i: usize, tier: i64| json!({"email": format!("{lead}{i:06}"), "tier": tier});
+    let inside: Vec<Value> = (0..INSIDE)
+        .map(|i| row(if i % 2 == 0 { "a" } else { "z" }, i, 2))
+        .collect();
+    let outside: Vec<Value> = (0..OUTSIDE).map(|i| row("m", i, 1)).collect();
+    let now: String = c
+        .query_one("SELECT to_json(now()) #>> '{}'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    for (sp, parts) in [("small", vec![&inside]), ("large", vec![&outside, &inside])] {
+        fireweed_postgres::apply_schema(&mut c, "t", sp, &schema, None)
+            .await
+            .unwrap();
+        for (i, rows) in parts.iter().flat_map(|p| p.chunks(1000)).enumerate() {
+            let doc = json!({"request_id": format!("seed-{i}"), "issued_at": now,
+                "statements": [{"insert": {"into": "members", "rows": rows}}]});
+            run_doc(&mut c, sp, doc.to_string()).await;
+        }
+    }
+    c.batch_execute("ANALYZE").await.unwrap();
+
+    let last_a = format!("a{:06}", INSIDE - 2);
+    let first_z = format!("z{:06}", INSIDE - 1);
+    let bounds = json!({"and": [{"ge": ["tier", 2]}, {"le": ["tier", 2]}]});
+    for (desc, after, next) in [
+        (false, None, "a000000"),
+        (false, Some(&last_a), "z000001"),
+        (true, None, first_z.as_str()),
+        (true, Some(&"z000001".to_string()), last_a.as_str()),
+    ] {
+        let mut page = json!({"from": "members", "where": bounds, "fields": ["email", "tier"],
+            "order_by": [{"field": "tier", "desc": desc}], "limit": 100});
+        if let Some(email) = after {
+            page["after"] = json!([2, email]);
+        }
+        let doc = json!({"statements": [{"page": page}]}).to_string();
+        let mut fastest = [Duration::MAX; 2];
+        for _ in 0..12 {
+            for (sp, best) in ["small", "large"].into_iter().zip(&mut fastest) {
+                let start = std::time::Instant::now();
+                let r = run_doc(&mut c, sp, doc.clone()).await;
+                *best = start.elapsed().min(*best);
+                let rows = r.results[0]["rows"].as_array().unwrap();
+                assert_eq!((rows.len(), &rows[0]["email"]), (100, &json!(next)));
+            }
+        }
+        assert!(
+            fastest[1] < fastest[0] * 4,
+            "desc={desc} after={after:?}: {fastest:?} without and with rows outside the range"
+        );
+    }
+    drop(c);
+    drop_own_db(&pg.url, &name).await;
 }
