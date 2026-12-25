@@ -543,6 +543,7 @@ fn schema_from_record_decls_inner(
         queues: BTreeMap::new(),
         tables,
         reads: dsl_reads,
+        retire: BTreeMap::new(),
     };
     fireweed_dsl::check::schema(&schema)
         .map_err(|e| problem("UMF_ACTION_SCHEMA", "/records", e.to_string()))?;

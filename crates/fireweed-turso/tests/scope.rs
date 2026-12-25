@@ -39,6 +39,17 @@ async fn a_second_scope_takes_its_turn() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scope_and_a_retirement_take_turns() {
+    for shipping in [false, true] {
+        scope::a_scope_and_a_retirement_take_turns(
+            Arc::new(TursoExecutor::open(config(shipping)).unwrap()),
+            scope::Retirement::WaitsForTheScope,
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_process_gets_the_stored_answer() {
     let cfg = config(false);
     let first = TursoExecutor::open(cfg.clone()).unwrap();
