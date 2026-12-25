@@ -4826,6 +4826,29 @@ pub fn a_table_without_a_counter_is_written_but_not_paged<E: Harness>(e: &E) {
     assert_eq!(rows(&r, 2)[0]["state"], "new");
 }
 
+pub fn a_new_schema_version_cannot_change_whether_a_table_has_a_counter<E: Harness>(e: &E) {
+    let mut c = e.connect();
+    let sp = space("no-counter-change");
+    let s: Schema = from_yaml(NO_COUNTER_SCHEMA).unwrap();
+    c.apply_schema(TENANT, &sp, &s, None).unwrap();
+    let mut next = s.clone();
+    next.version = 2;
+    for (table, no_revision) in [("members", true), ("receipts", false)] {
+        let mut changed = next.clone();
+        changed.tables.get_mut(table).unwrap().no_revision = no_revision;
+        let refused = c.apply_schema(TENANT, &sp, &changed, Some(1));
+        assert!(
+            matches!(refused, Err(Error::Invalid(_))),
+            "{table}: {refused:?}"
+        );
+        assert_eq!(c.get_schema(TENANT, &sp).unwrap().as_ref(), Some(&s));
+    }
+    assert!(
+        c.apply_schema(TENANT, &sp, &next, Some(1)).unwrap().changed,
+        "the same version is accepted when the declarations stay"
+    );
+}
+
 pub fn a_page_notices_its_table_changing_also_when_it_looks_into_an_uncounted_one<E: Harness>(
     e: &E,
 ) {
