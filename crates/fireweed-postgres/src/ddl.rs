@@ -1,12 +1,12 @@
 use fireweed_dsl::{FieldDecl, FieldType, QueueDecl, Schema, TableDecl};
 
-pub(crate) const CATALOG_REVISION: &str = "fireweed-catalog-revision-3";
+pub(crate) const CATALOG_REVISION: i64 = 4;
 
 #[cfg(test)]
 pub(crate) const CATALOG_SQL_SHA256: &str =
-    "161fe72bee06295da47dcc04dcfc50b4d2190a13a1bbf127435c52cdfa75999e";
+    "787e10383ae8d1284ba33f90d969d911e62c32d1c3d59ebb7e674e8a17aace7e";
 
-const CATALOG_HEAD: &str = r#"
+const CATALOG: &str = r#"
 CREATE SCHEMA IF NOT EXISTS fireweed;
 CREATE TABLE IF NOT EXISTS fireweed.spaces (
   id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -117,9 +117,7 @@ BEGIN
   RETURN j #- p;
 END $$;
 CREATE OR REPLACE FUNCTION fireweed.json_set(j jsonb, p text[], v jsonb) RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $$
-"#;
-
-const CATALOG_TAIL: &str = r#"DECLARE i int; n int; cur jsonb; seg text; idx int; alen int; np text[] := '{}';
+DECLARE i int; n int; cur jsonb; seg text; idx int; alen int; np text[] := '{}';
 BEGIN
   j := coalesce(j, '{}'::jsonb);
   n := coalesce(array_length(p, 1), 0);
@@ -162,9 +160,18 @@ CREATE OR REPLACE FUNCTION fireweed.json_append(j jsonb, p text[], v jsonb, keep
 $$;
 "#;
 
+pub(crate) const INSTALLED_REVISION: &str = "coalesce(
+    pg_catalog.substring((SELECT prosrc FROM pg_catalog.pg_proc
+        WHERE oid = pg_catalog.to_regprocedure('fireweed.json_set(jsonb,text[],jsonb)')),
+      'fireweed-catalog-revision-([0-9]+)')::bigint,
+    pg_catalog.substring((SELECT prosrc FROM pg_catalog.pg_proc
+        WHERE oid = pg_catalog.to_regprocedure('fireweed.catalog_revision()')),
+      '[0-9]+')::bigint,
+    0)";
+
 pub fn catalog() -> String {
     format!(
-        "{CATALOG_HEAD}-- {CATALOG_REVISION}: catalog revision; apply_schema reinstalls the catalog whenever the\n-- installed json_set body lacks this tag.\n{CATALOG_TAIL}"
+        "{CATALOG}CREATE OR REPLACE FUNCTION fireweed.catalog_revision() RETURNS bigint LANGUAGE sql IMMUTABLE AS $$ SELECT {CATALOG_REVISION}::bigint $$;\n"
     )
 }
 

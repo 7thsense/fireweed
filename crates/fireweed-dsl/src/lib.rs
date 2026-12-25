@@ -34,6 +34,14 @@ pub enum Error {
     RetryLater {
         after_ms: u64,
     },
+    /// The database's PostgreSQL catalog is older than this build needs; run `upgrade_revision`.
+    /// `installed` is 0 for a catalog from before revisions were recorded.
+    CatalogOutdated {
+        installed: i64,
+        needed: i64,
+    },
+    /// The database role lacks a right the call needs; the message names it.
+    PermissionDenied(String),
     Unavailable(String),
 }
 
@@ -51,6 +59,13 @@ impl std::fmt::Display for Error {
             Error::Contention => write!(f, "contention"),
             Error::NotOwner => write!(f, "not owner: this process does not hold the space"),
             Error::RetryLater { after_ms } => write!(f, "retry later: after {after_ms} ms"),
+            Error::CatalogOutdated { installed, needed } => write!(
+                f,
+                "catalog outdated: the database has catalog revision {installed} and this build \
+                 needs {needed}; run upgrade_revision (fireweed::upgrade_postgres_revision) as \
+                 the role that owns the fireweed schema"
+            ),
+            Error::PermissionDenied(m) => write!(f, "permission denied: {m}"),
             Error::Unavailable(m) => write!(f, "unavailable: {m}"),
         }
     }
