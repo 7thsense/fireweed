@@ -102,9 +102,14 @@ The `umf.tables` declaration is the PostgreSQL executor's layout
   - its sweep index `(state, due_at, attempts)`;
   - a table's expiry index on `expires_at`;
   - one index per indexed field: btree `(f_<field>, id)`, or GIN for a
-    `text_set`.
+    `text_set`;
+  - for a table with a key, one more index per indexed field that is neither
+    a `text_set` nor the first key field: btree `(f_<field>, key fields)`,
+    the key fields without the field itself (API-008 §Seek paging, Range
+    pages).
 
-  An index's `id` is `f_<field>` for a field index, and otherwise names
+  An index's `id` is `f_<field>` for a field index, `fk_<field>` for a field
+  index that goes on with the key, and otherwise names
   its role. Index names are `<table>_<id>`, or a hash when that exceeds 63
   bytes.
 - **Policy.** Row-level security denies people and allows the batch role
