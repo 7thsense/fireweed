@@ -265,6 +265,9 @@ pub async fn apply_schema(
                 });
             }
             check::change(&old, schema)?;
+            tx.batch_execute(&share_with_retire(tenant, space))
+                .await
+                .map_err(db)?;
             tx.batch_execute(&ddl::change(&ddl::schema_name(id), &old, schema))
                 .await
                 .map_err(db)?;
@@ -1132,6 +1135,15 @@ async fn retire_in(
         return Ok(progress);
     }
     run::hold_off_writers(tx, &sp, retire_lock_key(tenant, space)).await?;
+    let now = load_in_tx(tx, tenant, space, "")
+        .await?
+        .ok_or(Error::SpaceNotFound)?;
+    if now.schema.retire.get(kind) != sp.schema.retire.get(kind) {
+        return Err(Attempt::Retry {
+            #[cfg(feature = "telemetry")]
+            detail: None,
+        });
+    }
     run::refuse_unfinished(tx, &sp, &checks).await?;
     run::bump_revision(tx, &sp.schema_name, &progress.written).await?;
     tx.batch_execute(FORCE_SYNC_ON).await?;

@@ -1130,10 +1130,13 @@ retention. The caller invokes it when it closes the run.
   effect after it: its item and the rows it inserted are kept. A writing
   program that takes effect after it also reads after it, with a `select` or a
   `page`, so nothing is committed on the strength of a row the call removed.
+  An `apply_schema` that adds an object to the type takes effect before the
+  call, which then judges and removes by the new declaration, or after it.
   On PostgreSQL a call that has rows to remove therefore holds off the writing
-  programs of the space during its last check and its commit. It waits at most
-  one second for those already running, then starts over, and fails with
-  `Error::Contention` after five tries. Read-only programs never wait for it.
+  programs and schema changes of the space during its last check and its
+  commit. It waits at most one second for those already running, then starts
+  over, and fails with `Error::Contention` after five tries. Read-only programs
+  never wait for it.
 - **Bounded steps.** One call is one transaction. It checks every queue again
   and deletes at most `batch` rows (1 to 10,000) from each object of the type.
   It returns `Retired { deleted, more }`; the caller repeats the same call

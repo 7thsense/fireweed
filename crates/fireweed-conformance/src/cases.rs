@@ -4775,6 +4775,82 @@ statements:
     }
 }
 
+pub fn retire_never_takes_the_audience_of_a_queue_that_just_joined_its_type<E: Harness>(e: &E) {
+    let mut c = e.connect();
+    let mut closer = e.connect();
+    let (start, rounds) = std::sync::mpsc::channel::<String>();
+    let (report, answers) = std::sync::mpsc::channel();
+    let work = std::thread::spawn(move || {
+        for sp in rounds {
+            let r = closer.retire(TENANT, &sp, "campaign", &json!("a"), 10_000);
+            report.send(r).unwrap();
+        }
+    });
+    let declare = |version: i64, objects: &str| -> Schema {
+        from_yaml(&format!(
+            r#"
+version: {version}
+queues:
+  sends:
+    fields: {{campaign: {{type: text, index: true}}}}
+  jobs:
+    fields: {{campaign: {{type: text, index: true}}}}
+tables:
+  audience:
+    key: [campaign, email]
+    fields: {{campaign: {{type: text}}, email: {{type: text}}}}
+retire:
+  campaign: {{field: campaign, objects: {objects}}}
+"#
+        ))
+        .unwrap()
+    };
+    let people: Vec<String> = (0..1000)
+        .map(|n| format!("{{campaign: a, email: m{n}}}"))
+        .collect();
+    for i in 0..8 {
+        let sp = space("retire-grow");
+        c.apply_schema(TENANT, &sp, &declare(1, "[sends, audience]"), None)
+            .unwrap();
+        run(
+            &mut c,
+            &sp,
+            &format!(
+                "request_id: seed\nstatements:\n  - insert: {{into: audience, rows: [{}]}}\n",
+                people.join(", ")
+            ),
+        );
+        start.send(sp.clone()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(i));
+        c.apply_schema(TENANT, &sp, &declare(2, "[sends, audience, jobs]"), Some(1))
+            .unwrap();
+        let count = "  - select: {from: audience, where: {eq: [campaign, a]}, aggregate: {n: count}, limit: 1}\n";
+        let r = run(
+            &mut c,
+            &sp,
+            &format!(
+                "request_id: job\nstatements:\n{count}  - insert: {{into: jobs, rows: [{{key: j, campaign: a}}]}}\n"
+            ),
+        );
+        let retired = answers.recv().unwrap();
+        assert!(
+            matches!(
+                retired,
+                Ok(_) | Err(Error::Unfinished { .. } | Error::Contention)
+            ),
+            "{retired:?}"
+        );
+        let now = run(&mut c, &sp, &format!("statements:\n{count}"));
+        assert_eq!(
+            rows(&now, 0),
+            rows(&r, 0),
+            "round {i}: the job is pending; the retire answered {retired:?}"
+        );
+    }
+    drop(start);
+    work.join().unwrap();
+}
+
 pub fn retire_moves_only_the_revision_of_what_it_removed<E: Harness>(e: &E) {
     let mut c = e.connect();
     let sp = retire_setup(&mut c, "retire-revision");
