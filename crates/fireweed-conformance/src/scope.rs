@@ -347,7 +347,6 @@ pub async fn a_second_scope_takes_its_turn(e: Store) {
     assert_eq!(keys(&*e, &sp).await, ["a", "b", "c"]);
 }
 
-/// What an engine does with a retirement while a scope of the same space is open.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Retirement {
     FailsWithContention,
@@ -356,7 +355,6 @@ pub enum Retirement {
 
 const FINISHED: [i64; 2] = [1, 1];
 
-/// A space with a finished run `a`: one item and one audience row.
 pub async fn finished_run(e: &dyn Executor, tag: &str) -> String {
     let sp = space(tag);
     let schema: Schema = from_yaml(crate::cases::RETIRE_SCHEMA).unwrap();
@@ -387,14 +385,12 @@ pub fn next_send(key: &str) -> Program {
     ))
 }
 
-/// The program under a number of its own, as an insert outside a scope needs it.
 pub fn numbered(request_id: &str, mut p: Program) -> Program {
     p.request_id = Some(request_id.into());
     p.issued_at = Some(options(request_id).issued_at);
     p
 }
 
-/// How many items and audience rows run `a` has.
 pub fn count_run() -> Program {
     doc(
         "statements:\n  - select: {from: sends, where: {eq: [campaign, a]}, aggregate: {n: count}, limit: 1}\n  - select: {from: audience, where: {eq: [campaign, a]}, aggregate: {n: count}, limit: 1}\n",
