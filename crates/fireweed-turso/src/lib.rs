@@ -619,7 +619,7 @@ impl Session {
         let db_path = dir.join("space.db");
         if !create && !db_path.exists() {
             let remote = match &self.shared.cfg.shipping {
-                Some(cfg) => ship::log_exists(cfg, key)?,
+                Some(cfg) => ship::has_remote_data(cfg, key)?,
                 None => false,
             };
             if !remote {

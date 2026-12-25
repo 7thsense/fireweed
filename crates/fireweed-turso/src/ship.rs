@@ -689,12 +689,24 @@ fn nonce() -> u64 {
     h.finish()
 }
 
-pub(crate) fn log_exists(cfg: &Shipping, key: &SpaceKey) -> DpResult<bool> {
-    Ok(!cfg
+/// Whether the store holds data for the space. Takeovers alone are the mark of
+/// a first open that stopped before its base.
+pub(crate) fn has_remote_data(cfg: &Shipping, key: &SpaceKey) -> DpResult<bool> {
+    for k in cfg.store.list(&log_prefix(cfg, key)).map_err(store_err)? {
+        if get_obj(cfg, &k)?.kind != Kind::Takeover {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn get_obj(cfg: &Shipping, key: &str) -> DpResult<Obj> {
+    let b = cfg
         .store
-        .list(&log_prefix(cfg, key))
+        .get(key)
         .map_err(store_err)?
-        .is_empty())
+        .ok_or_else(|| DataPlaneError::Unavailable(format!("{key} vanished")))?;
+    Obj::decode(&b)
 }
 
 fn write_synced(path: &Path, bytes: &[u8]) -> DpResult<()> {
@@ -762,25 +774,23 @@ pub(crate) struct PreparedShipper {
 impl PreparedShipper {
     pub(crate) fn take_over(self) -> DpResult<Option<Opened>> {
         let mut st = self.st;
-        if st.next_seq != 0 {
-            let takeover = Obj {
-                kind: Kind::Takeover,
-                epoch: self.epoch,
-                generation: st.generation,
-                start: 0,
-                payload: vec![],
-            };
-            let key = format!("{}{:020}", self.log_prefix, st.next_seq);
-            if !self
-                .cfg
-                .store
-                .put_if_absent(&key, &takeover.encode())
-                .map_err(store_err)?
-            {
-                return Ok(None);
-            }
-            st.next_seq += 1;
+        let takeover = Obj {
+            kind: Kind::Takeover,
+            epoch: self.epoch,
+            generation: st.generation,
+            start: 0,
+            payload: vec![],
+        };
+        let key = format!("{}{:020}", self.log_prefix, st.next_seq);
+        if !self
+            .cfg
+            .store
+            .put_if_absent(&key, &takeover.encode())
+            .map_err(store_err)?
+        {
+            return Ok(None);
         }
+        st.next_seq += 1;
         Ok(Some(Opened {
             shipper: Arc::new(SpaceShipper {
                 cfg: self.cfg,
@@ -828,12 +838,7 @@ impl SpaceShipper {
         let mut base = None;
         let mut newest_epoch = 0;
         for k in keys.iter().rev() {
-            let b = cfg
-                .store
-                .get(k)
-                .map_err(store_err)?
-                .ok_or_else(|| DataPlaneError::Unavailable(format!("{k} vanished")))?;
-            let o = Obj::decode(&b)?;
+            let o = get_obj(cfg, k)?;
             newest_epoch = newest_epoch.max(o.epoch);
             if matches!(o.kind, Kind::Base | Kind::BaseRef) {
                 base = Some(o);
@@ -845,8 +850,8 @@ impl SpaceShipper {
         if newest_epoch > epoch {
             return Err(DataPlaneError::InstanceSuperseded);
         }
-        let restore =
-            !keys.is_empty() && (!db_path.exists() || marker.exists() || newest_epoch < epoch);
+        let has_data = base.is_some() || tail.iter().any(|o| o.kind != Kind::Takeover);
+        let restore = has_data && (!db_path.exists() || marker.exists() || newest_epoch < epoch);
         let parent = db_path.parent().expect("the database path has a parent");
         let mut st = ShipState {
             next_seq,

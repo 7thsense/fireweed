@@ -769,6 +769,111 @@ fn release_before_the_first_base_leaves_an_empty_log() {
 }
 
 #[test]
+fn a_lower_epoch_cannot_create_a_space_a_higher_epoch_is_creating() {
+    let dir = scratch("first-open-race");
+    let store = Arc::new(DirLogStore::new(dir.join("store")));
+    let key = SpaceKey::new("t", "a");
+    let create = |eng: &TursoExecutor| {
+        let eng = eng.clone();
+        spawn_result(move || {
+            eng.session()
+                .blocking_apply_schema("t", "a", &schema(), None)
+        })
+    };
+    let low = shipping_engine(&dir.join("low"), store.clone());
+    assert!(!low.acquire(&key, 1).unwrap());
+    let low_held = holding_open();
+    low.shared
+        .prepared_hook
+        .lock()
+        .unwrap()
+        .insert(key.clone(), low_held.hook);
+    let (low_thread, low_created) = create(&low);
+    recv(&low_held.inside);
+
+    let high = shipping_engine(&dir.join("high"), store.clone());
+    assert!(!high.acquire(&key, 2).unwrap());
+    let high_held = holding_open();
+    high.shared
+        .fenced_hook
+        .lock()
+        .unwrap()
+        .insert(key.clone(), high_held.hook);
+    let (high_thread, high_created) = create(&high);
+    recv(&high_held.inside);
+
+    low_held.go.lock().unwrap().send(()).unwrap();
+    let r = recv(&low_created);
+    low_thread.join().unwrap();
+    assert!(matches!(r, Err(Error::NotOwner)), "got {r:?}");
+
+    high_held.go.lock().unwrap().send(()).unwrap();
+    recv(&high_created).unwrap();
+    high_thread.join().unwrap();
+    let mut s = high.session();
+    s.set_now(Some(T0)).unwrap();
+    s.blocking_execute("t", "a", &claim_prog("c1")).unwrap();
+    high.shipper(&key).unwrap().flush().unwrap();
+    assert!(!high.is_fenced(&key));
+    high.release(&key).unwrap();
+    assert_restores(&dir, store, &key, 3, "c1");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn assert_restores(
+    dir: &std::path::Path,
+    store: Arc<DirLogStore>,
+    key: &SpaceKey,
+    epoch: u64,
+    request: &str,
+) {
+    let remote = shipping_engine(&dir.join("restored"), store);
+    assert!(remote.acquire(key, epoch).unwrap());
+    let mut s = remote.session();
+    s.set_now(Some(T0)).unwrap();
+    let r = s
+        .blocking_execute(&key.tenant, &key.space, &claim_prog(request))
+        .unwrap();
+    assert!(r.replayed, "the work of {request} was lost");
+    remote.release(key).unwrap();
+}
+
+#[test]
+fn local_work_survives_a_first_shipping_open_that_stopped() {
+    let dir = scratch("first-ship-stopped");
+    let store = Arc::new(DirLogStore::new(dir.join("store")));
+    let key = SpaceKey::new("t", "a");
+    let local = TursoExecutor::open(Config::new(dir.join("db"))).unwrap();
+    let mut s = local.session();
+    s.set_now(Some(T0)).unwrap();
+    s.blocking_apply_schema("t", "a", &schema(), None).unwrap();
+    s.blocking_execute("t", "a", &claim_prog("c1")).unwrap();
+    local.close().unwrap();
+
+    let eng = shipping_engine(&dir.join("db"), store.clone());
+    let held = holding_open();
+    eng.shared
+        .fenced_hook
+        .lock()
+        .unwrap()
+        .insert(key.clone(), held.hook);
+    let acquiring = eng.clone();
+    let acquiring_key = key.clone();
+    let (opener, opened) = spawn_result(move || acquiring.acquire(&acquiring_key, 1));
+    recv(&held.inside);
+    eng.release(&key).unwrap();
+    held.go.lock().unwrap().send(()).unwrap();
+    assert!(matches!(recv(&opened), Err(Error::NotOwner)));
+    opener.join().unwrap();
+
+    eng.shared.fenced_hook.lock().unwrap().remove(&key);
+    assert!(eng.acquire(&key, 2).unwrap());
+    eng.release(&key).unwrap();
+    assert_restores(&dir, store, &key, 3, "c1");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_space_opens_after_an_opener_panicked() {
     let dir = scratch("panic-open");
     let eng = TursoExecutor::open(Config::new(&dir)).unwrap();
