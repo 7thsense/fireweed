@@ -1132,8 +1132,10 @@ scope of the failed statement.
 
 ### Error classification
 
-`fireweed_dsl::Error` is `#[non_exhaustive]` and exposes backend-neutral
-classifiers:
+`fireweed_dsl::Error` is `#[non_exhaustive]`. `code()` returns the stable code
+from the table in §Response and errors, such as `space_limit_reached`; the
+`Display` text is for people and may change. The backend-neutral classifiers
+are:
 - `is_retryable()` — `contention`, `retry_later`, `unavailable`: resending may
   succeed. After `unavailable`, the first send may have committed
   (§Transactions and request ids)
