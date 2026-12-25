@@ -93,6 +93,137 @@ fn fill<C: Conn>(c: &mut C, sp: &str, tag: &str, items: impl Iterator<Item = Str
     }
 }
 
+fn due(c: &mut impl Conn, sp: &str) -> Option<i64> {
+    let r = c
+        .next_due(&[QueueAddress::new(TENANT, sp, "work")])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    r.map(|t| fireweed_dsl::time::parse(&t).expect("RFC 3339"))
+}
+
+fn w(body: &str) -> String {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!(
+        "request_id: due-{}\n{body}",
+        N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    )
+}
+
+fn at(t: &str) -> i64 {
+    fireweed_dsl::time::parse(t).unwrap()
+}
+
+fn claim_at(c: &mut impl Conn, sp: &str, now: &str, lease: &str) -> usize {
+    c.set_now(Some(now));
+    let doc = w(&format!(
+        "statements:\n  - claim: {{from: work, limit: 10, lease: {lease}, worker: w}}\n"
+    ));
+    rows(&run(c, sp, &doc), 0).len()
+}
+
+pub fn next_due_names_the_time_a_claim_succeeds<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "due-first");
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+    assert_eq!(due(&mut c, &sp), None, "an empty queue");
+    run(
+        &mut c,
+        &sp,
+        &w(
+            "statements:\n  - insert: {into: work, rows: [{key: a, due: \"2030-01-01T10:00:00Z\"}, {key: b, due: \"2030-01-01T09:00:00Z\"}, {key: c, due: \"2030-01-01T11:00:00Z\"}]}\n",
+        ),
+    );
+    assert_eq!(due(&mut c, &sp), Some(at("2030-01-01T09:00:00Z")));
+    assert_eq!(claim_at(&mut c, &sp, "2030-01-01T08:59:59Z", "30s"), 0);
+    assert_eq!(due(&mut c, &sp), Some(at("2030-01-01T09:00:00Z")));
+    assert_eq!(claim_at(&mut c, &sp, "2030-01-01T09:00:00Z", "30s"), 1);
+    assert_eq!(due(&mut c, &sp), Some(at("2030-01-01T09:00:30Z")));
+    assert_eq!(claim_at(&mut c, &sp, "2030-01-01T09:00:29Z", "30s"), 0);
+    assert_eq!(claim_at(&mut c, &sp, "2030-01-01T09:00:30Z", "30s"), 1);
+}
+
+pub fn next_due_skips_what_cannot_be_claimed<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "due-skip");
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+    run(
+        &mut c,
+        &sp,
+        &w(
+            "statements:\n  - insert: {into: work, rows: [{key: a, due: \"2030-01-01T00:00:00Z\"}]}\n",
+        ),
+    );
+    c.set_now(Some("2030-01-01T05:00:00Z"));
+    assert_eq!(due(&mut c, &sp), Some(at("2030-01-01T00:00:00Z")));
+    assert_eq!(claim_at(&mut c, &sp, "2030-01-01T05:00:00Z", "10s"), 1);
+    assert_eq!(due(&mut c, &sp), Some(at("2030-01-01T05:00:10Z")));
+    assert_eq!(claim_at(&mut c, &sp, "2030-01-01T05:00:10Z", "10s"), 1);
+    assert_eq!(due(&mut c, &sp), None, "attempts used up");
+    assert_eq!(claim_at(&mut c, &sp, "2030-01-01T05:01:00Z", "10s"), 0);
+    run(
+        &mut c,
+        &sp,
+        &w(
+            "statements:\n  - insert: {into: work, rows: [{key: b, due: \"2030-01-01T07:00:00Z\"}]}\n",
+        ),
+    );
+    assert_eq!(due(&mut c, &sp), Some(at("2030-01-01T07:00:00Z")));
+    run(&mut c, &sp, &w("statements:\n  - pause: {queue: work}\n"));
+    assert_eq!(due(&mut c, &sp), None);
+    assert_eq!(claim_at(&mut c, &sp, "2030-01-01T08:00:00Z", "10s"), 0);
+    run(&mut c, &sp, &w("statements:\n  - resume: {queue: work}\n"));
+    assert_eq!(due(&mut c, &sp), Some(at("2030-01-01T07:00:00Z")));
+    run(
+        &mut c,
+        &sp,
+        &w("statements:\n  - update: {target: work, keys: [b], set: {state: complete}}\n"),
+    );
+    assert_eq!(due(&mut c, &sp), None);
+}
+
+pub fn next_due_answers_many_queues_and_missing_spaces<E: Harness>(e: &E) {
+    let (mut c, one) = setup(e, "due-many-a");
+    let two = space("due-many-b");
+    let s: Schema = from_yaml(SCHEMA).unwrap();
+    c.apply_schema(TENANT, &two, &s, None).unwrap();
+    let gone = space("due-many-gone");
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+    run(
+        &mut c,
+        &one,
+        &w(
+            "statements:\n  - insert: {into: work, rows: [{key: a, due: \"2030-02-01T00:00:00Z\"}]}\n",
+        ),
+    );
+    run(
+        &mut c,
+        &two,
+        &w(
+            "statements:\n  - insert: {into: work, rows: [{key: a, due: \"2030-03-01T00:00:00Z\"}]}\n",
+        ),
+    );
+    let asked = [
+        QueueAddress::new(TENANT, &two, "work"),
+        QueueAddress::new(TENANT, &gone, "work"),
+        QueueAddress::new(TENANT, &one, "work"),
+        QueueAddress::new(TENANT, &one, "nope"),
+        QueueAddress::new("", &one, "work"),
+    ];
+    let got = c.next_due(&asked).unwrap();
+    assert_eq!(got.len(), 5);
+    assert_eq!(
+        got[0].as_ref().unwrap().as_deref().map(at),
+        Some(at("2030-03-01T00:00:00Z"))
+    );
+    assert!(matches!(got[1], Err(Error::SpaceNotFound)));
+    assert_eq!(
+        got[2].as_ref().unwrap().as_deref().map(at),
+        Some(at("2030-02-01T00:00:00Z"))
+    );
+    assert!(matches!(got[3], Err(Error::Invalid(_))));
+    assert!(matches!(got[4], Err(Error::Invalid(_))));
+    assert!(c.next_due(&[]).unwrap().is_empty());
+}
+
 pub fn schema_changes_only_add<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "ddl");
     let mut s: Schema = from_yaml(SCHEMA).unwrap();

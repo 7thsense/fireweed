@@ -1060,11 +1060,43 @@ pub trait Executor: Send + Sync {
         programs: &'a [Program]) -> BoxFuture<'a, Result<Vec<Result<Response>>>>;
     fn sweep<'a>(&'a self, tenant: &'a str, space: &'a str, batch: u32)
         -> BoxFuture<'a, Result<Swept>>;
+    fn next_due<'a>(&'a self, queues: &'a [QueueAddress])
+        -> BoxFuture<'a, Result<Vec<Result<Option<String>>>>>;
 }
 ```
 
 Calls may run concurrently across Tokio tasks. Dropping a future mid-call
 must never leave a leaked transaction or poisoned connection.
+
+### Next due
+
+`next_due(queues)` takes a list of `QueueAddress { tenant, space, queue }` and
+answers, in the same order, the earliest time a `claim` on that queue would get
+an item, as RFC 3339, or `None`. A service that runs many campaigns asks all
+their queues in one call instead of one transaction per space.
+
+- A `pending` item counts at its `due_at`; a `leased` item counts at the end of
+  its lease (`due_at`) unless it has used up its attempts. `complete` and
+  `failed` items, and leased items at `max_attempts`, do not count.
+- A paused queue, an empty queue and a queue with nothing countable answer
+  `None`.
+- The time is the earliest `due_at` among the counted items, even when it is
+  already past: a claim made at that time (or any later time) gets an item, and
+  a claim made earlier gets none. `claim` options (`where`, `eligible_at`) are
+  not considered.
+- The answer is the eligibility seen at read time. A PostgreSQL `claim` skips
+  rows another transaction has locked, even after their due time, so a claim
+  made at or after the answer can still get nothing while those rows are held;
+  the lock holder's commit or rollback decides whether the item becomes
+  claimable.
+- The call only reads: it records no request, takes no lease and moves no
+  revision.
+- A space that does not exist answers `SpaceNotFound` for its own queues; a
+  queue its schema does not declare, or an empty tenant or space id, answers
+  `Invalid`. The other queues still get their time.
+- PostgreSQL reads the schema names of the whole list with one statement, then
+  looks at the claim index of each queue, up to 100 queues per statement: 1 or
+  50 queues cost two statements. Turso answers queue by queue.
 
 ### Runtime telemetry
 
