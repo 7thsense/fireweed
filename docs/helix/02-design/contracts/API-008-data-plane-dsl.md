@@ -1125,6 +1125,10 @@ retention. The caller invokes it when it closes the run.
   on Turso without shipping. If shipping does not confirm it in time, the call
   fails with `unavailable`, and a repeat waits again.
 
+The `fireweed` command takes it as
+`{"op": "retire", "space": "s", "type": "campaign", "value": "c16", "batch": 1000}`
+and answers `{"deleted": 1000, "more": true}`.
+
 ### Next due
 
 `next_due(queues)` takes a list of `QueueAddress { tenant, space, queue }` and

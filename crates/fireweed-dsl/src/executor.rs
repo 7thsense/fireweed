@@ -84,9 +84,6 @@ pub trait Executor: Send + Sync {
         batch: u32,
     ) -> BoxFuture<'a, Result<Swept>>;
 
-    /// Removes a finished run's or campaign's rows, at most `batch` per object: `kind` is a
-    /// type of the schema's `retire`, `value` names the run. Repeat while `more`; a repeat
-    /// after that removes nothing (API-008 §Retiring finished data).
     fn retire<'a>(
         &'a self,
         tenant: &'a str,

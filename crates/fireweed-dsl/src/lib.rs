@@ -28,9 +28,7 @@ pub enum Error {
     RequestIdConflict,
     /// Refused rather than run twice: its record may be gone (ADR-027 D61).
     RequestExpired,
-    /// `retire` named a type the space's schema doesn't declare.
     UnknownRetireType(String),
-    /// `retire` of work that still has a pending or leased item in this queue.
     Unfinished {
         queue: String,
     },

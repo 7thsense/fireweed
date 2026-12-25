@@ -15,7 +15,7 @@
 //! ```
 //!
 //! Requests name an `op` (`apply_schema`, `get_schema`, `execute`,
-//! `execute_batch`, `sweep`, `retire`), a `space`, an optional `tenant` (default
+//! `execute_batch`, `sweep`), a `space`, an optional `tenant` (default
 //! `default`), the op's arguments as the [`Executor`] takes them, and an
 //! optional `id` the response repeats. `acquire` (with an `epoch`) and
 //! `release` grant and end this engine's ownership of the space, as

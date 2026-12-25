@@ -4540,8 +4540,6 @@ fn finish<C: Conn>(c: &mut C, sp: &str, queue: &str, campaign: &str, outcome: &s
     );
 }
 
-/// What a caller can read: how many rows each object holds for a campaign, then the
-/// chunks of runs 1 and 2.
 fn retire_counts<C: Conn>(c: &mut C, sp: &str, campaign: &str) -> Vec<i64> {
     let mut doc = "statements:\n".to_owned();
     for o in ["sends", "jobs", "audience", "notes"] {
