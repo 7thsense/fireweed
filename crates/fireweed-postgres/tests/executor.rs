@@ -2478,6 +2478,7 @@ fn cost(c: &mut PgConn, queues: &[fireweed_dsl::QueueAddress]) -> i64 {
     };
     let before = transactions(c);
     let got = c.next_due(queues).unwrap();
+    assert_eq!(got.len(), queues.len(), "one result per queue");
     assert!(got.iter().all(|r| r.as_ref().is_ok_and(Option::is_some)));
     transactions(c) - before - idle
 }
@@ -2511,9 +2512,9 @@ fn next_due_takes_as_many_statements_for_fifty_queues_as_for_one() {
         .map(|sp| QueueAddress::new("t", sp, "work"))
         .collect();
     let many: Vec<_> = fifty.iter().cycle().take(250).cloned().collect();
-    assert!(cost(&mut c, &one) <= 2, "one queue");
-    assert!(cost(&mut c, &fifty) <= 2, "fifty queues");
-    assert!(cost(&mut c, &many) <= 4, "250 queues in three groups");
+    assert_eq!(cost(&mut c, &one), 2, "one queue");
+    assert_eq!(cost(&mut c, &fifty), 2, "fifty queues");
+    assert_eq!(cost(&mut c, &many), 4, "250 queues in three groups");
 }
 
 #[test]
