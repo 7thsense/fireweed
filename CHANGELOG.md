@@ -8,6 +8,15 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 ## [Unreleased]
 
+- **Changed behaviour:** `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`: only a table has a
+  `page` revision. A page of only a queue reports revision 0, and a page that reads a queue and a
+  table reports the table's revision, so an equal revision says nothing about whether the queue
+  changed.
+- **Removed guarantee:** a page's revision no longer detects changes to a queue, neither for a page
+  of the queue nor for a page whose `where` reads one. Queue inserts, updates, deletes, claims,
+  settles, renewals, pause changes and sweeps move no revision. `sweep` still updates the space's
+  shared request horizon separately.
+
 ## [0.46.0] - 2026-12-24
 
 - `fireweed`: added `upgrade_postgres_revision(config, runtime_roles)` and `PostgresRevisionUpgrade`, which run `fireweed_postgres::upgrade_revision` over the connection a `PostgresConfig` describes, with the same `url`, `sslmode` and `tls` rules as `open`. A caller that depends only on `fireweed` can now run the 0.45.0 upgrade step.
