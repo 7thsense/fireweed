@@ -4681,9 +4681,6 @@ pub fn retire_moves_only_the_revision_of_what_it_removed<E: Harness>(e: &E) {
     assert_eq!(audience(&mut c).1, r2, "a repeat changes nothing");
 }
 
-/// A worker opens a send with its audience row and hands it on from one queue to the
-/// other while the operator keeps calling retire: until the last item is settled, the
-/// audience row must be there.
 pub fn retire_never_takes_the_audience_of_work_still_open<E: Harness>(e: &E) {
     let mut c = e.connect();
     let sp = space("retire-race");
