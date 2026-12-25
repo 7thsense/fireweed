@@ -1631,3 +1631,47 @@ fn acquire_and_release_refuse_empty_ids() {
     }
     assert!(l.open_spaces().is_empty(), "{:?}", l.open_spaces());
 }
+
+#[test]
+fn spaces_are_listed_after_the_engine_is_closed_and_opened_again() {
+    let dir = scratch("list-spaces");
+    let schema: Schema =
+        from_yaml("version: 1\nrequest_retention: 10m\nqueues:\n  work: {max_attempts: unlimited}\n")
+            .unwrap();
+    let made = [
+        ("acme corp", "east"),
+        ("acme corp", "a/b"),
+        ("acme corp", "größe"),
+        ("beta", "east"),
+    ];
+    {
+        let engine = TursoExecutor::open(Config::new(&dir)).unwrap();
+        assert!(engine.session().blocking_list_spaces().unwrap().is_empty());
+        let s = engine.session();
+        for (t, sp) in made {
+            s.blocking_apply_schema(t, sp, &schema, None).unwrap();
+        }
+        assert!(
+            s.blocking_apply_schema("acme corp", "refused", &schema, Some(1))
+                .is_err()
+        );
+        engine.close().unwrap();
+    }
+    let engine = TursoExecutor::open(Config::new(&dir)).unwrap();
+    let mut want: Vec<(String, String)> = made
+        .iter()
+        .map(|(t, s)| (t.to_string(), s.to_string()))
+        .collect();
+    want.sort();
+    for _ in 0..2 {
+        let got: Vec<(String, String)> = engine
+            .session()
+            .blocking_list_spaces()
+            .unwrap()
+            .into_iter()
+            .map(|a| (a.tenant, a.space))
+            .collect();
+        assert_eq!(got, want);
+    }
+    assert!(engine.session().blocking_get_schema("beta", "east").unwrap().is_some());
+}

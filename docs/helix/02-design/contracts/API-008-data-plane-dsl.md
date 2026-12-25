@@ -276,6 +276,9 @@ parameter or `now`). Indexed columns are:
 Exceptions and rules:
 - Selections by `ids` or `keys` need no `where`.
 - A `page` with no `where` needs no access term: it reads one index range.
+  A `page` whose only condition is a range (`gt`, `ge`, `lt`, `le`) on the
+  indexed field that leads its `order_by` needs none either (§`page`, Range
+  pages). No other statement takes a range alone.
 - A `claim` with no `where`, or a `where` composed solely of `not exists`
   exclusions, uses the claim index directly and needs no separate access
   term.
@@ -677,6 +680,27 @@ offset; a `page` with an `offset` is refused by the parser.
   `where` reads one index range. Terms of the `where` other than the
   equalities that fix the index prefix are residual filters on that
   range, so rows they exclude are read and skipped.
+- **Range pages.** A `page` whose `where` is only range bounds on one
+  `index: true` field, the field that leads `order_by`, is served without an
+  equality: `where: {and: [{ge: [tier, 2]}, {lt: [tier, 5]}]}` with
+  `order_by: [tier, email]`. The rows come in the order of that field, then the
+  key; `after` continues after the last row as in any page. The statement's
+  `WHERE` bounds the first column of the index it reads, so each engine reads
+  only the part of the index inside the range, and rows with a null field are
+  not read: a range excludes them, so the page has no null segment. A range
+  on any other column than the one that leads the order, a range mixed with
+  other conditions, and a filter on a column without an index stay `invalid`,
+  as does a range alone on a `select`, `update`, `delete`, `assert` or `claim`.
+  The key decides between equal values because a keyed table stores a second
+  index for each `index: true` field: `(field, key fields)`, the key fields
+  without `field`, in key order. It is unique, so `order_by: [tier, email]`
+  (for key `[email]`) needs no `id`, and the `(field, id)` order of the same
+  field still works. A field that leads the key is served by the key index.
+  Queues have no such index: their `key` is nullable, so a queue page by a
+  range orders by the field and then the row `id`. Turso creates the index
+  when it opens an existing space that lacks it. On PostgreSQL a space made
+  before this index has none until its table is re-created; its range page
+  still gives the right rows and order, but PostgreSQL then sorts the range.
 - **Indexes the order check does not offer.** A seek is served by `id`, a
   table's unique key, and the `(field, id)` index of each `index: true`
   field that is not a text set (a table's first key field has no such index;
@@ -915,7 +939,7 @@ committed (§Transactions and request ids):
 | `invalid` | No | Schema/program validation failure (carries reason). |
 | `unservable_order` | No | A `page` whose order no stored index serves as an ordered seek (§`page`). |
 | `space_not_found` | No | Space does not exist. |
-| `space_limit_reached` | No | PostgreSQL only: `apply_schema` would create a space in a database that already holds 512. Nothing is created. Existing spaces keep working and can still change their schemas. |
+| `space_limit_reached` | No | PostgreSQL only: `apply_schema` would create a space in a database that already holds 512 (or the lower `max_spaces` the executor was opened with: `PgExecutor::max_spaces(n)`, `postgres.max_spaces` in the facade's `PostgresConfig`). Nothing is created. Existing spaces keep working and can still change their schemas. |
 | `schema_conflict` | No | `expected` version did not match current schema version. |
 | `request_id_conflict` | No | Same `request_id` reused with a different program/fingerprint. |
 | `request_expired` | No | `issued_at` is older than the space's horizon or `request_retention`. |
@@ -1059,11 +1083,31 @@ pub trait Executor: Send + Sync {
         -> BoxFuture<'a, Result<Swept>>;
     fn next_due<'a>(&'a self, queues: &'a [QueueAddress])
         -> BoxFuture<'a, Result<Vec<Result<Option<String>>>>>;
+    fn list_spaces(&self) -> BoxFuture<'_, Result<Vec<SpaceAddress>>>;
 }
 ```
 
 Calls may run concurrently across Tokio tasks. Dropping a future mid-call
 must never leave a leaked transaction or poisoned connection.
+
+### List spaces
+
+`list_spaces()` answers every space of the store once, as
+`SpaceAddress { tenant, space }`, ordered by tenant and then space id. It
+creates no space and keeps none open. A store without a space answers an empty
+list, and so does a PostgreSQL database without Fireweed's catalog.
+
+- PostgreSQL reads `fireweed.spaces`: one statement.
+- The local engine reads its directory: one directory per space, named by the
+  hex of tenant and space id. A directory counts when its database holds a
+  stored schema; a directory that a failed creation left (no schema, or no
+  database) is not a space. A space this engine does not hold open is opened
+  for the look and released again; a space another process holds is listed
+  without a look.
+- A local engine that ships its log lists the spaces of its own directory only.
+  A space that exists only in the shipped log, and has not been opened here, is
+  not named: the log store has no catalog, and the call must not open spaces.
+  Open it by its address (`get_schema`), after which it is local.
 
 ### Next due
 
