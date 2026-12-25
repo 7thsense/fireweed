@@ -1004,6 +1004,12 @@ executor (ADR-027 D68).
 | `tracked` | Survives process crash and local storage reopen; streamed asynchronously to durable object storage in batched frames. Unshipped tail may be lost on local-disk loss. | High-frequency, lease-recoverable or re-derivable writes (`claim`, heartbeat `renew`, intermediate retries). |
 | `durable` (default) | Survives loss of local storage (replicated DB commit, or log frame and all prior frames persisted in S3). | Irreversible or externally visible boundaries (external ingress `insert`, at-most-once dispatch intent, terminal completion). |
 
+Ruling of the design owner, 25 December 2026: tracked work survives a crash
+and a reopen on the host that holds the space; when another host takes the
+space, at a higher epoch or by a takeover at the same one, work that was
+only tracked on the earlier host and not yet stored is not part of the
+space's history.
+
 **Read-only programs.** A program with no writing statement and no
 `request_id` waits for nothing by default: no fsync, checkpoint or S3 wait
 (ADR-027 D73). Its response has no `durability`. Naming `fire_and_forget` or

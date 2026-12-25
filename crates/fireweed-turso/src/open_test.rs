@@ -838,15 +838,20 @@ fn finish_opener((thread, opened): Opener, held: &HoldingOpen) -> Result<(), Err
     r
 }
 
+fn space_dir(host: &std::path::Path) -> std::path::PathBuf {
+    host.join(crate::ship::hex("t")).join(crate::ship::hex("a"))
+}
+
 fn takeover_keeps_stored_work(
     local: LocalFiles,
     other_host: OtherHost,
     lands: Lands,
     interrupted: bool,
+    marker: bool,
 ) {
     const EPOCH: u64 = 2;
     let dir = scratch(&format!(
-        "table-{local:?}-{other_host:?}-{lands:?}-{interrupted}"
+        "table-{local:?}-{other_host:?}-{lands:?}-{interrupted}-{marker}"
     ));
     let store = Arc::new(DirLogStore::new(dir.join("store")));
     let key = SpaceKey::new("t", "a");
@@ -893,6 +898,14 @@ fn takeover_keeps_stored_work(
         let r = finish_opener(opener, &held);
         assert!(matches!(r, Err(Error::NotOwner)), "{r:?}");
     }
+    let marker_path = space_dir(&dir.join("next")).join("space.db.restoring");
+    if marker {
+        std::fs::create_dir_all(marker_path.parent().unwrap()).unwrap();
+        std::fs::write(&marker_path, b"").unwrap();
+        assert!(marker_path.exists());
+    } else if marker_path.parent().is_some_and(|p| p.exists()) {
+        assert!(!marker_path.exists());
+    }
 
     let mut other_commits = || {
         if let Some((opener, held)) = other_opening.take() {
@@ -914,7 +927,10 @@ fn takeover_keeps_stored_work(
         }
         Lands::AfterPublication => {
             acknowledged(&next, &key, EPOCH, "after");
-            if local == LocalFiles::NeverShipped && other_host != OtherHost::HasStoredWork {
+            if !marker
+                && local == LocalFiles::NeverShipped
+                && other_host != OtherHost::HasStoredWork
+            {
                 stored.push("own");
             }
             stored.push("after");
@@ -959,13 +975,15 @@ fn takeovers_keep_stored_work(local: LocalFiles) {
             Lands::AfterPublication,
         ] {
             for interrupted in [false, true] {
-                let r = std::panic::catch_unwind(|| {
-                    takeover_keeps_stored_work(local, other_host, lands, interrupted)
-                });
-                if r.is_err() {
-                    lost.push(format!(
-                        "{other_host:?}, {lands:?}, interrupted before: {interrupted}"
-                    ));
+                for marker in [false, true] {
+                    let r = std::panic::catch_unwind(|| {
+                        takeover_keeps_stored_work(local, other_host, lands, interrupted, marker)
+                    });
+                    if r.is_err() {
+                        lost.push(format!(
+                            "{other_host:?}, {lands:?}, interrupted before: {interrupted}, marker: {marker}"
+                        ));
+                    }
                 }
             }
         }
@@ -991,6 +1009,151 @@ fn a_host_that_held_the_space_at_this_epoch_keeps_stored_work() {
 #[test]
 fn a_host_that_held_the_space_at_an_older_epoch_keeps_stored_work() {
     takeovers_keep_stored_work(LocalFiles::ClaimedAtAnOlderEpoch);
+}
+
+fn insert_prog(id: &str) -> Program {
+    serde_json::from_value(json!({
+        "request_id": id, "issued_at": T0,
+        "statements": [{"insert": {"into": "work", "rows": [{"key": id}]}}],
+    }))
+    .unwrap()
+}
+
+fn pause_prog(id: &str) -> Program {
+    serde_json::from_value(json!({
+        "request_id": id, "issued_at": T0,
+        "statements": [{"pause": {"queue": "work"}}],
+    }))
+    .unwrap()
+}
+
+fn claim_count(eng: &TursoExecutor, request: &str, now: &str) -> usize {
+    let mut s = eng.session();
+    s.set_now(Some(now)).unwrap();
+    let program = serde_json::from_value(json!({
+        "request_id": request, "issued_at": now,
+        "statements": [{"claim": {"from": "work", "limit": 1, "lease": "60s", "worker": "w"}}],
+    }))
+    .unwrap();
+    let r = s.blocking_execute("t", "a", &program).unwrap();
+    r.results[0].as_array().map(|a| a.len()).unwrap_or(0)
+}
+
+#[test]
+fn a_stored_pause_survives_when_the_other_host_holds_an_earlier_copy() {
+    let dir = scratch("pause-horizon");
+    let store = Arc::new(DirLogStore::new(dir.join("store")));
+    let key = SpaceKey::new("t", "a");
+    let stale = shipping_engine(&dir.join("stale"), store.clone());
+    open_or_create(&stale, &key, 2).unwrap();
+    let mut s = stale.session();
+    s.set_now(Some(T0)).unwrap();
+    s.blocking_execute("t", "a", &insert_prog("item")).unwrap();
+    stale.shipper(&key).unwrap().flush().unwrap();
+    stale.release(&key).unwrap();
+
+    let owner = shipping_engine(&dir.join("owner"), store.clone());
+    assert!(owner.acquire(&key, 2).unwrap());
+    let mut s = owner.session();
+    s.set_now(Some(T0)).unwrap();
+    s.blocking_execute("t", "a", &pause_prog("pause")).unwrap();
+    owner.shipper(&key).unwrap().flush().unwrap();
+    s.set_now(Some("2030-01-01T00:11:00Z")).unwrap();
+    s.blocking_sweep("t", "a", 100).unwrap();
+    owner.shipper(&key).unwrap().flush().unwrap();
+    owner.release(&key).unwrap();
+
+    assert!(stale.acquire(&key, 2).unwrap());
+    assert_eq!(
+        claim_count(&stale, "after-stale", "2030-01-01T00:11:00Z"),
+        0,
+        "the stored pause was lost on the host that held the earlier copy"
+    );
+    stale.release(&key).unwrap();
+
+    let third = shipping_engine(&dir.join("third"), store);
+    assert!(third.acquire(&key, 3).unwrap());
+    assert_eq!(
+        claim_count(&third, "after-third", "2030-01-01T00:11:00Z"),
+        0,
+        "the stored pause was lost on a third host"
+    );
+    third.release(&key).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_never_shipped_database_is_set_aside_and_stored_work_wins() {
+    let dir = scratch("set-aside");
+    let store = Arc::new(DirLogStore::new(dir.join("store")));
+    let key = SpaceKey::new("t", "a");
+    let local = TursoExecutor::open(Config::new(dir.join("next"))).unwrap();
+    let mut s = local.session();
+    s.set_now(Some(T0)).unwrap();
+    s.blocking_apply_schema("t", "a", &schema(), None).unwrap();
+    s.blocking_execute("t", "a", &insert_prog("own")).unwrap();
+    local.close().unwrap();
+
+    let other = shipping_engine(&dir.join("other"), store.clone());
+    open_or_create(&other, &key, 2).unwrap();
+    let mut s = other.session();
+    s.set_now(Some(T0)).unwrap();
+    s.blocking_execute("t", "a", &insert_prog("stored"))
+        .unwrap();
+    other.shipper(&key).unwrap().flush().unwrap();
+    other.release(&key).unwrap();
+
+    let next = shipping_engine(&dir.join("next"), store.clone());
+    assert!(next.acquire(&key, 2).unwrap());
+    let mut s = next.session();
+    s.set_now(Some(T0)).unwrap();
+    let stored = s
+        .blocking_execute("t", "a", &insert_prog("stored"))
+        .unwrap();
+    assert!(
+        stored.replayed,
+        "the stored work of the other host was lost"
+    );
+    next.release(&key).unwrap();
+
+    let third = shipping_engine(&dir.join("third"), store);
+    assert!(third.acquire(&key, 3).unwrap());
+    let mut s = third.session();
+    s.set_now(Some(T0)).unwrap();
+    let stored = s
+        .blocking_execute("t", "a", &insert_prog("stored"))
+        .unwrap();
+    assert!(
+        stored.replayed,
+        "the stored work of the other host was lost on a third host"
+    );
+    third.release(&key).unwrap();
+
+    let aside = space_dir(&dir.join("next")).join("space.db.set-aside");
+    assert!(
+        aside.join("space.db").exists(),
+        "the never-shipped database was not set aside"
+    );
+    let recover = scratch("set-aside-recover");
+    let dest = space_dir(&recover);
+    std::fs::create_dir_all(&dest).unwrap();
+    for name in ["space.db", "space.db-log", "space.db-wal", "space.db-shm"] {
+        let from = aside.join(name);
+        if from.exists() {
+            std::fs::copy(&from, dest.join(name)).unwrap();
+        }
+    }
+    let recovered = TursoExecutor::open(Config::new(&recover)).unwrap();
+    let mut s = recovered.session();
+    s.set_now(Some(T0)).unwrap();
+    let own = s.blocking_execute("t", "a", &insert_prog("own")).unwrap();
+    assert!(
+        own.replayed,
+        "the work the never-shipped database held could not be read from the file that was set aside"
+    );
+    recovered.close().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(recover);
 }
 
 struct FailingUploads {

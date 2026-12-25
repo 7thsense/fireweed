@@ -810,6 +810,38 @@ impl Restored {
     }
 }
 
+fn set_aside_unshipped(db_path: &Path) -> DpResult<()> {
+    if !db_path.exists() || LocalRecord::path(db_path).exists() {
+        return Ok(());
+    }
+    let aside = PathBuf::from(format!("{}.set-aside", db_path.display()));
+    if aside.exists() {
+        return Err(DataPlaneError::Unavailable(format!(
+            "a database that was never shipped is already set aside at {}",
+            aside.display()
+        )));
+    }
+    std::fs::create_dir(&aside).map_err(io_err)?;
+    let mut moved = vec![];
+    for ext in ["", "-log", "-wal", "-shm"] {
+        let from = PathBuf::from(format!("{}{ext}", db_path.display()));
+        if !from.exists() {
+            continue;
+        }
+        let to = aside.join(from.file_name().expect("the database path has a file name"));
+        if let Err(e) = std::fs::rename(&from, &to) {
+            for (from, to) in moved.into_iter().rev() {
+                let _ = std::fs::rename(to, from);
+            }
+            let _ = std::fs::remove_dir(&aside);
+            return Err(io_err(e));
+        }
+        moved.push((from, to));
+    }
+    sync_dir(&aside).map_err(io_err)?;
+    sync_dir(db_path.parent().expect("the database path has a parent")).map_err(io_err)
+}
+
 fn remove_dir_if_exists(path: &Path) -> DpResult<()> {
     match std::fs::remove_dir_all(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io_err(e)),
@@ -1019,6 +1051,9 @@ impl SpaceShipper {
                 seen: next_seq,
                 openers: vec![],
             };
+            if newest_epoch == epoch {
+                set_aside_unshipped(db_path)?;
+            }
             std::fs::File::create(&marker)
                 .and_then(|f| f.sync_all())
                 .map_err(io_err)?;

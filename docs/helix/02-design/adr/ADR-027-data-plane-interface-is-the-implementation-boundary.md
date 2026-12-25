@@ -425,6 +425,12 @@ A writing program that names no level asks for `durable` on every backend
 then it waits until every commit it could have read is durable (D73). A
 replay that asks for `durable` waits for the log as it stood when the replay
 ran, which includes the original commit.
+
+Ruling of the design owner, 25 December 2026: tracked work survives a
+crash and a reopen on the host that holds the space; when another host takes
+the space, at a higher epoch or by a takeover at the same one, work that was
+only tracked on the earlier host and not yet stored is not part of the
+space's history.
 [API-008](../contracts/API-008-data-plane-dsl.md#durability) defines
 `committed_at_least` and separates a commit's durability from each item's
 success.
@@ -570,8 +576,19 @@ decides which node writes a space and fences old writers (D15, D28):
   frames stored since the image, its file equals the image. A checkpoint of
   work not yet stored changes those bytes, so otherwise the opener compares
   copies of the two databases: every stored request record is present or past
-  the request horizon, no counter is behind, and every stored row is present
-  unchanged, has a newer version, or was deleted.
+  the request horizon, the stored request horizon is not ahead of the local
+  one, every queue's pause state matches, no counter is behind, and every
+  stored row is present unchanged, has a newer version, or was deleted. On a
+  conflict at the same epoch the stored history wins. A database that was
+  never shipped, or that cannot be told from one of an older version without
+  an owner record, is moved aside to `space.db.set-aside` in the space's
+  directory before that restore; an operator removes it. If it cannot be
+  moved aside, the open fails and nothing is deleted. After the restore the
+  local database has an owner record, so this happens at most once for a
+  space on a host. Known limits of this landing: a higher epoch still
+  replaces local files as before, a data folder rolled back to an old copy
+  is not repaired, and no tool merges or publishes a database that was set
+  aside.
 - **Backpressure.** When unshipped bytes exceed `max_unshipped_bytes`
   (default 64 MiB, `crates/fireweed-turso/src/ship.rs`), new writes fail with
   `retry_later { after_ms }` until the uploader catches up.

@@ -30,6 +30,12 @@ fn compare(local: &mut Db, stored: &mut Db) -> DpResult<bool> {
     if have.version < want.version || !wanted.is_subset(&objects(&have.schema)) {
         return Ok(false);
     }
+    if !holds_horizon(have.horizon, want.horizon) {
+        return Ok(false);
+    }
+    if !holds_pause(local, stored)? {
+        return Ok(false);
+    }
     for (table, name) in [("fw_counters", "name"), ("fw_sequences", "tbl")] {
         if !counts_as_far(local, stored, table, name)? {
             return Ok(false);
@@ -40,6 +46,33 @@ fn compare(local: &mut Db, stored: &mut Db) -> DpResult<bool> {
     }
     for (table, is_queue) in &wanted {
         if !holds_rows(local, stored, table, *is_queue)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn holds_horizon(local: Option<i64>, stored: Option<i64>) -> bool {
+    match (local, stored) {
+        (_, None) => true,
+        (None, Some(_)) => false,
+        (Some(local), Some(stored)) => local >= stored,
+    }
+}
+
+fn holds_pause(local: &mut Db, stored: &mut Db) -> DpResult<bool> {
+    let paused = |db: &mut Db| -> DpResult<HashMap<String, i64>> {
+        let mut out = HashMap::new();
+        for r in db.query("SELECT queue, paused FROM fw_queue_state", &[])? {
+            out.insert(r[0].text()?.to_owned(), r[1].int()?);
+        }
+        Ok(out)
+    };
+    let have = paused(local)?;
+    let want = paused(stored)?;
+    let queues: BTreeSet<_> = have.keys().chain(want.keys()).cloned().collect();
+    for queue in queues {
+        if have.get(&queue).copied().unwrap_or(0) != want.get(&queue).copied().unwrap_or(0) {
             return Ok(false);
         }
     }
