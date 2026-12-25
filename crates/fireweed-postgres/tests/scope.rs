@@ -60,6 +60,8 @@ async fn work(s: &mut dyn Scope, table: &str, key: &str) {
     assert_eq!(n, 1);
 }
 
+const COMMIT: &[u8] = b"COMMIT\0";
+const SPLITS_EVERY_COMMIT: usize = COMMIT.len() - 2;
 const PASS: u8 = 0;
 const LOSE_THE_COMMIT: u8 = 1;
 const LOSE_THE_ANSWER: u8 = 2;
@@ -106,17 +108,22 @@ impl Wire {
 }
 
 async fn relay(client: TcpStream, server: TcpStream, mode: Arc<AtomicU8>) {
+    server.set_nodelay(true).unwrap();
     let (mut from_client, mut to_client) = client.into_split();
     let (mut from_server, mut to_server) = server.into_split();
     let answers = tokio::spawn(async move {
         let _ = tokio::io::copy(&mut from_server, &mut to_client).await;
     });
-    let mut buf = vec![0; 1 << 16];
+    let mut buf = [0; SPLITS_EVERY_COMMIT];
+    let mut recent = Vec::new();
     let (cut, last) = loop {
         let Ok(n @ 1..) = from_client.read(&mut buf).await else {
             return;
         };
-        if buf[..n].windows(7).any(|w| w == b"COMMIT\0") {
+        recent.extend_from_slice(&buf[..n]);
+        let found = recent.windows(COMMIT.len()).any(|w| w == COMMIT);
+        recent.drain(..recent.len().saturating_sub(COMMIT.len() - 1));
+        if found {
             let cut = mode.swap(PASS, Ordering::SeqCst);
             if cut != PASS {
                 break (cut, &buf[..n]);
