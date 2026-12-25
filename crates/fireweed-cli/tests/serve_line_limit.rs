@@ -1,98 +1,124 @@
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
 
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
-struct TempDir(std::path::PathBuf);
+struct Cli {
+    child: Child,
+    dir: PathBuf,
+}
 
-impl Drop for TempDir {
+impl Drop for Cli {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
-#[test]
-fn serve_answers_earlier_lines_then_fails_on_an_oversized_one() {
-    let dir = TempDir(std::env::temp_dir().join(format!(
-        "fireweed-cli-serve-line-limit-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    )));
-    std::fs::create_dir_all(&dir.0).unwrap();
-    let config_path = dir.0.join("config.yaml");
-    std::fs::write(
-        &config_path,
-        format!("backend: turso\ndir: {}\n", dir.0.display()),
-    )
-    .unwrap();
-
-    const REQUESTS: i64 = 3000;
-    let mut input: Vec<u8> = Vec::new();
-    for id in 1..=REQUESTS {
-        let space = if id % 2 == 0 { "two" } else { "one" };
-        input.extend_from_slice(
-            format!(
-                r#"{{"id": {id}, "op": "apply_schema", "space": "{space}", "schema": {{"version": 1}}}}"#
-            )
-            .as_bytes(),
-        );
-        input.push(b'\n');
-    }
-    input.extend_from_slice(&vec![b'q'; MAX_LINE_BYTES + 1]);
-    input.push(b'\n');
-
-    let mut child = Command::new(env!("CARGO_BIN_EXE_fireweed"))
-        .args(["--config", config_path.to_str().unwrap()])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+impl Cli {
+    fn start() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "fireweed-cli-line-limit-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.yaml");
+        std::fs::write(
+            &config,
+            format!("backend: turso\ndir: {}\n", dir.join("db").display()),
+        )
         .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-
-    let writer = thread::spawn(move || {
-        let _ = stdin.write_all(&input);
-        let _ = stdin.flush();
-    });
-    let out_reader = thread::spawn(move || {
-        thread::sleep(Duration::from_secs(3));
-        let mut stdout = stdout;
-        let mut s = String::new();
-        stdout.read_to_string(&mut s).unwrap();
-        s
-    });
-    let err_reader = thread::spawn(move || {
-        let mut stderr = stderr;
-        let mut s = String::new();
-        stderr.read_to_string(&mut s).unwrap();
-        s
-    });
-    writer.join().unwrap();
-    let out = out_reader.join().unwrap();
-    let err = err_reader.join().unwrap();
-    let status = child.wait().unwrap();
-
-    assert_eq!(status.code(), Some(1));
-    let responses: Vec<serde_json::Value> = out
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    assert_eq!(responses.len() as i64, REQUESTS);
-    let mut ids = std::collections::BTreeSet::new();
-    for v in &responses {
-        let id = v["id"].as_i64().unwrap();
-        assert!((1..=REQUESTS).contains(&id), "unexpected response id {id}");
-        assert!(ids.insert(id), "response id {id} answered twice");
-        assert!(v.get("ok").is_some(), "response {v} carries an error");
-        assert!(v.get("error").is_none(), "response {v} carries an error");
+        let child = Command::new(env!("CARGO_BIN_EXE_fireweed"))
+            .args(["--config", config.to_str().unwrap()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        Self { child, dir }
     }
-    assert!(err.contains("reading stdin"), "stderr: {err}");
-    assert!(err.contains("exceeds"), "stderr: {err}");
+
+    fn stdin(&mut self) -> ChildStdin {
+        self.child.stdin.take().unwrap()
+    }
+
+    fn exit_within(&mut self, limit: Duration) -> Option<ExitStatus> {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return Some(status);
+            }
+            if start.elapsed() > limit {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+fn read_all(mut from: impl Read + Send + 'static) -> JoinHandle<String> {
+    thread::spawn(move || {
+        let mut text = String::new();
+        from.read_to_string(&mut text).unwrap();
+        text
+    })
+}
+
+fn responses(stdout: &str) -> Vec<Value> {
+    stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("a whole JSON response"))
+        .collect()
+}
+
+#[test]
+fn a_slow_reader_gets_every_earlier_response_before_an_oversized_line_fails_the_run() {
+    const REQUESTS: usize = 4;
+    let ids: BTreeSet<String> = (0..REQUESTS)
+        .map(|i| format!("{i}-{}", "i".repeat(1024 * 1024)))
+        .collect();
+    let mut input = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        let request = json!({"id": id, "op": "apply_schema", "space": format!("s{i}"),
+                             "schema": {"version": 1}});
+        writeln!(input, "{request}").unwrap();
+    }
+    input.resize(input.len() + MAX_LINE_BYTES + 1, b'q');
+
+    let mut cli = Cli::start();
+    let mut stdin = cli.stdin();
+    let stderr = read_all(cli.child.stderr.take().unwrap());
+    stdin.write_all(&input).unwrap();
+    drop(stdin);
+    let exited_with_stdout_full = cli.exit_within(Duration::from_secs(10));
+    let stdout = read_all(cli.child.stdout.take().unwrap()).join().unwrap();
+    assert!(
+        exited_with_stdout_full.is_none(),
+        "the command exited with responses still unread"
+    );
+    let status = cli.child.wait().unwrap();
+    let stderr = stderr.join().unwrap();
+
+    assert_eq!(status.code(), Some(1), "stderr: {stderr}");
+    assert!(stderr.contains("exceeds"), "stderr: {stderr}");
+    let responses = responses(&stdout);
+    assert_eq!(responses.len(), REQUESTS);
+    let answered: BTreeSet<String> = responses
+        .iter()
+        .map(|v| {
+            assert_eq!(v["ok"]["version"], 1, "error: {}", v["error"]);
+            v["id"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert!(answered == ids, "every request is answered once");
 }
