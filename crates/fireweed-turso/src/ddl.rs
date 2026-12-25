@@ -11,6 +11,11 @@ pub const CATALOG: &[&str] = &[
     "CREATE TABLE fw_counters (name TEXT PRIMARY KEY, last INTEGER NOT NULL)",
 ];
 
+pub fn if_not_exists(s: &str) -> String {
+    s.replacen("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1)
+        .replacen("CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ", 1)
+}
+
 pub fn queue_table(name: &str) -> String {
     format!("q_{name}")
 }

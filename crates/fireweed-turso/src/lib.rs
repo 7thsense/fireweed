@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod contain;
 mod ddl;
 mod err;
 mod executor;
@@ -752,7 +753,7 @@ impl Session {
         )?;
         db.set_allow_truncate(allow_truncate);
         for s in ddl::CATALOG {
-            db.batch(&if_not_exists(s))?;
+            db.batch(&ddl::if_not_exists(s))?;
         }
         upgrade_layout(&mut db)?;
         Ok(db)
@@ -1426,11 +1427,6 @@ fn shipped_truncate_checkpoint(
     #[cfg(feature = "telemetry")]
     telemetry::checkpoint(start, "truncate", &result);
     result
-}
-
-fn if_not_exists(s: &str) -> String {
-    s.replacen("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1)
-        .replacen("CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ", 1)
 }
 
 fn upgrade_layout(db: &mut Db) -> Result<()> {

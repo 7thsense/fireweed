@@ -776,10 +776,44 @@ struct Restored {
 
 impl Restored {
     fn is_held_by(&self, db_path: &Path, log_path: &Path) -> DpResult<bool> {
-        if self.log.is_empty() {
-            return Ok(read_if_exists(db_path)?.as_ref() == Some(&self.image));
+        let same_bytes = if self.log.is_empty() {
+            read_if_exists(db_path)?.as_ref() == Some(&self.image)
+        } else {
+            read_if_exists(log_path)?.is_some_and(|local| local.starts_with(&self.log))
+        };
+        if same_bytes {
+            return Ok(true);
         }
-        Ok(read_if_exists(log_path)?.is_some_and(|local| local.starts_with(&self.log)))
+        let dir = PathBuf::from(format!("{}.compare", db_path.display()));
+        remove_dir_if_exists(&dir)?;
+        std::fs::create_dir(&dir).map_err(io_err)?;
+        let held = self.is_contained_in(db_path, &dir);
+        remove_dir_if_exists(&dir)?;
+        held
+    }
+
+    fn is_contained_in(&self, db_path: &Path, dir: &Path) -> DpResult<bool> {
+        let (local, stored) = (dir.join("local.db"), dir.join("stored.db"));
+        for ext in ["", "-log", "-wal"] {
+            let from = format!("{}{ext}", db_path.display());
+            match std::fs::copy(from, format!("{}{ext}", local.display())) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_err(e)),
+            }
+        }
+        std::fs::write(&stored, &self.image).map_err(io_err)?;
+        if !self.log.is_empty() {
+            std::fs::write(format!("{}-log", stored.display()), &self.log).map_err(io_err)?;
+        }
+        crate::contain::holds_everything(&local, &stored)
+    }
+}
+
+fn remove_dir_if_exists(path: &Path) -> DpResult<()> {
+    match std::fs::remove_dir_all(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io_err(e)),
+        _ => Ok(()),
     }
 }
 

@@ -838,7 +838,7 @@ fn finish_opener((thread, opened): Opener, held: &HoldingOpen) -> Result<(), Err
     r
 }
 
-fn takeover_keeps_acknowledged_work(
+fn takeover_keeps_stored_work(
     local: LocalFiles,
     other_host: OtherHost,
     lands: Lands,
@@ -914,7 +914,7 @@ fn takeover_keeps_acknowledged_work(
         }
         Lands::AfterPublication => {
             acknowledged(&next, &key, EPOCH, "after");
-            if local == LocalFiles::NeverShipped && other_host == OtherHost::Absent {
+            if local == LocalFiles::NeverShipped && other_host != OtherHost::HasStoredWork {
                 stored.push("own");
             }
             stored.push("after");
@@ -944,7 +944,7 @@ fn takeover_keeps_acknowledged_work(
     let _ = std::fs::remove_dir_all(dir);
 }
 
-fn takeovers_keep_acknowledged_work(local: LocalFiles) {
+fn takeovers_keep_stored_work(local: LocalFiles) {
     let mut lost = vec![];
     for other_host in [
         OtherHost::Absent,
@@ -960,7 +960,7 @@ fn takeovers_keep_acknowledged_work(local: LocalFiles) {
         ] {
             for interrupted in [false, true] {
                 let r = std::panic::catch_unwind(|| {
-                    takeover_keeps_acknowledged_work(local, other_host, lands, interrupted)
+                    takeover_keeps_stored_work(local, other_host, lands, interrupted)
                 });
                 if r.is_err() {
                     lost.push(format!(
@@ -974,23 +974,23 @@ fn takeovers_keep_acknowledged_work(local: LocalFiles) {
 }
 
 #[test]
-fn a_host_without_local_files_keeps_acknowledged_work() {
-    takeovers_keep_acknowledged_work(LocalFiles::None);
+fn a_host_without_local_files_keeps_stored_work() {
+    takeovers_keep_stored_work(LocalFiles::None);
 }
 
 #[test]
-fn a_host_with_a_database_it_never_shipped_keeps_acknowledged_work() {
-    takeovers_keep_acknowledged_work(LocalFiles::NeverShipped);
+fn a_host_with_a_database_it_never_shipped_keeps_stored_work() {
+    takeovers_keep_stored_work(LocalFiles::NeverShipped);
 }
 
 #[test]
-fn a_host_that_held_the_space_at_this_epoch_keeps_acknowledged_work() {
-    takeovers_keep_acknowledged_work(LocalFiles::ClaimedAtThisEpoch);
+fn a_host_that_held_the_space_at_this_epoch_keeps_stored_work() {
+    takeovers_keep_stored_work(LocalFiles::ClaimedAtThisEpoch);
 }
 
 #[test]
-fn a_host_that_held_the_space_at_an_older_epoch_keeps_acknowledged_work() {
-    takeovers_keep_acknowledged_work(LocalFiles::ClaimedAtAnOlderEpoch);
+fn a_host_that_held_the_space_at_an_older_epoch_keeps_stored_work() {
+    takeovers_keep_stored_work(LocalFiles::ClaimedAtAnOlderEpoch);
 }
 
 struct FailingUploads {
@@ -1015,12 +1015,91 @@ impl LogStore for FailingUploads {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Checkpoint {
+    Partial,
+    Full,
+}
+
+fn files_from_an_older_version(host: &std::path::Path) {
+    let space = host.join(crate::ship::hex("t")).join(crate::ship::hex("a"));
+    std::fs::remove_file(space.join("space.db.owner")).unwrap();
+}
+
+#[test]
+fn an_upgraded_host_does_not_lease_an_item_another_host_leased() {
+    let dir = scratch("upgraded-lease");
+    let key = SpaceKey::new("t", "a");
+    let run = |eng: &TursoExecutor, statement: serde_json::Value| {
+        let mut s = eng.session();
+        s.set_now(Some(T0)).unwrap();
+        let mut program = json!({"durability": "tracked", "statements": [statement]});
+        if let Some(item) = statement["insert"]["rows"][0]["key"].as_str() {
+            program["request_id"] = json!(item);
+            program["issued_at"] = json!(T0);
+        }
+        s.blocking_execute("t", "a", &serde_json::from_value(program).unwrap())
+            .unwrap()
+            .results[0]
+            .clone()
+    };
+    let insert = |item: &str| json!({"insert": {"into": "work", "rows": [{"key": item}]}});
+    let claim = json!({"claim": {"from": "work", "limit": 1, "lease": "60s", "worker": "w"}});
+
+    let store = Arc::new(FailingUploads {
+        inner: DirLogStore::new(dir.join("store")),
+        failing: AtomicBool::new(false),
+    });
+    let mut shipping = Shipping::new(store.clone(), "handoff", Ownership::Granted);
+    shipping.interval = Duration::from_millis(2);
+    let mut cfg = Config::new(dir.join("old"));
+    cfg.shipping = Some(shipping);
+    let old = TursoExecutor::open(cfg).unwrap();
+    open_or_create(&old, &key, 1).unwrap();
+    run(&old, insert("x"));
+    old.shipper(&key).unwrap().flush().unwrap();
+    store.failing.store(true, Ordering::SeqCst);
+    for item in ["y", "z"] {
+        run(&old, insert(item));
+    }
+    old.crash();
+    files_from_an_older_version(&dir.join("old"));
+
+    let store = Arc::new(DirLogStore::new(dir.join("store")));
+    let other = shipping_engine(&dir.join("other"), store.clone());
+    assert!(other.acquire(&key, 2).unwrap());
+    let leased = run(&other, claim.clone());
+    assert_eq!(leased.as_array().unwrap().len(), 1, "{leased}");
+    other.release(&key).unwrap();
+
+    let old = shipping_engine(&dir.join("old"), store);
+    assert!(old.acquire(&key, 2).unwrap());
+    let again = run(&old, claim);
+    assert_eq!(again.as_array().unwrap().len(), 0, "leased twice: {again}");
+    old.release(&key).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn work_not_yet_stored_survives_a_restart_at_the_same_epoch() {
-    for (name, from_an_older_version, stored_work) in [
-        ("restart", false, true),
-        ("restart-upgraded", true, true),
-        ("restart-upgraded-base-only", true, false),
+    for (name, from_an_older_version, stored_work, checkpoint) in [
+        ("restart", false, true, None),
+        ("restart-upgraded", true, true, None),
+        ("restart-upgraded-base-only", true, false, None),
+        ("upgraded-partial", true, true, Some(Checkpoint::Partial)),
+        (
+            "upgraded-partial-base-only",
+            true,
+            false,
+            Some(Checkpoint::Partial),
+        ),
+        ("upgraded-full", true, true, Some(Checkpoint::Full)),
+        (
+            "upgraded-full-base-only",
+            true,
+            false,
+            Some(Checkpoint::Full),
+        ),
     ] {
         let dir = scratch(name);
         let key = SpaceKey::new("t", "a");
@@ -1056,22 +1135,30 @@ fn work_not_yet_stored_survives_a_restart_at_the_same_epoch() {
         }
         store.failing.store(true, Ordering::SeqCst);
         s.blocking_execute("t", "a", &claim_prog("local")).unwrap();
+        if let Some(checkpoint) = checkpoint {
+            let space = crate::lock(&eng.shared.spaces).get(&key).unwrap().clone();
+            let mut space = crate::lock(&space);
+            match checkpoint {
+                Checkpoint::Partial => space.db().try_start_passive_checkpoint().unwrap().run(),
+                Checkpoint::Full => crate::Session::run_truncate_checkpoint(&mut space),
+            }
+            drop(space);
+            s.blocking_execute("t", "a", &claim_prog("later")).unwrap();
+        }
         eng.crash();
         store.failing.store(false, Ordering::SeqCst);
         if from_an_older_version {
-            let space = dir
-                .join("db")
-                .join(crate::ship::hex("t"))
-                .join(crate::ship::hex("a"));
-            std::fs::remove_file(space.join("space.db.owner")).unwrap();
+            files_from_an_older_version(&dir.join("db"));
         }
 
         let eng = engine();
         assert!(eng.acquire(&key, 1).unwrap());
         let mut s = eng.session();
         s.set_now(Some(T0)).unwrap();
-        let r = s.blocking_execute("t", "a", &claim_prog("local")).unwrap();
-        assert!(r.replayed, "{name}: the local work was lost");
+        for request in checkpoint.map_or(vec!["local"], |_| vec!["local", "later"]) {
+            let r = s.blocking_execute("t", "a", &claim_prog(request)).unwrap();
+            assert!(r.replayed, "{name}: the work of {request} was lost");
+        }
         flush(&eng);
         eng.release(&key).unwrap();
         assert_restores(

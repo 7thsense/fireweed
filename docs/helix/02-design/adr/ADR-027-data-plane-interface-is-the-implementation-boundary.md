@@ -564,10 +564,14 @@ decides which node writes a space and fences old writers (D15, D28):
   number derived from it, so every object after that position is known to be
   the host's own or another opener's. Losing the `Takeover`'s sequence to
   another commit repeats the whole decision. A database without the record,
-  from an older version or never shipped, is kept only if its bytes contain
-  what the log holds: its local log starts with the stored frames (Turso gives
-  a log a new random salt at every truncation, so equal bytes are the same
-  log), or, with no frames stored since the image, its file equals the image.
+  from an older version or never shipped, is kept only if it holds everything
+  the log holds. Equal bytes prove that: its local log starts with the stored
+  frames (Turso gives a log a new random salt at every truncation), or, with no
+  frames stored since the image, its file equals the image. A checkpoint of
+  work not yet stored changes those bytes, so otherwise the opener compares
+  copies of the two databases: every stored request record is present or past
+  the request horizon, no counter is behind, and every stored row is present
+  unchanged, has a newer version, or was deleted.
 - **Backpressure.** When unshipped bytes exceed `max_unshipped_bytes`
   (default 64 MiB, `crates/fireweed-turso/src/ship.rs`), new writes fail with
   `retry_later { after_ms }` until the uploader catches up.

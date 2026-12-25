@@ -709,7 +709,7 @@ impl Db {
         self.batch("BEGIN")
     }
 
-    pub fn run_unbounded(&mut self, f: impl FnOnce(&mut Self) -> DpResult<()>) -> DpResult<()> {
+    pub fn run_unbounded<T>(&mut self, f: impl FnOnce(&mut Self) -> DpResult<T>) -> DpResult<T> {
         self.conn.set_query_timeout(Duration::ZERO);
         let res = f(self);
         self.conn.set_query_timeout(self.timeout);
