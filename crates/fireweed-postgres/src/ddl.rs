@@ -2,6 +2,10 @@ use fireweed_dsl::{FieldDecl, FieldType, QueueDecl, Schema, TableDecl};
 
 pub(crate) const CATALOG_REVISION: i64 = 4;
 
+#[cfg(test)]
+pub(crate) const CATALOG_SQL_SHA256: &str =
+    "787e10383ae8d1284ba33f90d969d911e62c32d1c3d59ebb7e674e8a17aace7e";
+
 const CATALOG: &str = r#"
 CREATE SCHEMA IF NOT EXISTS fireweed;
 CREATE TABLE IF NOT EXISTS fireweed.spaces (
@@ -365,4 +369,25 @@ fn fields(
             )
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_sql_hash_pins_the_revision() {
+        use sha2::Digest;
+        let sql = catalog();
+        let digest: String = sha2::Sha256::digest(sql.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            digest, CATALOG_SQL_SHA256,
+            "the catalog SQL changed but CATALOG_REVISION did not: \
+             bump CATALOG_REVISION in ddl.rs and set CATALOG_SQL_SHA256 to \
+             the new digest ({digest})"
+        );
+    }
 }

@@ -283,6 +283,79 @@ fn schema_creates_tables_and_indexes() {
 
 #[tokio::test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn catalog_upgrade_fixes_json_set() {
+    let pg = Pg::require();
+    let url = pg.url;
+    let admin = {
+        let (c, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+        tokio::spawn(conn);
+        c
+    };
+    let db = space("catalog-upgrade");
+    admin
+        .batch_execute(&format!("CREATE DATABASE \"{db}\""))
+        .await
+        .unwrap();
+    let mut config: tokio_postgres::Config = url.parse().unwrap();
+    let (mut c, conn) = config.dbname(&db).connect(NoTls).await.unwrap();
+    let conn = tokio::spawn(conn);
+    let sp = space("upgrade");
+    let s: Schema = from_yaml(SCHEMA).unwrap();
+    fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
+        .await
+        .unwrap();
+
+    c.batch_execute(
+        r#"CREATE OR REPLACE FUNCTION fireweed.json_set(j jsonb, p text[], v jsonb) RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE i int;
+BEGIN
+  j := coalesce(j, '{}'::jsonb);
+  FOR i IN 1 .. coalesce(array_length(p, 1), 0) - 1 LOOP
+    IF jsonb_typeof(j #> p[1:i]) IS DISTINCT FROM 'object' THEN
+      j := jsonb_set(j, p[1:i], '{}'::jsonb, true);
+    END IF;
+  END LOOP;
+  RETURN jsonb_set(j, p, v, true);
+END $$;
+"#,
+    )
+    .await
+    .unwrap();
+
+    let applied = fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
+        .await
+        .unwrap();
+    assert!(!applied.changed, "{applied:?}");
+
+    let fixed: bool = c
+        .query_one(
+            "SELECT fireweed.json_set('{\"items\":[\"a\",\"b\"]}'::jsonb, ARRAY['items','0'], '\"g\"'::jsonb) = '{\"items\":[\"g\",\"b\"]}'::jsonb",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(fixed, "json_set must set through an array element");
+    let appended: bool = c
+        .query_one(
+            "SELECT fireweed.json_append('{\"items\":[[\"a\"],[\"b\"]]}'::jsonb, ARRAY['items','0'], '\"z\"'::jsonb, NULL) = '{\"items\":[[\"a\",\"z\"],[\"b\"]]}'::jsonb",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(appended, "json_append must append inside an array element");
+
+    drop(c);
+    conn.await.unwrap().unwrap();
+    admin
+        .batch_execute(&format!("DROP DATABASE \"{db}\""))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn second_apply_on_an_up_to_date_database_reinstalls_nothing() {
     let pg = Pg::require();
     let (mut c, conn) = tokio_postgres::connect(&pg.url, NoTls).await.unwrap();
@@ -482,6 +555,40 @@ async fn insert_racing_the_same_key_reports_its_id() {
         .unwrap();
     assert!(again.replayed && again.status == Status::Committed);
     assert_eq!(again.results[0][0]["id"], e["id"]);
+}
+
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn unchanged_schema_upgrades_json_path_functions() {
+    let pg = Pg::require();
+    let (mut c, conn) = tokio_postgres::connect(&pg.url, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let sp = space("json-path-upgrade");
+    let schema: Schema = from_yaml(SCHEMA).unwrap();
+    fireweed_postgres::apply_schema(&mut c, "t", &sp, &schema, None)
+        .await
+        .unwrap();
+    c.batch_execute(
+        r#"DROP FUNCTION fireweed.json_get(jsonb, text[]);
+DROP FUNCTION fireweed.json_remove(jsonb, text[]);
+CREATE OR REPLACE FUNCTION fireweed.json_set(j jsonb, p text[], v jsonb) RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$ SELECT jsonb_set(j, p, v, true) $$;"#,
+    )
+    .await
+    .unwrap();
+
+    let applied = fireweed_postgres::apply_schema(&mut c, "t", &sp, &schema, None)
+        .await
+        .unwrap();
+    assert!(!applied.changed);
+    let result: String = c
+        .query_one(
+            "SELECT concat_ws(',', fireweed.json_get('[1, 2]', ARRAY['1'])::text, fireweed.json_get('[1, 2]', ARRAY['01'])::text, fireweed.json_remove('[1, 2]', ARRAY['0'])::text)",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(result, "2,[2]");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2130,6 +2237,10 @@ async fn an_unseeded_counter_refuses_pages_and_rolls_back_writes() {
         matches!(nobody, Err(fireweed_dsl::Error::Invalid(_))),
         "{nobody:?}"
     );
+    let none = fireweed_postgres::upgrade_revision(&mut fresh, &[])
+        .await
+        .unwrap();
+    assert_eq!(none, Default::default());
     drop(fresh);
     c.batch_execute(&format!("DROP DATABASE {db}"))
         .await
