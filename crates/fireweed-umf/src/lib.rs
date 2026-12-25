@@ -427,11 +427,6 @@ fn table_of(module: &str, o: &Object<'_>) -> Json {
             indexes.push(gin);
         } else {
             indexes.push(index(&suffix, vec![field(n), field(sys_id)]));
-            if !o.key.is_empty() {
-                let tail = o.key.iter().filter(|k| k.as_str() != *n);
-                let fields = std::iter::once(field(n)).chain(tail.map(|k| field(k)));
-                indexes.push(index(&format!("fk_{n}"), fields.collect()));
-            }
         }
     }
     let rules = |kind: &str| {

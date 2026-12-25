@@ -92,7 +92,7 @@ pub struct PostgresConfig {
     pub url: String,
     #[serde(default)]
     pub max_idle: Option<usize>,
-    /// The most spaces the database may hold; 512 when absent.
+    /// The most spaces the database may hold; 512 when absent or larger.
     #[serde(default)]
     pub max_spaces: Option<u32>,
     #[serde(default)]

@@ -162,7 +162,8 @@ pub async fn apply_schema(
     apply_schema_limited(c, tenant, space, schema, expected, MAX_SPACES).await
 }
 
-/// [`apply_schema`] with `max_spaces` as the most spaces the database may hold.
+/// [`apply_schema`] with `max_spaces` as the most spaces the database may hold. It lowers
+/// [`MAX_SPACES`] and cannot raise it: a larger number counts as [`MAX_SPACES`].
 pub async fn apply_schema_limited(
     c: &mut Client,
     tenant: &str,
@@ -171,6 +172,7 @@ pub async fn apply_schema_limited(
     expected: Option<i64>,
     max_spaces: u32,
 ) -> Result<Applied> {
+    let max_spaces = max_spaces.min(MAX_SPACES);
     check::space_ids(tenant, space)?;
     check::schema(schema)?;
     let tx = c

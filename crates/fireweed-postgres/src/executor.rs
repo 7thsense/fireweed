@@ -61,8 +61,8 @@ impl PgExecutor {
         self
     }
 
-    /// The most spaces the database may hold (default 512); a call that would
-    /// create one more fails with [`Error::SpaceLimitReached`]. Spaces that
+    /// The most spaces the database may hold: 512, or fewer with this option. A larger
+    /// number counts as 512. A call that would create one more fails with [`Error::SpaceLimitReached`]. Spaces that
     /// exist are never refused.
     pub fn max_spaces(mut self, n: u32) -> Self {
         self.max_spaces = n;
