@@ -119,6 +119,16 @@ pub async fn get_schema(c: &Client, tenant: &str, space: &str) -> Result<Option<
     Ok(load(c, tenant, space).await?.map(|(_, s)| s))
 }
 
+fn check_catalog(installed: i64) -> Result<()> {
+    if installed < ddl::CATALOG_REVISION {
+        return Err(Error::CatalogOutdated {
+            installed,
+            needed: ddl::CATALOG_REVISION,
+        });
+    }
+    Ok(())
+}
+
 async fn install_catalog(tx: &Transaction<'_>) -> Result<i64> {
     let installed: i64 = tx
         .query_one(&format!("SELECT {}", ddl::INSTALLED_REVISION), &[])
@@ -720,21 +730,20 @@ async fn load_in_tx(
     setup: &str,
 ) -> std::result::Result<Option<Space>, Attempt> {
     let params: [(&(dyn ToSql + Sync), Type); 2] = [(&tenant, Type::TEXT), (&space, Type::TEXT)];
+    let select = format!(
+        "SELECT id, schema_doc::text, {} FROM fireweed.spaces WHERE tenant = $1 AND space = $2",
+        ddl::INSTALLED_REVISION
+    );
     let (_, row) = match futures::try_join!(
         pg_query!(tx.batch_execute(setup), Load),
-        pg_query!(
-            tx.query_typed_opt(
-                "SELECT id, schema_doc::text FROM fireweed.spaces WHERE tenant = $1 AND space = $2",
-                &params,
-            ),
-            Load
-        ),
+        pg_query!(tx.query_typed_opt(&select, &params), Load),
     ) {
         Ok(x) => x,
         Err(e) if missing_catalog(&e) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
     let Some(r) = row else { return Ok(None) };
+    check_catalog(r.get(2))?;
     let id: i64 = r.get(0);
     let schema: Schema = serde_json::from_str(r.get::<_, &str>(1))
         .map_err(|e| Attempt::Failed(Error::Unavailable(format!("stored schema: {e}"))))?;
@@ -818,8 +827,11 @@ async fn program(
         let rid = p.request_id.clone();
         let fp = request.fingerprint.clone().unwrap_or_default();
         let issued = request.issued_at.map(fireweed_dsl::time::format);
-        let open = "SELECT space_id, schema_doc, fingerprint, response, fresh, expired \
-                    FROM fireweed.open_space($1, $2, $3, $4, $5::timestamptz)";
+        let open = format!(
+            "SELECT space_id, schema_doc, fingerprint, response, fresh, expired, {} \
+             FROM fireweed.open_space($1, $2, $3, $4, $5::timestamptz)",
+            ddl::INSTALLED_REVISION
+        );
         let open_params: [(&(dyn ToSql + Sync), Type); 5] = [
             (&tenant, Type::TEXT),
             (&space, Type::TEXT),
@@ -830,7 +842,7 @@ async fn program(
         let first = format!("{setup} SAVEPOINT open;");
         let (_, row, _) = match futures::try_join!(
             pg_query!(tx.batch_execute(&first), Program),
-            pg_query!(tx.query_typed_one(open, &open_params), Load),
+            pg_query!(tx.query_typed_one(&open, &open_params), Load),
             pg_query!(tx.batch_execute("SAVEPOINT program"), Program),
         ) {
             Ok(x) => x,
@@ -840,6 +852,7 @@ async fn program(
         let Some(id) = row.get::<_, Option<i64>>(0) else {
             return Err(Attempt::Failed(Error::SpaceNotFound));
         };
+        check_catalog(row.get(6))?;
         if row.get::<_, bool>(5) {
             return Err(Attempt::Failed(Error::RequestExpired));
         }
