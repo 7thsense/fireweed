@@ -85,7 +85,7 @@ pub struct Schema {
 pub struct RetireDecl {
     /// The indexed `text` or `int` field that names the run or campaign in every object.
     pub field: String,
-    /// The queues and tables whose rows are removed; at least one queue, whose items say whether the work is finished.
+    /// The queues and tables whose rows are removed, listed by no other type; at least one queue, whose items say whether the work is finished.
     pub objects: Vec<String>,
 }
 

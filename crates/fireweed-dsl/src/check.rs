@@ -120,8 +120,16 @@ pub fn schema(s: &Schema) -> Result<()> {
         resolve_select(s, &r.select, &params)
             .map_err(|e| Error::Invalid(format!("read {}: {e}", r.name)))?;
     }
+    let mut owner = BTreeMap::new();
     for (n, r) in &s.retire {
         retire(s, n, r)?;
+        for o in &r.objects {
+            if let Some(other) = owner.insert(o, n) {
+                return invalid(format!(
+                    "retire {n}: {o} already belongs to {other}; an object has one retire type"
+                ));
+            }
+        }
     }
     Ok(())
 }

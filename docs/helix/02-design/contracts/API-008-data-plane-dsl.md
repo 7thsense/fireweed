@@ -191,6 +191,10 @@ retire:
   field of the table's key.
 - `objects` lists 1 to 32 queues and tables. A call removes rows from these
   only, so leave out an object whose rows must outlive the run.
+- An object belongs to at most one type; a schema that lists it in two is
+  invalid. Each type judges only its own queues, so a shared object could lose
+  rows that unfinished work of the other type still needs. Work that shares an
+  audience is one type, with all of its queues in `objects`.
 - At least one object is a queue: its items say whether the work is finished.
 
 ### Changing a schema

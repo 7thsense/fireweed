@@ -259,6 +259,7 @@ macro_rules! suite {
             retire_moves_only_the_revision_of_what_it_removed,
             retire_never_takes_the_audience_of_work_still_open,
             retire_never_takes_the_audience_a_new_item_was_based_on,
+            retire_never_takes_rows_another_type_still_needs,
             sweep_caps_a_batch_above_the_limit,
             priority_desc_and_eligible_at,
             fenced_renew_updates_only_under_a_live_lease,

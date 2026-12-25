@@ -1472,6 +1472,10 @@ retire: {retire}
         ("two types", "{r: {field: run, objects: [sends, other]}}"),
         ("no queue", "{r: {field: run, objects: [chunks]}}"),
         ("bad name", "{Run-1: {field: run, objects: [sends]}}"),
+        (
+            "an object of two types",
+            "{a: {field: run, objects: [sends]}, b: {field: run, objects: [sends, chunks]}}",
+        ),
     ] {
         let r = check::schema(&with(1, retire));
         assert!(matches!(r, Err(Error::Invalid(_))), "{why}: {r:?}");

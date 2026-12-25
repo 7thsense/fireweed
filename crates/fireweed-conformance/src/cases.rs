@@ -4509,13 +4509,19 @@ const RETIRE_SCHEMA: &str = r#"
 version: 1
 queues:
   sends:
-    max_attempts: 1
     fields:
       campaign: {type: text, index: true}
-      run:      {type: int, index: true}
   jobs:
     fields:
       campaign: {type: text, index: true}
+  mails:
+    max_attempts: 1
+    fields:
+      campaign: {type: text, index: true}
+  steps:
+    fields:
+      campaign: {type: text, index: true}
+      run:      {type: int, index: true}
 tables:
   audience:
     key: [campaign, email]
@@ -4534,8 +4540,8 @@ tables:
       chunk: {type: int}
 retire:
   campaign: {field: campaign, objects: [sends, jobs, audience]}
-  sends:    {field: campaign, objects: [sends]}
-  run:      {field: run, objects: [sends, chunks]}
+  mail:     {field: campaign, objects: [mails]}
+  run:      {field: run, objects: [steps, chunks]}
 "#;
 
 fn retire_setup<C: Conn>(c: &mut C, tag: &str) -> String {
@@ -4548,8 +4554,10 @@ fn retire_setup<C: Conn>(c: &mut C, tag: &str) -> String {
         r#"
 request_id: seed
 statements:
-  - insert: {into: sends, rows: [{key: a1, campaign: a, run: 1}, {key: a2, campaign: a, run: 1}, {key: a3, campaign: a, run: 1}, {key: b1, campaign: b, run: 2}]}
+  - insert: {into: sends, rows: [{key: a1, campaign: a}, {key: a2, campaign: a}, {key: a3, campaign: a}, {key: b1, campaign: b}]}
   - insert: {into: jobs, rows: [{key: ja, campaign: a}, {key: jb, campaign: b}]}
+  - insert: {into: mails, rows: [{key: ma, campaign: a}, {key: mb, campaign: b}]}
+  - insert: {into: steps, rows: [{key: r1, campaign: a, run: 1}, {key: r2, campaign: b, run: 2}]}
   - insert: {into: audience, rows: [{campaign: a, email: x}, {campaign: a, email: y}, {campaign: b, email: x}]}
   - insert: {into: notes, rows: [{name: n, campaign: a}]}
   - insert: {into: chunks, rows: [{run: 1, chunk: 1}, {run: 2, chunk: 1}]}
@@ -4636,13 +4644,14 @@ pub fn retire_removes_a_finished_run_and_nothing_else<E: Harness>(e: &E) {
     let r = run(
         &mut c,
         &sp,
-        "request_id: reuse\nstatements:\n  - insert: {into: sends, rows: [{key: a1, campaign: c, run: 3}]}\n",
+        "request_id: reuse\nstatements:\n  - insert: {into: sends, rows: [{key: a1, campaign: c}]}\n",
     );
     assert_eq!(rows(&r, 0)[0]["status"], "inserted", "the key is free");
 
+    finish(&mut c, &other, "steps", "a", "complete");
     let r = c.retire(TENANT, &other, "run", &json!(1), 100).unwrap();
-    assert_eq!((r.deleted, r.more), (4, false), "an int type");
-    assert_eq!(retire_counts(&mut c, &other, "a"), [0, 1, 2, 1, 1]);
+    assert_eq!((r.deleted, r.more), (2, false), "an int type");
+    assert_eq!(retire_counts(&mut c, &other, "a"), [3, 1, 2, 1, 1]);
 }
 
 pub fn retire_refuses_unfinished_work_and_unknown_types<E: Harness>(e: &E) {
@@ -4655,6 +4664,7 @@ pub fn retire_refuses_unfinished_work_and_unknown_types<E: Harness>(e: &E) {
             panic!("{what}: {r:?}")
         };
         assert!(queues.contains(&got.as_str()), "{what}: {got}");
+        assert_eq!(r.as_ref().unwrap_err().code(), "unfinished");
         assert_eq!(retire_counts(c, &sp, "a"), full, "{what}");
     };
     unfinished(&mut c, &["sends", "jobs"], "pending items");
@@ -4677,6 +4687,7 @@ pub fn retire_refuses_unfinished_work_and_unknown_types<E: Harness>(e: &E) {
 
     let r = c.retire(TENANT, &sp, "nosuch", &json!("a"), 100);
     assert_eq!(r, Err(Error::UnknownRetireType("nosuch".into())));
+    assert_eq!(r.unwrap_err().code(), "unknown_retire_type");
     for (value, batch) in [(json!(null), 100), (json!(7), 100), (json!("a"), 0)] {
         let r = c.retire(TENANT, &sp, "campaign", &value, batch);
         assert!(
@@ -4692,15 +4703,76 @@ pub fn retire_refuses_unfinished_work_and_unknown_types<E: Harness>(e: &E) {
     run(
         &mut c,
         &sp,
-        "statements:\n  - claim: {from: sends, where: {eq: [campaign, b]}, limit: 1, lease: 30s, worker: w}\n",
+        "statements:\n  - claim: {from: mails, where: {eq: [campaign, b]}, limit: 1, lease: 30s, worker: w}\n",
     );
     c.set_now(Some("2030-02-01T01:00:00Z"));
-    let r = c.retire(TENANT, &sp, "sends", &json!("b"), 100).unwrap();
+    let r = c.retire(TENANT, &sp, "mail", &json!("b"), 100).unwrap();
     assert_eq!(
         r.deleted, 1,
         "a lapsed lease with no attempts left has failed"
     );
     c.set_now(None);
+}
+
+pub fn retire_never_takes_rows_another_type_still_needs<E: Harness>(e: &E) {
+    let mut c = e.connect();
+    let sp = space("retire-shared");
+    let declare = |version: i64, retire: &str| -> Schema {
+        from_yaml(&format!(
+            r#"
+version: {version}
+queues:
+  sends:
+    fields: {{campaign: {{type: text, index: true}}}}
+  jobs:
+    fields: {{campaign: {{type: text, index: true}}}}
+tables:
+  audience:
+    key: [campaign, email]
+    fields: {{campaign: {{type: text}}, email: {{type: text}}}}
+retire: {retire}
+"#
+        ))
+        .unwrap()
+    };
+    let import = "import: {field: campaign, objects: [jobs, audience]}";
+    let one = declare(1, &format!("{{{import}}}"));
+    c.apply_schema(TENANT, &sp, &one, None).unwrap();
+    run(
+        &mut c,
+        &sp,
+        r#"
+request_id: seed
+statements:
+  - insert: {into: sends, rows: [{key: s, campaign: a}]}
+  - insert: {into: jobs, rows: [{key: j, campaign: a}]}
+  - insert: {into: audience, rows: [{campaign: a, email: x}, {campaign: a, email: y}]}
+"#,
+    );
+    finish(&mut c, &sp, "sends", "a", "complete");
+
+    for (i, objects) in ["[sends, audience]", "[sends, jobs]"]
+        .into_iter()
+        .enumerate()
+    {
+        let both = format!("{{{import}, mailing: {{field: campaign, objects: {objects}}}}}");
+        let applied = c.apply_schema(TENANT, &sp, &declare(2, &both), Some(1));
+        let retired = c.retire(TENANT, &sp, "mailing", &json!("a"), 100);
+        let left = run(
+            &mut c,
+            &sp,
+            &format!(
+                "request_id: look{i}\nstatements:\n  - select: {{from: audience, where: {{eq: [campaign, a]}}, fields: [email], limit: 10}}\n"
+            ),
+        );
+        assert_eq!(
+            rows(&left, 0).len(),
+            2,
+            "the import of campaign a is unfinished; retiring its mailing: {retired:?}"
+        );
+        assert!(matches!(applied, Err(Error::Invalid(_))), "{applied:?}");
+        assert_eq!(retired, Err(Error::UnknownRetireType("mailing".into())));
+    }
 }
 
 pub fn retire_moves_only_the_revision_of_what_it_removed<E: Harness>(e: &E) {
@@ -4718,13 +4790,14 @@ pub fn retire_moves_only_the_revision_of_what_it_removed<E: Harness>(e: &E) {
     };
     finish(&mut c, &sp, "sends", "a", "complete");
     finish(&mut c, &sp, "jobs", "a", "complete");
+    finish(&mut c, &sp, "mails", "a", "complete");
     let (_, r0) = audience(&mut c);
-    let r = c.retire(TENANT, &sp, "sends", &json!("a"), 100).unwrap();
-    assert_eq!(r.deleted, 3);
+    let r = c.retire(TENANT, &sp, "mail", &json!("a"), 100).unwrap();
+    assert_eq!(r.deleted, 1);
     let (page, r1) = audience(&mut c);
     assert_eq!((page.len(), r1), (3, r0), "queue items only");
     let r = c.retire(TENANT, &sp, "campaign", &json!("a"), 100).unwrap();
-    assert_eq!(r.deleted, 3);
+    assert_eq!(r.deleted, 6);
     let (page, r2) = audience(&mut c);
     assert_eq!(page.len(), 1);
     assert!(r2 > r1, "audience rows were removed: {r1} then {r2}");
