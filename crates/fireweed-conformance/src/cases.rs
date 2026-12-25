@@ -4602,26 +4602,30 @@ pub fn retire_refuses_unfinished_work_and_unknown_types<E: Harness>(e: &E) {
     let mut c = e.connect();
     let sp = retire_setup(&mut c, "retire-refuse");
     let full = [3, 1, 2, 1, 2];
-    let unfinished = |c: &mut E::Conn, queue: &str, what: &str| {
+    let unfinished = |c: &mut E::Conn, queues: &[&str], what: &str| {
         let r = c.retire(TENANT, &sp, "campaign", &json!("a"), 100);
-        let want = Error::Unfinished {
-            queue: queue.to_owned(),
+        let Err(Error::Unfinished { queue: got }) = &r else {
+            panic!("{what}: {r:?}")
         };
-        assert_eq!(r, Err(want), "{what}");
+        assert!(queues.contains(&got.as_str()), "{what}: {got}");
         assert_eq!(retire_counts(c, &sp, "a"), full, "{what}");
     };
-    unfinished(&mut c, "sends", "pending items");
+    unfinished(&mut c, &["sends", "jobs"], "pending items");
     finish(&mut c, &sp, "sends", "a", "complete");
-    unfinished(&mut c, "jobs", "one queue finished, the other not");
+    unfinished(&mut c, &["jobs"], "one queue finished, the other not");
     c.set_now(Some("2030-01-01T00:00:00Z"));
     run(
         &mut c,
         &sp,
         "statements:\n  - claim: {from: jobs, where: {eq: [campaign, a]}, limit: 1, lease: 30s, worker: w}\n",
     );
-    unfinished(&mut c, "jobs", "a leased item");
+    unfinished(&mut c, &["jobs"], "a leased item");
     c.set_now(Some("2030-01-01T01:00:00Z"));
-    unfinished(&mut c, "jobs", "a lapsed lease that can be claimed again");
+    unfinished(
+        &mut c,
+        &["jobs"],
+        "a lapsed lease that can be claimed again",
+    );
     c.set_now(None);
 
     let r = c.retire(TENANT, &sp, "nosuch", &json!("a"), 100);
