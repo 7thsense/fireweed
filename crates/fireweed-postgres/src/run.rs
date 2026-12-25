@@ -703,8 +703,14 @@ async fn seek_select(tx: &Transaction<'_>, sp: &Space, ob: &Obj, s: &RSelect, k:
     let read: Vec<String> = fireweed_dsl::check::read_objects(s).into_iter().collect();
     let mut rq = Q::default();
     let names = rq.bind_json(&json!(read));
+    let ordered_by_index = if k.ranged {
+        ", set_config('enable_sort', 'off', true), \
+         set_config('enable_incremental_sort', 'on', true)"
+    } else {
+        ""
+    };
     rq.sql = format!(
-        "SELECT count(*), coalesce(sum(n), 0)::bigint FROM \"{}\".fw_revision \
+        "SELECT count(*), coalesce(sum(n), 0)::bigint{ordered_by_index} FROM \"{}\".fw_revision \
          WHERE obj IN (SELECT jsonb_array_elements_text({names}))",
         sp.schema_name
     );
@@ -760,11 +766,11 @@ async fn seek_select(tx: &Transaction<'_>, sp: &Space, ob: &Obj, s: &RSelect, k:
                 .collect();
             cond.push(if tied {
                 format!(
-                    "{} = {} AND ({}) {cmp} ({})",
-                    key[0],
-                    lits[0],
+                    "{f} >= {v} AND {f} <= {v} AND ({}) {cmp} ({})",
                     key[1..].join(", "),
-                    lits[1..].join(", ")
+                    lits[1..].join(", "),
+                    f = key[0],
+                    v = lits[0]
                 )
             } else if ties {
                 format!("{} {cmp} {}", key[0], lits[0])
@@ -782,6 +788,13 @@ async fn seek_select(tx: &Transaction<'_>, sp: &Space, ob: &Obj, s: &RSelect, k:
         for r in query(tx, &q).await? {
             out.push(parse(r.get(0))?);
         }
+    }
+    if k.ranged {
+        tx.batch_execute(
+            "SET LOCAL enable_sort TO DEFAULT; SET LOCAL enable_incremental_sort TO DEFAULT",
+        )
+        .await
+        .map_err(Attempt::from)?;
     }
     Ok(Outcome::Done(json!({"rows": out, "revision": revision})))
 }

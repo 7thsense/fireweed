@@ -432,6 +432,8 @@ pub struct RSeek {
     /// The first column is a declared field that may be null.
     pub nullable_first: bool,
     pub index: SeekIndex,
+    /// The rows are those of a range on the first column, with no equality.
+    pub ranged: bool,
 }
 
 /// One ordered range of a seek page, read in order until the page has `limit` rows.
@@ -1517,6 +1519,7 @@ impl Ctx<'_> {
             after,
             nullable_first,
             index,
+            ranged,
         })
     }
 }
