@@ -657,8 +657,10 @@ offset; a `page` with an `offset` is refused by the parser.
   20,000-row table, with hand-written statements of the shape the executor
   emits and not the executor's own parameterized text, that the planner reads
   the index in order and does not sort; it does not show that every plan of
-  every statement the executor emits is so. The order is judged first, for
-  every shape of a page: a page whose order no index serves is
+  every statement the executor emits is so. A page whose `from` is a table
+  declared `no_revision` is refused with `no_revision` before anything else
+  about the page is judged, its order included. For every other page the
+  order is judged first, whatever the page's shape: a page whose order no index serves is
   `unservable_order` even when its `fields` are empty, omit a key column or
   name a field that does not exist, its order field is a `json` or
   `text_set` field, a declared field shadows `id`, its `limit` or `after` is
@@ -671,7 +673,7 @@ offset; a `page` with an `offset` is refused by the parser.
   `Error::Invalid`. Tables with `expire_after_write` have no such index,
   so they cannot be paged, and a table expiry sweep cannot change a page.
 - **No membership that turns on the clock.** The revision moves only with
-  writes to the objects it covers, so a page whose rows could change with time alone is refused with
+  writes to the tables it covers, so a page whose rows could change with time alone is refused with
   `Error::Invalid`: a `where` that reads `now`, a queue's `state` (its
   effective state turns from `leased` to `pending` or `failed` when a lease
   runs out, before any sweep writes that back), or a `lookup` (`exists`)
@@ -702,72 +704,92 @@ offset; a `page` with an `offset` is refused by the parser.
   the gin index of a text-set field, and the request-record index.
 
 - **Result.** An object `{rows: [...], revision: N}`. The revision is the
-  revision of the tables the page reads: its `from` table, and any table
-  its `where` looks into (`exists`); for the usual page, the one table it
-  pages. **Only a table has a revision.** A table's revision is a counter row
-  of the space, one per table, that each committing transaction which writes
+  revision of the counted tables the page reads: its `from` table, and any
+  table its `where` looks into (`exists`); for the usual page, the one table
+  it pages. **Only a counted table has a revision**: a table not declared
+  `no_revision` (§Tables). Its revision is a counter row
+  of the space, one per counted table, that each committing transaction which writes
   the table advances once, last: after every statement of every program and
   after the request records of the transaction, when it has nothing left to
   run (`insert`, `update`, `delete`, each for the table it writes). A queue
   has no counter: no write to a queue (`insert`, `update`, `delete`, `claim`,
   `settle`, `renew`, `pause`, `resume`, the sweep of leases and retention)
   touches a counter row, so queue writers never wait for each other on one.
+  The same holds for a table declared `no_revision`: no write to it touches a
+  counter row.
   A page that reads a queue still seeks by key, and reports no revision for
   the queue part: a page of only a queue reports revision 0, and a page that
-  reads a queue and a table reports the table's. **Such a page does not notice
-  changes** to the queue. A program that writes a table, or a batch with a
+  reads a queue and a counted table reports the table's. **Such a page does
+  not notice changes** to the queue. In the same way a page that looks into a
+  table declared `no_revision` with `exists` does not notice changes to that
+  table, even when they change which rows the page returns. A program that
+  writes a counted table, or a batch with a
   writing program that did not reject or fail, moves that table's revision
   by one however many statements and programs write it; a rejected or failed
-  program moves nothing. A page that reads several objects reports the sum of
-  their revisions, which changes exactly when one of them does. A write to any
-  other object of the space, a queue included, leaves it where it was: a
+  program moves nothing. A page that reads several counted tables reports the
+  sum of their revisions, which changes exactly when one of them does. A write
+  to anything else in the space, a queue or a table declared `no_revision`
+  included, leaves it where it was: a
   workflow queue kept in the space of an audience table does not make the
   audience's pages stale.
   The new value becomes visible only when the transaction commits, and
-  writers of one table take its counter's lock in commit order. On
+  writers of one counted table take its counter's lock in commit order. On
   PostgreSQL a transaction with a `page` runs at REPEATABLE READ, so the
-  revision and every row range of the page come from one snapshot: a page
-  that reports revision N holds exactly what was committed up to N. On Turso
+  revision and every row range of the page come from one snapshot: of the
+  counted tables it reads, a page that reports revision N holds exactly what
+  was committed up to N. On Turso
   the space has one writer, and the counters are written with the
   transaction's commit.
   A caller keeps the revision of the first page and rejects the paging when a
-  later page reports a different one. A write to the paged object that
-  commits after a page's snapshot gives the next page a larger revision, so a
-  changed table is never reported as unchanged.
+  later page reports a different one. A write to a counted table the page
+  reads that commits after a page's snapshot gives the next page a larger
+  revision, so a changed counted table is never reported as unchanged. An
+  equal revision says nothing about a queue or a table declared `no_revision`
+  that the page reads.
   **A page inside a writing transaction** reads the transaction's own rows,
   and the transaction has not moved the revision yet. It is defined to report
-  the *pending revision*: the committed revision plus one for each table it
-  reads that the transaction has written, which is the value the transaction
-  publishes if it commits. This holds for a page after a write to what it
-  reads in its program, and for a page of a batch after a program of the
+  the *pending revision*: the committed revision plus one for each counted
+  table it reads that the transaction has written, which is the value the
+  transaction publishes if it commits. This holds for a page after a write to
+  a counted table it reads in its program, and for a page of a batch after a program of the
   batch that wrote it; the response is only a result if its program committed
   (a rejected program reports no results). A page that comes before every
-  write to what it reads reports the committed revision, and the commit then
-  supersedes it: a cursor taken from it is stale, never wrong. A write to an
-  object that such a pending page read, after it, is refused, as
+  write to the counted tables it reads reports the committed revision, and the
+  commit then supersedes it: a cursor taken from it is stale, never wrong. A
+  write to a counted table that such a pending page read, after it, is
+  refused, as
   `Error::Invalid` for that program (`a write to <object> after a page that
   read its pending revision`): the page would not hold it while its revision
   already stood for it. Put the writes first, or page in another program. A
-  write to an object the page did not read is not affected.
-  Because the counter is a row per table, writing transactions of one table
-  serialize on it for the length of their commit; transactions that write
-  different tables, or a queue, do not. A bulk load moves it once per transaction, not per
+  write to a table the page did not read is not affected. A queue and a table
+  declared `no_revision` have no pending revision: a write to one before the
+  page adds nothing to what the page reports, though the page reads the
+  written rows, and a write to one after a pending page that read it is
+  allowed.
+  Because the counter is a row per counted table, writing transactions of one
+  counted table serialize on it for the length of their commit; transactions
+  that write different tables, a queue, or a table declared `no_revision`, do
+  not. A bulk load moves it once per transaction, not per
   row.
   **The revision signals more than the ordered result changing.** It moves
-  for a committed write statement of any kind on the paged object: an update
+  for a committed write statement of any kind on a counted table the page
+  reads: an update
   of a field that no order reads, and an update that matches no row (both
   engines move it, the same way, as a statement that runs a write). It is a
-  per-object change signal by contract, not a per-query one. A consumer that
+  per-table change signal by contract, not a per-query one. A consumer that
   binds a cursor to it, such as a 409 `audience_changed` on a changed
-  revision, will fire on any write to the table it pages; to tell "my audience
+  revision, will fire on any write to a counted table the page reads; to tell "my audience
   changed" from "the table changed" it must compare the rows or a digest, not
   the revision. It does not fire on writes to objects the page does not read
   (the page's object and any object its `where` looks into are the ones it
-  reads). Queue work moves no revision: claims, settles, renewals,
-  inserts, pause changes and sweeps of a queue leave every page as it was.
+  reads), nor on writes to a table declared `no_revision` that it does read.
+  Queue work moves no revision: claims, settles, renewals,
+  inserts, pause changes and sweeps of a queue leave every page's revision as
+  it was.
   **Faults outside the checker.** A page whose wire form is malformed in type
   (`limit: 'bad'`, a scalar `after`) fails at deserialization, before any
-  order is judged, and is outside the order-first rule.
+  order is judged, and is outside the order-first rule and the `no_revision`
+  refusal.
   **A seek statement.** On Turso the position `(a, b) > (x, y)` is emitted as
   disjoint ranges read in order, `a = x AND b > y` then `a > x` (`<`
   descending), each a prefix-equality range with one bound that the index
@@ -779,7 +801,8 @@ offset; a `page` with an `offset` is refused by the parser.
   column cannot be null), since `NULLS LAST` is not the index's order there
   and the planner would sort the range.
   **Turso's counter rows** are `revision:<object>` rows of the space's
-  counters, written in name order (`revision:<object>` before `version`) in
+  counters, one for each counted table written so far. They
+  are written in name order (`revision:<object>` before `version`) in
   the transaction's one commit, with one writer per space, so the physical
   order is invisible to any reader and has no effect.
   A PostgreSQL role that runs programs needs `SELECT` and `UPDATE` on the
@@ -805,9 +828,15 @@ offset; a `page` with an `offset` is refused by the parser.
   table that would get its counter back. The upgrade stores `schema` as the
   space's schema, so rows and tables stay as they are and no space is
   recreated, and a repeat changes nothing. A name that is no space is
-  `space_not_found`. `apply_schema` seeds the counter of a table it adds, and none for a queue, so a space made
-  by this build needs no upgrade.
-  It validates the role names first, so a database with no catalog yet still
+  `space_not_found`. `apply_schema` seeds the counter of a table it adds,
+  unless the table is declared `no_revision`, and none for a queue, so a space
+  made by this build needs no upgrade.
+  **A table that loses its counter ends the cursors of pages that read it.**
+  The revision of a page that looks into it with `exists` no longer includes
+  that counter, so it drops, and later writes to the other tables can bring
+  it back to a value from before. Discard every such cursor with the upgrade;
+  do not compare its revision with a later one.
+  The upgrade validates the role names first, so a database with no catalog yet still
   refuses an unknown role. A space with the old one-row counter is converted
   with `ALTER TABLE ... RENAME`, which takes an exclusive lock and so waits
   out any transaction of an old writer still holding the table; an old writer
@@ -815,7 +844,7 @@ offset; a `page` with an `offset` is refused by the parser.
   below. **Drain writers that predate the counters before new cursors are
   served.** A snapshot taken before the upgrade, or a writer
   of the old build, cannot see the seeds: a `page` that finds no counter row
-  for an object it reads refuses (`Error::Unavailable`, naming
+  for a counted table it reads refuses (`Error::Unavailable`, naming
   `upgrade_revision`) instead of reading a row that is not there, and a write
   whose bump updates other than exactly one row fails and rolls back, leaving
   its rows and request record out. An old build's writer that slips through
@@ -941,7 +970,7 @@ committed (§Transactions and request ids):
 |-------|------------|---------|
 | `invalid` | No | Schema/program validation failure (carries reason). |
 | `unservable_order` | No | A `page` whose order no stored index serves as an ordered seek (§`page`). |
-| `no_revision` | No | A `page` over a table declared `no_revision` (§Tables). |
+| `no_revision` | No | A `page` over a table declared `no_revision` (§Tables). Judged before the page's order and its other faults. |
 | `space_not_found` | No | Space does not exist. |
 | `space_limit_reached` | No | PostgreSQL only: `apply_schema` would create a space in a database that already holds 512. Nothing is created. Existing spaces keep working and can still change their schemas. |
 | `schema_conflict` | No | `expected` version did not match current schema version. |
