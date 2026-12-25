@@ -2945,7 +2945,6 @@ async fn upgrade_revision_removes_the_queue_counters_of_a_space_made_by_0_46_0()
 const OLD_SHAPE: &str = "version: 1\ntables:\n  members:\n    key: [email]\n    fields:\n      email: {type: text}\n  receipts:\n    key: [id]\n    fields:\n      id: {type: text}\n      state: {type: text}\n";
 const NEW_SHAPE: &str = "version: 1\ntables:\n  members:\n    key: [email]\n    fields:\n      email: {type: text}\n  receipts:\n    key: [id]\n    no_revision: true\n    fields:\n      id: {type: text}\n      state: {type: text}\n";
 
-/// A connection over a network that stalls when the client sends its COMMIT, until `resume` fires.
 async fn client_that_stalls_before_its_commit(
     cfg: &tokio_postgres::Config,
     stalled: tokio::sync::oneshot::Sender<()>,
@@ -2984,8 +2983,6 @@ async fn client_that_stalls_before_its_commit(
     c
 }
 
-/// Whether a write of one row commits while the transaction that wrote another row of `table` is
-/// still open.
 async fn commits_beside_an_open_writer(
     cfg: &tokio_postgres::Config,
     c: &mut Client,
