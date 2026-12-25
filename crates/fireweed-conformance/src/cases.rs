@@ -5626,6 +5626,18 @@ pub fn range_pages_refuse_other_columns_and_unindexed_filters<E: Harness>(e: &E)
             "from: jobs, where: {gt: [note, a]}, fields: [id, note], order_by: [{field: note}, {field: id}], limit: 5",
         ),
         (
+            "an empty conjunction",
+            "from: members, where: {and: []}, fields: [email, tier], order_by: [{field: tier}, {field: email}], limit: 5",
+        ),
+        (
+            "an empty conjunction beside a range",
+            "from: members, where: {and: [{ge: [tier, 1]}, {and: []}]}, fields: [email, tier], order_by: [{field: tier}, {field: email}], limit: 5",
+        ),
+        (
+            "the order of a range page without a range",
+            "from: members, fields: [email, tier], order_by: [{field: tier}, {field: email}], limit: 5",
+        ),
+        (
             "a range on an unindexed column under an order of an indexed one",
             "from: jobs, where: {gt: [note, a]}, fields: [id, rank], order_by: [{field: rank}], limit: 5",
         ),
@@ -5645,4 +5657,189 @@ pub fn range_pages_refuse_other_columns_and_unindexed_filters<E: Harness>(e: &E)
         matches!(r, Err(Error::Invalid(_))),
         "a select keeps the index rule: {r:?}"
     );
+}
+
+const VISITS_SCHEMA: &str = r#"
+version: 1
+tables:
+  visits:
+    key: [region, person]
+    fields:
+      region: {type: text}
+      person: {type: int}
+      score: {type: int, index: true}
+"#;
+
+type Visit = (i64, String, i64);
+
+fn visit_page<C: Conn>(c: &mut C, sp: &str, page: &str, after: &Option<Vec<Value>>) -> Vec<Visit> {
+    let after = after
+        .as_ref()
+        .map(|a| format!(", after: {}", Value::Array(a.clone())))
+        .unwrap_or_default();
+    let r = run(
+        c,
+        sp,
+        &format!(
+            "statements:\n  - page: {{from: visits, fields: [region, person, score], {page}{after}, limit: 7}}\n"
+        ),
+    );
+    page_of(&r, 0)
+        .0
+        .iter()
+        .map(|r| {
+            (
+                r["score"].as_i64().unwrap(),
+                r["region"].as_str().unwrap().to_owned(),
+                r["person"].as_i64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+pub fn range_pages_of_a_composite_key_go_on_through_writes<E: Harness>(e: &E) {
+    let schema: Schema = from_yaml(VISITS_SCHEMA).unwrap();
+    let orders = [
+        "[{field: score, desc: D}]",
+        "[{field: score, desc: D}, {field: region, desc: D}]",
+        "[{field: score, desc: D}, {field: region, desc: D}, {field: person, desc: D}]",
+    ];
+    for (n, (desc, order)) in [false, true]
+        .into_iter()
+        .flat_map(|d| orders.map(|o| (d, o)))
+        .enumerate()
+    {
+        let mut c = e.connect();
+        let sp = space(&format!("range-composite-{n}"));
+        c.apply_schema(TENANT, &sp, &schema, None).unwrap();
+        let rows: Vec<(Option<i64>, String, i64)> = (0..60)
+            .map(|i| {
+                let j = (i * 37 + 11) % 60;
+                let score = (j % 5 != 0).then_some(j % 3);
+                (score, format!("r{}", j % 4), j)
+            })
+            .collect();
+        let insert = |rows: &[(Option<i64>, String, i64)]| {
+            let rows: Vec<String> = rows
+                .iter()
+                .map(|(s, r, p)| {
+                    let s = s.map_or("null".into(), |s| s.to_string());
+                    format!("{{region: {r}, person: {p}, score: {s}}}")
+                })
+                .collect();
+            format!(
+                "  - insert: {{into: visits, rows: [{}]}}\n",
+                rows.join(", ")
+            )
+        };
+        run(
+            &mut c,
+            &sp,
+            &format!("request_id: seed\nstatements:\n{}", insert(&rows)),
+        );
+        let page = format!(
+            "where: {{and: [{{ge: [score, 0]}}, {{le: [score, 1]}}]}}, order_by: {}",
+            order.replace('D', &desc.to_string())
+        );
+        let mut inside: Vec<Visit> = rows
+            .iter()
+            .filter_map(|(s, r, p)| Some(((*s)?, r.clone(), *p)))
+            .filter(|r| r.0 <= 1)
+            .collect();
+        inside.sort();
+        if desc {
+            inside.reverse();
+        }
+        let first = visit_page(&mut c, &sp, &page, &None);
+        assert_eq!(first, inside[..7], "{page}");
+        let position = |r: &Visit| Some(vec![json!(r.0), json!(r.1), json!(r.2)]);
+
+        let (gone, emptied, moved) = (&inside[6], &inside[9], &inside[12]);
+        let mut doc = String::from("request_id: between\nstatements:\n");
+        doc.push_str(&insert(&[
+            (Some(0), "r1a".into(), 100),
+            (Some(1), "r1a".into(), 101),
+            (None, "r1a".into(), 102),
+        ]));
+        let key = |r: &Visit| format!("keys: [{{region: {}, person: {}}}]", r.1, r.2);
+        doc.push_str(&format!(
+            "  - delete: {{target: visits, {}}}\n  - update: {{target: visits, {}, set: {{score: null}}}}\n  - update: {{target: visits, {}, set: {{score: 2}}}}\n",
+            key(gone), key(emptied), key(moved)
+        ));
+        run(&mut c, &sp, &doc);
+
+        let mut seen = first.clone();
+        while let Some(last) = seen.last().cloned() {
+            let next = visit_page(&mut c, &sp, &page, &position(&last));
+            if next.is_empty() {
+                break;
+            }
+            seen.extend(next);
+        }
+        assert!(
+            seen.windows(2)
+                .all(|w| if desc { w[0] > w[1] } else { w[0] < w[1] }),
+            "{page}: {seen:?}"
+        );
+        for row in &inside {
+            let stayed = ![gone, emptied, moved].contains(&row);
+            let came = seen.contains(row);
+            assert_eq!(came, stayed || first.contains(row), "{page}: {row:?}");
+        }
+        assert!(
+            seen.iter().all(|r| r.0 <= 1 && r.2 != 102),
+            "{page}: {seen:?}"
+        );
+        let r = try_run(
+            &mut c,
+            &sp,
+            &format!(
+                "statements:\n  - page: {{from: visits, fields: [region, person, score], {page}, after: [null, r1, 1], limit: 7}}\n"
+            ),
+        );
+        assert!(matches!(r, Err(Error::Invalid(_))), "{page}: {r:?}");
+    }
+}
+
+pub fn a_long_key_and_a_long_indexed_field_fit_one_row<E: Harness>(e: &E) {
+    let mut c = e.connect();
+    let sp = space("long-texts");
+    let schema: Schema = from_yaml(
+        "version: 1\ntables:\n  notes:\n    key: [name]\n    fields:\n      name: {type: text}\n      label: {type: text, index: true}\n",
+    )
+    .unwrap();
+    c.apply_schema(TENANT, &sp, &schema, None).unwrap();
+    let mut seed = 7u64;
+    let mut long = |lead: &str| -> String {
+        let noise = (0..2400).map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            char::from(b'0' + (seed % 75) as u8)
+        });
+        lead.chars()
+            .chain(noise.map(|c| if c == '\\' { '_' } else { c }))
+            .collect()
+    };
+    let label = long("b");
+    let names = [long("n1"), long("n2"), long("n3")];
+    for (i, name) in names.iter().enumerate() {
+        let row = json!([{"name": name, "label": label}]);
+        run(
+            &mut c,
+            &sp,
+            &format!(
+                "request_id: long-{i}\nstatements:\n  - insert: {{into: notes, rows: {row}}}\n"
+            ),
+        );
+    }
+    let (rows, _) = walk(
+        &mut c,
+        &sp,
+        "from: notes, where: {ge: [label, b]}, fields: [name, label], order_by: [{field: label}]",
+        |r| vec![r["label"].clone(), r["name"].clone()],
+        2,
+    );
+    let got: Vec<&str> = rows.iter().map(|r| r["name"].as_str().unwrap()).collect();
+    assert_eq!(got, names);
 }

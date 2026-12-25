@@ -285,6 +285,8 @@ macro_rules! suite {
             range_pages_read_exactly_the_rows_inside_in_key_order,
             range_pages_go_on_through_writes_between_pages,
             range_pages_refuse_other_columns_and_unindexed_filters,
+            range_pages_of_a_composite_key_go_on_through_writes,
+            a_long_key_and_a_long_indexed_field_fit_one_row,
             site_examples_run_as_their_pages_describe,
             site_create_queue,
             site_enqueue_once,

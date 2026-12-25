@@ -2716,6 +2716,38 @@ async fn a_lowered_space_limit_refuses_the_next_space_and_keeps_the_rest_working
     drop_own_db(&pg.url, &name).await;
 }
 
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn a_space_limit_above_512_still_refuses_the_513th_space() {
+    use fireweed_dsl::{Error, Executor};
+    let pg = Pg::require();
+    let (name, cfg) = own_db(&pg.url, "space_limit_raised").await;
+    let schema: Schema =
+        from_yaml("version: 1\ntables:\n  notes: {key: [name], fields: {name: {type: text}}}\n")
+            .unwrap();
+    let exec = fireweed_postgres::PgExecutor::new(cfg.clone()).max_spaces(513);
+    exec.apply_schema("t", "first", &schema, None)
+        .await
+        .unwrap();
+    let (mut c, conn) = cfg.connect(NoTls).await.unwrap();
+    tokio::spawn(conn);
+    c.batch_execute(
+        "INSERT INTO fireweed.spaces (tenant, space, version, schema_doc) \
+         SELECT 't', 'more' || i, version, schema_doc \
+         FROM fireweed.spaces, generate_series(1, 511) i",
+    )
+    .await
+    .unwrap();
+    let full = Err(Error::SpaceLimitReached { limit: 512 });
+    assert_eq!(exec.apply_schema("t", "extra", &schema, None).await, full);
+    let r = fireweed_postgres::apply_schema_limited(&mut c, "t", "extra", &schema, None, u32::MAX)
+        .await;
+    assert_eq!(r, full);
+    assert_eq!(exec.list_spaces().await.unwrap().len(), 512);
+    drop((c, exec));
+    drop_own_db(&pg.url, &name).await;
+}
+
 const QUEUE_AND_TABLE: &str = "version: 1\nqueues:\n  jobs:\n    max_attempts: 2\n    fields:\n      rank: {type: int, index: true}\ntables:\n  members:\n    key: [email]\n    fields:\n      email: {type: text}\n";
 
 async fn revision_rows(c: &Client, schema: &str) -> Vec<(String, i64)> {

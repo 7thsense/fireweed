@@ -1823,3 +1823,58 @@ fn listing_spaces_takes_none_over_and_names_one_that_moved_away() {
         "the list took the space from its owner"
     );
 }
+
+#[test]
+fn listing_spaces_leaves_out_a_failed_creation_that_another_engine_holds() {
+    let dir = scratch("list-failed-elsewhere");
+    let (_a, sa) = local(&dir, None);
+    create_space(&sa, "made");
+    let schema: Schema = from_yaml("version: 1\nqueues:\n  work: {max_attempts: 1}\n").unwrap();
+    let refused = sa.blocking_apply_schema("t", "later", &schema, Some(1));
+    assert!(refused.is_err());
+
+    let (_b, sb) = local(&dir, None);
+    assert_eq!(listed(&sb), Ok(vec!["made".to_string()]));
+    sa.blocking_apply_schema("t", "later", &schema, None)
+        .unwrap();
+    assert_eq!(
+        listed(&sb),
+        Ok(vec!["later".to_string(), "made".to_string()])
+    );
+    insert(&sa, "made", "a1", 1).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn listing_spaces_fails_rather_than_leave_out_an_unreadable_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("list-unreadable");
+    let (l, s) = local(&dir, None);
+    create_space(&s, "hidden");
+    l.close().unwrap();
+    let tenant = std::fs::read_dir(&dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let space = std::fs::read_dir(&tenant)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let (_l, s) = local(&dir, None);
+    for closed in [&tenant, &space] {
+        let allow =
+            |mode| std::fs::set_permissions(closed, std::fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o000);
+        let as_root = std::fs::read_dir(closed).is_ok();
+        let r = listed(&s);
+        allow(0o755);
+        if !as_root {
+            assert!(matches!(r, Err(Error::Unavailable(_))), "{r:?}");
+        }
+        assert_eq!(listed(&s), Ok(vec!["hidden".to_string()]));
+    }
+}
