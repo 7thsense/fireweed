@@ -10,10 +10,11 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 - `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`: a table can be declared
   `no_revision: true`. No write to it touches a revision counter, so on PostgreSQL
-  writers of different rows no longer wait for each other. A `page` over such a table
-  is refused with the new `Error::NoRevision` (`no_revision`), before its order is
-  judged. A page over another table may look into it with `exists`; the revision that
-  page reports does not cover it. `apply_schema` refuses to change the declaration of
+  writers of different rows no longer wait for each other. A standalone `page` over
+  such a table is refused with the new `Error::NoRevision` (`no_revision`), before its
+  order is judged. Any `page` inside a scope is `not_in_scope` first, as §Scopes and
+  the error table already say. A page over another table may look into it with `exists`;
+  the revision that page reports does not cover it. `apply_schema` refuses to change the declaration of
   an existing table. Breaking for Rust code that builds a `TableDecl` field by field
   (new field `no_revision`). See API-008 §Tables.
 - **Breaking:** the PostgreSQL revision upgrade works on one named space and takes the

@@ -154,9 +154,10 @@ A table holds keyed or sequenced rows. Every row has system columns `id`,
 
 - **Tables without a revision counter.** A table declared `no_revision: true`
   has no revision counter: no write to it touches one, on either engine, so
-  writers of different rows never wait for each other on a counter. A `page`
-  whose `from` is such a table is refused with `no_revision`, as nobody could
-  notice a change of it. A `page` over another table may read it in an
+  writers of different rows never wait for each other on a counter. A standalone
+  `page` whose `from` is such a table is refused with `no_revision`, as nobody could
+  notice a change of it. Any `page` inside a scope is `not_in_scope` first, as
+  §Scopes and the error table already say. A `page` over another table may read it in an
   `exists`; the revision that page reports covers the tables the page reads
   that have a counter, not the one without. Every other table keeps its
   counter. `no_revision` is part of how a table is declared, so `apply_schema`
@@ -657,9 +658,10 @@ offset; a `page` with an `offset` is refused by the parser.
   20,000-row table, with hand-written statements of the shape the executor
   emits and not the executor's own parameterized text, that the planner reads
   the index in order and does not sort; it does not show that every plan of
-  every statement the executor emits is so. A page whose `from` is a table
+  every statement the executor emits is so. A standalone page whose `from` is a table
   declared `no_revision` is refused with `no_revision` before anything else
-  about the page is judged, its order included. For every other page the
+  about the page is judged, its order included. Any page inside a scope is
+  `not_in_scope` first, as §Scopes and the error table already say. For every other page the
   order is judged first, whatever the page's shape: a page whose order no index serves is
   `unservable_order` even when its `fields` are empty, omit a key column or
   name a field that does not exist, its order field is a `json` or
