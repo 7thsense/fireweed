@@ -11,7 +11,10 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 - Capped `sweep` batch at `MAX_SWEEP_BATCH` (10,000) rows per object per call on
   both executors; a larger batch does at most that many and reports the number
   done, so callers sweep again to finish: loop until `sweep` returns zero and do
-  not stop when the number deleted is below `batch`. See API-008 §Time.
+  not stop when the number deleted is below `batch`. On Turso a call now commits
+  in chunks of at most 1,000 rows, so a sweep that returns an error can leave
+  earlier chunks committed without reporting their count; sweep again to
+  continue. See API-008 §Time.
 
 - `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`: added `Executor::next_due` (API-008 §Next due), which takes a list of queues, each named by tenant, space and queue (`QueueAddress`), and answers for each the earliest time a claim would get an item, or none. PostgreSQL answers 1 to 50 queues with two read statements and one more per further 100 queues, and writes nothing. Breaking for code that implements `Executor`.
 

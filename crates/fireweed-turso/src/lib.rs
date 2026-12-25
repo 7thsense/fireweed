@@ -1034,6 +1034,10 @@ impl Session {
         })
     }
 
+    /// Expires lapsed leases and deletes what retention has expired, committing
+    /// in chunks of at most 1,000 rows. An error can leave earlier chunks
+    /// committed without returning their count; call again to continue
+    /// (API-008 §Time).
     pub fn blocking_sweep(&self, tenant: &str, space: &str, batch: u32) -> Result<Swept> {
         check::space_ids(tenant, space)?;
         let batch = i64::from(batch.min(check::MAX_SWEEP_BATCH));
