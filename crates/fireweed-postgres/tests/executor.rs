@@ -1274,14 +1274,18 @@ async fn refused_flush_record_fails_only_the_durable_program() {
         ))
         .unwrap()
     };
-    let count = |key: &'static str| {
-        let admin = &admin;
-        let sql = format!("SELECT count(*) FROM fws_{id}.q_work WHERE key = $1");
-        async move {
-            let n: i64 = admin.query_one(&sql, &[&key]).await.unwrap().get(0);
-            n
-        }
-    };
+    async fn keys(c: &mut Client, sp: &str, key: &str) -> Vec<String> {
+        let read = format!(
+            "statements:\n  - select: {{from: work, where: {{eq: [key, {key}]}}, fields: [key], limit: 10}}\n"
+        );
+        let resp = run_doc(c, sp, read).await;
+        resp.results[0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["key"].as_str().unwrap().to_owned())
+            .collect()
+    }
     fn refused(what: &str, r: &fireweed_dsl::Result<fireweed_dsl::Response>) {
         match r {
             Err(e) => {
@@ -1306,7 +1310,10 @@ async fn refused_flush_record_fails_only_the_durable_program() {
         "the durable write",
         &fireweed_postgres::execute(&mut c, "t", &sp, &durable_write("rf-w1", "rf-w1-key")).await,
     );
-    assert_eq!(count("rf-w1-key").await, 0, "the refused write committed");
+    assert!(
+        keys(&mut admin, &sp, "rf-w1-key").await.is_empty(),
+        "the refused write committed"
+    );
 
     let ordinary: Program = from_yaml(
         "statements:\n  - select: {from: work, where: {eq: [key, rf-key]}, fields: [key], limit: 1}\n",
@@ -1341,10 +1348,13 @@ async fn refused_flush_record_fails_only_the_durable_program() {
     };
     assert_eq!(fw.status, Status::Committed);
     assert!(!fw.committed_at_least(fireweed_dsl::Durability::Durable));
-    assert_eq!(count("rf-w2-key").await, 0, "the refused write committed");
+    assert!(
+        keys(&mut admin, &sp, "rf-w2-key").await.is_empty(),
+        "the refused write committed"
+    );
     assert_eq!(
-        count("rf-ff-key").await,
-        1,
+        keys(&mut admin, &sp, "rf-ff-key").await,
+        ["rf-ff-key"],
         "the sibling write did not commit"
     );
 }
