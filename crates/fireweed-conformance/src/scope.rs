@@ -7,6 +7,7 @@ use fireweed_dsl::{
 };
 use serde_json::{Value, json};
 
+use crate::lists::{add, item};
 use crate::{SCHEMA, TENANT, space};
 
 type Store = Arc<dyn Executor>;
@@ -82,12 +83,18 @@ pub async fn all(e: Store) {
 
 async fn a_commit_dropped_part_way_is_settled_by_opening_again(e: &Store) {
     let sp = new_space(e, "scope-drop").await;
-    let mut expected = vec![];
+    add(&**e, &sp, &["tally"]).await;
+    let count = doc(
+        "statements:\n  - update: {target: work, keys: [tally], set: {step: {add: [{field: step}, 1]}}, expect: {min: 1}}\n",
+    );
+    let mut expected = vec!["tally".to_owned()];
     for wait in [0, 0, 1, 2, 5, 10] {
         let mut o = options(&format!("m/{}", expected.len()));
         o.limits.lock_wait = Duration::from_secs(20);
         let mut s = open(e, &sp, &o).await;
         s.execute(&insert(&o.request_id)).await.unwrap();
+        let counted = s.execute(&count).await.unwrap();
+        assert_eq!(counted.status, Status::Committed, "{counted:?}");
         let commit = s.commit(json!("first"));
         let _ = tokio::time::timeout(Duration::from_millis(wait), commit).await;
         let answer = match e.open_scope(TENANT, &sp, &o).await.unwrap() {
@@ -97,6 +104,8 @@ async fn a_commit_dropped_part_way_is_settled_by_opening_again(e: &Store) {
             }
             Opened::Fresh(mut s) => {
                 s.execute(&insert(&o.request_id)).await.unwrap();
+                let counted = s.execute(&count).await.unwrap();
+                assert_eq!(counted.status, Status::Committed, "{counted:?}");
                 s.commit(json!("second")).await.unwrap();
                 json!("second")
             }
@@ -112,6 +121,12 @@ async fn a_commit_dropped_part_way_is_settled_by_opening_again(e: &Store) {
         assert_eq!(
             e.open_scope(TENANT, &sp, &other).await.unwrap_err(),
             Error::RequestIdConflict
+        );
+        assert_eq!(
+            item(&**e, &sp, "tally").await["step"],
+            expected.len(),
+            "the work of {} is there exactly once",
+            o.request_id
         );
         expected.push(o.request_id);
     }
