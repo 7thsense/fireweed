@@ -1135,8 +1135,13 @@ retention. The caller invokes it when it closes the run.
   On PostgreSQL a call that has rows to remove therefore holds off the writing
   programs and schema changes of the space during its last check and its
   commit. It waits at most one second for those already running, then starts
-  over, and fails with `Error::Contention` after five tries. Read-only programs
-  never wait for it.
+  over, and fails with `Error::Contention` after five tries. A program that
+  reads with `select`, `page` or declared reads and writes nothing takes no
+  row lock and never waits for a retirement. An [`assert`](#assert) locks the
+  rows it matches, so a program with one, read-only or not, can wait until the
+  retirement ends; the `assert` then sees its result. On Turso a space runs one
+  transaction at a time, so every program of the space, reads included, waits
+  while a call's transaction runs.
 - **Bounded steps.** One call is one transaction. It checks every queue again
   and deletes at most `batch` rows (1 to 10,000) from each object of the type.
   It returns `Retired { deleted, more }`; the caller repeats the same call
