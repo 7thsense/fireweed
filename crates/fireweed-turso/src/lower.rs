@@ -469,6 +469,11 @@ impl<'a> Obj<'a> {
                 {
                     out.push(c)
                 }
+                RPred::Cmp(CmpOp::Eq, a, Operand::Column(c))
+                    if !matches!(a, Operand::Column(_) | Operand::Path(..)) =>
+                {
+                    out.push(c)
+                }
                 RPred::In(Operand::Column(c), vs)
                     if vs
                         .iter()

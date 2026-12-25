@@ -8,7 +8,30 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 ## [Unreleased]
 
+- Capped `sweep` batch at `MAX_SWEEP_BATCH` (10,000) rows per object per call on
+  both executors; a larger batch does at most that many and reports the number
+  done, so callers sweep again to finish: loop until `sweep` returns zero and do
+  not stop when the number deleted is below `batch`. On Turso a call now commits
+  in chunks of at most 1,000 rows, so a sweep that returns an error can leave
+  earlier chunks committed without reporting their count; sweep again to
+  continue. See API-008 §Time.
+
+- The `fireweed` command now refuses an input line longer than 16 MiB instead
+  of reading it whole; earlier requests are answered before the run fails.
 - `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`: added `Executor::next_due` (API-008 §Next due), which takes a list of queues, each named by tenant, space and queue (`QueueAddress`), and answers for each the earliest time a claim would get an item, or none. PostgreSQL answers 1 to 50 queues with two read statements and one more per further 100 queues, and writes nothing. Breaking for code that implements `Executor`.
+
+- `fireweed-dsl`, `fireweed-postgres`: a PostgreSQL database holds at most 512 spaces (`fireweed_postgres::MAX_SPACES`). `apply_schema` for a further new space fails with the new `Error::SpaceLimitReached { limit }` (`space_limit_reached`) and creates nothing. Existing spaces, also in a database that already holds more, keep working and can still change their schemas. The limit is not configurable.
+
+- `fireweed-dsl`: added `Error::code()`, which returns the stable code API-008 lists for each error, such as `space_limit_reached`.
+
+- **Changed behaviour:** `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`: only a table has a
+  `page` revision. A page of only a queue reports revision 0, and a page that reads a queue and a
+  table reports the table's revision, so an equal revision says nothing about whether the queue
+  changed.
+- **Removed guarantee:** a page's revision no longer detects changes to a queue, neither for a page
+  of the queue nor for a page whose `where` reads one. Queue inserts, updates, deletes, claims,
+  settles, renewals, pause changes and sweeps move no revision. `sweep` still updates the space's
+  shared request horizon separately.
 
 ## [0.46.0] - 2026-12-24
 
