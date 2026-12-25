@@ -841,8 +841,9 @@ impl Session {
     /// [`Executor::list_spaces`](fireweed_dsl::Executor::list_spaces), on the calling
     /// thread. A space is a directory of the engine that holds a database with a
     /// stored schema; a directory that a failed creation left is skipped. A space
-    /// that exists only in the shipped log is not named. Spaces this engine does
-    /// not hold open are opened for the look and released again.
+    /// that exists only in the shipped log is not named. The database of a space
+    /// this engine does not hold open is read and closed again; the space is not
+    /// acquired. A space that another process or a later owner holds is named.
     pub fn blocking_list_spaces(&self) -> Result<Vec<SpaceAddress>> {
         let mut found = Vec::new();
         let tenants = match std::fs::read_dir(&self.shared.cfg.dir) {
@@ -877,30 +878,45 @@ impl Session {
     }
 
     fn holds_schema(&self, key: &SpaceKey) -> Result<bool> {
-        let was_open = lock(&self.shared.spaces).contains_key(key);
-        let opened = match self.space(key, false) {
-            Ok(h) => h,
-            Err(Error::NotOwner) => {
-                return Ok(true);
-            }
-            Err(e) => return Err(e),
-        };
-        let Some(h) = opened else { return Ok(false) };
-        let seen = {
-            let mut g = lock(&h);
-            self.ready(key, &mut g, false)?;
-            g.db()
-                .query_opt("SELECT 1 FROM fw_space", &[])
-                .map(|r| r.is_some())
-        };
-        if !was_open {
-            TursoExecutor {
-                shared: self.shared.clone(),
-                clock: None,
-            }
-            .release(key)?;
+        if self.shared.abandoned.load(Ordering::Acquire) {
+            return Err(Error::Unavailable("the engine was abandoned".into()));
         }
-        Ok(seen?)
+        // Held to the end for a space that is not open, so no call finds its files locked.
+        let spaces = lock(&self.shared.spaces);
+        if let Some(h) = spaces.get(key).cloned() {
+            drop(spaces);
+            let mut sp = lock(&h);
+            return match self.ready(key, &mut sp, false) {
+                Ok(()) => stores_schema(sp.db()),
+                Err(Error::NotOwner) => Ok(true),
+                Err(e) => Err(e),
+            };
+        }
+        let dir = self.path(key);
+        let lock_file = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("space.lock"))
+            .map_err(io)?;
+        match lock_file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(true),
+            Err(std::fs::TryLockError::Error(e)) => return Err(io(e)),
+        }
+        // An interrupted restore: the log holds the space, its database is not whole.
+        if dir.join("space.db.restoring").exists() {
+            return Ok(true);
+        }
+        let mut db = Db::open(
+            &dir.join("space.db"),
+            #[cfg(feature = "probe")]
+            self.shared.cfg.probe.clone(),
+        )?;
+        db.set_allow_truncate(self.shared.cfg.shipping.is_none());
+        let seen = stores_schema(&mut db);
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(db)));
+        seen
     }
 
     /// [`Executor::next_due`](fireweed_dsl::Executor::next_due), on the calling
@@ -1215,6 +1231,14 @@ fn shipped_truncate_checkpoint(
 fn if_not_exists(s: &str) -> String {
     s.replacen("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1)
         .replacen("CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ", 1)
+}
+
+fn stores_schema(db: &mut Db) -> Result<bool> {
+    let catalog = db.query_opt(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'fw_space'",
+        &[],
+    )?;
+    Ok(catalog.is_some() && db.query_opt("SELECT 1 FROM fw_space", &[])?.is_some())
 }
 
 fn upgrade_layout(db: &mut Db) -> Result<()> {

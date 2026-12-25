@@ -1755,3 +1755,71 @@ queues:
         "best claim took {reversed:?} with the operands reversed, {normal:?} in the normal order"
     );
 }
+
+fn listed(s: &Session) -> Result<Vec<String>, Error> {
+    Ok(s.blocking_list_spaces()?
+        .into_iter()
+        .map(|a| a.space)
+        .collect())
+}
+
+#[test]
+fn listing_spaces_refuses_no_call_that_runs_at_the_same_time() {
+    let dir = scratch("list-concurrent");
+    let want: Vec<String> = (0..40).map(|i| format!("s{i:02}")).collect();
+    {
+        let (l, s) = local(&dir, None);
+        for sp in &want {
+            create_space(&s, sp);
+        }
+        l.close().unwrap();
+    }
+    let (_l, s) = local(&dir, None);
+    std::thread::scope(|t| {
+        for _ in 0..2 {
+            t.spawn(|| {
+                for _ in 0..3 {
+                    assert_eq!(listed(&s), Ok(want.clone()));
+                }
+            });
+        }
+        t.spawn(|| {
+            for round in 0..3 {
+                for sp in &want {
+                    let r = insert(&s, sp, &format!("w{round}"), 1);
+                    assert!(r.is_ok(), "{sp}: {r:?}");
+                }
+            }
+        });
+    });
+}
+
+#[test]
+fn listing_spaces_takes_none_over_and_names_one_that_moved_away() {
+    let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(scratch("store")));
+    let dir = scratch("a");
+    let (a, sa) = local(&dir, Some(shipping(&store, 1)));
+    for sp in ["moved", "stays"] {
+        create_space(&sa, sp);
+        insert(&sa, sp, "a1", 3).unwrap();
+        a.shipper(&SpaceKey::new("t", sp)).unwrap().flush().unwrap();
+    }
+    let (b, sb) = local(&scratch("b"), Some(shipping(&store, 2)));
+    insert(&sb, "moved", "b1", 2).unwrap();
+    assert_eq!(insert(&sa, "moved", "a2", 1).err(), None);
+    let moved = SpaceKey::new("t", "moved");
+    let _ = a.shipper(&moved).unwrap().flush();
+    assert!(a.is_fenced(&moved));
+    let all = || Ok(vec!["moved".to_string(), "stays".to_string()]);
+    assert_eq!(listed(&sa), all());
+    let _ = a.close();
+
+    let (_c, sc) = local(&dir, Some(shipping(&store, 3)));
+    assert_eq!(listed(&sc), all());
+    insert(&sb, "moved", "b2", 2).unwrap();
+    b.shipper(&moved).unwrap().flush().unwrap();
+    assert!(
+        !b.is_fenced(&moved),
+        "the list took the space from its owner"
+    );
+}

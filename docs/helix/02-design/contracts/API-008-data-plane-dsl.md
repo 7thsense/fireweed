@@ -1116,9 +1116,10 @@ list, and so does a PostgreSQL database without Fireweed's catalog.
 - The local engine reads its directory: one directory per space, named by the
   hex of tenant and space id. A directory counts when its database holds a
   stored schema; a directory that a failed creation left (no schema, or no
-  database) is not a space. A space this engine does not hold open is opened
-  for the look and released again; a space another process holds is listed
-  without a look.
+  database) is not a space. The database of a space this engine does not hold
+  open is read and closed again: the space is not acquired, and calls that run
+  at the same time are not refused. A space that another process or a later
+  owner holds is listed without a look.
 - A local engine that ships its log lists the spaces of its own directory only.
   A space that exists only in the shipped log, and has not been opened here, is
   not named: the log store has no catalog, and the call must not open spaces.
