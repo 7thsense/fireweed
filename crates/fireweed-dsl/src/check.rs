@@ -1878,6 +1878,13 @@ fn literal(v: Value, ty: FieldType) -> Result<Value> {
     }
 }
 
+fn key_value(v: &Value, ty: FieldType) -> String {
+    match v.as_f64() {
+        Some(f) if ty == FieldType::Float => (f + 0.0).to_string(),
+        _ => v.to_string(),
+    }
+}
+
 fn limit(n: Option<u32>, default: u32, max: u32) -> Result<u32> {
     let n = n.unwrap_or(default);
     if n == 0 || n > max {
@@ -1979,7 +1986,8 @@ fn list<'a>(
         .iter()
         .map(|it| {
             let at = address(&c, it, &by, handles)?;
-            if !seen.insert(Value::from(at.clone()).to_string()) {
+            let key = at.iter().zip(&by).map(|(v, col)| key_value(v, col.ty));
+            if !seen.insert(key.collect::<Vec<_>>()) {
                 return invalid(format!("an item appears twice in the list: {at:?}"));
             }
             let params = it.params.clone();
@@ -2180,7 +2188,8 @@ fn statement(
                     let mut seen = BTreeSet::new();
                     if !t.sequenced
                         && rows.iter().any(|r| {
-                            !seen.insert(t.key.iter().map(|k| r[k].to_string()).collect::<Vec<_>>())
+                            let key = t.key.iter().map(|k| key_value(&r[k], t.fields[k].ty));
+                            !seen.insert(key.collect::<Vec<_>>())
                         })
                     {
                         return invalid("a key appears twice in one insert");

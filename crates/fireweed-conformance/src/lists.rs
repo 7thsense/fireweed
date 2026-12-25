@@ -1,10 +1,12 @@
 use std::sync::Arc;
 
-use fireweed_dsl::{Error, Executor, ListItem, Program, Scope, Statement, StatementResult};
+use fireweed_dsl::{
+    Error, Executor, ListItem, Program, Schema, Scope, Statement, StatementResult, from_yaml,
+};
 use serde_json::{Value, json};
 
-use crate::TENANT;
 use crate::scope::{doc, new_space, open, options};
+use crate::{TENANT, space};
 
 pub fn program(statement: Value) -> Program {
     let program = json!({"statements": [statement]});
@@ -72,7 +74,52 @@ pub async fn all(e: Arc<dyn Executor>) {
     a_change_respects_a_lease(e).await;
     a_handle_ends_with_its_scope(e).await;
     a_list_that_makes_no_sense_is_refused(e).await;
+    a_row_is_named_once_however_its_key_is_written(e).await;
     a_program_takes_a_long_list(e).await;
+}
+
+async fn a_row_is_named_once_however_its_key_is_written(e: &dyn Executor) {
+    let sp = space("float-key");
+    let schema: Schema = from_yaml(
+        "version: 1\ntables:\n  prices:\n    key: [price]\n    fields:\n      \
+         price: {type: float}\n      n: {type: int}\n",
+    )
+    .unwrap();
+    e.apply_schema(TENANT, &sp, &schema, None).await.unwrap();
+    let row = |price: &Value| json!({"price": price, "n": 0});
+    let insert = |rows: Value| json!({"insert": {"into": "prices", "rows": rows}});
+    let change = |items: Value| json!({"change": {"target": "prices", "set": {"n": {"param": "n"}}, "items": items}});
+    let to = |price: &Value, n: i64| json!({"key": {"price": price}, "params": {"n": n}});
+    let twice = [
+        (json!(1), json!(1.0)),
+        (json!(0.0), json!(-0.0)),
+        (
+            json!(9_007_199_254_740_993_i64),
+            json!(9_007_199_254_740_992.0),
+        ),
+    ];
+    let mut s = open(e, &sp, &options("m/1")).await;
+    let rows: Vec<Value> = twice.iter().map(|(a, _)| row(a)).collect();
+    run(&mut *s, insert(json!(rows))).await;
+    commit(s).await;
+    for (i, (a, b)) in twice.iter().enumerate() {
+        for (what, bad) in [
+            ("list", change(json!([to(a, 1), to(b, 2)]))),
+            ("insert", insert(json!([row(a), row(b)]))),
+        ] {
+            let mut s = open(e, &sp, &options(&format!("{what}/{i}"))).await;
+            let err = s.execute(&program(bad.clone())).await.unwrap_err();
+            assert!(
+                matches!(&err, Error::Invalid(m) if m.contains("twice")),
+                "{bad}: {err}"
+            );
+        }
+    }
+    let mut s = open(e, &sp, &options("m/2")).await;
+    let items: Vec<Value> = twice.iter().map(|(_, b)| to(b, 3)).collect();
+    let answer = run(&mut *s, change(json!(items))).await;
+    assert_eq!(changed(&answer), [true, true, true]);
+    s.rollback().await.unwrap();
 }
 
 async fn a_lock_takes_due_items_and_stores_nothing(e: &dyn Executor) {

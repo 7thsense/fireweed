@@ -884,7 +884,8 @@ body: [{set: /note, value: "held back"}]
 ```
 
 - A list has 1 to 1,000 `items`, all by handle or all by key, none of them
-  twice. The number of statements that reach the database does not depend on
+  twice. Keys are compared as values of their declared types, so `1` and `1.0`
+  name the same row under a `float` key. The number of statements that reach the database does not depend on
   the number of items.
 - **Per-item values** work as in §Items of `settle` and `renew`, and `{param}`
   reads them in `where` too.
