@@ -143,6 +143,7 @@ mod tests {
         ] {
             assert_eq!(e.code(), code);
         }
+        assert!(!Error::SpaceLimitReached { limit: 512 }.is_retryable());
     }
 
     #[test]
@@ -158,7 +159,6 @@ mod tests {
             Error::Invalid("x".into()),
             Error::UnservableOrder("x".into()),
             Error::SpaceNotFound,
-            Error::SpaceLimitReached { limit: 512 },
             Error::SchemaConflict { current: None },
             Error::RequestIdConflict,
             Error::RequestExpired,
