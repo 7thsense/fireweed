@@ -5843,3 +5843,49 @@ pub fn a_long_key_and_a_long_indexed_field_fit_one_row<E: Harness>(e: &E) {
     let got: Vec<&str> = rows.iter().map(|r| r["name"].as_str().unwrap()).collect();
     assert_eq!(got, names);
 }
+
+pub fn a_range_on_the_first_key_field_pages_in_key_order<E: Harness>(e: &E) {
+    let mut c = e.connect();
+    let sp = space("range-first-key-field");
+    let schema: Schema = from_yaml(VISITS_SCHEMA).unwrap();
+    c.apply_schema(TENANT, &sp, &schema, None).unwrap();
+    let rows: Vec<String> = (0..40)
+        .map(|i| (i * 17 + 5) % 40)
+        .map(|p| format!("{{region: r{}, person: {p}, score: 1}}", p % 4))
+        .collect();
+    run(
+        &mut c,
+        &sp,
+        &format!(
+            "request_id: seed\nstatements:\n  - insert: {{into: visits, rows: [{}]}}\n",
+            rows.join(", ")
+        ),
+    );
+    let mut want: Vec<(String, i64)> = (0..40)
+        .filter(|p| p % 4 >= 2)
+        .map(|p| (format!("r{}", p % 4), p))
+        .collect();
+    want.sort();
+    for desc in [false, true] {
+        let (rows, _) = walk(
+            &mut c,
+            &sp,
+            &format!(
+                "from: visits, where: {{ge: [region, r2]}}, fields: [region, person], order_by: [{{field: region, desc: {desc}}}]"
+            ),
+            |r| vec![r["region"].clone(), r["person"].clone()],
+            3,
+        );
+        let got: Vec<(String, i64)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r["region"].as_str().unwrap().to_owned(),
+                    r["person"].as_i64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(got, want, "desc={desc}");
+        want.reverse();
+    }
+}

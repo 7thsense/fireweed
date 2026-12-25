@@ -1319,7 +1319,6 @@ impl Ctx<'_> {
         out
     }
 
-    /// The order of a range page of a keyed table: `lead`, then the key fields.
     fn range_order(&self, lead: &Column) -> Option<(Vec<Column>, SeekIndex)> {
         let Obj::Table(TableObj { decl: t, .. }) = &self.obj else {
             return None;

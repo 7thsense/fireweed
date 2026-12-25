@@ -159,8 +159,6 @@ struct OpenSpace {
     created: bool,
 }
 
-/// What the holder of a directory wrote into its lock file: whether it holds a space.
-/// Other engines read it while the lock keeps them from opening the database.
 const HOLDS_SPACE: &[u8] = b"space";
 const HOLDS_NONE: &[u8] = b"none";
 
@@ -171,7 +169,6 @@ fn mark(mut lock: &File, as_: &[u8]) -> std::io::Result<()> {
     lock.write_all(as_)
 }
 
-/// `None` when the lock file does not say.
 fn marked(dir: &Path) -> Result<Option<bool>> {
     match std::fs::read(dir.join("space.lock")) {
         Ok(m) if m == HOLDS_SPACE => Ok(Some(true)),
@@ -187,7 +184,6 @@ fn io_at(path: &Path, e: std::io::Error) -> Error {
 }
 
 impl OpenSpace {
-    /// Records whether the database holds a space; a failure leaves the file unmarked.
     fn mark_created(&mut self) {
         if self.created {
             return;
@@ -960,7 +956,6 @@ impl Session {
         )))
     }
 
-    /// `None` while another engine holds the directory and has not marked it.
     fn look_for_schema(&self, key: &SpaceKey) -> Result<Option<bool>> {
         if self.shared.abandoned.load(Ordering::Acquire) {
             return Err(Error::Unavailable("the engine was abandoned".into()));
