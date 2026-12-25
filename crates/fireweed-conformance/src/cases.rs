@@ -5626,6 +5626,14 @@ pub fn range_pages_refuse_other_columns_and_unindexed_filters<E: Harness>(e: &E)
             "from: jobs, where: {gt: [note, a]}, fields: [id, note], order_by: [{field: note}, {field: id}], limit: 5",
         ),
         (
+            "the row id in place of the key",
+            "from: members, where: {ge: [tier, 1]}, fields: [email, tier, id], order_by: [{field: tier}, {field: id}], limit: 5",
+        ),
+        (
+            "the row id after the key",
+            "from: members, where: {ge: [tier, 1]}, fields: [email, tier, id], order_by: [{field: tier}, {field: email}, {field: id}], limit: 5",
+        ),
+        (
             "an empty conjunction",
             "from: members, where: {and: []}, fields: [email, tier], order_by: [{field: tier}, {field: email}], limit: 5",
         ),
@@ -5887,5 +5895,35 @@ pub fn a_range_on_the_first_key_field_pages_in_key_order<E: Harness>(e: &E) {
             .collect();
         assert_eq!(got, want, "desc={desc}");
         want.reverse();
+    }
+}
+
+pub fn range_pages_serve_tables_and_fields_with_look_alike_names<E: Harness>(e: &E) {
+    let mut c = e.connect();
+    let sp = space("look-alike-names");
+    let schema: Schema = from_yaml(
+        "version: 1\ntables:\n  a:\n    key: [k]\n    fields: {k: {type: text}, b_f_c: {type: int, index: true}}\n  a_fk_b:\n    key: [k]\n    fields: {k: {type: text}, c: {type: int, index: true}}\n",
+    )
+    .unwrap();
+    c.apply_schema(TENANT, &sp, &schema, None).unwrap();
+    for (table, field) in [("a", "b_f_c"), ("a_fk_b", "c")] {
+        run(
+            &mut c,
+            &sp,
+            &format!(
+                "request_id: seed-{table}\nstatements:\n  - insert: {{into: {table}, rows: [{{k: z, {field}: 1}}, {{k: y, {field}: 1}}, {{k: x, {field}: 2}}, {{k: w, {field}: 0}}]}}\n"
+            ),
+        );
+        let (rows, _) = walk(
+            &mut c,
+            &sp,
+            &format!(
+                "from: {table}, where: {{ge: [{field}, 1]}}, fields: [k, {field}], order_by: [{{field: {field}}}]"
+            ),
+            |r| vec![r[field].clone(), r["k"].clone()],
+            1,
+        );
+        let got: Vec<&str> = rows.iter().map(|r| r["k"].as_str().unwrap()).collect();
+        assert_eq!(got, ["y", "z", "x"], "{table}");
     }
 }

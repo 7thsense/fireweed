@@ -1367,10 +1367,18 @@ impl Ctx<'_> {
         let ranged = !cols[0].system
             && self.indexed(&cols[0])
             && filter.is_some_and(|p| range_only(p, &cols[0]));
-        if ranged
-            && let Some((keyed, index)) = self.range_order(&cols[0])
-            && keyed.starts_with(&cols)
-        {
+        if ranged && let Some((keyed, index)) = self.range_order(&cols[0]) {
+            if !keyed.starts_with(&cols) {
+                return Err(Error::UnservableOrder(format!(
+                    "a range page of a table with a key is ordered by {}: order_by names the \
+                     first of these fields, or all (API-008 §page, Range pages)",
+                    keyed
+                        .iter()
+                        .map(|c| c.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
             return Ok(SeekOrder {
                 cols: keyed,
                 desc,
