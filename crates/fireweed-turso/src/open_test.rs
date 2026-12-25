@@ -1,10 +1,3 @@
-//! Opening a space runs outside the engine-wide lock: a slow open of one
-//! space does not delay requests on another already-open space, and a
-//! release that runs during an open wins over the opener. The opens are held
-//! mid-flight by a test-only hook (`Shared::open_hook`), never by sleeps.
-//! Every wait here is bounded, so a regression fails the test instead of
-//! hanging it.
-
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
