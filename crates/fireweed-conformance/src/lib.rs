@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fireweed_dsl::{
-    Applied, Durability, Error, Executor, Program, QueueAddress, Response, Result, Schema,
+    Applied, Durability, Error, Executor, Program, QueueAddress, Response, Result, Retired, Schema,
     from_yaml,
 };
 use serde_json::Value;
@@ -20,6 +20,8 @@ pub use fireweed_dsl::Swept;
 pub mod accept;
 pub mod cases;
 pub mod interface;
+pub mod lists;
+pub mod scope;
 pub mod site;
 
 /// An executor under test: makes connections.
@@ -67,6 +69,17 @@ pub trait Conn: Send + 'static {
     fn sweep(&mut self, tenant: &str, space: &str, batch: u32) -> Result<Swept> {
         let (rt, e) = self.executor();
         rt.block_on(e.sweep(tenant, space, batch))
+    }
+    fn retire(
+        &mut self,
+        tenant: &str,
+        space: &str,
+        kind: &str,
+        value: &Value,
+        batch: u32,
+    ) -> Result<Retired> {
+        let (rt, e) = self.executor();
+        rt.block_on(e.retire(tenant, space, kind, value, batch))
     }
     fn next_due(&mut self, queues: &[QueueAddress]) -> Result<Vec<Result<Option<String>>>> {
         let (rt, e) = self.executor();
@@ -243,6 +256,14 @@ macro_rules! suite {
             null_patches_keep_the_body,
             patches_apply_in_order,
             sweep_deletes_what_retention_expired,
+            retire_removes_a_finished_run_and_nothing_else,
+            retire_refuses_unfinished_work_and_unknown_types,
+            retire_moves_only_the_revision_of_what_it_removed,
+            retire_never_takes_the_audience_of_work_still_open,
+            retire_never_takes_the_audience_a_new_item_was_based_on,
+            retire_never_takes_rows_another_type_still_needs,
+            retire_never_takes_the_audience_of_a_queue_that_just_joined_its_type,
+            a_program_after_a_retire_never_reads_what_it_removed,
             sweep_caps_a_batch_above_the_limit,
             priority_desc_and_eligible_at,
             fenced_renew_updates_only_under_a_live_lease,

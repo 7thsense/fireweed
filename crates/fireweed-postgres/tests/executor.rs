@@ -1,5 +1,8 @@
 use fireweed_conformance::{Conn, Harness, SCHEMA, runtime, space, suite};
-use fireweed_dsl::{Applied, BoxFuture, Program, Response, Result, Schema, Status, from_yaml};
+use fireweed_dsl::{
+    Applied, BoxFuture, Program, Response, Result, Retired, Schema, Status, from_yaml,
+};
+use serde_json::json;
 use tokio::sync::Mutex;
 use tokio_postgres::{Client, NoTls};
 
@@ -102,6 +105,19 @@ impl fireweed_dsl::Executor for OneConn {
         Box::pin(async move {
             let mut c = self.0.lock().await;
             fireweed_postgres::sweep(&mut c, tenant, space, batch).await
+        })
+    }
+    fn retire<'a>(
+        &'a self,
+        tenant: &'a str,
+        space: &'a str,
+        kind: &'a str,
+        value: &'a serde_json::Value,
+        batch: u32,
+    ) -> BoxFuture<'a, Result<fireweed_dsl::Retired>> {
+        Box::pin(async move {
+            let mut c = self.0.lock().await;
+            fireweed_postgres::retire(&mut c, tenant, space, kind, value, batch).await
         })
     }
     fn next_due<'a>(
@@ -243,6 +259,15 @@ suite!(
     #[ignore = "requires FIREWEED_PG_TEST_URL"]
     Some(Pg::require())
 );
+
+#[test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+fn retire_keeps_its_promise_where_the_default_isolation_is_repeatable_read() {
+    let mut pg = Pg::require();
+    pg.session = vec!["SET default_transaction_isolation = 'repeatable read'".into()];
+    fireweed_conformance::cases::retire_never_takes_the_audience_of_work_still_open(&pg);
+    fireweed_conformance::cases::retire_never_takes_the_audience_a_new_item_was_based_on(&pg);
+}
 
 #[test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
@@ -1159,6 +1184,212 @@ async fn durable_programs_use_catalog_functions() {
             .as_ref()
             .unwrap()
             .committed_at_least(fireweed_dsl::Durability::Durable)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn refused_flush_record_fails_only_the_durable_program() {
+    let pg = Pg::require();
+    let url = pg.url.clone();
+
+    struct RestoreEmit {
+        url: String,
+        role: String,
+    }
+    impl Drop for RestoreEmit {
+        fn drop(&mut self) {
+            let url = self.url.clone();
+            let role = self.role.clone();
+            let outcome = std::thread::spawn(move || -> std::result::Result<(), String> {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                rt.block_on(async {
+                    let (c, conn) = match tokio_postgres::connect(&url, NoTls).await {
+                        Ok(x) => x,
+                        Err(e) => return Err(e.to_string()),
+                    };
+                    tokio::spawn(conn);
+                    c.batch_execute(&format!(
+                        "GRANT EXECUTE ON FUNCTION pg_catalog.pg_logical_emit_message(boolean, text, text, boolean) TO PUBLIC; \
+                         DROP OWNED BY {role}; DROP ROLE {role};"
+                    ))
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+                })
+            })
+            .join();
+            match outcome {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => eprintln!("failed to restore the emitter grant: {e}"),
+                Err(e) => eprintln!("restore-emitter thread failed: {e:?}"),
+            }
+        }
+    }
+
+    let (mut admin, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let sp = space("refused-flush");
+    let s: Schema = from_yaml(SCHEMA).unwrap();
+    fireweed_postgres::apply_schema(&mut admin, "t", &sp, &s, None)
+        .await
+        .unwrap();
+    let id: i64 = admin
+        .query_one(
+            "SELECT id FROM fireweed.spaces WHERE tenant = 't' AND space = $1",
+            &[&sp],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let credentials = admin
+        .query_one(
+            "SELECT pg_catalog.replace(pg_catalog.gen_random_uuid()::text, '-', ''), \
+             pg_catalog.gen_random_uuid()::text",
+            &[],
+        )
+        .await
+        .unwrap();
+    let role = format!("fw_no_emit_{}", credentials.get::<_, &str>(0));
+    let password: &str = credentials.get(1);
+    admin
+        .batch_execute(&format!(
+            "CREATE ROLE {role} LOGIN PASSWORD '{password}'; \
+             GRANT USAGE ON SCHEMA fireweed, fws_{id} TO {role}; \
+             GRANT SELECT ON fireweed.spaces TO {role}; \
+             GRANT SELECT, INSERT, UPDATE ON fws_{id}.fw_requests, fws_{id}.q_work, fws_{id}.fw_revision TO {role}; \
+             GRANT USAGE ON SEQUENCE fws_{id}.q_work_id_seq, fws_{id}.fw_versions TO {role};"
+        ))
+        .await
+        .expect("create the role and grant test access");
+    let _restore = RestoreEmit {
+        url: url.clone(),
+        role: role.clone(),
+    };
+    admin
+        .batch_execute(
+            "REVOKE EXECUTE ON FUNCTION pg_catalog.pg_logical_emit_message(boolean, text, text, boolean) FROM PUBLIC",
+        )
+        .await
+        .expect("revoke the emitter");
+
+    let mut cfg: tokio_postgres::Config = url.parse().unwrap();
+    cfg.user(&role).password(password);
+    let (mut c, conn) = cfg.connect(NoTls).await.expect("connect as the role");
+    tokio::spawn(conn);
+    let at: String = admin
+        .query_one("SELECT to_json(now()) #>> '{}'", &[])
+        .await
+        .unwrap()
+        .get(0);
+
+    let seed: Program = from_yaml(&format!(
+        "request_id: rf-seed\nissued_at: \"{at}\"\ndurability: fire_and_forget\nstatements:\n  - insert: {{into: work, rows: [{{key: rf-key}}]}}\n"
+    ))
+    .unwrap();
+    assert_eq!(
+        fireweed_postgres::execute(&mut c, "t", &sp, &seed)
+            .await
+            .unwrap()
+            .status,
+        Status::Committed
+    );
+
+    let durable_read: Program = from_yaml(
+        "durability: durable\nstatements:\n  - select: {from: work, where: {eq: [key, rf-key]}, fields: [key], limit: 1}\n",
+    )
+    .unwrap();
+    let durable_write = |req: &str, key: &str| -> Program {
+        from_yaml(&format!(
+            "request_id: {req}\nissued_at: \"{at}\"\ndurability: durable\nstatements:\n  - insert: {{into: work, rows: [{{key: {key}}}]}}\n"
+        ))
+        .unwrap()
+    };
+    async fn keys(c: &mut Client, sp: &str, key: &str) -> Vec<String> {
+        let read = format!(
+            "statements:\n  - select: {{from: work, where: {{eq: [key, {key}]}}, fields: [key], limit: 10}}\n"
+        );
+        let resp = run_doc(c, sp, read).await;
+        resp.results[0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["key"].as_str().unwrap().to_owned())
+            .collect()
+    }
+    fn refused(what: &str, r: &fireweed_dsl::Result<fireweed_dsl::Response>) {
+        match r {
+            Err(e) => {
+                let m = e.to_string();
+                assert!(
+                    m.contains("42501: permission denied for function pg_logical_emit_message"),
+                    "{what}: unexpected error: {m}"
+                );
+            }
+            Ok(resp) => panic!(
+                "{what} reported {:?} while its flush record was refused",
+                resp.status
+            ),
+        }
+    }
+
+    refused(
+        "the durable read",
+        &fireweed_postgres::execute(&mut c, "t", &sp, &durable_read).await,
+    );
+    refused(
+        "the durable write",
+        &fireweed_postgres::execute(&mut c, "t", &sp, &durable_write("rf-w1", "rf-w1-key")).await,
+    );
+    assert!(
+        keys(&mut admin, &sp, "rf-w1-key").await.is_empty(),
+        "the refused write committed"
+    );
+
+    let ordinary: Program = from_yaml(
+        "statements:\n  - select: {from: work, where: {eq: [key, rf-key]}, fields: [key], limit: 1}\n",
+    )
+    .unwrap();
+    let ff_write: Program = from_yaml(&format!(
+        "request_id: rf-ff\nissued_at: \"{at}\"\ndurability: fire_and_forget\nstatements:\n  - insert: {{into: work, rows: [{{key: rf-ff-key}}]}}\n"
+    ))
+    .unwrap();
+    let progs = vec![
+        durable_read.clone(),
+        durable_write("rf-w2", "rf-w2-key"),
+        ordinary,
+        ff_write,
+    ];
+    let out = fireweed_postgres::execute_batch(&mut c, "t", &sp, &progs)
+        .await
+        .unwrap();
+    assert_eq!(out.len(), 4);
+    refused("the batched durable read", &out[0]);
+    refused("the batched durable write", &out[1]);
+    let rr = match &out[2] {
+        Ok(resp) => resp,
+        Err(e) => panic!("the ordinary read failed too: {e:?}"),
+    };
+    assert_eq!(rr.status, Status::Committed);
+    assert!(!rr.committed_at_least(fireweed_dsl::Durability::Durable));
+    assert_eq!(rr.results[0][0]["key"], "rf-key");
+    let fw = match &out[3] {
+        Ok(resp) => resp,
+        Err(e) => panic!("the fire-and-forget write failed too: {e:?}"),
+    };
+    assert_eq!(fw.status, Status::Committed);
+    assert!(!fw.committed_at_least(fireweed_dsl::Durability::Durable));
+    assert!(
+        keys(&mut admin, &sp, "rf-w2-key").await.is_empty(),
+        "the refused write committed"
+    );
+    assert_eq!(
+        keys(&mut admin, &sp, "rf-ff-key").await,
+        ["rf-ff-key"],
+        "the sibling write did not commit"
     );
 }
 
@@ -2930,5 +3161,109 @@ async fn upgrade_revision_removes_the_queue_counters_of_a_space_made_by_0_46_0()
     );
     assert_eq!(read_page(&mut c, &sp, &page("jobs", "rank")).await, (1, 0));
     drop(c);
+    drop_own_db(&pg.url, &db_name).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn retire_succeeds_when_a_blocked_deferred_delete_is_released_during_its_attempts() {
+    let pg = Pg::require();
+    let (db_name, cfg) = own_db(&pg.url, "retire_commit_lock").await;
+    let mut setup = client_of(&cfg).await;
+    let sp = space("retire-commit-lock");
+    let s: Schema = from_yaml(
+        "version: 1\nqueues:\n  sends:\n    fields:\n      campaign: {type: text, index: true}\ntables:\n  audience:\n    key: [campaign, email]\n    fields:\n      campaign: {type: text}\n      email: {type: text}\nretire:\n  campaign: {field: campaign, objects: [sends, audience]}\n",
+    )
+    .unwrap();
+    fireweed_postgres::apply_schema(&mut setup, "t", &sp, &s, None)
+        .await
+        .unwrap();
+    let schema = schema_of(&setup, &sp).await;
+    let at: String = setup
+        .query_one("SELECT to_json(now()) #>> '{}'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    run_doc(
+        &mut setup,
+        &sp,
+        format!(
+            "request_id: seed\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: sends, rows: [{{key: a0, campaign: a}}]}}\n  - insert: {{into: audience, rows: [{{campaign: a, email: x}}]}}\n"
+        ),
+    )
+    .await;
+    let claimed = run_doc(
+        &mut setup,
+        &sp,
+        "statements:\n  - claim: {from: sends, where: {eq: [campaign, a]}, limit: 1, lease: 30s, worker: w}\n"
+            .to_string(),
+    )
+    .await;
+    let item = &claimed.results[0].as_array().unwrap()[0];
+    let (id, token) = (
+        item["id"].as_i64().unwrap(),
+        item["token"].as_str().unwrap(),
+    );
+    run_doc(
+        &mut setup,
+        &sp,
+        format!(
+            "request_id: done\nissued_at: \"{at}\"\nstatements:\n  - settle: {{queue: sends, outcome: complete, items: [{{id: {id}, token: \"{token}\"}}]}}\n"
+        ),
+    )
+    .await;
+    setup
+        .batch_execute(&format!(
+            "CREATE FUNCTION {schema}.hold_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN PERFORM pg_advisory_xact_lock(4242002); RETURN NULL; END $$;
+             CREATE CONSTRAINT TRIGGER hold_delete AFTER DELETE ON {schema}.q_sends
+               DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION {schema}.hold_delete();"
+        ))
+        .await
+        .unwrap();
+
+    let mut gate = client_of(&cfg).await;
+    let gate_tx = gate.transaction().await.unwrap();
+    gate_tx
+        .batch_execute("SELECT pg_advisory_xact_lock(4242002)")
+        .await
+        .unwrap();
+
+    let mut retire_c = client_of(&cfg).await;
+    let rsp = sp.clone();
+    let retirement = tokio::spawn(async move {
+        fireweed_postgres::retire(&mut retire_c, "t", &rsp, "campaign", &json!("a"), 100).await
+    });
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_millis(800) {
+        assert!(
+            !retirement.is_finished(),
+            "retire returned while the deferred delete was still blocked: {:?}",
+            retirement.await.unwrap()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    gate_tx.rollback().await.unwrap();
+    let retired = retirement.await.unwrap().unwrap();
+    assert_eq!(
+        retired,
+        Retired {
+            deleted: 2,
+            more: false
+        }
+    );
+    let left = run_doc(
+        &mut setup,
+        &sp,
+        "statements:\n  - select: {from: sends, where: {eq: [campaign, a]}, aggregate: {n: count}, limit: 1}\n  - select: {from: audience, where: {eq: [campaign, a]}, aggregate: {n: count}, limit: 1}\n"
+            .to_string(),
+    )
+    .await;
+    assert_eq!(left.results[0][0]["n"], 0);
+    assert_eq!(left.results[1][0]["n"], 0);
+
+    drop(setup);
+    drop(gate);
     drop_own_db(&pg.url, &db_name).await;
 }

@@ -1,10 +1,11 @@
 use fireweed_dsl::{
-    Applied, BoxFuture, Error, Executor, Program, QueueAddress, Response, Result, Schema, Swept,
+    Applied, BoxFuture, Error, Executor, Opened, Program, QueueAddress, Response, Result, Retired,
+    Schema, ScopeOptions, ScopeSupport, Swept,
 };
 
 use crate::{Session, TursoExecutor};
 
-fn blocking<T: Send + 'static>(
+pub(crate) fn blocking<T: Send + 'static>(
     s: Session,
     f: impl FnOnce(Session) -> Result<T> + Send + 'static,
 ) -> BoxFuture<'static, Result<T>> {
@@ -72,12 +73,41 @@ macro_rules! executor {
                 blocking(self.session(), move |s| s.blocking_sweep(&t, &sp, batch))
             }
 
+            fn retire<'a>(
+                &'a self,
+                tenant: &'a str,
+                space: &'a str,
+                kind: &'a str,
+                value: &'a serde_json::Value,
+                batch: u32,
+            ) -> BoxFuture<'a, Result<Retired>> {
+                let (t, sp) = (tenant.to_owned(), space.to_owned());
+                let (kind, value) = (kind.to_owned(), value.clone());
+                blocking(self.session(), move |s| {
+                    s.blocking_retire(&t, &sp, &kind, &value, batch)
+                })
+            }
+
             fn next_due<'a>(
                 &'a self,
                 queues: &'a [QueueAddress],
             ) -> BoxFuture<'a, Result<Vec<Result<Option<String>>>>> {
                 let queues = queues.to_vec();
                 blocking(self.session(), move |s| s.blocking_next_due(&queues))
+            }
+
+            fn scope_support(&self) -> ScopeSupport {
+                ScopeSupport::Programs
+            }
+
+            fn open_scope<'a>(
+                &'a self,
+                tenant: &'a str,
+                space: &'a str,
+                options: &'a ScopeOptions,
+            ) -> BoxFuture<'a, Result<Opened>> {
+                let (t, sp, o) = (tenant.to_owned(), space.to_owned(), options.clone());
+                blocking(self.session(), move |s| s.blocking_open_scope(&t, &sp, &o))
             }
         }
     };

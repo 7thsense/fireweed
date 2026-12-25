@@ -71,6 +71,12 @@ enum Op {
     Sweep {
         batch: u32,
     },
+    Retire {
+        #[serde(rename = "type")]
+        kind: String,
+        value: Value,
+        batch: u32,
+    },
     Acquire {
         epoch: u64,
     },
@@ -119,6 +125,10 @@ async fn run(b: &Arc<Backend>, req: Request) -> R<Value> {
         Op::Sweep { batch } => {
             let w = e.sweep(t, s, batch).await?;
             json!({"expired_leases": w.expired_leases, "deleted": w.deleted})
+        }
+        Op::Retire { kind, value, batch } => {
+            let r = e.retire(t, s, &kind, &value, batch).await?;
+            json!({"deleted": r.deleted, "more": r.more})
         }
         Op::Acquire { epoch } => {
             let b = b.clone();

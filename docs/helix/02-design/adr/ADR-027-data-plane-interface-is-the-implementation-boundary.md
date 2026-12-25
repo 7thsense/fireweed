@@ -445,7 +445,8 @@ storage (D2).
 Hosts supply that instant through `fireweed::Clock`, a thread-safe shared
 callback returning RFC 3339 timestamps, handed to `fireweed::open_with_clock`
 as the executor opens. Each program, batch and sweep transaction samples the
-clock once, every retry attempt included. PostgreSQL applies each sample as
+clock once, every retry attempt included. Each program of a scope samples it
+once. PostgreSQL applies each sample as
 `SET LOCAL fireweed.now` at the head of the transaction attempt, so every
 statement in the attempt sees the one instant and the override dies with
 the transaction. The local engine samples the clock in place of the system

@@ -543,6 +543,7 @@ fn schema_from_record_decls_inner(
         queues: BTreeMap::new(),
         tables,
         reads: dsl_reads,
+        retire: BTreeMap::new(),
     };
     fireweed_dsl::check::schema(&schema)
         .map_err(|e| problem("UMF_ACTION_SCHEMA", "/records", e.to_string()))?;
@@ -2925,7 +2926,10 @@ pub fn decode_action_response(
                             "revision": revision,
                         }));
                     }
-                    StatementResult::Claim(_) | StatementResult::LeaseItems(_) => {
+                    StatementResult::Claim(_)
+                    | StatementResult::LeaseItems(_)
+                    | StatementResult::Lock(_)
+                    | StatementResult::ListItems(_) => {
                         let raw = response
                             .results
                             .get(stmt_idx)

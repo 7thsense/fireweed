@@ -8,6 +8,15 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 ## [Unreleased]
 
+- `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`, `fireweed`: added scopes (API-008 §Scopes).
+  `Executor::open_scope` opens one transaction in a space. The caller runs any number of programs in
+  it and commits once, under a request id of its own, and on PostgreSQL `fireweed::scope_sql` runs the
+  host's own SQL in it. `Executor::scope_support` says what an executor offers. In a scope, `lock`
+  takes due items without storing a lease, and `mark`, `defer`, `finish` and `change` each write a
+  whole list of items in one statement and answer per item (API-008 §Statements of a scope). New
+  errors: `busy`, `not_in_scope` and `scope_ended`. Breaking for code that matches every `Error`,
+  `Statement` or `StatementResult`.
+
 - Capped `sweep` batch at `MAX_SWEEP_BATCH` (10,000) rows per object per call on
   both executors; a larger batch does at most that many and reports the number
   done, so callers sweep again to finish: loop until `sweep` returns zero and do
@@ -19,6 +28,7 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 - The `fireweed` command now refuses an input line longer than 16 MiB instead
   of reading it whole; earlier requests are answered before the run fails.
 - `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`: added `Executor::next_due` (API-008 §Next due), which takes a list of queues, each named by tenant, space and queue (`QueueAddress`), and answers for each the earliest time a claim would get an item, or none. PostgreSQL answers 1 to 50 queues with two read statements and one more per further 100 queues, and writes nothing. Breaking for code that implements `Executor`.
+- `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`, `fireweed-umf`, `fireweed-cli`: added typed retirement of finished run and campaign data (API-008 §Retiring finished data). A schema declares its types under `retire`, each an indexed field and the queues and tables it covers (an object belongs to one type at most), and `Executor::retire` removes the rows of one value in bounded, repeatable steps. It refuses work with pending or leased items (`Error::Unfinished`) and undeclared types (`Error::UnknownRetireType`). An open scope that has written holds a retirement off until it ends. Breaking for code that implements `Executor` or builds a `Schema` literal. A build older than this one cannot read the stored schema of a space that declares `retire`. On PostgreSQL a program or batch that both writes and has a `page` now takes two more round trips to start, and programs without a `page` always run at READ COMMITTED, also where the server or role sets another default.
 
 - `fireweed-dsl`, `fireweed-postgres`: a PostgreSQL database holds at most 512 spaces (`fireweed_postgres::MAX_SPACES`). `apply_schema` for a further new space fails with the new `Error::SpaceLimitReached { limit }` (`space_limit_reached`) and creates nothing. Existing spaces, also in a database that already holds more, keep working and can still change their schemas. The limit is not configurable.
 
