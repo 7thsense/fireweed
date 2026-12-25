@@ -2556,3 +2556,94 @@ fn next_due_answers_for_a_space_that_is_gone_or_half_removed() {
     assert!(got[1].as_ref().is_ok_and(Option::is_some));
     assert!(matches!(got[2], Err(Error::SpaceNotFound)));
 }
+
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn a_database_takes_512_spaces_and_refuses_more_even_when_created_at_once() {
+    use fireweed_dsl::Error;
+    use fireweed_postgres::{apply_schema, get_schema};
+    async fn session(cfg: &tokio_postgres::Config) -> Client {
+        let (c, conn) = cfg.connect(NoTls).await.unwrap();
+        tokio::spawn(conn);
+        c
+    }
+    async fn schemas(c: &Client) -> Vec<String> {
+        let rows = c
+            .query(
+                "SELECT nspname::text FROM pg_namespace WHERE nspname !~ '^pg_' ORDER BY 1",
+                &[],
+            )
+            .await
+            .unwrap();
+        rows.iter().map(|r| r.get(0)).collect()
+    }
+    let pg = Pg::require();
+    let (name, cfg) = own_db(&pg.url, "space_limit").await;
+    let small: Schema =
+        from_yaml("version: 1\ntables:\n  notes: {key: [name], fields: {name: {type: text}}}\n")
+            .unwrap();
+    let mut c = session(&cfg).await;
+    for i in 0..509 {
+        apply_schema(&mut c, "t", &format!("s{i}"), &small, None)
+            .await
+            .unwrap();
+    }
+    let before = schemas(&c).await.len();
+
+    let mut racers = vec![];
+    for i in 0..12 {
+        let mut cfg = cfg.clone();
+        if i % 2 == 0 {
+            cfg.options("-c default_transaction_isolation=repeatable\\ read");
+        }
+        racers.push((format!("race{i}"), session(&cfg).await));
+    }
+    let results = futures::future::join_all(
+        racers
+            .iter_mut()
+            .map(|(sp, c)| apply_schema(c, "t", sp, &small, None)),
+    )
+    .await;
+    let full = Error::SpaceLimitReached { limit: 512 };
+    let created = results.iter().filter(|r| r.is_ok()).count();
+    let refused = results.iter().filter(|r| **r == Err(full.clone())).count();
+    assert_eq!((created, refused), (3, 9), "{results:?}");
+    for ((sp, _), r) in racers.iter().zip(&results) {
+        let stored = get_schema(&c, "t", sp).await.unwrap();
+        assert_eq!(stored.is_some(), r.is_ok(), "{sp}");
+    }
+    let at_limit = schemas(&c).await;
+    assert_eq!(at_limit.len(), before + 3, "refused spaces left schemas");
+
+    let next = apply_schema(&mut c, "other", "s513", &small, None).await;
+    assert_eq!(next.as_ref().unwrap_err().code(), "space_limit_reached");
+    assert_eq!(next, Err(full));
+    assert_eq!(schemas(&c).await, at_limit, "a refused space left a schema");
+    assert_eq!(get_schema(&c, "other", "s513").await, Ok(None));
+
+    let reopened = apply_schema(&mut c, "t", "s508", &small, None).await;
+    assert!(!reopened.unwrap().changed);
+    let wider: Schema = from_yaml(
+        "version: 2\ntables:\n  notes: {key: [name], fields: {name: {type: text}, note: {type: text}}}\n",
+    )
+    .unwrap();
+    let changed = apply_schema(&mut c, "t", "s0", &wider, Some(1)).await;
+    assert!(changed.unwrap().changed);
+    let now: String = c
+        .query_one("SELECT to_json(now()) #>> '{}'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let r = run_doc(
+        &mut c,
+        "s0",
+        format!(
+            "request_id: r1\nissued_at: \"{now}\"\nstatements:\n  - insert: {{into: notes, rows: [{{name: a, note: b}}]}}\n"
+        ),
+    )
+    .await;
+    assert_eq!(r.status, Status::Committed);
+
+    drop((c, racers));
+    drop_own_db(&pg.url, &name).await;
+}

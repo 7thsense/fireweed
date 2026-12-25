@@ -915,6 +915,7 @@ committed (§Transactions and request ids):
 | `invalid` | No | Schema/program validation failure (carries reason). |
 | `unservable_order` | No | A `page` whose order no stored index serves as an ordered seek (§`page`). |
 | `space_not_found` | No | Space does not exist. |
+| `space_limit_reached` | No | PostgreSQL only: `apply_schema` would create a space in a database that already holds 512. Nothing is created. Existing spaces keep working and can still change their schemas. |
 | `schema_conflict` | No | `expected` version did not match current schema version. |
 | `request_id_conflict` | No | Same `request_id` reused with a different program/fingerprint. |
 | `request_expired` | No | `issued_at` is older than the space's horizon or `request_retention`. |
@@ -1131,8 +1132,10 @@ scope of the failed statement.
 
 ### Error classification
 
-`fireweed_dsl::Error` is `#[non_exhaustive]` and exposes backend-neutral
-classifiers:
+`fireweed_dsl::Error` is `#[non_exhaustive]`. `code()` returns the stable code
+from the table in §Response and errors, such as `space_limit_reached`; the
+`Display` text is for people and may change. The backend-neutral classifiers
+are:
 - `is_retryable()` — `contention`, `retry_later`, `unavailable`: resending may
   succeed. After `unavailable`, the first send may have committed
   (§Transactions and request ids)
