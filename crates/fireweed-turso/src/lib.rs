@@ -190,6 +190,35 @@ struct GrantToken {
     generation: u64,
 }
 
+struct GrantRef<'a> {
+    shared: &'a Shared,
+    key: &'a SpaceKey,
+    slot: Option<Arc<Mutex<GrantSlot>>>,
+}
+
+impl GrantRef<'_> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, GrantSlot> {
+        lock(self.slot.as_ref().expect("a grant until drop"))
+    }
+}
+
+impl Drop for GrantRef<'_> {
+    fn drop(&mut self) {
+        let mut grants = lock(&self.shared.grants);
+        self.slot = None;
+        let idle = grants
+            .get_mut(self.key)
+            .and_then(Arc::get_mut)
+            .is_some_and(|slot| {
+                let slot = slot.get_mut().unwrap_or_else(|p| p.into_inner());
+                slot.epoch.is_none()
+            });
+        if idle {
+            grants.remove(self.key);
+        }
+    }
+}
+
 struct OpenGuard {
     lock: Mutex<()>,
     users: std::sync::atomic::AtomicUsize,
@@ -279,18 +308,12 @@ fn finish_release_space(h: Arc<Mutex<OpenSpace>>) -> Result<()> {
 }
 
 impl Shared {
-    fn grant_slot(&self, key: &SpaceKey) -> Arc<Mutex<GrantSlot>> {
-        lock(&self.grants).entry(key.clone()).or_default().clone()
-    }
-
-    fn prune_grant(&self, key: &SpaceKey, slot: &Arc<Mutex<GrantSlot>>) {
-        let mut grants = lock(&self.grants);
-        if grants
-            .get(key)
-            .is_some_and(|cur| Arc::ptr_eq(cur, slot) && Arc::strong_count(slot) == 2)
-            && lock(slot).epoch.is_none()
-        {
-            grants.remove(key);
+    fn grant<'a>(&'a self, key: &'a SpaceKey) -> GrantRef<'a> {
+        let slot = lock(&self.grants).entry(key.clone()).or_default().clone();
+        GrantRef {
+            shared: self,
+            key,
+            slot: Some(slot),
         }
     }
 
@@ -307,26 +330,17 @@ impl Shared {
         }
     }
 
-    fn capture_grant(&self, key: &SpaceKey) -> Result<(Arc<Mutex<GrantSlot>>, GrantToken)> {
-        let slot = self.grant_slot(key);
+    fn capture_grant<'a>(&'a self, key: &'a SpaceKey) -> Result<(GrantRef<'a>, GrantToken)> {
+        let grant = self.grant(key);
         let token = {
-            let g = lock(&slot);
-            let token = self.check_running().and_then(|()| {
-                Ok(GrantToken {
-                    epoch: self.effective_epoch(&g)?,
-                    generation: g.generation,
-                })
-            });
-            drop(g);
-            match token {
-                Ok(t) => t,
-                Err(e) => {
-                    self.prune_grant(key, &slot);
-                    return Err(e);
-                }
+            let g = grant.lock();
+            self.check_running()?;
+            GrantToken {
+                epoch: self.effective_epoch(&g)?,
+                generation: g.generation,
             }
         };
-        Ok((slot, token))
+        Ok((grant, token))
     }
 
     fn check_running(&self) -> Result<()> {
@@ -426,9 +440,9 @@ impl TursoExecutor {
     pub fn acquire(&self, key: &SpaceKey, epoch: u64) -> Result<bool> {
         check::space_ids(&key.tenant, &key.space)?;
         if self.shared.cfg.shipping.is_some() {
-            let slot = self.shared.grant_slot(key);
+            let grant = self.shared.grant(key);
             let to_release = {
-                let mut g = lock(&slot);
+                let mut g = grant.lock();
                 self.shared.check_running()?;
                 let old = self.shared.effective_epoch(&g).ok().flatten();
                 g.epoch = Some(epoch);
@@ -449,20 +463,18 @@ impl TursoExecutor {
 
     pub fn release(&self, key: &SpaceKey) -> Result<()> {
         check::space_ids(&key.tenant, &key.space)?;
-        let slot = self.shared.grant_slot(key);
+        let grant = self.shared.grant(key);
         let h = {
-            let mut g = lock(&slot);
+            let mut g = grant.lock();
             g.generation += 1;
             g.epoch = None;
             lock(&self.shared.spaces).remove(key)
         };
         lock(&self.shared.lanes).remove(key);
-        let released = match h {
+        match h {
             Some(h) => finish_release_space(h),
             None => Ok(()),
-        };
-        self.shared.prune_grant(key, &slot);
-        released
+        }
     }
 
     pub fn shipper(&self, key: &SpaceKey) -> Option<Arc<ship::SpaceShipper>> {
@@ -592,10 +604,8 @@ impl Session {
         if let Some(s) = lock(&self.shared.spaces).get(key) {
             return Ok(Some(s.clone()));
         }
-        let (slot, token) = self.shared.capture_grant(key)?;
-        let opened = self.open_granted(key, create, token, &slot);
-        self.shared.prune_grant(key, &slot);
-        opened
+        let (grant, token) = self.shared.capture_grant(key)?;
+        self.open_granted(key, create, token, &grant)
     }
 
     fn open_granted(
@@ -603,7 +613,7 @@ impl Session {
         key: &SpaceKey,
         create: bool,
         token: GrantToken,
-        slot: &Arc<Mutex<GrantSlot>>,
+        grant: &GrantRef<'_>,
     ) -> Result<Option<Arc<Mutex<OpenSpace>>>> {
         let dir = self.path(key);
         let db_path = dir.join("space.db");
@@ -616,7 +626,7 @@ impl Session {
                 return Ok(None);
             }
         }
-        let s = self.open_space(key, &dir, &db_path, token, slot)?;
+        let s = self.open_space(key, &dir, &db_path, token, grant)?;
         Ok(Some(s))
     }
 
@@ -626,7 +636,7 @@ impl Session {
         dir: &Path,
         db_path: &Path,
         token: GrantToken,
-        slot: &Arc<Mutex<GrantSlot>>,
+        grant: &GrantRef<'_>,
     ) -> Result<Arc<Mutex<OpenSpace>>> {
         std::fs::create_dir_all(dir).map_err(io)?;
         let lock_file = File::options()
@@ -647,10 +657,10 @@ impl Session {
                 hook();
             }
         }
-        self.shared.check_grant(&lock(slot), token)?;
+        self.shared.check_grant(&grant.lock(), token)?;
         let Some(ship_cfg) = self.shared.cfg.shipping.as_ref() else {
             let db = self.open_local_db(db_path, true)?;
-            let g = lock(slot);
+            let g = grant.lock();
             self.shared.check_grant(&g, token)?;
             let s = Arc::new(Mutex::new(OpenSpace {
                 db: Some(db),
@@ -682,7 +692,7 @@ impl Session {
                 }
             }
             let opened = {
-                let g = lock(slot);
+                let g = grant.lock();
                 self.shared.check_grant(&g, token)?;
                 prepared.take_over()?
             };
@@ -697,7 +707,7 @@ impl Session {
                 }
             }
             let mut db = self.open_local_db(db_path, false)?;
-            let g = lock(slot);
+            let g = grant.lock();
             self.shared.check_grant(&g, token)?;
             if let Err(e) = Self::start_log(&opened, &mut db) {
                 opened.shipper.abandon();
