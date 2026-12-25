@@ -19,6 +19,9 @@ pub enum Error {
     Invalid(String),
     UnservableOrder(String),
     SpaceNotFound,
+    SpaceLimitReached {
+        limit: u32,
+    },
     /// `apply_schema` with an expected version that isn't the stored one.
     SchemaConflict {
         current: Option<i64>,
@@ -43,6 +46,12 @@ impl std::fmt::Display for Error {
             Error::Invalid(m) => write!(f, "invalid: {m}"),
             Error::UnservableOrder(m) => write!(f, "unservable order: {m}"),
             Error::SpaceNotFound => write!(f, "space not found"),
+            Error::SpaceLimitReached { limit } => {
+                write!(
+                    f,
+                    "space limit reached: the store holds {limit} or more spaces"
+                )
+            }
             Error::SchemaConflict { current } => {
                 write!(f, "schema conflict (current version {current:?})")
             }
@@ -110,6 +119,7 @@ mod tests {
             Error::Invalid("x".into()),
             Error::UnservableOrder("x".into()),
             Error::SpaceNotFound,
+            Error::SpaceLimitReached { limit: 512 },
             Error::SchemaConflict { current: None },
             Error::RequestIdConflict,
             Error::RequestExpired,

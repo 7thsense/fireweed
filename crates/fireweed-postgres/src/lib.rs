@@ -22,6 +22,10 @@ use ddl::catalog;
 pub use executor::PgExecutor;
 use lower::Q;
 
+/// The most spaces one database may hold. [`apply_schema`] refuses to create another with
+/// [`Error::SpaceLimitReached`]; existing spaces are never refused.
+pub const MAX_SPACES: u32 = 512;
+
 const RETRIES: usize = 5;
 
 const SCHEMA_LOCK_TIMEOUT_MS: u64 = 4_000;
@@ -131,7 +135,12 @@ pub async fn apply_schema(
 ) -> Result<Applied> {
     check::space_ids(tenant, space)?;
     check::schema(schema)?;
-    let tx = c.transaction().await.map_err(db)?;
+    let tx = c
+        .build_transaction()
+        .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
+        .start()
+        .await
+        .map_err(db)?;
     tx.batch_execute("SELECT pg_advisory_xact_lock(7342651001)")
         .await
         .map_err(db)?;
@@ -186,12 +195,22 @@ pub async fn apply_schema(
                 return Err(Error::SchemaConflict { current: None });
             }
             let id: i64 = tx
-                .query_typed_one(
-                    "INSERT INTO fireweed.spaces (tenant, space, version, schema_doc) VALUES ($1, $2, $3::bigint, $4::jsonb) RETURNING id",
-                    &[(&tenant, Type::TEXT), (&space, Type::TEXT), (&version, Type::TEXT), (&doc, Type::TEXT)],
+                .query_typed_opt(
+                    &format!(
+                        "INSERT INTO fireweed.spaces (tenant, space, version, schema_doc) \
+                         SELECT $1, $2, $3::bigint, $4::jsonb \
+                         WHERE (SELECT count(*) FROM fireweed.spaces) < {MAX_SPACES} RETURNING id"
+                    ),
+                    &[
+                        (&tenant, Type::TEXT),
+                        (&space, Type::TEXT),
+                        (&version, Type::TEXT),
+                        (&doc, Type::TEXT),
+                    ],
                 )
                 .await
                 .map_err(db)?
+                .ok_or(Error::SpaceLimitReached { limit: MAX_SPACES })?
                 .get(0);
             tx.batch_execute(&ddl::create(&ddl::schema_name(id), schema))
                 .await

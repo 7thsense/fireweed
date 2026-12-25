@@ -547,6 +547,7 @@ errors:
   - {code: invalid, retryable: "No", classifier: "—", meaning: "Schema or program validation failed (grammar, type, index rule, limit, or issued_at >5m ahead)."}
   - {code: unservable_order, retryable: "No", classifier: "—", meaning: "A page order no stored index serves as an ordered seek."}
   - {code: space_not_found, retryable: "No", classifier: "—", meaning: "Target space has no applied schema."}
+  - {code: space_limit_reached, retryable: "No", classifier: "—", meaning: "PostgreSQL only: apply_schema would create a space in a database that already holds 512. Existing spaces keep working."}
   - {code: schema_conflict, retryable: "No", classifier: "—", meaning: "apply_schema expected version did not match stored version."}
   - {code: request_id_conflict, retryable: "No", classifier: "—", meaning: "request_id already exists with a different program fingerprint."}
   - {code: request_expired, retryable: "No", classifier: "—", meaning: "issued_at is older than the space's horizon or request_retention."}
