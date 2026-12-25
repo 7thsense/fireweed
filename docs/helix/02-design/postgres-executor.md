@@ -35,7 +35,9 @@ every call reads what it needs from the database.
 
 - **Catalog.** `fireweed.spaces` maps `(tenant, space)` to the PostgreSQL
   schema holding the space, the stored schema document and the space's
-  request horizon.
+  request horizon. `fireweed.catalog_revision()` states the catalog's
+  revision; a program on an older catalog than its build needs is refused
+  (API-008, Upgrading a PostgreSQL deployment).
 - **One PostgreSQL schema per space.** Each space schema holds:
   - one table per queue (`q_<name>`, created with `fillfactor = 80`) and
     one per table (`t_<name>`), with declared fields as columns `f_<name>`;

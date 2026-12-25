@@ -783,7 +783,24 @@ offset; a `page` with an `offset` is refused by the parser.
   **The upgrade is a stop-the-world step, in this order:** (1) drain or stop
   every writer of the old build; (2) call
   `fireweed_postgres::upgrade_revision(client, runtime_roles)` as the role
-  that owns the space schemas; (3) start the new build. Call it again after an
+  that owns the `fireweed` schema and the space schemas; (3) start the new
+  build. `fireweed::upgrade_postgres_revision(config, runtime_roles)` is the
+  same call over a `PostgresConfig`.
+  The call first installs the catalog (the `fireweed` schema: `fireweed.spaces`
+  and the functions every program calls) where it is missing or older than the
+  build's, then restores the counters, all in one transaction. On an empty
+  database it installs the catalog and finds no spaces. It leaves a newer
+  catalog as it is, and so does `apply_schema`, which installs a missing or
+  older catalog under the same rights. The result's `catalog_revision` is the
+  revision now installed. A role without `CREATE` on the database or
+  ownership of the catalog gets `Error::PermissionDenied`, which names the
+  missing right, and nothing changes.
+  A program that meets a catalog older than its build needs is refused with
+  `Error::CatalogOutdated { installed, needed }`, reads and writes alike, and
+  nothing is stored; `installed` is 0 for a catalog from before revisions were
+  recorded. A build of 0.45.0 or 0.46.0 that runs `apply_schema` after the
+  upgrade puts its own catalog back, and the new build refuses programs again
+  until the call is repeated. Call it again after an
   `apply_schema` that adds a space or changes a pre-counter one. For every space it creates the
   `fw_revision` table if it is missing and seeds one counter at 0 for each
   queue and table of the space's stored schema that has none, and grants
@@ -928,6 +945,8 @@ committed (§Transactions and request ids):
 | `schema_conflict` | No | `expected` version did not match current schema version. |
 | `request_id_conflict` | No | Same `request_id` reused with a different program/fingerprint. |
 | `request_expired` | No | `issued_at` is older than the space's horizon or `request_retention`. |
+| `catalog_outdated` | No | PostgreSQL: the installed catalog is older than this build needs. Names both revisions; run `upgrade_revision` (§`page`, Upgrading a PostgreSQL deployment). |
+| `permission_denied` | No | PostgreSQL: the role may not install the catalog. Names the missing right. |
 | `contention` | Yes | Lock/deadlock contention persisted after retries. |
 | `not_owner` | Recheck placement | This executor does not hold the space or was fenced by a newer owner (local/sharded executors, ADR-027 §10). A `durable` write can fail this way after committing locally, so its outcome is unknown. |
 | `retry_later` | Yes (after `after_ms`) | Backpressure: log shipping is behind. |

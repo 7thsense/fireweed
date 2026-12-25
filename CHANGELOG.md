@@ -8,7 +8,19 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 ## [Unreleased]
 
-- `fireweed-postgres`: body paths address JSON array elements by canonical index, as `fireweed-turso` does. `set`, `append`, `remove` and body path reads step into an array with a segment such as `0` or `12` and treat `01`, `-1` or `x` on an array as invalid for writes and absent for reads; objects keep every segment as a literal key. A write at an index at or past the end of an array appends, and a path through an index past the end is skipped. The catalog moves to revision 3, which `apply_schema` reinstalls on first use.
+- `fireweed-postgres`: body paths address JSON array elements by canonical index, as `fireweed-turso` does. `set`, `append`, `remove` and body path reads step into an array with a segment such as `0` or `12` and treat `01`, `-1` or `x` on an array as invalid for writes and absent for reads; objects keep every segment as a literal key. A write at an index at or past the end of an array appends, and a path through an index past the end is skipped. The catalog moves to revision 4.
+  **Upgrading PostgreSQL is a stop-the-world step, in this order:** stop every writer of the
+  old build, run `fireweed_postgres::upgrade_revision(client, runtime_roles)` or
+  `fireweed::upgrade_postgres_revision(config, runtime_roles)` as the role that owns the
+  `fireweed` schema, then start the new build. Until then the new build refuses every program
+  with `Error::CatalogOutdated`, which names both revisions, and stores nothing.
+- `fireweed-postgres`, `fireweed`: `upgrade_revision` and `upgrade_postgres_revision` install
+  the catalog of the build where it is missing or older, then restore the counters, in one
+  transaction. The result has a new field, `catalog_revision`. A role that may not replace the
+  catalog gets `Error::PermissionDenied` with the missing right, and nothing changes. Neither
+  call, nor `apply_schema`, puts an older catalog over a newer one.
+- `fireweed-dsl`: added `Error::CatalogOutdated { installed, needed }` and
+  `Error::PermissionDenied`. Neither is retryable.
 
 ## [0.46.0] - 2026-12-24
 
