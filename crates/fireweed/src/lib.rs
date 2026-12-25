@@ -254,7 +254,6 @@ pub struct PostgresRevisionUpgrade {
     pub spaces: u64,
     /// Per-object revision counters that were missing and got created.
     pub created: u64,
-    /// Counters of queues that were removed: a queue has none.
     pub removed: u64,
 }
 

@@ -243,7 +243,6 @@ pub struct RevisionUpgrade {
     pub spaces: u64,
     /// Counters that were missing and got created: at 0, or, for a space-wide counter carried from before, at its old value.
     pub created: u64,
-    /// Counters of queues that were removed: a queue has none.
     pub removed: u64,
 }
 

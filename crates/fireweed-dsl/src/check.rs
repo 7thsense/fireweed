@@ -253,7 +253,6 @@ impl Obj {
         }
     }
 
-    /// The name of a table; none for a queue.
     pub fn table_name(&self) -> Option<&str> {
         match self {
             Obj::Queue(_) => None,
@@ -589,7 +588,6 @@ pub enum RStatement {
 }
 
 impl RStatement {
-    /// The table a write statement changes, whose revision it moves; none for a queue write, a read or an assert.
     pub fn written(&self) -> Option<&str> {
         match self {
             RStatement::InsertTable(s) => Some(&s.table.name),
@@ -606,8 +604,6 @@ impl RStatement {
     }
 }
 
-/// The tables a select or page reads that carry a revision counter: its own, and every table its `where` looks into.
-/// A queue has no counter, so a queue is not listed.
 pub fn read_objects(s: &RSelect) -> BTreeSet<String> {
     fn pred(p: &RPred, out: &mut BTreeSet<String>) {
         match p {
