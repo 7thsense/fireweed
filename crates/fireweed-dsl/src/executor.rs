@@ -5,7 +5,9 @@ use std::pin::Pin;
 
 use serde_json::Value;
 
-use crate::{Applied, Program, Response, Result, Schema};
+use crate::{
+    Applied, Error, Opened, Program, Response, Result, Schema, ScopeOptions, ScopeSupport,
+};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -97,6 +99,19 @@ pub trait Executor: Send + Sync {
         &'a self,
         queues: &'a [QueueAddress],
     ) -> BoxFuture<'a, Result<Vec<Result<Option<String>>>>>;
+
+    fn scope_support(&self) -> ScopeSupport {
+        ScopeSupport::None
+    }
+
+    fn open_scope<'a>(
+        &'a self,
+        _tenant: &'a str,
+        _space: &'a str,
+        _options: &'a ScopeOptions,
+    ) -> BoxFuture<'a, Result<Opened>> {
+        Box::pin(async { Err(Error::Invalid("this executor has no scopes".into())) })
+    }
 }
 
 impl<E: Executor + ?Sized> Executor for std::sync::Arc<E> {
@@ -155,5 +170,16 @@ impl<E: Executor + ?Sized> Executor for std::sync::Arc<E> {
         queues: &'a [QueueAddress],
     ) -> BoxFuture<'a, Result<Vec<Result<Option<String>>>>> {
         (**self).next_due(queues)
+    }
+    fn scope_support(&self) -> ScopeSupport {
+        (**self).scope_support()
+    }
+    fn open_scope<'a>(
+        &'a self,
+        tenant: &'a str,
+        space: &'a str,
+        options: &'a ScopeOptions,
+    ) -> BoxFuture<'a, Result<Opened>> {
+        (**self).open_scope(tenant, space, options)
     }
 }

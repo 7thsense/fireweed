@@ -13,6 +13,7 @@ mod revision_test;
 mod run;
 #[cfg(feature = "s3")]
 pub mod s3;
+mod scope;
 pub mod ship;
 mod sql;
 #[cfg(feature = "telemetry")]
@@ -261,9 +262,7 @@ impl TursoExecutor {
 
     /// True once a later owner has taken the space over.
     pub fn is_fenced(&self, key: &SpaceKey) -> bool {
-        lock(&self.shared.spaces)
-            .get(key)
-            .is_some_and(|s| lock(s).shipper.as_ref().is_some_and(|sh| sh.is_fenced()))
+        self.shipper(key).is_some_and(|sh| sh.is_fenced())
     }
 
     pub fn acquire(&self, key: &SpaceKey, epoch: u64) -> Result<bool> {
@@ -301,9 +300,8 @@ impl TursoExecutor {
     }
 
     pub fn shipper(&self, key: &SpaceKey) -> Option<Arc<ship::SpaceShipper>> {
-        lock(&self.shared.spaces)
-            .get(key)
-            .and_then(|s| lock(s).shipper.clone())
+        let held = lock(&self.shared.spaces).get(key).cloned()?;
+        lock(&held).shipper.clone()
     }
 
     /// Waits until everything committed has shipped, and closes the spaces.
@@ -375,14 +373,18 @@ impl Session {
     }
 
     fn now(&self, sp: &mut OpenSpace) -> Result<i64> {
+        let t = self.clock_at_least(sp.floor)?;
+        if self.now.is_none() && self.clock.is_none() {
+            sp.floor = t;
+        }
+        Ok(t)
+    }
+
+    fn clock_at_least(&self, floor: i64) -> Result<i64> {
         match (self.now, &self.clock) {
             (Some(t), _) => Ok(t),
             (None, Some(clock)) => lower::timestamp(&clock()),
-            (None, None) => {
-                let t = system_now().max(sp.floor);
-                sp.floor = t;
-                Ok(t)
-            }
+            (None, None) => Ok(system_now().max(floor)),
         }
     }
 
@@ -643,6 +645,19 @@ impl Session {
         need_wait: bool,
         f: impl FnOnce(&mut Db, i64, &mut Counters) -> Result<(T, bool)> + Send + 'static,
     ) -> Result<(T, Wait)> {
+        self.start_transaction(key, create, write, fsync, need_wait, f)?
+            .wait()
+    }
+
+    fn start_transaction<T: Send + 'static>(
+        &self,
+        key: &SpaceKey,
+        create: bool,
+        write: bool,
+        fsync: bool,
+        need_wait: bool,
+        f: impl FnOnce(&mut Db, i64, &mut Counters) -> Result<(T, bool)> + Send + 'static,
+    ) -> Result<lane::Pending<Result<(T, Wait)>>> {
         let h = self.space(key, create)?.ok_or(Error::SpaceNotFound)?;
         let lane = lock(&self.shared.lanes)
             .entry(key.clone())
@@ -650,7 +665,7 @@ impl Session {
             .clone();
         let this = self.clone();
         let key = key.clone();
-        lane.run_reply(move |reply| {
+        Ok(lane.start(move |reply| {
             let mut g = lock(&h);
             let sp = &mut *g;
             let uncommitted = Cell::new(false);
@@ -658,6 +673,7 @@ impl Session {
                 this.ready(&key, sp, write)?;
                 let now = this.now(sp)?;
                 sp.db().set_sync(fsync)?;
+                sp.db().reset_statement_limit();
                 #[cfg(feature = "probe")]
                 {
                     sp.last_sync = Some(fsync);
@@ -729,7 +745,7 @@ impl Session {
                     resume_unwind(panic);
                 }
             }
-        })
+        }))
     }
 
     fn reached(asked: Durability, wait: &Wait) -> Result<Durability> {
@@ -1302,6 +1318,35 @@ fn publish_revision(
     .bump_revision(written)
 }
 
+fn admit_request(
+    db: &mut Db,
+    now: i64,
+    (schema, horizon): (&Schema, Option<i64>),
+    request_id: &str,
+    issued: i64,
+) -> Result<Option<(String, Option<String>)>> {
+    if issued > now + 300_000_000 {
+        return Err(Error::Invalid(
+            "issued_at is more than 5 minutes ahead of the clock".into(),
+        ));
+    }
+    let retention = schema.request_retention.0.saturating_mul(1000);
+    if issued < horizon.unwrap_or(i64::MIN).max(now - retention) {
+        return Err(Error::RequestExpired);
+    }
+    let row = db.query_opt(
+        "SELECT fingerprint, response FROM fw_requests WHERE request_id = ?1",
+        &[Val::T(request_id.into())],
+    )?;
+    match row {
+        None => Ok(None),
+        Some(r) => Ok(Some((
+            r[0].text()?.to_owned(),
+            r[1].opt_text()?.map(str::to_owned),
+        ))),
+    }
+}
+
 fn program_in(
     db: &mut Db,
     now: i64,
@@ -1313,24 +1358,10 @@ fn program_in(
 ) -> Result<(Response, bool, TxPages)> {
     let (schema, horizon) = cached_schema(db, counters)?;
     let schema = &*schema;
-    let mut recorded: Option<(String, Option<String>)> = None;
-    if let (Some(rid), Some(issued)) = (&p.request_id, request.issued_at) {
-        if issued > now + 300_000_000 {
-            return Err(Error::Invalid(
-                "issued_at is more than 5 minutes ahead of the clock".into(),
-            ));
-        }
-        let retention = schema.request_retention.0.saturating_mul(1000);
-        if issued < horizon.unwrap_or(i64::MIN).max(now - retention) {
-            return Err(Error::RequestExpired);
-        }
-        if let Some(r) = db.query_opt(
-            "SELECT fingerprint, response FROM fw_requests WHERE request_id = ?1",
-            &[Val::T(rid.clone())],
-        )? {
-            recorded = Some((r[0].text()?.to_owned(), r[1].opt_text()?.map(str::to_owned)));
-        }
-    }
+    let recorded = match (&p.request_id, request.issued_at) {
+        (Some(rid), Some(issued)) => admit_request(db, now, (schema, horizon), rid, issued)?,
+        _ => None,
+    };
     let r = check::resolve_checked(schema, p)?;
     if let Some((rfp, resp)) = recorded {
         if Some(rfp.as_str()) != request.fingerprint.as_deref() {

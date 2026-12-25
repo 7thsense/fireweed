@@ -6,6 +6,7 @@ mod ddl;
 mod executor;
 mod lower;
 mod run;
+mod scope;
 #[cfg(feature = "telemetry")]
 mod telemetry;
 
@@ -22,6 +23,7 @@ use tokio_postgres::{Client, Row, Transaction};
 use ddl::catalog;
 pub use executor::PgExecutor;
 use lower::Q;
+pub use scope::{ScopeSql, scope_sql};
 
 /// The most spaces one database may hold. [`apply_schema`] refuses to create another with
 /// [`Error::SpaceLimitReached`]; existing spaces are never refused.
@@ -102,7 +104,7 @@ async fn begin_programs<'c>(
 }
 
 pub(crate) async fn rows(
-    tx: &Transaction<'_>,
+    tx: &Client,
     q: &Q,
 ) -> std::result::Result<Vec<Row>, tokio_postgres::Error> {
     let params: Vec<(&(dyn ToSql + Sync), Type)> = q
@@ -474,7 +476,9 @@ async fn execute_inner(
         .await
         {
             Ok(ran) => {
-                if let Err(a) = run::bump_revision(&tx, &ran.schema, &ran.after.written).await {
+                if let Err(a) =
+                    run::bump_revision(tx.client(), &ran.schema, &ran.after.written).await
+                {
                     settle_attempt(a, "execute", _attempt + 2)?;
                     continue;
                 }
@@ -493,7 +497,7 @@ async fn execute_inner(
                                 }
                                 continue;
                             }
-                            Attempt::Failed(e) => return Err(e),
+                            Attempt::Failed(e) | Attempt::LockWait(e) => return Err(e),
                         },
                     }
                 }
@@ -520,7 +524,7 @@ async fn execute_inner(
                 }
                 continue;
             }
-            Err(Attempt::Failed(e)) => return Err(e),
+            Err(Attempt::Failed(e) | Attempt::LockWait(e)) => return Err(e),
         }
     }
     Err(Error::Contention)
@@ -614,7 +618,7 @@ async fn execute_batch_inner(
                 }
                 continue;
             }
-            Err(Attempt::Failed(e)) => return Err(e),
+            Err(Attempt::Failed(e) | Attempt::LockWait(e)) => return Err(e),
         };
         let mut done = vec![];
         let mut state = TxPages::default();
@@ -652,7 +656,7 @@ async fn execute_batch_inner(
                     state = ran.after;
                     done.push((i, Ok(ran.resp)));
                 }
-                Err(Attempt::Failed(e)) => done.push((i, Err(e))),
+                Err(Attempt::Failed(e) | Attempt::LockWait(e)) => done.push((i, Err(e))),
                 Err(Attempt::Retry {
                     #[cfg(feature = "telemetry")]
                     detail,
@@ -666,7 +670,7 @@ async fn execute_batch_inner(
                 }
             }
         }
-        if let Err(a) = run::bump_revision(&tx, &sp.schema_name, &state.written).await {
+        if let Err(a) = run::bump_revision(tx.client(), &sp.schema_name, &state.written).await {
             settle_attempt(a, "execute_batch", _attempt + 2)?;
             continue;
         }
@@ -847,6 +851,11 @@ pub(crate) enum Attempt {
         detail: Option<telemetry::Retry>,
     },
     Failed(Error),
+    LockWait(Error),
+}
+
+fn lock_timeout(e: &tokio_postgres::Error) -> bool {
+    e.code().is_some_and(|c| c.code() == "55P03")
 }
 
 impl From<tokio_postgres::Error> for Attempt {
@@ -860,6 +869,8 @@ impl From<tokio_postgres::Error> for Attempt {
         #[cfg(not(feature = "telemetry"))]
         if retryable(&e) {
             Attempt::Retry {}
+        } else if lock_timeout(&e) {
+            Attempt::LockWait(db(e))
         } else {
             Attempt::Failed(db(e))
         }
@@ -874,6 +885,8 @@ impl From<SqlFailure> for Attempt {
             Attempt::Retry {
                 detail: telemetry::Retry::capture(phase, error.code().unwrap().code()),
             }
+        } else if lock_timeout(&error) {
+            Attempt::LockWait(db(error))
         } else {
             Attempt::Failed(db(error))
         }
@@ -965,7 +978,7 @@ async fn program(
         }
         let mut resp: Response = serde_json::from_str(rresp.as_deref().unwrap_or("null"))
             .map_err(|e| Attempt::Failed(Error::Unavailable(format!("stored response: {e}"))))?;
-        run::rehydrate_claims(tx, sp, &r, &mut resp).await?;
+        run::rehydrate_claims(tx.client(), sp, &r, &mut resp).await?;
         resp.durability = durability;
         resp.replayed = true;
         return Ok(Ran {
@@ -977,7 +990,7 @@ async fn program(
     let (pending, mut after) = plan_pages(p, &r, before.clone())?;
     let mut results = fireweed_dsl::exec::Results::default();
     for (st, pending) in r.statements.iter().zip(pending) {
-        let outcome = pending_revision(run::statement(tx, sp, st).await?, pending);
+        let outcome = pending_revision(run::statement(tx.client(), sp, st).await?, pending);
         if !results.push(outcome) {
             break;
         }
@@ -1008,7 +1021,7 @@ async fn program(
         "UPDATE \"{}\".fw_requests SET response = {doc}::jsonb WHERE request_id = {id}",
         sp.schema_name
     );
-    rows(tx, &q).await?;
+    rows(tx.client(), &q).await?;
     Ok(ran(resp))
 }
 
@@ -1030,7 +1043,7 @@ fn settle_attempt(a: Attempt, _operation: &'static str, _next_attempt: usize) ->
             }
             Ok(())
         }
-        Attempt::Failed(e) => Err(e),
+        Attempt::Failed(e) | Attempt::LockWait(e) => Err(e),
     }
 }
 
@@ -1059,10 +1072,10 @@ async fn sweep_with_clock(
     )?;
     let tx = c.transaction().await.map_err(db)?;
     tx.batch_execute(&settings).await.map_err(db)?;
-    let out = run::sweep(&tx, &sp, batch as i64)
+    let out = run::sweep(tx.client(), &sp, batch as i64)
         .await
         .map_err(|a| match a {
-            Attempt::Failed(e) => e,
+            Attempt::Failed(e) | Attempt::LockWait(e) => e,
             _ => Error::Unavailable("the sweep must be retried".into()),
         })?;
     tx.commit().await.map_err(db)?;
@@ -1100,7 +1113,7 @@ async fn retire_with_clock(
         let progress = match retire_in(&tx, (tenant, space), &settings, kind, value, batch).await {
             Ok(p) => p,
             Err(Attempt::Retry { .. }) => continue,
-            Err(Attempt::Failed(e)) => return Err(e),
+            Err(Attempt::Failed(e) | Attempt::LockWait(e)) => return Err(e),
         };
         match tx.commit().await {
             Ok(()) => return Ok(progress.retired),
@@ -1127,14 +1140,14 @@ async fn retire_in(
         fireweed_dsl::retire::plan(&sp.schema, kind, value, batch)?
             .into_iter()
             .partition(|st| matches!(st, check::RStatement::Select(_)));
-    run::refuse_unfinished(tx, &sp, &checks).await?;
+    run::refuse_unfinished(tx.client(), &sp, &checks).await?;
     for st in &deletes {
-        progress.record(st, run::statement(tx, &sp, st).await?)?;
+        progress.record(st, run::statement(tx.client(), &sp, st).await?)?;
     }
     if progress.retired.deleted == 0 {
         return Ok(progress);
     }
-    run::hold_off_writers(tx, &sp, retire_lock_key(tenant, space)).await?;
+    run::hold_off_writers(tx.client(), &sp, retire_lock_key(tenant, space)).await?;
     let now = load_in_tx(tx, tenant, space, "")
         .await?
         .ok_or(Error::SpaceNotFound)?;
@@ -1144,8 +1157,8 @@ async fn retire_in(
             detail: None,
         });
     }
-    run::refuse_unfinished(tx, &sp, &checks).await?;
-    run::bump_revision(tx, &sp.schema_name, &progress.written).await?;
+    run::refuse_unfinished(tx.client(), &sp, &checks).await?;
+    run::bump_revision(tx.client(), &sp.schema_name, &progress.written).await?;
     tx.batch_execute(FORCE_SYNC_ON).await?;
     Ok(progress)
 }

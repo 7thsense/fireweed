@@ -251,9 +251,26 @@ pub enum Statement {
     Read(ReadCall),
     Pause(QueueRef),
     Resume(QueueRef),
+    Lock(Lock),
+    Mark(Mark),
+    Defer(Defer),
+    Finish(Finish),
+    Change(Change),
 }
 
 impl Statement {
+    /// Runs in a scope and nowhere else (API-008 §Statements of a scope).
+    pub fn needs_scope(&self) -> bool {
+        matches!(
+            self,
+            Statement::Lock(_)
+                | Statement::Mark(_)
+                | Statement::Defer(_)
+                | Statement::Finish(_)
+                | Statement::Change(_)
+        )
+    }
+
     pub fn writes(&self) -> bool {
         !matches!(
             self,
@@ -358,6 +375,117 @@ pub struct Renew {
     pub body: Vec<Patch>,
     #[serde(default)]
     pub require_all: bool,
+}
+
+/// Takes due items for the rest of the scope and stores nothing.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lock {
+    pub from: String,
+    pub limit: u32,
+    #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
+    pub filter: Option<Pred>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eligible_at: Option<Value>,
+}
+
+/// One entry of a list: an item by the handle that `lock` gave out, or a row by its key.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    /// A queue item's key, or an object with a table's key fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, Value>,
+}
+
+impl ListItem {
+    pub fn by_handle(handle: impl Into<String>) -> Self {
+        Self {
+            handle: Some(handle.into()),
+            ..Self::default()
+        }
+    }
+
+    pub fn by_key(key: impl Into<Value>) -> Self {
+        Self {
+            key: Some(key.into()),
+            ..Self::default()
+        }
+    }
+
+    pub fn with(mut self, param: impl Into<String>, value: impl Into<Value>) -> Self {
+        self.params.insert(param.into(), value.into());
+        self
+    }
+}
+
+/// Leases the items of a list to `worker`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mark {
+    pub queue: String,
+    pub items: Vec<ListItem>,
+    pub lease: Duration,
+    pub worker: String,
+    #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
+    pub filter: Option<Pred>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub set: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body: Vec<Patch>,
+}
+
+/// Makes the items of a list pending, each due at its own time.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Defer {
+    pub queue: String,
+    pub items: Vec<ListItem>,
+    pub due: Value,
+    #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
+    pub filter: Option<Pred>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub set: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body: Vec<Patch>,
+}
+
+/// Settles the items of a list, by handle or by key.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Finish {
+    pub queue: String,
+    pub items: Vec<ListItem>,
+    /// `"complete"`, `"fail"` or a param with one of them.
+    pub outcome: Value,
+    #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
+    pub filter: Option<Pred>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub set: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body: Vec<Patch>,
+}
+
+/// Updates the rows of a list by key, in a queue or a keyed table.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Change {
+    pub target: String,
+    pub items: Vec<ListItem>,
+    #[serde(default, rename = "where", skip_serializing_if = "Option::is_none")]
+    pub filter: Option<Pred>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub set: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body: Vec<Patch>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub patches: BTreeMap<String, Vec<Patch>>,
+    #[serde(default)]
+    pub leased: LeasedPolicy,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -680,6 +808,27 @@ pub struct ClaimItem {
     pub snapshot: Option<ClaimSnapshot>,
 }
 
+/// An item that a `lock` took. The handle is valid in the same scope only.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LockedItem {
+    pub id: i64,
+    pub handle: String,
+    pub snapshot: ClaimSnapshot,
+}
+
+/// What a list statement did to one entry. The other fields are `None` unless it changed it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListItemResult {
+    pub changed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<i64>,
+    /// The lease token that `mark` stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LeaseStatus {
@@ -714,6 +863,8 @@ pub struct AffectedResult {
 pub enum StatementResult {
     Insert(Vec<InsertItem>),
     Claim(Vec<ClaimItem>),
+    Lock(Vec<LockedItem>),
+    ListItems(Vec<ListItemResult>),
     LeaseItems(Vec<LeaseItemResult>),
     Affected(AffectedResult),
     Rows(Vec<BTreeMap<String, Value>>),
@@ -775,48 +926,7 @@ impl Response {
                         }
                         None
                     } else {
-                        let key = match obj.get("key") {
-                            None | Some(Value::Null) => None,
-                            Some(Value::String(s)) => Some(s.clone()),
-                            Some(_) => {
-                                return Err(bad("claim item key is not text or null".into()));
-                            }
-                        };
-                        let attempts = obj
-                            .get("attempts")
-                            .and_then(Value::as_i64)
-                            .ok_or_else(|| bad("claim item missing integer attempts".into()))?;
-                        let priority = obj
-                            .get("priority")
-                            .and_then(Value::as_i64)
-                            .ok_or_else(|| bad("claim item missing integer priority".into()))?;
-                        let version = obj
-                            .get("version")
-                            .and_then(Value::as_i64)
-                            .ok_or_else(|| bad("claim item missing integer version".into()))?;
-                        let body = obj.get("body").cloned().unwrap_or(Value::Null);
-                        let mut fields = BTreeMap::new();
-                        for (k, v) in obj {
-                            if !matches!(
-                                k.as_str(),
-                                "id" | "token"
-                                    | "key"
-                                    | "attempts"
-                                    | "priority"
-                                    | "version"
-                                    | "body"
-                            ) {
-                                fields.insert(k.clone(), v.clone());
-                            }
-                        }
-                        Some(ClaimSnapshot {
-                            key,
-                            attempts,
-                            priority,
-                            version,
-                            body,
-                            fields,
-                        })
+                        Some(snapshot(obj).map_err(bad)?)
                     };
                     out.push(ClaimItem {
                         id,
@@ -825,6 +935,30 @@ impl Response {
                     });
                 }
                 Ok(StatementResult::Claim(out))
+            }
+            Statement::Lock(_) => {
+                let items: Vec<serde_json::Map<String, Value>> =
+                    serde_json::from_value(raw.clone()).map_err(|e| bad(e.to_string()))?;
+                let locked = items.into_iter().map(|mut obj| {
+                    let id = obj.get("id").and_then(Value::as_i64);
+                    let (Some(id), Some(Value::String(handle))) = (id, obj.remove("handle")) else {
+                        return Err(bad("locked item missing id or handle".into()));
+                    };
+                    Ok(LockedItem {
+                        id,
+                        handle,
+                        snapshot: snapshot(&obj).map_err(bad)?,
+                    })
+                });
+                Ok(StatementResult::Lock(locked.collect::<crate::Result<_>>()?))
+            }
+            Statement::Mark(_)
+            | Statement::Defer(_)
+            | Statement::Finish(_)
+            | Statement::Change(_) => {
+                let items: Vec<ListItemResult> =
+                    serde_json::from_value(raw.clone()).map_err(|e| bad(e.to_string()))?;
+                Ok(StatementResult::ListItems(items))
             }
             Statement::Settle(_) => {
                 let items: Vec<LeaseItemResult> =
@@ -890,4 +1024,44 @@ impl Response {
 pub struct Applied {
     pub version: i64,
     pub changed: bool,
+}
+
+fn snapshot(obj: &serde_json::Map<String, Value>) -> std::result::Result<ClaimSnapshot, String> {
+    let key = match obj.get("key") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            return Err("item key is not text or null".to_owned());
+        }
+    };
+    let attempts = obj
+        .get("attempts")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "item missing integer attempts".to_owned())?;
+    let priority = obj
+        .get("priority")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "item missing integer priority".to_owned())?;
+    let version = obj
+        .get("version")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "item missing integer version".to_owned())?;
+    let body = obj.get("body").cloned().unwrap_or(Value::Null);
+    let mut fields = BTreeMap::new();
+    for (k, v) in obj {
+        if !matches!(
+            k.as_str(),
+            "id" | "token" | "key" | "attempts" | "priority" | "version" | "body"
+        ) {
+            fields.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(ClaimSnapshot {
+        key,
+        attempts,
+        priority,
+        version,
+        body,
+        fields,
+    })
 }

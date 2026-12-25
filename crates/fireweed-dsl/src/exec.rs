@@ -108,7 +108,7 @@ pub fn recorded_claims<'r>(
         .filter_map(|(i, (st, res))| match (st, res) {
             (RStatement::Claim(c), Value::Array(items)) if !items.is_empty() => Some((
                 i,
-                &c.queue,
+                &c.due.queue,
                 items.iter().filter_map(|it| it["id"].as_i64()).collect(),
             )),
             _ => None,

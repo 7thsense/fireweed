@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use fireweed_dsl::check::{
-    Agg, Column, Expr, Keys, Kind, Obj as DslObj, Operand, Output, QueueObj, RClaim, RInsertQueue,
-    RInsertTable, RLeaseItem, RPatch, RSeek, RSelect, RStatement, RUpdate, Selection, TableObj,
+    Agg, Column, Expr, Keys, Kind, ListAction, Obj as DslObj, Operand, Output, QueueObj, RClaim,
+    RDue, RInsertQueue, RInsertTable, RLeaseItem, RList, RPatch, RSeek, RSelect, RStatement,
+    RUpdate, Selection, TableObj,
 };
 use fireweed_dsl::exec::{StatementOutcome as Outcome, unmet, with_met};
 use fireweed_dsl::{
@@ -11,7 +12,7 @@ use fireweed_dsl::{
 };
 use serde_json::{Value, json};
 use tokio_postgres::types::Type;
-use tokio_postgres::{Row, Transaction};
+use tokio_postgres::{Client, Row};
 
 use crate::ddl::{queue_table, table_table};
 use crate::lower::{NOW, Obj, Q, cast, merge_ok};
@@ -31,7 +32,7 @@ fn table_obj(sp: &Space, t: &TableObj) -> Obj {
     Obj::table(&sp.schema_name, t, "o")
 }
 
-async fn query(tx: &Transaction<'_>, q: &Q) -> std::result::Result<Vec<Row>, Attempt> {
+async fn query(tx: &Client, q: &Q) -> std::result::Result<Vec<Row>, Attempt> {
     Ok(rows(tx, q).await?)
 }
 
@@ -52,11 +53,13 @@ fn expect_sql(q: &mut Q, count: &str, e: &Option<Expect>) -> String {
     parts.join(" AND ")
 }
 
-pub async fn statement(tx: &Transaction<'_>, sp: &Space, st: &RStatement) -> R {
+pub async fn statement(tx: &Client, sp: &Space, st: &RStatement) -> R {
     match st {
         RStatement::InsertQueue(i) => insert_queue(tx, sp, i).await,
         RStatement::InsertTable(i) => insert_table(tx, sp, i).await,
         RStatement::Claim(c) => claim(tx, sp, c).await,
+        RStatement::Lock(d) => lock(tx, sp, d).await,
+        RStatement::List(l) => list(tx, sp, l).await,
         RStatement::Settle(st) => {
             let ob = queue_obj(sp, &st.queue);
             let mut q = Q::default();
@@ -196,41 +199,62 @@ pub async fn statement(tx: &Transaction<'_>, sp: &Space, st: &RStatement) -> R {
     }
 }
 
-async fn claim(tx: &Transaction<'_>, sp: &Space, c: &RClaim) -> R {
-    let ob = queue_obj(sp, &c.queue);
-    let mut q = Q::default();
-    let (elig, bound) = match &c.eligible_at {
+fn due_items(sp: &Space, ob: &Obj, q: &mut Q, d: &RDue, columns: &str) -> String {
+    let (elig, bound) = match &d.eligible_at {
         Some(e) => {
-            let e = ob.operand(&mut q, e);
+            let e = ob.operand(q, e);
             (e.clone(), format!("greatest({e}, {NOW})"))
         }
         None => (NOW.to_string(), NOW.to_string()),
     };
-    let filter = c
+    let mut filter = d
         .filter
         .as_ref()
-        .map(|p| format!(" AND {}", ob.pred(&mut q, p)))
+        .map(|p| format!(" AND {}", ob.pred(q, p)))
         .unwrap_or_default();
-    let queue = q.bind(Some(c.queue.name.clone()));
-    let desc = if c.queue.decl.priority == fireweed_dsl::PriorityOrder::Desc {
-        " DESC"
-    } else {
-        ""
-    };
-    let worker = q.bind(Some(c.worker.clone()));
-    let lease = q.duration(c.lease_ms);
-    let n = q.bind_i64(c.limit as i64);
-    let item = item_json(&c.queue, &ob);
-    q.sql = format!(
-        "WITH c AS (
-           SELECT o.id, o.due_at AS prev_due, o.priority FROM {t} o
+    if !d.held.is_empty() {
+        filter.push_str(&format!(" AND o.id <> ALL({})", q.bind_ids(&d.held)));
+    }
+    let queue = q.bind(Some(d.queue.name.clone()));
+    let n = q.bind_i64(d.limit as i64);
+    format!(
+        "SELECT {columns} FROM {t} o
            WHERE o.state IN ('pending', 'leased') AND o.due_at <= {bound}
              AND ((o.state = 'pending' AND o.due_at <= {elig})
                   OR (o.state = 'leased' AND o.due_at <= {NOW} AND NOT ({exhausted}))){filter}
              AND NOT EXISTS (SELECT 1 FROM \"{s}\".fw_queue_state p WHERE p.queue = {queue} AND p.paused)
            ORDER BY o.due_at, o.priority{desc}, o.id
            LIMIT {n}
-           FOR UPDATE SKIP LOCKED),
+           FOR UPDATE SKIP LOCKED",
+        t = ob.table,
+        s = sp.schema_name,
+        exhausted = ob.exhausted("o"),
+        desc = descending(&d.queue),
+    )
+}
+
+fn descending(queue: &QueueObj) -> &'static str {
+    match queue.decl.priority {
+        fireweed_dsl::PriorityOrder::Desc => " DESC",
+        fireweed_dsl::PriorityOrder::Asc => "",
+    }
+}
+
+async fn claim(tx: &Client, sp: &Space, c: &RClaim) -> R {
+    let ob = queue_obj(sp, &c.due.queue);
+    let mut q = Q::default();
+    let due = due_items(
+        sp,
+        &ob,
+        &mut q,
+        &c.due,
+        "o.id, o.due_at AS prev_due, o.priority",
+    );
+    let worker = q.bind(Some(c.worker.clone()));
+    let lease = q.duration(c.lease_ms);
+    let item = item_json(&c.due.queue, &ob);
+    q.sql = format!(
+        "WITH c AS ({due}),
          u AS (
            UPDATE {t} o SET state = 'leased', lease_token = gen_random_uuid()::text, lease_owner = {worker},
              due_at = {NOW} + {lease}, attempts = o.attempts + 1, version = {ver}, updated_at = {NOW}
@@ -238,16 +262,164 @@ async fn claim(tx: &Transaction<'_>, sp: &Space, c: &RClaim) -> R {
            RETURNING c.prev_due, c.priority, o.id, {item} AS j)
          SELECT j::text FROM u ORDER BY prev_due, priority{desc}, id",
         t = ob.table,
-        s = sp.schema_name,
         ver = ob.next_version(),
-        exhausted = ob.exhausted("o"),
+        desc = descending(&c.due.queue),
     );
-    let items = query(tx, &q)
+    items(tx, &q).await
+}
+
+async fn lock(tx: &Client, sp: &Space, d: &RDue) -> R {
+    let ob = queue_obj(sp, &d.queue);
+    let mut q = Q::default();
+    let item = format!("{}::text", ob.json_of(&item_columns(&d.queue)));
+    q.sql = due_items(sp, &ob, &mut q, d, &item);
+    items(tx, &q).await
+}
+
+async fn items(tx: &Client, q: &Q) -> R {
+    let items = query(tx, q)
         .await?
         .iter()
         .map(|r| parse(r.get(0)))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Outcome::Done(Value::Array(items)))
+}
+
+async fn list(tx: &Client, sp: &Space, l: &RList) -> R {
+    let ob = obj(sp, &l.obj);
+    let mut q = Q::default();
+    let recs = l.items.iter().enumerate().map(|(n, it)| {
+        let mut m = serde_json::Map::new();
+        m.insert("ord".into(), json!(n));
+        m.insert("params".into(), json!(it.params));
+        for (i, v) in it.at.iter().enumerate() {
+            m.insert(format!("at_{i}"), v.clone());
+        }
+        Value::Object(m)
+    });
+    let recs = q.bind_json(&Value::Array(recs.collect()));
+    let mut defs = vec!["ord bigint".to_string(), "params jsonb".to_string()];
+    let mut on = vec![];
+    for (i, c) in l.by.iter().enumerate() {
+        defs.push(format!("at_{i} {}", record_type(c.ty)));
+        on.push(format!("o.{} = i.at_{i}", Obj::col_name(c)));
+    }
+
+    let mut fits = vec![ob.live()];
+    if let Some(p) = &l.filter {
+        fits.push(ob.pred(&mut q, p));
+    }
+    for (c, e) in l.required() {
+        fits.push(format!("{} IS NOT NULL", ob.assigned(&mut q, c, e)));
+    }
+    for (c, e, rule) in l.merge_rules() {
+        let new = ob.assigned(&mut q, c, e);
+        fits.push(merge_ok(rule, &ob.col(c), &new));
+    }
+    let open = "(o.state = 'pending' OR (o.state = 'leased' AND NOT";
+    let unfinished = format!("{open} (o.due_at <= {NOW} AND {})))", ob.exhausted("o"));
+
+    let mut sets = common_sets(&ob, &mut q, &l.set, &l.body);
+    for (col, ps) in &l.patches {
+        sets.extend(ob.column_patches(&mut q, col, ps, &l.set));
+    }
+    let free = "lease_token = NULL, lease_owner = NULL";
+    match &l.action {
+        ListAction::Mark { lease_ms, worker } => {
+            fits.push(unfinished);
+            sets.push("state = 'leased', lease_token = gen_random_uuid()::text".into());
+            sets.push(format!("lease_owner = {}", q.bind(Some(worker.clone()))));
+            sets.push(format!("due_at = {NOW} + {}", q.duration(*lease_ms)));
+        }
+        ListAction::Defer { due } => {
+            fits.push(unfinished);
+            let due = ob.operand(&mut q, due);
+            fits.push(format!("{due} IS NOT NULL"));
+            sets.push(format!("state = 'pending', due_at = {due}, {free}"));
+        }
+        ListAction::Finish { outcome } => {
+            fits.push(unfinished);
+            let outcome = ob.operand(&mut q, outcome);
+            sets.push(format!(
+                "state = CASE {outcome} WHEN 'fail' THEN 'failed' ELSE 'complete' END"
+            ));
+            sets.push(format!("finished_at = {NOW}, {free}"));
+        }
+        ListAction::Change { leased } => {
+            if ob.kind == Kind::Queue && *leased == LeasedPolicy::Skip {
+                fits.push(format!("NOT (o.state = 'leased' AND o.due_at > {NOW})"));
+            }
+            sets.extend(schedule_sets(&ob, &l.set, *leased));
+            if let Some(ttl) = l.obj.table().and_then(|t| t.decl.expire_after_write) {
+                sets.push(format!("expires_at = {NOW} + {}", q.duration(ttl.0)));
+            }
+        }
+    }
+    let token = match &l.action {
+        ListAction::Mark { .. } => "o.lease_token",
+        _ => "NULL::text",
+    };
+    q.sql = format!(
+        "WITH held AS (
+           SELECT o.*, i.ord AS item_ord, i.params AS item_params
+           FROM jsonb_to_recordset({recs}) AS i({defs})
+           JOIN {t} o ON {on} ORDER BY o.id FOR UPDATE OF o),
+         m AS (
+           SELECT o.id, i.ord, i.params FROM held o
+           CROSS JOIN LATERAL (SELECT o.item_ord AS ord, o.item_params AS params) i
+           WHERE {fits})
+         UPDATE {t} o SET {sets} FROM m i WHERE o.id = i.id
+         RETURNING i.ord, o.id, o.version, {token}",
+        t = ob.table,
+        defs = defs.join(", "),
+        on = on.join(" AND "),
+        fits = fits.join(" AND "),
+        sets = sets.join(", "),
+    );
+    let mut out = vec![json!({"changed": false}); l.items.len()];
+    for r in query(tx, &q).await? {
+        let (ord, id, version): (i64, i64, i64) = (r.get(0), r.get(1), r.get(2));
+        let mut it = json!({"changed": true, "id": id, "version": version});
+        if let Some(token) = r.get::<_, Option<String>>(3) {
+            it["token"] = json!(token);
+        }
+        out[ord as usize] = it;
+    }
+    Ok(Outcome::Done(Value::Array(out)))
+}
+
+fn schedule_sets(ob: &Obj, set: &[(Column, Expr)], leased: LeasedPolicy) -> Vec<String> {
+    let mut sets = vec![];
+    let system = |name: &str| set.iter().find(|(c, _)| c.system && c.name == name);
+    let sets_state = system("state").is_some();
+    if let Some((_, Expr::Operand(Operand::Literal(Value::String(st), _)))) = system("state") {
+        let fin = if st == "pending" { "NULL" } else { NOW };
+        sets.push(format!("finished_at = {fin}"));
+    }
+    if ob.kind == Kind::Queue && leased != LeasedPolicy::Preserve {
+        let exhausted = ob.exhausted("o");
+        let lapsed = format!("(o.state = 'leased' AND o.due_at <= {NOW})");
+        sets.push("lease_token = NULL".into());
+        sets.push("lease_owner = NULL".into());
+        if !sets_state {
+            sets.push(format!(
+                "state = CASE WHEN o.state <> 'leased' THEN o.state \
+                 WHEN {lapsed} AND {exhausted} THEN 'failed' ELSE 'pending' END"
+            ));
+            sets.push(format!(
+                "finished_at = CASE WHEN {lapsed} AND {exhausted} THEN o.due_at ELSE o.finished_at END"
+            ));
+        }
+        if system("due_at").is_none() {
+            sets.push(format!(
+                "due_at = CASE WHEN o.state = 'leased' AND o.due_at > {NOW} THEN {NOW} ELSE o.due_at END"
+            ));
+        }
+    } else if sets_state {
+        sets.push("lease_token = NULL".into());
+        sets.push("lease_owner = NULL".into());
+    }
+    sets
 }
 
 fn common_sets(ob: &Obj, q: &mut Q, set: &[(Column, Expr)], body: &[RPatch]) -> Vec<String> {
@@ -284,7 +456,7 @@ fn timestamp_item_params(set: &[(Column, Expr)], body: &[RPatch]) -> BTreeSet<St
 }
 
 async fn lease_update(
-    tx: &Transaction<'_>,
+    tx: &Client,
     ob: &Obj,
     mut q: Q,
     sets: Vec<String>,
@@ -431,7 +603,7 @@ fn step_order_sql(ob: &Obj, step_by: StepOrder) -> (String, String, String, Stri
     (key_cols, order_m, order_take, last_id_sql, last_key_sql)
 }
 
-async fn update(tx: &Transaction<'_>, sp: &Space, u: &RUpdate) -> R {
+async fn update(tx: &Client, sp: &Space, u: &RUpdate) -> R {
     let RUpdate {
         obj: o,
         sel,
@@ -483,47 +655,7 @@ async fn update(tx: &Transaction<'_>, sp: &Space, u: &RUpdate) -> R {
     for (col, ps) in patches {
         sets.extend(ob.column_patches(&mut q, col, ps, set));
     }
-    let sets_state = set.iter().any(|(c, _)| c.system && c.name == "state");
-    let sets_due = set.iter().any(|(c, _)| c.system && c.name == "due_at");
-    if sets_state {
-        let new_state = set
-            .iter()
-            .find(|(c, _)| c.system && c.name == "state")
-            .map(|(_, e)| e);
-        if let Some(Expr::Operand(fireweed_dsl::check::Operand::Literal(Value::String(st), _))) =
-            new_state
-        {
-            let fin = if st == "pending" {
-                "NULL".to_string()
-            } else {
-                NOW.to_string()
-            };
-            sets.push(format!("finished_at = {fin}"));
-        }
-    }
-    if ob.kind == Kind::Queue && leased != LeasedPolicy::Preserve {
-        let exhausted = ob.exhausted("o");
-        let lapsed = format!("(o.state = 'leased' AND o.due_at <= {NOW})");
-        sets.push("lease_token = NULL".into());
-        sets.push("lease_owner = NULL".into());
-        if !sets_state {
-            sets.push(format!(
-                "state = CASE WHEN o.state <> 'leased' THEN o.state \
-                 WHEN {lapsed} AND {exhausted} THEN 'failed' ELSE 'pending' END"
-            ));
-            sets.push(format!(
-                "finished_at = CASE WHEN {lapsed} AND {exhausted} THEN o.due_at ELSE o.finished_at END"
-            ));
-        }
-        if !sets_due {
-            sets.push(format!(
-                "due_at = CASE WHEN o.state = 'leased' AND o.due_at > {NOW} THEN {NOW} ELSE o.due_at END"
-            ));
-        }
-    } else if sets_state {
-        sets.push("lease_token = NULL".into());
-        sets.push("lease_owner = NULL".into());
-    }
+    sets.extend(schedule_sets(&ob, set, leased));
     if let Some(ttl) = o.table().and_then(|t| t.decl.expire_after_write) {
         sets.push(format!("expires_at = {NOW} + {}", q.duration(ttl.0)));
     }
@@ -590,7 +722,7 @@ fn item_json(queue: &QueueObj, ob: &Obj) -> String {
     ob.json_of(&cols)
 }
 
-async fn select(tx: &Transaction<'_>, sp: &Space, s: &RSelect) -> R {
+async fn select(tx: &Client, sp: &Space, s: &RSelect) -> R {
     let ob = obj(sp, &s.obj);
     if let Some(k) = &s.seek {
         return seek_select(tx, sp, &ob, s, k).await;
@@ -676,7 +808,7 @@ async fn select(tx: &Transaction<'_>, sp: &Space, s: &RSelect) -> R {
 }
 
 pub(crate) async fn refuse_unfinished(
-    tx: &Transaction<'_>,
+    tx: &Client,
     sp: &Space,
     checks: &[RStatement],
 ) -> std::result::Result<(), Attempt> {
@@ -708,7 +840,7 @@ pub(crate) async fn refuse_unfinished(
 }
 
 pub(crate) async fn hold_off_writers(
-    tx: &Transaction<'_>,
+    tx: &Client,
     sp: &Space,
     lock_key: i64,
 ) -> std::result::Result<(), Attempt> {
@@ -728,7 +860,7 @@ pub(crate) async fn hold_off_writers(
 }
 
 pub(crate) async fn bump_revision(
-    tx: &Transaction<'_>,
+    tx: &Client,
     schema_name: &str,
     objects: &std::collections::BTreeSet<String>,
 ) -> std::result::Result<(), Attempt> {
@@ -747,7 +879,7 @@ pub(crate) async fn bump_revision(
     Ok(())
 }
 
-async fn seek_select(tx: &Transaction<'_>, sp: &Space, ob: &Obj, s: &RSelect, k: &RSeek) -> R {
+async fn seek_select(tx: &Client, sp: &Space, ob: &Obj, s: &RSelect, k: &RSeek) -> R {
     let Output::Fields(fields) = &s.output else {
         unreachable!("checked")
     };
@@ -837,7 +969,7 @@ fn record_value(e: &str, t: FieldType) -> String {
     }
 }
 
-async fn insert_queue(tx: &Transaction<'_>, sp: &Space, i: &RInsertQueue) -> R {
+async fn insert_queue(tx: &Client, sp: &Space, i: &RInsertQueue) -> R {
     let (o, rows, on_conflict) = (&i.queue, &i.rows, i.on_conflict);
     let ob = queue_obj(sp, o);
     let decl = &o.decl;
@@ -947,7 +1079,7 @@ async fn insert_queue(tx: &Transaction<'_>, sp: &Space, i: &RInsertQueue) -> R {
 }
 
 async fn refetch_ids(
-    tx: &Transaction<'_>,
+    tx: &Client,
     table: &str,
     out: &mut [Value],
     recs: &Value,
@@ -976,7 +1108,7 @@ async fn refetch_ids(
     Ok(())
 }
 
-async fn insert_table(tx: &Transaction<'_>, sp: &Space, i: &RInsertTable) -> R {
+async fn insert_table(tx: &Client, sp: &Space, i: &RInsertTable) -> R {
     let (o, rows, on_conflict) = (&i.table, &i.rows, i.on_conflict);
     let ob = table_obj(sp, o);
     let decl = &o.decl;
@@ -1191,11 +1323,7 @@ async fn insert_table(tx: &Transaction<'_>, sp: &Space, i: &RInsertTable) -> R {
     Ok(Outcome::Done(Value::Array(out)))
 }
 
-pub async fn sweep(
-    tx: &Transaction<'_>,
-    sp: &Space,
-    batch: i64,
-) -> std::result::Result<Swept, Attempt> {
+pub async fn sweep(tx: &Client, sp: &Space, batch: i64) -> std::result::Result<Swept, Attempt> {
     let mut out = Swept::default();
     let mut work: Vec<(bool, String, String, Option<i64>)> = vec![];
     let pick = |t: &str, cond: &str, id: &str| {
@@ -1287,7 +1415,7 @@ pub async fn sweep(
 }
 
 pub async fn rehydrate_claims(
-    tx: &Transaction<'_>,
+    tx: &Client,
     sp: &Space,
     r: &fireweed_dsl::check::Resolved,
     resp: &mut fireweed_dsl::Response,

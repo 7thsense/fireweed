@@ -2926,7 +2926,10 @@ pub fn decode_action_response(
                             "revision": revision,
                         }));
                     }
-                    StatementResult::Claim(_) | StatementResult::LeaseItems(_) => {
+                    StatementResult::Claim(_)
+                    | StatementResult::LeaseItems(_)
+                    | StatementResult::Lock(_)
+                    | StatementResult::ListItems(_) => {
                         let raw = response
                             .results
                             .get(stmt_idx)

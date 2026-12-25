@@ -254,7 +254,7 @@ ones' effects. The response carries one result per statement.
 | `"name"` (first operand of a comparison) | A column of the target object. |
 | literal (second operand) | A value of the other operand's type. |
 | `{field: name}` | A column, in any operand position. |
-| `{param: name}` | A program parameter, or an item's own value in `settle` and `renew` (§Items of `settle` and `renew`). |
+| `{param: name}` | A program parameter, or an item's own value in `settle` and `renew` (§Items of `settle` and `renew`) and in the lists of a scope (§Statements of a scope). |
 | `{value: v}` | Explicit literal, used where a bare object would parse as an operand (e.g., a `json` value `{param: 1}`). |
 | `{now: {}}` or `{now: "-5m"}` | The request time, optionally shifted by a signed duration. |
 | `{path: /a/b, type: text}` | Value inside a queue item's JSON `body`, read as `type`. |
@@ -864,6 +864,118 @@ resume: {queue: <queue>}
 
 Pauses or resumes claims on the named queue. Result: `{}`.
 
+### Statements of a scope
+
+Five statements run only in a scope (§Scopes); in any other program they are
+`invalid`. `lock` takes due items without storing anything. The others each
+write a whole list in one statement: `mark`, `defer` and `finish` what a `lock`
+took, `finish` and `change` any row by its key.
+
+#### `lock`
+
+```yaml
+lock:
+  from: <queue>
+  limit: 50                # 1 to 1,000
+  where: <pred>            # as in claim
+  eligible_at: <timestamp> # as in claim
+```
+
+Takes the items that a `claim` would take, in the same order, and skips what
+other transactions hold. It stores no lease, no attempt and no version: a scope
+that ends without a write to an item leaves it as it was, and the item is due
+again as soon as the scope has ended, also when its process has died. Until
+then nobody else gets it. A second `lock` in the same scope returns further
+items, never one that the scope has taken already. A program has at most one
+`lock` per queue.
+
+Result: `[{id, handle, key, attempts, priority, version, body, …}]` with every
+declared field, in claim order. A queue with a declared field named `handle`
+can't be locked. A `handle` is valid in the scope that gave it out and
+nowhere else. Any other scope refuses it with `not_in_scope`, and that ends the
+scope like every error.
+
+#### Lists
+
+```yaml
+items:
+  - {handle: "…", params: {attempt: 3}}            # an item that a lock took
+  - {key: "r1-send-1", params: {attempt: 3}}       # a queue item by its key
+  - {key: {run: "r1", chunk: 3}, params: {n: 7}}   # a table row by its key
+where: {eq: [attempt, {param: attempt}]}
+set: {attempt: {param: attempt}}
+body: [{set: /note, value: "held back"}]
+```
+
+- A list has 1 to 1,000 `items`, all by handle or all by key, none of them
+  twice. Keys are compared as values of their declared types, so `1` and `1.0`
+  name the same row under a `float` key. The number of statements that reach the database does not depend on
+  the number of items.
+- **Per-item values** work as in §Items of `settle` and `renew`, and `{param}`
+  reads them in `where` too.
+- **`where`** is a condition on the row itself, so it takes no `exists`. It
+  needs no indexed column.
+- **An item that does not fit** is left as it is, and the others are written.
+  An item fits if its row exists, its `where` holds, no merge rule of the table
+  is broken, and no assigned `due_at` or `priority` is null. `mark`, `defer`
+  and `finish` also need an item that is neither complete nor failed. A value
+  that cannot be computed at all, such as text in the `body` read as an `int`
+  on PostgreSQL, is an error and ends the scope.
+- **Locks.** Every list locks its rows in the order of their ids, whatever
+  the order of its items, so two lists cannot block each other. A list
+  locks every row it names, also one that turns out not to fit. It waits for a
+  row that another transaction holds, up to the scope's `lock_wait`, and then
+  judges the row as that transaction left it. Rows of several lists are
+  locked list by list. Scopes that write the same rows with several lists
+  should lock something of their own first, or take the lists in the same
+  order.
+- **Result:** one entry per item, in the order given:
+  `{changed: true, id, version}` or `{changed: false}`.
+- None of the four touches `attempts`.
+
+#### `mark`
+
+```yaml
+mark: {queue: <queue>, items: [{handle, params?}, …], lease: 30s, worker: w1, where?, set?, body?}
+```
+
+Leases the items: `leased`, a fresh `token`, `lease_owner = worker` and
+`due_at = now + lease`. The entry of a marked item also has its `token`, so
+that `renew` and `settle` can follow once the scope has committed. Only a
+`claim` counts an attempt. An item whose lease ended without a result is
+therefore due again and never runs out of attempts through marks.
+
+#### `defer`
+
+```yaml
+defer: {queue: <queue>, items: [{handle, params?}, …], due: {param: at}, where?, set?, body?}
+```
+
+Makes the items `pending` without a lease, each due at `due`: a time, a param,
+`now` with an offset, or a column.
+
+#### `finish`
+
+```yaml
+finish: {queue: <queue>, items: [{handle or key, params?}, …], outcome: complete, where?, set?, body?}
+```
+
+Settles the items as `complete` or `fail`. `outcome` can be a param, so one
+list can hold both. By key it needs neither a handle nor a lease, and it also
+settles an item that somebody else has leased: use `where` to say which items
+you mean, for example those of your own attempt.
+
+#### `change`
+
+```yaml
+change: {target: <queue or table>, items: [{key, params?}, …], where?, set?, body?, patches?, leased: skip}
+```
+
+Updates rows by key, with the assignments, `patches` and `leased` policy of
+[`update`](#update). Under `leased: skip` an item with a running lease does not
+fit. A finished item can be changed, and its `state` set. A key field can't be
+set, and the rows of a sequenced table have no key.
+
 ## Transactions and request ids
 
 A program runs as one atomic transaction:
@@ -955,6 +1067,9 @@ committed (§Transactions and request ids):
 | `not_owner` | Recheck placement | This executor does not hold the space or was fenced by a newer owner (local/sharded executors, ADR-027 §10). A `durable` write can fail this way after committing locally, so its outcome is unknown. |
 | `retry_later` | Yes (after `after_ms`) | Backpressure: log shipping is behind. |
 | `unavailable` | Yes, as §Transactions and request ids describes | Storage or transport failure. The outcome of a write is unknown. |
+| `busy` | Yes | In a scope: another transaction held a lock, or the space, for longer than the caller's limit (§Scopes). |
+| `not_in_scope` | No | A scope refuses this program or statement (§Scopes). |
+| `scope_ended` | No | The scope had ended before this call (§Scopes). |
 
 ### Batches
 
@@ -977,6 +1092,92 @@ Executors amortize space/schema lookup once per batch and commit once. The
 batch waits for WAL flush unless every writing program is `fire_and_forget`,
 and waits for S3 shipping only when at least one program asks for `durable`,
 by name or as a write's default.
+
+### Scopes
+
+A scope is one transaction in one space that the caller opens, fills with as
+many programs as it needs, and commits once. On PostgreSQL the host can write
+its own tables in the same transaction. A caller asks `scope_support()` first:
+
+| `ScopeSupport` | Executor | A scope takes |
+|---|---|---|
+| `HostSql` | PostgreSQL | programs and the host's own SQL |
+| `Programs` | Turso | programs |
+| `None` | an executor that does not implement scopes | nothing: `open_scope` answers `invalid` |
+
+```rust
+let options = ScopeOptions::new(number, issued_at, digest);
+match executor.open_scope(tenant, space, &options).await? {
+    Opened::Stored { answer, .. } => { /* done before: use the answer */ }
+    Opened::Fresh(mut scope) => {
+        let r = scope.execute(&program).await?;
+        if let Some(mut sql) = fireweed::scope_sql(&mut *scope) {
+            sql.execute_typed("UPDATE …", &[…]).await?;
+        }
+        scope.commit(answer).await?;
+    }
+}
+```
+
+- **All or nothing.** The first error and the first rejected program end the
+  scope, and nothing of it is stored, the rejection included. Later calls
+  answer `scope_ended`. There is no savepoint per program. `rollback()`,
+  dropping the scope and dropping an `execute` or a statement of the host part
+  way end it too. A `commit` that is dropped part way may still be stored (see
+  the lost answer below). Fireweed does not repeat a scope by itself: after `contention` or `busy` the caller opens
+  it again.
+- **Programs** need no `request_id`, whatever they write. A program that
+  carries a `request_id` or a `durability` is refused with `not_in_scope`,
+  because both belong to the scope. So is a `page`: it needs one snapshot for
+  the whole transaction, and a scope has none. Each program reads the clock
+  once, when it starts (§Time). A program sees what the scope wrote before it.
+  Its response has no `durability`; `commit` returns the level reached.
+- **Claim and write in one commit.** `lock`, `mark`, `defer`, `finish` and
+  `change` (§Statements of a scope) handle any number of items in one scope
+  with a number of statements that does not grow with them. On PostgreSQL two
+  scopes that are open at the same time never hold the same item.
+- **Isolation.** On PostgreSQL a scope runs in read committed, whatever the
+  connection's default is. A caller can take a lock in one statement and see
+  in the next what the holder of the lock committed.
+- **Table revisions** move once per scope, at the commit, by one for each
+  table that a program wrote (§`page`).
+- **Options.** `ScopeOptions::limits` holds three limits, each from 1 ms to 24
+  hours: `lock_wait` (2 s), `statement` (5 s) and `idle` (5 s), the time between
+  two calls. A lock that is not free in time gives `busy`. A statement that
+  takes too long and a scope that was idle for too long give `unavailable`.
+  `ScopeOptions::durability` is the durability of the commit, `durable` unless
+  set.
+- **The number.** The caller opens a scope with a `request_id`, its
+  `issued_at` and a `digest` of what the scope is going to do (1 to 1,024
+  bytes). One request record covers the scope, and at the commit the caller
+  gives the answer stored with it (JSON, up to 8 MiB). Scopes and programs of
+  a space share one set of numbers: a number of the other kind fails with
+  `request_id_conflict`. Age and retention are as in §Transactions and request
+  ids, so a caller that keeps trying has until `request_retention` is over.
+- **A lost answer to the commit.** After `unavailable` or `not_owner` from
+  `commit`, and after a `commit` that the caller dropped part way (a timeout, a
+  cancelled task), nobody can tell by looking whether it was stored: the first
+  transaction may still be committing. Open the scope again with the same
+  options. It waits for the first one, up to `lock_wait`. If that one was
+  stored, the answer is `Opened::Stored` with the stored answer. If it was not,
+  the scope is fresh and does the work now. The same number with another digest
+  fails with `request_id_conflict`. An error from a program or from the host's
+  SQL, `unavailable` included, means that nothing of this scope is stored.
+- **The host's own SQL.** `fireweed::scope_sql(&mut *scope)` returns a
+  `ScopeSql` for a PostgreSQL scope and `None` for any other. It runs one
+  statement per call, with parameters. It refuses with `not_in_scope` what
+  begins, ends or divides a transaction (`COMMIT`, `END`, `ROLLBACK`, `ABORT`,
+  `BEGIN`, `START`, `SAVEPOINT`, `RELEASE`, `PREPARE TRANSACTION`), and `SET`,
+  `RESET`, `DISCARD`, `PREPARE` and `DEALLOCATE`, whose effect could outlive
+  it: the connection goes back to a pool. The host's statements run with the
+  time zone UTC and with `enable_seqscan` off, as Fireweed's own do. An error
+  ends the scope. One that another try cannot cure, such as a violated
+  constraint, is `invalid` with the SQLSTATE in front.
+- **One at a time on Turso.** A space has one writer, so a second scope waits
+  for the first one, up to its `lock_wait`, and then gets `busy`. Programs,
+  sweeps, `next_due`, `get_schema`, `release` and `close` wait for an open
+  scope without that limit. A scope that nobody uses frees the space after its
+  `idle` limit.
 
 ## Time
 
@@ -1073,13 +1274,16 @@ never extend the wait.
 |-------|-------|
 | Statements per program | 64 |
 | Rows per `insert`; items per `settle` or `renew` | 1,000 |
-| Items per `claim` | 1,000 |
+| Items per `claim` or `lock`; items per list in a scope | 1,000 |
 | `update` and `delete` limit | 10,000 |
 | `select` limit | 10,000 |
 | Values per `in` predicate | 1,000 |
 | Program size (canonical JSON) | 8 MiB |
 | Programs per `execute_batch` | 64 |
-| Statement timeout | 5 s |
+| Statement timeout | 5 s; in a scope its `statement` limit |
+| Programs per scope | none |
+| Digest of a scope | 1,024 bytes |
+| Answer of a scope | 8 MiB |
 
 ## Rust interface (`fireweed-dsl`)
 
@@ -1102,6 +1306,15 @@ pub trait Executor: Send + Sync {
         value: &'a Value, batch: u32) -> BoxFuture<'a, Result<Retired>>;
     fn next_due<'a>(&'a self, queues: &'a [QueueAddress])
         -> BoxFuture<'a, Result<Vec<Result<Option<String>>>>>;
+    fn scope_support(&self) -> ScopeSupport;                 // default: None
+    fn open_scope<'a>(&'a self, tenant: &'a str, space: &'a str,
+        options: &'a ScopeOptions) -> BoxFuture<'a, Result<Opened>>;
+}
+
+pub trait Scope: Any + Send {
+    fn execute<'a>(&'a mut self, program: &'a Program) -> BoxFuture<'a, Result<Response>>;
+    fn commit(self: Box<Self>, answer: Value) -> BoxFuture<'static, Result<Durability>>;
+    fn rollback(self: Box<Self>) -> BoxFuture<'static, Result<()>>;
 }
 ```
 
@@ -1243,12 +1456,13 @@ scope of the failed statement.
 from the table in §Response and errors, such as `space_limit_reached`; the
 `Display` text is for people and may change. The backend-neutral classifiers
 are:
-- `is_retryable()` — `contention`, `retry_later`, `unavailable`: resending may
-  succeed. After `unavailable`, the first send may have committed
+- `is_retryable()` — `contention`, `retry_later`, `unavailable`, `busy`:
+  resending may succeed. After `unavailable`, the first send may have committed
   (§Transactions and request ids)
 - `is_rate_limited()` — `retry_later` (wait `after_ms`)
 - `is_busy()` / `is_superseded()` — `not_owner` (stop serving the space and
-  recheck placement)
+  recheck placement). False for the error `busy`: the space is served here, and
+  trying again is enough
 
 ### Typed results (`Response::statement_result`)
 
@@ -1264,6 +1478,8 @@ durability remain on `Response`.
 |-----------|---------------------------|
 | `insert` | `Insert(Vec<InsertItem>)` — `id`, optional `key`, `InsertStatus` (`Inserted`, `Exists`, `Updated`) |
 | `claim` | `Claim(Vec<ClaimItem>)` — `id`, `token` and `Option<ClaimSnapshot>` (the item's other fields); the snapshot is `None` only when a replayed claim's item no longer exists. `Response::replayed` tells a replay from a fresh grant |
+| `lock` | `Lock(Vec<LockedItem>)` — `id`, `handle` and `ClaimSnapshot` |
+| `mark`, `defer`, `finish`, `change` | `ListItems(Vec<ListItemResult>)` — `changed`, and the `id`, `version` and (from `mark`) `token` of an item that was changed |
 | `settle`, `renew` | `LeaseItems(Vec<LeaseItemResult>)` — `id`, `LeaseStatus` (`Applied` — wire `ok` — or `Stale`), and the new `version` of an item `renew` applied to |
 | `update`, `delete`, `assert` | `Affected { matched, met, more, last, last_key }` |
 | `select`, `read` | `Rows(Vec<BTreeMap<String, Value>>)` |

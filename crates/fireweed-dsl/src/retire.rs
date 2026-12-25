@@ -63,7 +63,7 @@ pub fn plan(s: &Schema, kind: &str, value: &Value, batch: u32) -> Result<Vec<RSt
         out.push(delete(t, mine.clone()));
     }
     out.iter()
-        .map(|st| check::statement(s, st, &Default::default()))
+        .map(|st| check::statement(s, st, &Default::default(), None))
         .collect()
 }
 
