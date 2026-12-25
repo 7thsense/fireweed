@@ -1120,7 +1120,7 @@ async fn retire_with_clock(
         };
         match tx.commit().await {
             Ok(()) => return Ok(progress.retired),
-            Err(e) if retryable(&e) => continue,
+            Err(e) if retryable(&e) || lock_timeout(&e) => continue,
             Err(e) => return Err(db(e)),
         }
     }
