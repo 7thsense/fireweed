@@ -156,9 +156,54 @@ struct OpenSpace {
     #[cfg(feature = "probe")]
     last_sync: Option<bool>,
     lock: Option<File>,
+    created: bool,
+}
+
+/// What the holder of a directory wrote into its lock file: whether it holds a space.
+/// Other engines read it while the lock keeps them from opening the database.
+const HOLDS_SPACE: &[u8] = b"space";
+const HOLDS_NONE: &[u8] = b"none";
+
+fn mark(mut lock: &File, as_: &[u8]) -> std::io::Result<()> {
+    use std::io::{Seek, Write};
+    lock.set_len(0)?;
+    lock.rewind()?;
+    lock.write_all(as_)
+}
+
+/// `None` when the lock file does not say.
+fn marked(dir: &Path) -> Result<Option<bool>> {
+    match std::fs::read(dir.join("space.lock")) {
+        Ok(m) if m == HOLDS_SPACE => Ok(Some(true)),
+        Ok(m) if m == HOLDS_NONE => Ok(Some(false)),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_at(dir, e)),
+    }
+}
+
+fn io_at(path: &Path, e: std::io::Error) -> Error {
+    Error::Unavailable(format!("{}: {e}", path.display()))
 }
 
 impl OpenSpace {
+    /// Records whether the database holds a space; a failure leaves the file unmarked.
+    fn mark_created(&mut self) {
+        if self.created {
+            return;
+        }
+        let (Some(db), Some(lock)) = (self.db.as_mut(), self.lock.as_ref()) else {
+            return;
+        };
+        if let Ok(created) = stores_schema(db) {
+            let as_ = if created { HOLDS_SPACE } else { HOLDS_NONE };
+            if mark(lock, as_).is_err() {
+                let _ = lock.set_len(0);
+            }
+            self.created = created;
+        }
+    }
+
     fn db(&mut self) -> &mut Db {
         self.db.as_mut().expect("the space's database is open")
     }
@@ -441,8 +486,12 @@ impl Session {
             Err(std::fs::TryLockError::WouldBlock) => return Err(DataPlaneError::SpaceBusy.into()),
             Err(std::fs::TryLockError::Error(e)) => return Err(io(e)),
         }
+        let created = marked(dir)? == Some(true);
+        if !created {
+            mark(&lock_file, b"").map_err(io)?;
+        }
         let (db, shipper) = self.open_db(key, db_path, epoch)?;
-        Ok(OpenSpace {
+        let mut sp = OpenSpace {
             db: Some(db),
             floor: i64::MIN,
             shipper,
@@ -453,7 +502,10 @@ impl Session {
             #[cfg(feature = "probe")]
             last_sync: None,
             lock: Some(lock_file),
-        })
+            created,
+        };
+        sp.mark_created();
+        Ok(sp)
     }
 
     fn open_db(
@@ -663,6 +715,11 @@ impl Session {
                     sp.last_sync = Some(fsync);
                 }
                 if create {
+                    if !sp.created
+                        && let Some(lock) = &sp.lock
+                    {
+                        mark(lock, b"").map_err(io)?;
+                    }
                     sp.db().begin_ddl()?;
                 } else {
                     sp.db().begin()?;
@@ -683,9 +740,15 @@ impl Session {
                     Ok(x) => x,
                     Err(e) => {
                         sp.roll_back();
+                        if create {
+                            sp.mark_created();
+                        }
                         return Err(e);
                     }
                 };
+                if create {
+                    sp.mark_created();
+                }
                 let wait = if write {
                     Self::settle(sp, replay)?
                 } else if need_wait {
@@ -842,8 +905,11 @@ impl Session {
     /// thread. A space is a directory of the engine that holds a database with a
     /// stored schema; a directory that a failed creation left is skipped. A space
     /// that exists only in the shipped log is not named. The database of a space
-    /// this engine does not hold open is read and closed again; the space is not
-    /// acquired. A space that another process or a later owner holds is named.
+    /// this engine does not hold open is read and closed again, unless its lock file
+    /// already says that it holds a space; the space is not acquired. A space that another
+    /// process or a later owner holds is named, and a creation that failed there is not. A
+    /// directory that cannot be read, or whose holder does not say whether it holds a
+    /// space, fails the call with [`Error::Unavailable`]: the list is never short.
     pub fn blocking_list_spaces(&self) -> Result<Vec<SpaceAddress>> {
         let mut found = Vec::new();
         let tenants = match std::fs::read_dir(&self.shared.cfg.dir) {
@@ -856,16 +922,20 @@ impl Session {
             let Some(tenant_id) = tenant.file_name().to_str().and_then(ship::unhex) else {
                 continue;
             };
-            let Ok(spaces) = std::fs::read_dir(tenant.path()) else {
-                continue;
+            let spaces = match std::fs::read_dir(tenant.path()) {
+                Ok(rd) => rd,
+                Err(e) if is_no_directory(&e) => continue,
+                Err(e) => return Err(io_at(&tenant.path(), e)),
             };
             for space in spaces {
                 let space = space.map_err(io)?;
                 let Some(space_id) = space.file_name().to_str().and_then(ship::unhex) else {
                     continue;
                 };
-                if !space.path().join("space.db").exists() {
-                    continue;
+                match std::fs::metadata(space.path().join("space.db")) {
+                    Ok(_) => {}
+                    Err(e) if is_no_directory(&e) => continue,
+                    Err(e) => return Err(io_at(&space.path(), e)),
                 }
                 let key = SpaceKey::new(&tenant_id, &space_id);
                 if self.holds_schema(&key)? {
@@ -878,6 +948,20 @@ impl Session {
     }
 
     fn holds_schema(&self, key: &SpaceKey) -> Result<bool> {
+        for _ in 0..HOLDER_TRIES {
+            if let Some(found) = self.look_for_schema(key)? {
+                return Ok(found);
+            }
+            std::thread::sleep(HOLDER_WAIT);
+        }
+        Err(Error::Unavailable(format!(
+            "{}: another engine holds this directory and does not say whether it holds a space",
+            self.path(key).display()
+        )))
+    }
+
+    /// `None` while another engine holds the directory and has not marked it.
+    fn look_for_schema(&self, key: &SpaceKey) -> Result<Option<bool>> {
         if self.shared.abandoned.load(Ordering::Acquire) {
             return Err(Error::Unavailable("the engine was abandoned".into()));
         }
@@ -886,25 +970,28 @@ impl Session {
             drop(spaces);
             let mut sp = lock(&h);
             return match self.ready(key, &mut sp, false) {
-                Ok(()) => stores_schema(sp.db()),
-                Err(Error::NotOwner) => Ok(true),
+                Ok(()) => stores_schema(sp.db()).map(Some),
+                Err(Error::NotOwner) => Ok(Some(marked(&self.path(key))? != Some(false))),
                 Err(e) => Err(e),
             };
         }
         let dir = self.path(key);
+        if marked(&dir)? == Some(true) {
+            return Ok(Some(true));
+        }
         let lock_file = File::options()
             .create(true)
             .truncate(false)
             .write(true)
             .open(dir.join("space.lock"))
-            .map_err(io)?;
+            .map_err(|e| io_at(&dir, e))?;
         match lock_file.try_lock() {
             Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => return Ok(true),
+            Err(std::fs::TryLockError::WouldBlock) => return marked(&dir),
             Err(std::fs::TryLockError::Error(e)) => return Err(io(e)),
         }
         if dir.join("space.db.restoring").exists() {
-            return Ok(true);
+            return Ok(Some(true));
         }
         let mut db = Db::open(
             &dir.join("space.db"),
@@ -914,7 +1001,10 @@ impl Session {
         db.set_allow_truncate(self.shared.cfg.shipping.is_none());
         let seen = stores_schema(&mut db);
         let _ = catch_unwind(AssertUnwindSafe(|| drop(db)));
-        seen
+        if matches!(seen, Ok(true)) && mark(&lock_file, HOLDS_SPACE).is_err() {
+            let _ = lock_file.set_len(0);
+        }
+        seen.map(Some)
     }
 
     /// [`Executor::next_due`](fireweed_dsl::Executor::next_due), on the calling
@@ -1229,6 +1319,16 @@ fn shipped_truncate_checkpoint(
 fn if_not_exists(s: &str) -> String {
     s.replacen("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1)
         .replacen("CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ", 1)
+}
+
+const HOLDER_TRIES: u32 = 20;
+const HOLDER_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+fn is_no_directory(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
 }
 
 fn stores_schema(db: &mut Db) -> Result<bool> {
