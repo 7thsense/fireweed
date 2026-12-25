@@ -15,6 +15,10 @@ pub const DEFAULT_UPDATE_LIMIT: u32 = 1_000;
 pub const MAX_PROGRAM_BYTES: usize = 8 << 20;
 pub const MAX_BATCH: usize = 64;
 pub const MAX_SWEEP_BATCH: u32 = 10_000;
+pub const MAX_DIGEST_BYTES: usize = 1_024;
+
+const MIN_SCOPE_LIMIT: std::time::Duration = std::time::Duration::from_millis(1);
+const MAX_SCOPE_LIMIT: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 pub fn valid_name(n: &str) -> bool {
     let b = n.as_bytes();
@@ -652,10 +656,7 @@ pub fn request(p: &Program) -> Result<Request> {
         return invalid("request_id can't be empty");
     }
     let issued_at = issued_at(p)?;
-    let canonical = serde_json::to_vec(p).map_err(|e| Error::Invalid(e.to_string()))?;
-    if canonical.len() > MAX_PROGRAM_BYTES {
-        return invalid("program larger than 8 MiB");
-    }
+    let canonical = check_size(p)?;
     let fingerprint = p.request_id.is_some().then(|| {
         sha2::Sha256::digest(&canonical)
             .iter()
@@ -672,33 +673,102 @@ fn issued_at(p: &Program) -> Result<Option<i64>> {
     match &p.issued_at {
         None if p.request_id.is_some() => invalid("a request_id needs issued_at"),
         None => Ok(None),
-        Some(t) => match time::parse(t) {
-            Some(us) => Ok(Some(us)),
-            None => invalid(format!("issued_at {t:?} is not an RFC 3339 time")),
-        },
+        Some(t) => issued_time(t).map(Some),
     }
 }
 
-pub fn resolve(s: &Schema, p: &Program) -> Result<Resolved> {
+fn issued_time(t: &str) -> Result<i64> {
+    time::parse(t).ok_or_else(|| Error::Invalid(format!("issued_at {t:?} is not an RFC 3339 time")))
+}
+
+/// What an executor stores and compares for a scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopeRequest {
+    /// Never equal to the fingerprint of a program.
+    pub fingerprint: String,
+    pub issued_at: i64,
+}
+
+pub fn scope(o: &ScopeOptions) -> Result<ScopeRequest> {
+    if o.request_id.is_empty() {
+        return invalid("a scope needs a request_id");
+    }
+    if o.digest.is_empty() || o.digest.len() > MAX_DIGEST_BYTES {
+        return invalid("the digest of a scope has 1 to 1,024 bytes");
+    }
+    let l = &o.limits;
+    for (name, d) in [
+        ("lock_wait", l.lock_wait),
+        ("statement", l.statement),
+        ("idle", l.idle),
+    ] {
+        if !(MIN_SCOPE_LIMIT..=MAX_SCOPE_LIMIT).contains(&d) {
+            return invalid(format!("the limit {name} is between 1 ms and 24 hours"));
+        }
+    }
+    Ok(ScopeRequest {
+        fingerprint: format!("scope:{}", o.digest),
+        issued_at: issued_time(&o.issued_at)?,
+    })
+}
+
+/// The answer of a scope as JSON text.
+pub fn scope_answer(answer: &Value) -> Result<String> {
+    let text = answer.to_string();
+    if text.len() > MAX_PROGRAM_BYTES {
+        return invalid("the answer of a scope is larger than 8 MiB");
+    }
+    Ok(text)
+}
+
+/// Checks a program that runs in a scope (API-008 §Scopes).
+pub fn resolve_in_scope(s: &Schema, p: &Program) -> Result<Resolved> {
+    let refuse = |what: &str| Err(Error::NotInScope(what.into()));
+    if p.request_id.is_some() {
+        return refuse("a program's request_id; the scope has one for all of them");
+    }
+    if p.durability.is_some() {
+        return refuse("a program's durability; it is an option of the scope");
+    }
+    if p.statements
+        .iter()
+        .any(|st| matches!(st, Statement::Page(_)))
+    {
+        return refuse("a page; run it as a program of its own");
+    }
+    check_size(p)?;
+    resolve_statements(s, p)
+}
+
+fn check_size(p: &Program) -> Result<Vec<u8>> {
     let canonical = serde_json::to_vec(p).map_err(|e| Error::Invalid(e.to_string()))?;
     if canonical.len() > MAX_PROGRAM_BYTES {
         return invalid("program larger than 8 MiB");
     }
+    Ok(canonical)
+}
+
+pub fn resolve(s: &Schema, p: &Program) -> Result<Resolved> {
+    check_size(p)?;
     resolve_checked(s, p)
 }
 
 pub fn resolve_checked(s: &Schema, p: &Program) -> Result<Resolved> {
-    if p.statements.is_empty() || p.statements.len() > MAX_STATEMENTS {
-        return invalid("a program has 1 to 64 statements");
-    }
     if p.request_id.as_deref() == Some("") {
         return invalid("request_id can't be empty");
     }
-    let writes = p.statements.iter().any(Statement::writes);
     if p.request_id.is_none() && p.statements.iter().any(|st| !st.allows_no_request_id()) {
         return invalid("a program that writes needs a request_id");
     }
     issued_at(p)?;
+    resolve_statements(s, p)
+}
+
+fn resolve_statements(s: &Schema, p: &Program) -> Result<Resolved> {
+    if p.statements.is_empty() || p.statements.len() > MAX_STATEMENTS {
+        return invalid("a program has 1 to 64 statements");
+    }
+    let writes = p.statements.iter().any(Statement::writes);
     let mut statements = vec![];
     let mut sequenced = false;
     for (i, st) in p.statements.iter().enumerate() {

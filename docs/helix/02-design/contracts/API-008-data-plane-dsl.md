@@ -929,6 +929,9 @@ committed (§Transactions and request ids):
 | `not_owner` | Recheck placement | This executor does not hold the space or was fenced by a newer owner (local/sharded executors, ADR-027 §10). A `durable` write can fail this way after committing locally, so its outcome is unknown. |
 | `retry_later` | Yes (after `after_ms`) | Backpressure: log shipping is behind. |
 | `unavailable` | Yes, as §Transactions and request ids describes | Storage or transport failure. The outcome of a write is unknown. |
+| `busy` | Yes | In a scope: another transaction held a lock, or the space, for longer than the caller's limit (§Scopes). |
+| `not_in_scope` | No | A scope refuses this program or statement (§Scopes). |
+| `scope_ended` | No | The scope had ended before this call (§Scopes). |
 
 ### Batches
 
@@ -951,6 +954,86 @@ Executors amortize space/schema lookup once per batch and commit once. The
 batch waits for WAL flush unless every writing program is `fire_and_forget`,
 and waits for S3 shipping only when at least one program asks for `durable`,
 by name or as a write's default.
+
+### Scopes
+
+A scope is one transaction in one space that the caller opens, fills with as
+many programs as it needs, and commits once. On PostgreSQL the host can write
+its own tables in the same transaction. A caller asks `scope_support()` first:
+
+| `ScopeSupport` | Executor | A scope takes |
+|---|---|---|
+| `HostSql` | PostgreSQL | programs and the host's own SQL |
+| `Programs` | Turso | programs |
+| `None` | an executor that does not implement scopes | nothing: `open_scope` answers `invalid` |
+
+```rust
+let options = ScopeOptions::new(number, issued_at, digest);
+match executor.open_scope(tenant, space, &options).await? {
+    Opened::Stored { answer, .. } => { /* done before: use the answer */ }
+    Opened::Fresh(mut scope) => {
+        let r = scope.execute(&program).await?;
+        if let Some(mut sql) = fireweed::scope_sql(&mut *scope) {
+            sql.execute_typed("UPDATE …", &[…]).await?;
+        }
+        scope.commit(answer).await?;
+    }
+}
+```
+
+- **All or nothing.** The first error and the first rejected program end the
+  scope, and nothing of it is stored, the rejection included. Later calls
+  answer `scope_ended`. There is no savepoint per program. `rollback()`,
+  dropping the scope and dropping a call part way end it too. Fireweed does
+  not repeat a scope by itself: after `contention` or `busy` the caller opens
+  it again.
+- **Programs** need no `request_id`, whatever they write. A program that
+  carries a `request_id` or a `durability` is refused with `not_in_scope`,
+  because both belong to the scope. So is a `page`: it needs one snapshot for
+  the whole transaction, and a scope has none. Each program reads the clock
+  once, when it starts (§Time). A program sees what the scope wrote before it.
+  Its response has no `durability`; `commit` returns the level reached.
+- **Isolation.** On PostgreSQL a scope runs in read committed, whatever the
+  connection's default is. A caller can take a lock in one statement and see
+  in the next what the holder of the lock committed.
+- **Table revisions** move once per scope, at the commit, by one for each
+  table that a program wrote (§`page`).
+- **Options.** `ScopeOptions::limits` holds three limits, each from 1 ms to 24
+  hours: `lock_wait` (2 s), `statement` (5 s) and `idle` (5 s), the time between
+  two calls. A lock that is not free in time gives `busy`. A statement that
+  takes too long and a scope that was idle for too long give `unavailable`.
+  `ScopeOptions::durability` is the durability of the commit, `durable` unless
+  set.
+- **The number.** The caller opens a scope with a `request_id`, its
+  `issued_at` and a `digest` of what the scope is going to do (1 to 1,024
+  bytes). One request record covers the scope, and at the commit the caller
+  gives the answer stored with it (JSON, up to 8 MiB). Scopes and programs of
+  a space share one set of numbers: a number of the other kind fails with
+  `request_id_conflict`. Age and retention are as in §Transactions and request
+  ids, so a caller that keeps trying has until `request_retention` is over.
+- **A lost answer to the commit.** After `unavailable` or `not_owner` from
+  `commit` nobody can tell by looking whether it was stored: the first
+  transaction may still be committing. Open the scope again with the same
+  options. It waits for the first one, up to `lock_wait`. If that one was
+  stored, the answer is `Opened::Stored` with the stored answer. If it was not,
+  the scope is fresh and does the work now. The same number with another digest
+  fails with `request_id_conflict`. An error from a program or from the host's
+  SQL, `unavailable` included, means that nothing of this scope is stored.
+- **The host's own SQL.** `fireweed::scope_sql(&mut *scope)` returns a
+  `ScopeSql` for a PostgreSQL scope and `None` for any other. It runs one
+  statement per call, with parameters. It refuses with `not_in_scope` what
+  begins, ends or divides a transaction (`COMMIT`, `END`, `ROLLBACK`, `ABORT`,
+  `BEGIN`, `START`, `SAVEPOINT`, `RELEASE`, `PREPARE TRANSACTION`), and `SET`,
+  `RESET`, `DISCARD`, `PREPARE` and `DEALLOCATE`, whose effect could outlive
+  it: the connection goes back to a pool. The host's statements run with the
+  time zone UTC and with `enable_seqscan` off, as Fireweed's own do. An error
+  ends the scope. One that another try cannot cure, such as a violated
+  constraint, is `invalid` with the SQLSTATE in front.
+- **One at a time on Turso.** A space has one writer, so a second scope waits
+  for the first one, up to its `lock_wait`, and then gets `busy`. Programs,
+  sweeps, `next_due`, `get_schema`, `release` and `close` wait for an open
+  scope without that limit. A scope that nobody uses frees the space after its
+  `idle` limit.
 
 ## Time
 
@@ -1053,7 +1136,10 @@ never extend the wait.
 | Values per `in` predicate | 1,000 |
 | Program size (canonical JSON) | 8 MiB |
 | Programs per `execute_batch` | 64 |
-| Statement timeout | 5 s |
+| Statement timeout | 5 s; in a scope its `statement` limit |
+| Programs per scope | none |
+| Digest of a scope | 1,024 bytes |
+| Answer of a scope | 8 MiB |
 
 ## Rust interface (`fireweed-dsl`)
 
@@ -1074,6 +1160,15 @@ pub trait Executor: Send + Sync {
         -> BoxFuture<'a, Result<Swept>>;
     fn next_due<'a>(&'a self, queues: &'a [QueueAddress])
         -> BoxFuture<'a, Result<Vec<Result<Option<String>>>>>;
+    fn scope_support(&self) -> ScopeSupport;                 // default: None
+    fn open_scope<'a>(&'a self, tenant: &'a str, space: &'a str,
+        options: &'a ScopeOptions) -> BoxFuture<'a, Result<Opened>>;
+}
+
+pub trait Scope: Any + Send {
+    fn execute<'a>(&'a mut self, program: &'a Program) -> BoxFuture<'a, Result<Response>>;
+    fn commit(self: Box<Self>, answer: Value) -> BoxFuture<'static, Result<Durability>>;
+    fn rollback(self: Box<Self>) -> BoxFuture<'static, Result<()>>;
 }
 ```
 
@@ -1151,12 +1246,13 @@ scope of the failed statement.
 from the table in §Response and errors, such as `space_limit_reached`; the
 `Display` text is for people and may change. The backend-neutral classifiers
 are:
-- `is_retryable()` — `contention`, `retry_later`, `unavailable`: resending may
-  succeed. After `unavailable`, the first send may have committed
+- `is_retryable()` — `contention`, `retry_later`, `unavailable`, `busy`:
+  resending may succeed. After `unavailable`, the first send may have committed
   (§Transactions and request ids)
 - `is_rate_limited()` — `retry_later` (wait `after_ms`)
 - `is_busy()` / `is_superseded()` — `not_owner` (stop serving the space and
-  recheck placement)
+  recheck placement). False for the error `busy`: the space is served here, and
+  trying again is enough
 
 ### Typed results (`Response::statement_result`)
 

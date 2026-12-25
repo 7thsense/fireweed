@@ -11,7 +11,7 @@ use fireweed_dsl::{
 };
 use serde_json::{Value, json};
 use tokio_postgres::types::Type;
-use tokio_postgres::{Row, Transaction};
+use tokio_postgres::{Client, Row};
 
 use crate::ddl::{queue_table, table_table};
 use crate::lower::{NOW, Obj, Q, cast, merge_ok};
@@ -31,7 +31,7 @@ fn table_obj(sp: &Space, t: &TableObj) -> Obj {
     Obj::table(&sp.schema_name, t, "o")
 }
 
-async fn query(tx: &Transaction<'_>, q: &Q) -> std::result::Result<Vec<Row>, Attempt> {
+async fn query(tx: &Client, q: &Q) -> std::result::Result<Vec<Row>, Attempt> {
     Ok(rows(tx, q).await?)
 }
 
@@ -52,7 +52,7 @@ fn expect_sql(q: &mut Q, count: &str, e: &Option<Expect>) -> String {
     parts.join(" AND ")
 }
 
-pub async fn statement(tx: &Transaction<'_>, sp: &Space, st: &RStatement) -> R {
+pub async fn statement(tx: &Client, sp: &Space, st: &RStatement) -> R {
     match st {
         RStatement::InsertQueue(i) => insert_queue(tx, sp, i).await,
         RStatement::InsertTable(i) => insert_table(tx, sp, i).await,
@@ -196,7 +196,7 @@ pub async fn statement(tx: &Transaction<'_>, sp: &Space, st: &RStatement) -> R {
     }
 }
 
-async fn claim(tx: &Transaction<'_>, sp: &Space, c: &RClaim) -> R {
+async fn claim(tx: &Client, sp: &Space, c: &RClaim) -> R {
     let ob = queue_obj(sp, &c.queue);
     let mut q = Q::default();
     let (elig, bound) = match &c.eligible_at {
@@ -284,7 +284,7 @@ fn timestamp_item_params(set: &[(Column, Expr)], body: &[RPatch]) -> BTreeSet<St
 }
 
 async fn lease_update(
-    tx: &Transaction<'_>,
+    tx: &Client,
     ob: &Obj,
     mut q: Q,
     sets: Vec<String>,
@@ -431,7 +431,7 @@ fn step_order_sql(ob: &Obj, step_by: StepOrder) -> (String, String, String, Stri
     (key_cols, order_m, order_take, last_id_sql, last_key_sql)
 }
 
-async fn update(tx: &Transaction<'_>, sp: &Space, u: &RUpdate) -> R {
+async fn update(tx: &Client, sp: &Space, u: &RUpdate) -> R {
     let RUpdate {
         obj: o,
         sel,
@@ -590,7 +590,7 @@ fn item_json(queue: &QueueObj, ob: &Obj) -> String {
     ob.json_of(&cols)
 }
 
-async fn select(tx: &Transaction<'_>, sp: &Space, s: &RSelect) -> R {
+async fn select(tx: &Client, sp: &Space, s: &RSelect) -> R {
     let ob = obj(sp, &s.obj);
     if let Some(k) = &s.seek {
         return seek_select(tx, sp, &ob, s, k).await;
@@ -676,7 +676,7 @@ async fn select(tx: &Transaction<'_>, sp: &Space, s: &RSelect) -> R {
 }
 
 pub(crate) async fn bump_revision(
-    tx: &Transaction<'_>,
+    tx: &Client,
     schema_name: &str,
     objects: &std::collections::BTreeSet<String>,
 ) -> std::result::Result<(), Attempt> {
@@ -695,7 +695,7 @@ pub(crate) async fn bump_revision(
     Ok(())
 }
 
-async fn seek_select(tx: &Transaction<'_>, sp: &Space, ob: &Obj, s: &RSelect, k: &RSeek) -> R {
+async fn seek_select(tx: &Client, sp: &Space, ob: &Obj, s: &RSelect, k: &RSeek) -> R {
     let Output::Fields(fields) = &s.output else {
         unreachable!("checked")
     };
@@ -785,7 +785,7 @@ fn record_value(e: &str, t: FieldType) -> String {
     }
 }
 
-async fn insert_queue(tx: &Transaction<'_>, sp: &Space, i: &RInsertQueue) -> R {
+async fn insert_queue(tx: &Client, sp: &Space, i: &RInsertQueue) -> R {
     let (o, rows, on_conflict) = (&i.queue, &i.rows, i.on_conflict);
     let ob = queue_obj(sp, o);
     let decl = &o.decl;
@@ -895,7 +895,7 @@ async fn insert_queue(tx: &Transaction<'_>, sp: &Space, i: &RInsertQueue) -> R {
 }
 
 async fn refetch_ids(
-    tx: &Transaction<'_>,
+    tx: &Client,
     table: &str,
     out: &mut [Value],
     recs: &Value,
@@ -924,7 +924,7 @@ async fn refetch_ids(
     Ok(())
 }
 
-async fn insert_table(tx: &Transaction<'_>, sp: &Space, i: &RInsertTable) -> R {
+async fn insert_table(tx: &Client, sp: &Space, i: &RInsertTable) -> R {
     let (o, rows, on_conflict) = (&i.table, &i.rows, i.on_conflict);
     let ob = table_obj(sp, o);
     let decl = &o.decl;
@@ -1139,11 +1139,7 @@ async fn insert_table(tx: &Transaction<'_>, sp: &Space, i: &RInsertTable) -> R {
     Ok(Outcome::Done(Value::Array(out)))
 }
 
-pub async fn sweep(
-    tx: &Transaction<'_>,
-    sp: &Space,
-    batch: i64,
-) -> std::result::Result<Swept, Attempt> {
+pub async fn sweep(tx: &Client, sp: &Space, batch: i64) -> std::result::Result<Swept, Attempt> {
     let mut out = Swept::default();
     let mut work: Vec<(bool, String, String, Option<i64>)> = vec![];
     let pick = |t: &str, cond: &str, id: &str| {
@@ -1235,7 +1231,7 @@ pub async fn sweep(
 }
 
 pub async fn rehydrate_claims(
-    tx: &Transaction<'_>,
+    tx: &Client,
     sp: &Space,
     r: &fireweed_dsl::check::Resolved,
     resp: &mut fireweed_dsl::Response,

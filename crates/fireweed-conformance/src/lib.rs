@@ -20,6 +20,7 @@ pub use fireweed_dsl::Swept;
 pub mod accept;
 pub mod cases;
 pub mod interface;
+pub mod scope;
 pub mod site;
 
 /// An executor under test: makes connections.
