@@ -1653,7 +1653,6 @@ impl Run<'_> {
         let mut out = Swept::default();
         let schema = self.schema;
         for (name, decl) in &schema.queues {
-            let mut moved = false;
             let o = DslObj::Queue(QueueObj {
                 name: name.clone(),
                 decl: decl.clone(),
@@ -1686,7 +1685,6 @@ impl Run<'_> {
                     &[Val::I(version), ids_json(&ids)],
                 )?;
                 out.expired_leases += ids.len() as u64;
-                moved = true;
             }
             let bound = self.now - decl.retention.0.saturating_mul(1000);
             let ids: Vec<i64> = self
@@ -1702,11 +1700,7 @@ impl Run<'_> {
                 .map(|r| r[0].int())
                 .collect::<std::result::Result<_, _>>()?;
             let gone = self.delete_rows(&ob, &ids)?;
-            moved |= gone > 0;
             out.deleted += gone;
-            if moved {
-                self.bump_revision([name])?;
-            }
         }
         for (name, decl) in &schema.tables {
             if decl.expire_after_write.is_none() {

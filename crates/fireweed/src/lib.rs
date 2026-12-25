@@ -254,6 +254,8 @@ pub struct PostgresRevisionUpgrade {
     pub spaces: u64,
     /// Per-object revision counters that were missing and got created.
     pub created: u64,
+    /// Counters of queues that were removed: a queue has none.
+    pub removed: u64,
 }
 
 /// Gives every existing PostgreSQL space the per-object revision counters a `page` reads, and
@@ -287,6 +289,7 @@ pub async fn upgrade_postgres_revision(
     Ok(PostgresRevisionUpgrade {
         spaces: done.spaces,
         created: done.created,
+        removed: done.removed,
     })
 }
 

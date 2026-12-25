@@ -243,6 +243,8 @@ pub struct RevisionUpgrade {
     pub spaces: u64,
     /// Counters that were missing and got created: at 0, or, for a space-wide counter carried from before, at its old value.
     pub created: u64,
+    /// Counters of queues that were removed: a queue has none.
+    pub removed: u64,
 }
 
 /// Gives every existing space the per-object revision counters a `page` reads, and the runtime roles the access they need.
@@ -337,6 +339,16 @@ pub async fn upgrade_revision(c: &mut Client, runtime_roles: &[&str]) -> Result<
                 Some(sql) => tx.execute(sql.as_str(), &[]).await.map_err(db)?,
                 None => 0,
             };
+        if !stored.queues.is_empty() {
+            let queues: Vec<&String> = stored.queues.keys().collect();
+            out.removed += tx
+                .execute(
+                    format!("DELETE FROM \"{schema}\".fw_revision WHERE obj = ANY($1)").as_str(),
+                    &[&queues],
+                )
+                .await
+                .map_err(db)?;
+        }
         if !grantees.is_empty() {
             tx.batch_execute(&format!(
                 "GRANT SELECT, UPDATE ON \"{schema}\".fw_revision TO {grantees}"
