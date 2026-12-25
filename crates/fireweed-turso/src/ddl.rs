@@ -27,8 +27,9 @@ pub fn field_index(object_table: &str, field: &str) -> String {
     format!("{object_table}_f_{field}")
 }
 
+/// The dots keep the name apart from every other index: no table or field name holds one.
 pub fn field_key_index(object_table: &str, field: &str) -> String {
-    format!("{object_table}_fk_{field}")
+    format!("{object_table}.fk.{field}")
 }
 
 pub fn claim_index(queue: &str) -> String {
