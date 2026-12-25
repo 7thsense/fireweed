@@ -362,10 +362,7 @@ pub(crate) fn field_key_indexes(table: &str, d: &TableDecl) -> String {
         let cols: Vec<String> = std::iter::once(format!("\"f_{f}\""))
             .chain(tail.iter().map(|c| format!("\"{c}\"")))
             .collect();
-        sql.push_str(&format!(
-            "CREATE INDEX ON {table} ({});\n",
-            cols.join(", ")
-        ));
+        sql.push_str(&format!("CREATE INDEX ON {table} ({});\n", cols.join(", ")));
     }
     sql
 }

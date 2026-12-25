@@ -2125,9 +2125,7 @@ fn resolve_select_after(
     }
     let range_page = seek.as_ref().is_some_and(|k| {
         let lead = &k.cols[0];
-        !lead.system
-            && c.indexed(lead)
-            && filter.as_ref().is_some_and(|p| range_only(p, lead))
+        !lead.system && c.indexed(lead) && filter.as_ref().is_some_and(|p| range_only(p, lead))
     });
     let seek = seek.map(|mut k| {
         if range_page {

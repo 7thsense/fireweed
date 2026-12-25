@@ -111,8 +111,15 @@ impl Executor for PgExecutor {
         Box::pin(async move {
             check::space_ids(tenant, space)?;
             let mut c = self.take().await?;
-            let r = crate::apply_schema_limited(&mut c, tenant, space, schema, expected, self.max_spaces)
-                .await;
+            let r = crate::apply_schema_limited(
+                &mut c,
+                tenant,
+                space,
+                schema,
+                expected,
+                self.max_spaces,
+            )
+            .await;
             self.give(c);
             r
         })

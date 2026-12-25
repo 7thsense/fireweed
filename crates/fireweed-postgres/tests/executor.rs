@@ -2653,3 +2653,65 @@ async fn a_database_takes_512_spaces_and_refuses_more_even_when_created_at_once(
     drop((c, racers));
     drop_own_db(&pg.url, &name).await;
 }
+
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn a_lowered_space_limit_refuses_the_next_space_and_keeps_the_rest_working() {
+    use fireweed_dsl::{Error, Executor};
+    let pg = Pg::require();
+    let (name, cfg) = own_db(&pg.url, "space_limit_three").await;
+    let exec = fireweed_postgres::PgExecutor::new(cfg).max_spaces(3);
+    assert_eq!(exec.list_spaces().await, Ok(vec![]));
+
+    let v1: Schema =
+        from_yaml("version: 1\ntables:\n  notes: {key: [name], fields: {name: {type: text}}}\n")
+            .unwrap();
+    for sp in ["a b", "c/d", "größe"] {
+        exec.apply_schema("t", sp, &v1, None).await.unwrap();
+    }
+    let refused = exec.apply_schema("t", "fourth", &v1, None).await;
+    assert_eq!(refused, Err(Error::SpaceLimitReached { limit: 3 }));
+    assert_eq!(refused.unwrap_err().code(), "space_limit_reached");
+    let listed: Vec<String> = exec
+        .list_spaces()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|a| a.space)
+        .collect();
+    assert_eq!(listed, ["a b", "c/d", "größe"]);
+    assert_eq!(exec.get_schema("t", "fourth").await, Ok(None));
+
+    let v2: Schema = from_yaml(
+        "version: 2\ntables:\n  notes: {key: [name], fields: {name: {type: text}, note: {type: text}}}\n",
+    )
+    .unwrap();
+    for sp in ["a b", "c/d", "größe"] {
+        assert!(exec.apply_schema("t", sp, &v1, None).await.is_ok());
+        assert!(
+            exec.apply_schema("t", sp, &v2, Some(1))
+                .await
+                .unwrap()
+                .changed
+        );
+        let now: String = {
+            let (c, conn) = tokio_postgres::connect(&pg.url, NoTls).await.unwrap();
+            tokio::spawn(conn);
+            c.query_one("SELECT to_json(now()) #>> '{}'", &[])
+                .await
+                .unwrap()
+                .get(0)
+        };
+        let p: Program = from_yaml(&format!(
+            "request_id: w-{}\nissued_at: \"{now}\"\nstatements:\n  - insert: {{into: notes, rows: [{{name: a, note: b}}]}}\n",
+            sp.len()
+        ))
+        .unwrap();
+        assert_eq!(
+            exec.execute("t", sp, &p).await.unwrap().status,
+            Status::Committed
+        );
+    }
+    drop(exec);
+    drop_own_db(&pg.url, &name).await;
+}
