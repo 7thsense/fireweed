@@ -168,6 +168,8 @@ async fn an_older_catalog_is_refused_until_the_upgrade_call_installs_the_new_one
 
     outdated(run(&mut c, READ).await);
     let needed = outdated(run(&mut c, &set).await);
+    let future = "request_id: r3\nissued_at: \"2999-01-01T00:00:00Z\"\nstatements:\n  - update: {target: work, keys: [a], body: [{set: /items/0, value: late}]}\n";
+    outdated(run(&mut c, future).await);
     let batch: Vec<Program> = [READ, &set].map(|p| from_yaml(p).unwrap()).into();
     outdated(execute_batch(&mut c, "t", "s", &batch).await);
 
@@ -179,6 +181,8 @@ async fn an_older_catalog_is_refused_until_the_upgrade_call_installs_the_new_one
         json!([{"body": {"items": ["alpha", "beta"]}}])
     );
 
+    let late = run(&mut c, future).await;
+    assert!(matches!(late, Err(Error::Invalid(_))), "{late:?}");
     let r = run(&mut c, &set).await.unwrap();
     assert!(r.status == Status::Committed && !r.replayed, "{r:?}");
     assert_eq!(items(&mut c).await, json!(["alpha", "beta", "gamma"]));

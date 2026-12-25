@@ -841,9 +841,11 @@ async fn program(
         let fp = request.fingerprint.clone().unwrap_or_default();
         let issued = request.issued_at.map(fireweed_dsl::time::format);
         let open = format!(
-            "SELECT space_id, schema_doc, fingerprint, response, fresh, expired, {} \
-             FROM fireweed.open_space($1, $2, $3, $4, $5::timestamptz)",
-            ddl::INSTALLED_REVISION
+            "SELECT o.space_id, o.schema_doc, o.fingerprint, o.response, o.fresh, o.expired, c.installed \
+             FROM (SELECT {} AS installed OFFSET 0) c, \
+             LATERAL fireweed.open_space($1, $2, CASE WHEN c.installed >= {} THEN $3 END, $4, $5::timestamptz) o",
+            ddl::INSTALLED_REVISION,
+            ddl::CATALOG_REVISION
         );
         let open_params: [(&(dyn ToSql + Sync), Type); 5] = [
             (&tenant, Type::TEXT),
