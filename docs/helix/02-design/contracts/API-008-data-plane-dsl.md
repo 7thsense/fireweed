@@ -1082,7 +1082,7 @@ committed (§Transactions and request ids):
 |-------|------------|---------|
 | `invalid` | No | Schema/program validation failure (carries reason). |
 | `unservable_order` | No | A `page` whose order no stored index serves as an ordered seek (§`page`). |
-| `no_revision` | No | A `page` over a table declared `no_revision` (§Tables). Judged before the page's order and its other faults. |
+| `no_revision` | No | A `page` over a table declared `no_revision` (§Tables). Judged before the page's order and its other faults; in a scope every `page` is `not_in_scope` first. |
 | `space_not_found` | No | Space does not exist. |
 | `space_limit_reached` | No | PostgreSQL only: `apply_schema` would create a space in a database that already holds 512. Nothing is created. Existing spaces keep working and can still change their schemas. |
 | `schema_conflict` | No | `expected` version did not match current schema version. |
@@ -1165,7 +1165,9 @@ match executor.open_scope(tenant, space, &options).await? {
   connection's default is. A caller can take a lock in one statement and see
   in the next what the holder of the lock committed.
 - **Table revisions** move once per scope, at the commit, by one for each
-  table that a program wrote (§`page`).
+  counted table that a program wrote (§`page`). A table declared `no_revision`
+  has none to move, whichever statement of the scope writes it (§Tables). A
+  `page` of such a table is `not_in_scope` in a scope, as every `page` is.
 - **Options.** `ScopeOptions::limits` holds three limits, each from 1 ms to 24
   hours: `lock_wait` (2 s), `statement` (5 s) and `idle` (5 s), the time between
   two calls. A lock that is not free in time gives `busy`. A statement that

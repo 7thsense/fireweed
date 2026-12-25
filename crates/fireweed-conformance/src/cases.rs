@@ -4779,7 +4779,7 @@ pub fn the_revision_moves_with_any_committed_write_statement<E: Harness>(e: &E) 
     assert_eq!(revision_of(&mut c, &sp).1, last);
 }
 
-const NO_COUNTER_SCHEMA: &str = r#"
+pub(crate) const NO_COUNTER_SCHEMA: &str = r#"
 version: 1
 tables:
   members:
