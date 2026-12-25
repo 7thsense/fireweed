@@ -27,6 +27,10 @@ pub fn field_index(object_table: &str, field: &str) -> String {
     format!("{object_table}_f_{field}")
 }
 
+pub fn field_key_index(object_table: &str, field: &str) -> String {
+    format!("{object_table}_fk_{field}")
+}
+
 pub fn claim_index(queue: &str) -> String {
     format!("{}_due", queue_table(queue))
 }
@@ -142,6 +146,7 @@ fn table(name: &str, d: &TableDecl, out: &mut Vec<String>) {
             "INSERT INTO fw_sequences (tbl, last) VALUES ('{name}', 0)"
         ));
     }
+    out.extend(field_key_indexes(&t, d).into_iter().map(|(_, s)| s));
     for (f, fd) in d
         .fields
         .iter()
@@ -191,4 +196,26 @@ fn fields(
             column_type(d.ty)
         ));
     }
+}
+
+/// The `(field, key fields)` indexes of a keyed table, by index name.
+pub fn field_key_indexes(t: &str, d: &TableDecl) -> Vec<(String, String)> {
+    let key = (!d.key.is_empty()).then(|| d.key.iter().map(|k| format!("f_{k}")).collect());
+    d.fields
+        .iter()
+        .filter(|(_, fd)| fd.index && fd.ty != FieldType::TextSet)
+        .filter_map(|(f, _)| {
+            let tail = fireweed_dsl::check::keyed_tail(f, &key)?;
+            let cols: Vec<String> = std::iter::once(format!("f_{f}")).chain(tail).collect();
+            let name = field_key_index(t, f);
+            let sql = format!(
+                "CREATE INDEX IF NOT EXISTS \"{name}\" ON \"{t}\" ({})",
+                cols.iter()
+                    .map(|c| format!("\"{c}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            Some((name, sql))
+        })
+        .collect()
 }

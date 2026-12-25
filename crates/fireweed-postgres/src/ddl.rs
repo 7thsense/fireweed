@@ -231,6 +231,7 @@ CREATE INDEX ON {t} (expires_at) WHERE NOT (expires_at IS NULL);
             "INSERT INTO \"{schema}\".fw_sequences (tbl, last) VALUES ('{name}', 0);\n"
         ));
     }
+    sql.push_str(&field_key_indexes(&t, d));
     for (f, fd) in d
         .fields
         .iter()
@@ -345,4 +346,26 @@ mod tests {
              the new digest ({digest})"
         );
     }
+}
+
+/// The `(field, key fields)` indexes of a keyed table.
+pub(crate) fn field_key_indexes(table: &str, d: &TableDecl) -> String {
+    let key = (!d.key.is_empty()).then(|| d.key.iter().map(|k| format!("f_{k}")).collect());
+    let mut sql = String::new();
+    for (f, fd) in &d.fields {
+        if !fd.index || fd.ty == FieldType::TextSet {
+            continue;
+        }
+        let Some(tail) = fireweed_dsl::check::keyed_tail(f, &key) else {
+            continue;
+        };
+        let cols: Vec<String> = std::iter::once(format!("\"f_{f}\""))
+            .chain(tail.iter().map(|c| format!("\"{c}\"")))
+            .collect();
+        sql.push_str(&format!(
+            "CREATE INDEX ON {table} ({});\n",
+            cols.join(", ")
+        ));
+    }
+    sql
 }

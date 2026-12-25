@@ -401,6 +401,8 @@ pub enum SeekIndex {
     Id,
     Key,
     Field(String),
+    /// A keyed table's `(field, key fields)` index: the order is the field, then the key.
+    FieldKey(String),
 }
 
 struct SeekOrder {
@@ -1289,9 +1291,11 @@ impl Ctx<'_> {
                 (t.key.first(), key)
             }
         };
+        let key_cols = key.clone();
         if let Some(k) = key {
             out.push((k, true, SeekIndex::Key));
         }
+        let key = key_cols;
         for (f, d) in self.declared() {
             if d.index && d.ty != FieldType::TextSet && Some(f) != declared_skip {
                 out.push((
@@ -1299,6 +1303,11 @@ impl Ctx<'_> {
                     true,
                     SeekIndex::Field(f.clone()),
                 ));
+                if let Some(key) = keyed_tail(f, &key) {
+                    let mut cols = vec![format!("f_{f}")];
+                    cols.extend(key);
+                    out.push((cols, true, SeekIndex::FieldKey(f.clone())));
+                }
             }
         }
         out
@@ -1462,6 +1471,31 @@ impl Ctx<'_> {
             nullable_first,
             index,
         })
+    }
+}
+
+/// The key fields that follow `field` in the `(field, key)` index of a keyed table; none
+/// when the table has no key or `field` leads it, as the key index serves that order.
+pub fn keyed_tail(field: &str, key: &Option<Vec<String>>) -> Option<Vec<String>> {
+    let key = key.as_ref()?;
+    let physical = format!("f_{field}");
+    if key.first() == Some(&physical) {
+        return None;
+    }
+    Some(key.iter().filter(|k| **k != physical).cloned().collect())
+}
+
+/// True when `p` holds only range bounds (`gt`, `ge`, `lt`, `le`) on `column`, an indexed
+/// declared field, each against a value.
+fn range_only(p: &RPred, column: &Column) -> bool {
+    let value = |o: &Operand| !matches!(o, Operand::Column(_) | Operand::Path(..));
+    match p {
+        RPred::And(ps) => ps.iter().all(|p| range_only(p, column)),
+        RPred::Cmp(CmpOp::Gt | CmpOp::Ge | CmpOp::Lt | CmpOp::Le, a, b) => {
+            let on = |o: &Operand| matches!(o, Operand::Column(c) if c == column);
+            (on(a) && value(b)) || (on(b) && value(a))
+        }
+        _ => false,
     }
 }
 
@@ -2089,7 +2123,19 @@ fn resolve_select_after(
              revision stood still (API-008 §Seek paging)"
         ));
     }
-    let access = filter.as_ref().is_some_and(|p| c.has_access(p));
+    let range_page = seek.as_ref().is_some_and(|k| {
+        let lead = &k.cols[0];
+        !lead.system
+            && c.indexed(lead)
+            && filter.as_ref().is_some_and(|p| range_only(p, lead))
+    });
+    let seek = seek.map(|mut k| {
+        if range_page {
+            k.nullable_first = false;
+        }
+        k
+    });
+    let access = range_page || filter.as_ref().is_some_and(|p| c.has_access(p));
     if !access && !(seek.is_some() && filter.is_none()) {
         let mut cols = vec![];
         let readable = filter.as_ref().is_none_or(|p| pred_columns(p, &mut cols));

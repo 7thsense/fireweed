@@ -9,7 +9,7 @@ mod executor;
 pub mod time;
 
 pub use doc::*;
-pub use executor::{BoxFuture, Executor, QueueAddress, Swept};
+pub use executor::{BoxFuture, Executor, QueueAddress, SpaceAddress, Swept};
 
 /// Errors that change nothing and are not recorded (API-008 §Transactions).
 #[derive(Clone, Debug, PartialEq, Eq)]

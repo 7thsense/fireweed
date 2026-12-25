@@ -13,7 +13,8 @@ use fireweed_dsl::check;
 use fireweed_dsl::exec::{TxPages, pending_revision, plan_pages};
 use fireweed_dsl::time::{self, Clock};
 use fireweed_dsl::{
-    Applied, Durability, Error, MaxAttempts, Program, QueueAddress, Response, Result, Schema, Swept,
+    Applied, Durability, Error, MaxAttempts, Program, QueueAddress, Response, Result, Schema,
+    SpaceAddress, Swept,
 };
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Client, Row, Transaction};
@@ -119,6 +120,31 @@ async fn load(c: &Client, tenant: &str, space: &str) -> Result<Option<(i64, Sche
     }
 }
 
+/// Every space of the database, ordered by tenant and space; empty when the
+/// database has no Fireweed catalog.
+pub async fn list_spaces(c: &Client) -> Result<Vec<SpaceAddress>> {
+    let rows = match c
+        .query_typed(
+            "SELECT tenant, space FROM fireweed.spaces ORDER BY tenant COLLATE \"C\", space COLLATE \"C\"",
+            &[],
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(e)
+            if e.code()
+                .is_some_and(|c| c.code() == "42P01" || c.code() == "3F000") =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(db(e)),
+    };
+    Ok(rows
+        .iter()
+        .map(|r| SpaceAddress::new(r.get::<_, String>(0), r.get::<_, String>(1)))
+        .collect())
+}
+
 /// The stored schema of a space, if it exists.
 pub async fn get_schema(c: &Client, tenant: &str, space: &str) -> Result<Option<Schema>> {
     check::space_ids(tenant, space)?;
@@ -132,6 +158,18 @@ pub async fn apply_schema(
     space: &str,
     schema: &Schema,
     expected: Option<i64>,
+) -> Result<Applied> {
+    apply_schema_limited(c, tenant, space, schema, expected, MAX_SPACES).await
+}
+
+/// [`apply_schema`] with `max_spaces` as the most spaces the database may hold.
+pub async fn apply_schema_limited(
+    c: &mut Client,
+    tenant: &str,
+    space: &str,
+    schema: &Schema,
+    expected: Option<i64>,
+    max_spaces: u32,
 ) -> Result<Applied> {
     check::space_ids(tenant, space)?;
     check::schema(schema)?;
@@ -199,7 +237,7 @@ pub async fn apply_schema(
                     &format!(
                         "INSERT INTO fireweed.spaces (tenant, space, version, schema_doc) \
                          SELECT $1, $2, $3::bigint, $4::jsonb \
-                         WHERE (SELECT count(*) FROM fireweed.spaces) < {MAX_SPACES} RETURNING id"
+                         WHERE (SELECT count(*) FROM fireweed.spaces) < {max_spaces} RETURNING id"
                     ),
                     &[
                         (&tenant, Type::TEXT),
@@ -210,7 +248,7 @@ pub async fn apply_schema(
                 )
                 .await
                 .map_err(db)?
-                .ok_or(Error::SpaceLimitReached { limit: MAX_SPACES })?
+                .ok_or(Error::SpaceLimitReached { limit: max_spaces })?
                 .get(0);
             tx.batch_execute(&ddl::create(&ddl::schema_name(id), schema))
                 .await

@@ -92,6 +92,9 @@ pub struct PostgresConfig {
     pub url: String,
     #[serde(default)]
     pub max_idle: Option<usize>,
+    /// The most spaces the database may hold; 512 when absent.
+    #[serde(default)]
+    pub max_spaces: Option<u32>,
     #[serde(default)]
     pub tls: Option<PostgresTlsConfig>,
 }
@@ -235,6 +238,9 @@ fn open_postgres(c: &PostgresConfig, clock: Option<Clock>) -> Result<Backend, Er
     };
     if let Some(n) = c.max_idle {
         pg = pg.max_idle(n);
+    }
+    if let Some(n) = c.max_spaces {
+        pg = pg.max_spaces(n);
     }
     if let Some(clock) = clock {
         pg = pg.with_clock(clock);

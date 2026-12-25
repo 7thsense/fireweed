@@ -34,7 +34,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use fireweed_dsl::exec::{TxPages, pending_revision, plan_pages};
 use fireweed_dsl::time::Clock;
 use fireweed_dsl::{
-    Applied, Durability, Error, MaxAttempts, Program, QueueAddress, Response, Result, Schema, Swept,
+    Applied, Durability, Error, MaxAttempts, Program, QueueAddress, Response, Result, Schema,
+    SpaceAddress, Swept,
 };
 use fireweed_dsl::{check, time};
 
@@ -837,6 +838,71 @@ impl Session {
         }
     }
 
+    /// [`Executor::list_spaces`](fireweed_dsl::Executor::list_spaces), on the calling
+    /// thread. A space is a directory of the engine that holds a database with a
+    /// stored schema; a directory that a failed creation left is skipped. A space
+    /// that exists only in the shipped log is not named. Spaces this engine does
+    /// not hold open are opened for the look and released again.
+    pub fn blocking_list_spaces(&self) -> Result<Vec<SpaceAddress>> {
+        let mut found = Vec::new();
+        let tenants = match std::fs::read_dir(&self.shared.cfg.dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(found),
+            Err(e) => return Err(io(e)),
+        };
+        for tenant in tenants {
+            let tenant = tenant.map_err(io)?;
+            let Some(tenant_id) = tenant.file_name().to_str().and_then(ship::unhex) else {
+                continue;
+            };
+            let Ok(spaces) = std::fs::read_dir(tenant.path()) else {
+                continue;
+            };
+            for space in spaces {
+                let space = space.map_err(io)?;
+                let Some(space_id) = space.file_name().to_str().and_then(ship::unhex) else {
+                    continue;
+                };
+                if !space.path().join("space.db").exists() {
+                    continue;
+                }
+                let key = SpaceKey::new(&tenant_id, &space_id);
+                if self.holds_schema(&key)? {
+                    found.push(SpaceAddress::new(tenant_id.clone(), space_id));
+                }
+            }
+        }
+        found.sort();
+        Ok(found)
+    }
+
+    fn holds_schema(&self, key: &SpaceKey) -> Result<bool> {
+        let was_open = lock(&self.shared.spaces).contains_key(key);
+        let opened = match self.space(key, false) {
+            Ok(h) => h,
+            Err(Error::NotOwner) => {
+                return Ok(true);
+            }
+            Err(e) => return Err(e),
+        };
+        let Some(h) = opened else { return Ok(false) };
+        let seen = {
+            let mut g = lock(&h);
+            self.ready(key, &mut g, false)?;
+            g.db()
+                .query_opt("SELECT 1 FROM fw_space", &[])
+                .map(|r| r.is_some())
+        };
+        if !was_open {
+            TursoExecutor {
+                shared: self.shared.clone(),
+                clock: None,
+            }
+            .release(key)?;
+        }
+        Ok(seen?)
+    }
+
     /// [`Executor::next_due`](fireweed_dsl::Executor::next_due), on the calling
     /// thread: the queues one after the other, reads only.
     pub fn blocking_next_due(
@@ -1128,6 +1194,22 @@ fn upgrade_layout(db: &mut Db) -> Result<()> {
         if let Err(e) = done {
             let _ = db.batch("ROLLBACK");
             return Err(e.into());
+        }
+    }
+    for (name, decl) in &schema.tables {
+        let t = ddl::table_table(name);
+        for (index, create) in ddl::field_key_indexes(&t, decl) {
+            let current = db.query_opt(
+                "SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?1",
+                &[Val::T(index)],
+            )?;
+            if current.is_none() {
+                db.begin_ddl()?;
+                if let Err(e) = db.batch(&create).and_then(|()| db.batch("COMMIT")) {
+                    let _ = db.batch("ROLLBACK");
+                    return Err(e.into());
+                }
+            }
         }
     }
     Ok(())

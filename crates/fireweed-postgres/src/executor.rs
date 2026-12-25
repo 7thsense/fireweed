@@ -4,7 +4,8 @@ use std::sync::Mutex;
 use fireweed_dsl::check;
 use fireweed_dsl::time::Clock;
 use fireweed_dsl::{
-    Applied, BoxFuture, Error, Executor, Program, QueueAddress, Response, Result, Schema, Swept,
+    Applied, BoxFuture, Error, Executor, Program, QueueAddress, Response, Result, Schema,
+    SpaceAddress, Swept,
 };
 use tokio_postgres::{Client, NoTls};
 
@@ -21,6 +22,7 @@ pub struct PgExecutor {
     idle: Mutex<Vec<Client>>,
     max_idle: usize,
     clock: Option<Clock>,
+    max_spaces: u32,
 }
 
 impl PgExecutor {
@@ -49,12 +51,21 @@ impl PgExecutor {
             idle: Mutex::new(Vec::new()),
             max_idle: 16,
             clock: None,
+            max_spaces: crate::MAX_SPACES,
         }
     }
 
     /// How many idle connections to keep between calls (default 16).
     pub fn max_idle(mut self, n: usize) -> Self {
         self.max_idle = n;
+        self
+    }
+
+    /// The most spaces the database may hold (default 512); a call that would
+    /// create one more fails with [`Error::SpaceLimitReached`]. Spaces that
+    /// exist are never refused.
+    pub fn max_spaces(mut self, n: u32) -> Self {
+        self.max_spaces = n;
         self
     }
 
@@ -100,7 +111,8 @@ impl Executor for PgExecutor {
         Box::pin(async move {
             check::space_ids(tenant, space)?;
             let mut c = self.take().await?;
-            let r = crate::apply_schema(&mut c, tenant, space, schema, expected).await;
+            let r = crate::apply_schema_limited(&mut c, tenant, space, schema, expected, self.max_spaces)
+                .await;
             self.give(c);
             r
         })
@@ -181,6 +193,15 @@ impl Executor for PgExecutor {
         Box::pin(async move {
             let c = self.take().await?;
             let r = crate::next_due(&c, queues).await;
+            self.give(c);
+            r
+        })
+    }
+
+    fn list_spaces(&self) -> BoxFuture<'_, Result<Vec<SpaceAddress>>> {
+        Box::pin(async move {
+            let c = self.take().await?;
+            let r = crate::list_spaces(&c).await;
             self.give(c);
             r
         })

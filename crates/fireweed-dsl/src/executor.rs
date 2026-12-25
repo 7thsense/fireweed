@@ -35,6 +35,22 @@ impl QueueAddress {
     }
 }
 
+/// A space: its tenant and space id.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SpaceAddress {
+    pub tenant: String,
+    pub space: String,
+}
+
+impl SpaceAddress {
+    pub fn new(tenant: impl Into<String>, space: impl Into<String>) -> Self {
+        Self {
+            tenant: tenant.into(),
+            space: space.into(),
+        }
+    }
+}
+
 /// A Fireweed backend; calls may run concurrently, each its own transaction; needs a Tokio runtime.
 pub trait Executor: Send + Sync {
     /// `expected` is the stored version being replaced; `None` for a new space.
@@ -78,6 +94,13 @@ pub trait Executor: Send + Sync {
         &'a self,
         queues: &'a [QueueAddress],
     ) -> BoxFuture<'a, Result<Vec<Result<Option<String>>>>>;
+
+    /// Every space of the store, once, ordered by tenant and then space id. It
+    /// opens and creates nothing; a store without a space gives an empty list.
+    /// A space counts once its schema was applied; a creation that failed
+    /// leaves none. On the local engine a space is one the store holds on its
+    /// own disk: a space that exists only in the shipped log is not named.
+    fn list_spaces(&self) -> BoxFuture<'_, Result<Vec<SpaceAddress>>>;
 }
 
 impl<E: Executor + ?Sized> Executor for std::sync::Arc<E> {
@@ -126,5 +149,8 @@ impl<E: Executor + ?Sized> Executor for std::sync::Arc<E> {
         queues: &'a [QueueAddress],
     ) -> BoxFuture<'a, Result<Vec<Result<Option<String>>>>> {
         (**self).next_due(queues)
+    }
+    fn list_spaces(&self) -> BoxFuture<'_, Result<Vec<SpaceAddress>>> {
+        (**self).list_spaces()
     }
 }

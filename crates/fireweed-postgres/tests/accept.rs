@@ -112,6 +112,12 @@ impl fireweed_dsl::Executor for OneConn {
             fireweed_postgres::next_due(&c, queues).await
         })
     }
+    fn list_spaces(&self) -> BoxFuture<'_, Result<Vec<fireweed_dsl::SpaceAddress>>> {
+        Box::pin(async move {
+            let c = self.0.lock().await;
+            fireweed_postgres::list_spaces(&c).await
+        })
+    }
 }
 
 struct PgConn {

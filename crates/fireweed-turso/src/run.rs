@@ -1051,6 +1051,9 @@ impl Run<'_> {
             SeekIndex::Field(f) => {
                 format!(" INDEXED BY \"{}\"", crate::ddl::field_index(&ob.table, f))
             }
+            SeekIndex::FieldKey(f) => {
+                format!(" INDEXED BY \"{}\"", crate::ddl::field_key_index(&ob.table, f))
+            }
         };
         let (dir, cmp) = if k.desc { ("DESC", "<") } else { ("ASC", ">") };
         let mut out = vec![];

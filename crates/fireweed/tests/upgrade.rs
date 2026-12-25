@@ -120,6 +120,7 @@ async fn upgrade_postgres_revision_restores_paging_and_is_idempotent() {
         let config = PostgresConfig {
             url: database_url(&server, &name),
             max_idle: None,
+            max_spaces: None,
             tls: None,
         };
         let outcome = tokio::spawn(upgrade_scenario(config)).await;
@@ -146,6 +147,7 @@ async fn upgrade_postgres_revision_restores_paging_and_is_idempotent() {
     let config = PostgresConfig {
         url,
         max_idle: None,
+        max_spaces: None,
         tls: None,
     };
     upgrade_scenario(config).await;
