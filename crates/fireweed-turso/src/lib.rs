@@ -898,14 +898,14 @@ impl Session {
     }
 
     /// [`Executor::list_spaces`](fireweed_dsl::Executor::list_spaces), on the calling
-    /// thread. A space is a directory of the engine that holds a database with a
-    /// stored schema; a directory that a failed creation left is skipped. A space
-    /// that exists only in the shipped log is not named. The database of a space
-    /// this engine does not hold open is read and closed again, unless its lock file
-    /// already says that it holds a space; the space is not acquired. A space that another
-    /// process or a later owner holds is named, and a creation that failed there is not. A
-    /// directory that cannot be read, or whose holder does not say whether it holds a
-    /// space, fails the call with [`Error::Unavailable`]: the list is never short.
+    /// thread. A space is a directory of the engine that holds a stored schema; a
+    /// directory that a failed creation left is skipped. A space that exists only in
+    /// the shipped log is not named. The lock file of a directory says whether it holds a
+    /// space; where it does not, the files are read without a change to them. No
+    /// space is acquired or opened again, and it does not matter who owns it. When a
+    /// directory cannot be read, or does not show whether a space was created in it, the
+    /// call fails with [`Error::Unavailable`]: the list is never short and names no
+    /// space that was not created.
     pub fn blocking_list_spaces(&self) -> Result<Vec<SpaceAddress>> {
         let mut found = Vec::new();
         let tenants = match std::fs::read_dir(&self.shared.cfg.dir) {
@@ -928,10 +928,10 @@ impl Session {
                 let Some(space_id) = space.file_name().to_str().and_then(ship::unhex) else {
                     continue;
                 };
-                match std::fs::metadata(space.path().join("space.db")) {
-                    Ok(_) => {}
-                    Err(e) if is_no_directory(&e) => continue,
-                    Err(e) => return Err(io_at(&space.path(), e)),
+                if !present(&space.path(), "space.db")?
+                    && !present(&space.path(), "space.db.restoring")?
+                {
+                    continue;
                 }
                 let key = SpaceKey::new(&tenant_id, &space_id);
                 if self.holds_schema(&key)? {
@@ -960,17 +960,22 @@ impl Session {
         if self.shared.abandoned.load(Ordering::Acquire) {
             return Err(Error::Unavailable("the engine was abandoned".into()));
         }
+        let dir = self.path(key);
         let spaces = lock(&self.shared.spaces);
         if let Some(h) = spaces.get(key).cloned() {
             drop(spaces);
             let mut sp = lock(&h);
-            return match self.ready(key, &mut sp, false) {
-                Ok(()) => stores_schema(sp.db()).map(Some),
-                Err(Error::NotOwner) => Ok(Some(marked(&self.path(key))? != Some(false))),
-                Err(e) => Err(e),
+            if sp.db.as_ref().is_some_and(Db::interrupted) {
+                sp.close_db();
+            }
+            if let Some(db) = sp.db.as_mut() {
+                return stores_schema(db).map(Some);
+            }
+            return match marked(&dir)? {
+                None if sp.lock.is_some() => read_schema(&dir).map(Some),
+                known => Ok(known),
             };
         }
-        let dir = self.path(key);
         if marked(&dir)? == Some(true) {
             return Ok(Some(true));
         }
@@ -985,21 +990,11 @@ impl Session {
             Err(std::fs::TryLockError::WouldBlock) => return marked(&dir),
             Err(std::fs::TryLockError::Error(e)) => return Err(io(e)),
         }
-        if dir.join("space.db.restoring").exists() {
-            return Ok(Some(true));
-        }
-        let mut db = Db::open(
-            &dir.join("space.db"),
-            #[cfg(feature = "probe")]
-            self.shared.cfg.probe.clone(),
-        )?;
-        db.set_allow_truncate(self.shared.cfg.shipping.is_none());
-        let seen = stores_schema(&mut db);
-        let _ = catch_unwind(AssertUnwindSafe(|| drop(db)));
-        if matches!(seen, Ok(true)) && mark(&lock_file, HOLDS_SPACE).is_err() {
+        let found = read_schema(&dir)?;
+        if found && mark(&lock_file, HOLDS_SPACE).is_err() {
             let _ = lock_file.set_len(0);
         }
-        seen.map(Some)
+        Ok(Some(found))
     }
 
     /// [`Executor::next_due`](fireweed_dsl::Executor::next_due), on the calling
@@ -1326,12 +1321,47 @@ fn is_no_directory(e: &std::io::Error) -> bool {
     )
 }
 
+fn present(dir: &Path, file: &str) -> Result<bool> {
+    match std::fs::metadata(dir.join(file)) {
+        Ok(_) => Ok(true),
+        Err(e) if is_no_directory(&e) => Ok(false),
+        Err(e) => Err(io_at(dir, e)),
+    }
+}
+
+fn read_schema(dir: &Path) -> Result<bool> {
+    let unknown = |why: String| {
+        Error::Unavailable(format!(
+            "{}: the directory does not show whether it holds a space: {why}",
+            dir.display()
+        ))
+    };
+    if present(dir, "space.db.restoring")? {
+        return Err(unknown("a restore of it was interrupted".into()));
+    }
+    let size = |file: &str| match std::fs::metadata(dir.join(file)) {
+        Ok(m) => Ok(m.len()),
+        Err(e) if is_no_directory(&e) => Ok(0),
+        Err(e) => Err(io_at(dir, e)),
+    };
+    if size("space.db")? == 0 && size("space.db-log")? == 0 {
+        return Ok(false);
+    }
+    sql::read_only(&dir.join("space.db"), STORED_SCHEMA).map_err(unknown)
+}
+
+const STORED_SCHEMA: [&str; 2] = [
+    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'fw_space'",
+    "SELECT 1 FROM fw_space",
+];
+
 fn stores_schema(db: &mut Db) -> Result<bool> {
-    let catalog = db.query_opt(
-        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'fw_space'",
-        &[],
-    )?;
-    Ok(catalog.is_some() && db.query_opt("SELECT 1 FROM fw_space", &[])?.is_some())
+    for sql in STORED_SCHEMA {
+        if db.query_opt(sql, &[])?.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn upgrade_layout(db: &mut Db) -> Result<()> {

@@ -379,6 +379,32 @@ pub enum Fault {
     FailRequestRecord,
 }
 
+/// Whether each of `queries` returns a row, asked in order until one does not, on a
+/// connection that changes no file.
+pub fn read_only<const N: usize>(path: &Path, queries: [&str; N]) -> Result<bool, String> {
+    use turso_core::{
+        ConnectOpts, Database, DatabaseOpts, IO, OpenFlags, OpenOptions, SessionRole,
+    };
+    let text = |e: turso_core::LimboError| e.to_string();
+    let p = path.to_str().ok_or("non-UTF-8 path")?;
+    let io: Arc<dyn IO> = Arc::new(turso_core::PlatformIO::new().map_err(text)?);
+    let opts = OpenOptions::new(Arc::new(turso_sqlite::SqliteDialect))
+        .flags(OpenFlags::ReadOnly)
+        .db_opts(DatabaseOpts::new().with_mvcc(true));
+    let db = Database::open(io, p, opts).map_err(text)?;
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .map_err(text)?;
+    conn.set_query_timeout(STATEMENT_TIMEOUT);
+    for sql in queries {
+        let mut st = conn.prepare(sql).map_err(text)?;
+        if st.run_collect_rows().map_err(text)?.is_empty() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 const CACHE: usize = 512;
 
 impl Db {

@@ -1878,3 +1878,98 @@ fn listing_spaces_fails_rather_than_leave_out_an_unreadable_directory() {
         assert_eq!(listed(&s), Ok(vec!["hidden".to_string()]));
     }
 }
+
+fn space_dir(dir: &std::path::Path, sp: &str) -> PathBuf {
+    let hex: String = sp.bytes().map(|b| format!("{b:02x}")).collect();
+    dir.join("74").join(hex)
+}
+
+fn as_an_older_build_leaves_it(dir: &std::path::Path, sp: &str) {
+    std::fs::write(space_dir(dir, sp).join("space.lock"), b"").unwrap();
+}
+
+fn refuse_creation(s: &Session, sp: &str) {
+    let schema: Schema = from_yaml("version: 1\nqueues:\n  work: {max_attempts: 1}\n").unwrap();
+    assert!(matches!(
+        s.blocking_apply_schema("t", sp, &schema, Some(1)),
+        Err(Error::SchemaConflict { current: None })
+    ));
+}
+
+#[test]
+fn listing_spaces_of_an_older_build_leaves_their_files_as_they_are() {
+    let dir = scratch("list-older");
+    let (l, s) = local(&dir, None);
+    create_space(&s, "closed");
+    insert(&s, "closed", "a1", 3).unwrap();
+    create_space(&s, "crashed");
+    insert(&s, "crashed", "a1", 3).unwrap();
+    refuse_creation(&s, "refused");
+    l.release(&SpaceKey::new("t", "closed")).unwrap();
+    l.crash();
+    for sp in ["closed", "crashed", "refused"] {
+        as_an_older_build_leaves_it(&dir, sp);
+    }
+    std::fs::create_dir_all(space_dir(&dir, "empty")).unwrap();
+    std::fs::write(space_dir(&dir, "empty").join("space.db"), b"").unwrap();
+    let files = || {
+        let mut all = std::collections::BTreeMap::new();
+        for sp in ["closed", "crashed", "refused", "empty"] {
+            for f in std::fs::read_dir(space_dir(&dir, sp)).unwrap() {
+                let path = f.unwrap().path();
+                if !path.ends_with("space.lock") {
+                    all.insert(path.clone(), std::fs::read(path).unwrap());
+                }
+            }
+        }
+        all
+    };
+    let before = files();
+    let (_l, s) = local(&dir, None);
+    for _ in 0..2 {
+        assert_eq!(
+            listed(&s),
+            Ok(vec!["closed".to_string(), "crashed".to_string()])
+        );
+    }
+    assert!(files() == before, "the list changed a file of a space");
+    for sp in ["closed", "crashed"] {
+        insert(&s, sp, "b1", 1).unwrap();
+    }
+}
+
+#[test]
+fn listing_spaces_fails_when_an_interrupted_restore_hides_whether_there_is_one() {
+    let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(scratch("store")));
+    {
+        let (a, sa) = local(&scratch("a"), Some(shipping(&store, 1)));
+        create_space(&sa, "made");
+        refuse_creation(&sa, "refused");
+        a.close().unwrap();
+    }
+    for (sp, want) in [("made", vec!["made".to_string()]), ("refused", vec![])] {
+        for database_is_gone in [false, true] {
+            let dir = scratch("b");
+            let open = || local(&dir, Some(shipping(&store, 2)));
+            {
+                let (b, sb) = open();
+                sb.blocking_get_schema("t", sp).unwrap();
+                b.close().unwrap();
+            }
+            as_an_older_build_leaves_it(&dir, sp);
+            let space = space_dir(&dir, sp);
+            std::fs::write(space.join("space.db.restoring"), b"").unwrap();
+            if database_is_gone {
+                std::fs::remove_file(space.join("space.db")).unwrap();
+            }
+            let (_b, sb) = open();
+            let r = listed(&sb);
+            assert!(matches!(r, Err(Error::Unavailable(_))), "{sp}: {r:?}");
+            assert_eq!(
+                sb.blocking_get_schema("t", sp).unwrap().is_some(),
+                sp == "made"
+            );
+            assert_eq!(listed(&sb), Ok(want.clone()), "{sp}");
+        }
+    }
+}
