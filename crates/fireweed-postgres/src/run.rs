@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use fireweed_dsl::check::{
     Agg, Column, Expr, Keys, Kind, Obj as DslObj, Operand, Output, QueueObj, RClaim, RInsertQueue,
-    RInsertTable, RLeaseItem, RPatch, RSeek, RSelect, RStatement, RUpdate, Selection, TableObj,
+    RInsertTable, RLeaseItem, RPatch, RSeek, RSelect, RStatement, RUpdate, SeekIndex, Selection,
+    TableObj,
 };
 use fireweed_dsl::exec::{StatementOutcome as Outcome, unmet, with_met};
 use fireweed_dsl::{
@@ -729,7 +730,13 @@ async fn seek_select(tx: &Transaction<'_>, sp: &Space, ob: &Obj, s: &RSelect, k:
         .collect::<Vec<_>>()
         .join(", ");
     let mut out = vec![];
-    for seg in k.segments() {
+    let ties = matches!(k.index, SeekIndex::FieldKey(_)) && k.after.is_some();
+    let steps = k
+        .segments()
+        .into_iter()
+        .flat_map(|seg| [ties.then(|| (seg.clone(), true)), Some((seg, false))])
+        .flatten();
+    for (seg, tied) in steps {
         let want = s.limit as usize - out.len();
         if want == 0 {
             break;
@@ -751,11 +758,19 @@ async fn seek_select(tx: &Transaction<'_>, sp: &Space, ob: &Obj, s: &RSelect, k:
                 .zip(after)
                 .map(|(c, v)| q.literal(v, c.ty))
                 .collect();
-            cond.push(format!(
-                "({}) {cmp} ({})",
-                key[skip..].join(", "),
-                lits.join(", ")
-            ));
+            cond.push(if tied {
+                format!(
+                    "{} = {} AND ({}) {cmp} ({})",
+                    key[0],
+                    lits[0],
+                    key[1..].join(", "),
+                    lits[1..].join(", ")
+                )
+            } else if ties {
+                format!("{} {cmp} {}", key[0], lits[0])
+            } else {
+                format!("({}) {cmp} ({})", key[skip..].join(", "), lits.join(", "))
+            });
         }
         let n = q.bind_i64(want as i64);
         q.sql = format!(

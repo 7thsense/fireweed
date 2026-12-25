@@ -403,7 +403,8 @@ pub struct RSelect {
     pub limit: u32,
 }
 
-/// The index an ordered seek reads; `FieldKey` is a keyed table's `(field, key fields)` index.
+/// The index an ordered seek reads. `FieldKey` is the order `(field, key fields)` of a range page
+/// of a keyed table: Turso stores it as an index, PostgreSQL orders the rows of each value.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SeekIndex {
     Id,
@@ -417,6 +418,7 @@ struct SeekOrder {
     desc: bool,
     index: SeekIndex,
     tied: bool,
+    ranged: bool,
 }
 
 /// A checked `seek`: the total order, the index that serves it, and the position to continue after.
@@ -1302,11 +1304,9 @@ impl Ctx<'_> {
                 (t.key.first(), key)
             }
         };
-        let key_cols = key.clone();
         if let Some(k) = key {
             out.push((k, true, SeekIndex::Key));
         }
-        let key = key_cols;
         for (f, d) in self.declared() {
             if d.index && d.ty != FieldType::TextSet && Some(f) != declared_skip {
                 out.push((
@@ -1314,20 +1314,40 @@ impl Ctx<'_> {
                     true,
                     SeekIndex::Field(f.clone()),
                 ));
-                if let Some(key) = keyed_tail(f, &key) {
-                    let mut cols = vec![format!("f_{f}")];
-                    cols.extend(key);
-                    out.push((cols, true, SeekIndex::FieldKey(f.clone())));
-                }
             }
         }
         out
+    }
+
+    /// The order of a range page of a keyed table: `lead`, then the key fields.
+    fn range_order(&self, lead: &Column) -> Option<(Vec<Column>, SeekIndex)> {
+        let Obj::Table(TableObj { decl: t, .. }) = &self.obj else {
+            return None;
+        };
+        if t.expire_after_write.is_some()
+            || t.key.is_empty()
+            || matches!(lead.ty, FieldType::Json | FieldType::TextSet)
+        {
+            return None;
+        }
+        let index = if t.key[0] == lead.name {
+            SeekIndex::Key
+        } else {
+            SeekIndex::FieldKey(lead.name.clone())
+        };
+        let rest = t.key.iter().filter(|k| **k != lead.name).map(|k| Column {
+            name: k.clone(),
+            system: false,
+            ty: t.fields[k].ty,
+        });
+        Some((std::iter::once(lead.clone()).chain(rest).collect(), index))
     }
 
     fn seek_order(
         &self,
         order_by: &[(String, bool)],
         bound: &BTreeSet<String>,
+        filter: Option<&RPred>,
     ) -> Result<SeekOrder> {
         let Some((_, desc)) = order_by.first() else {
             return invalid("seek needs order_by");
@@ -1343,6 +1363,21 @@ impl Ctx<'_> {
             .iter()
             .map(|(n, _)| self.column(n))
             .collect::<Result<Vec<_>>>()?;
+        let ranged = !cols[0].system
+            && self.indexed(&cols[0])
+            && filter.is_some_and(|p| range_only(p, &cols[0]));
+        if ranged
+            && let Some((keyed, index)) = self.range_order(&cols[0])
+            && keyed.starts_with(&cols)
+        {
+            return Ok(SeekOrder {
+                cols: keyed,
+                desc,
+                index,
+                tied: false,
+                ranged,
+            });
+        }
         let physical = |c: &Column| {
             if c.system {
                 c.name.clone()
@@ -1413,6 +1448,7 @@ impl Ctx<'_> {
             desc,
             index,
             tied,
+            ranged,
         })
     }
 
@@ -1427,6 +1463,7 @@ impl Ctx<'_> {
             desc,
             index,
             tied,
+            ranged,
         } = judged;
         let Output::Fields(fields) = output else {
             return invalid("page takes fields, not aggregate");
@@ -1451,7 +1488,7 @@ impl Ctx<'_> {
                 ));
             }
         }
-        let nullable_first = !cols[0].system && !matches!(index, SeekIndex::Key);
+        let nullable_first = !ranged && !cols[0].system && !matches!(index, SeekIndex::Key);
         let after = after
             .as_ref()
             .map(|a| {
@@ -1499,7 +1536,7 @@ pub fn keyed_tail(field: &str, key: &Option<Vec<String>>) -> Option<Vec<String>>
 fn range_only(p: &RPred, column: &Column) -> bool {
     let value = |o: &Operand| !matches!(o, Operand::Column(_) | Operand::Path(..));
     match p {
-        RPred::And(ps) => ps.iter().all(|p| range_only(p, column)),
+        RPred::And(ps) => !ps.is_empty() && ps.iter().all(|p| range_only(p, column)),
         RPred::Cmp(CmpOp::Gt | CmpOp::Ge | CmpOp::Lt | CmpOp::Le, a, b) => {
             let on = |o: &Operand| matches!(o, Operand::Column(c) if c == column);
             (on(a) && value(b)) || (on(b) && value(a))
@@ -2056,9 +2093,14 @@ fn resolve_select_after(
                 .iter()
                 .map(|o| (o.field.clone(), o.desc))
                 .collect();
-            c.seek_order(&order, &bound)
+            c.seek_order(
+                &order,
+                &bound,
+                filter.as_ref().and_then(|f| f.as_ref().ok()),
+            )
         })
         .transpose()?;
+    let range_page = judged.as_ref().is_some_and(|j| j.ranged);
     let filter = filter.transpose()?;
     let output = match (sel.fields.is_empty(), sel.aggregate.is_empty()) {
         (false, true) => {
@@ -2132,16 +2174,6 @@ fn resolve_select_after(
              revision stood still (API-008 §Seek paging)"
         ));
     }
-    let range_page = seek.as_ref().is_some_and(|k| {
-        let lead = &k.cols[0];
-        !lead.system && c.indexed(lead) && filter.as_ref().is_some_and(|p| range_only(p, lead))
-    });
-    let seek = seek.map(|mut k| {
-        if range_page {
-            k.nullable_first = false;
-        }
-        k
-    });
     let access = range_page || filter.as_ref().is_some_and(|p| c.has_access(p));
     if !access && !(seek.is_some() && filter.is_none()) {
         let mut cols = vec![];
