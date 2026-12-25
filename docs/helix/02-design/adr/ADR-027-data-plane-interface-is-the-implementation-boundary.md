@@ -555,7 +555,9 @@ decides which node writes a space and fences old writers (D15, D28):
   checkpoint instead fires at 32 MiB of local log
   (`LOCAL_TRUNCATE_BYTES`). Opening at a higher epoch replaces local
   files from the latest base plus deltas and contiguous frames; reopening at
-  the same epoch keeps local files and ships a fresh base.
+  the same epoch keeps local files and ships a fresh base. Restored files
+  belong to the opener only once its `Takeover` is stored: an open that lost
+  that sequence to another commit, or stopped before it, restores again.
 - **Backpressure.** When unshipped bytes exceed `max_unshipped_bytes`
   (default 64 MiB, `crates/fireweed-turso/src/ship.rs`), new writes fail with
   `retry_later { after_ms }` until the uploader catches up.

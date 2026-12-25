@@ -715,6 +715,10 @@ fn write_synced(path: &Path, bytes: &[u8]) -> DpResult<()> {
     Ok(())
 }
 
+fn unclaimed_marker(db_path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.unclaimed", db_path.display()))
+}
+
 fn sync_dir(path: &Path) -> std::io::Result<()> {
     let d = std::fs::File::open(path)?;
     d.sync_all()
@@ -767,6 +771,7 @@ pub(crate) struct PreparedShipper {
     pool: Arc<Pool>,
     needs_base: bool,
     took_over: bool,
+    restored: bool,
 }
 
 impl PreparedShipper {
@@ -787,6 +792,12 @@ impl PreparedShipper {
             .map_err(store_err)?
         {
             return Ok(None);
+        }
+        if self.restored {
+            let parent = self.db_path.parent();
+            std::fs::remove_file(unclaimed_marker(&self.db_path))
+                .and_then(|()| sync_dir(parent.expect("the database path has a parent")))
+                .map_err(io_err)?;
         }
         st.next_seq += 1;
         Ok(Some(Opened {
@@ -820,6 +831,7 @@ impl SpaceShipper {
         let img_prefix = format!("{}img/", space_prefix(cfg, key));
         let log_path = PathBuf::from(format!("{}-log", db_path.display()));
         let marker = PathBuf::from(format!("{}.restoring", db_path.display()));
+        let unclaimed = unclaimed_marker(db_path);
         let fetch_image = |o: &Obj| -> DpResult<Vec<u8>> {
             let k = image_key(&img_prefix, o.epoch, o.generation, o.start);
             cfg.store
@@ -849,7 +861,8 @@ impl SpaceShipper {
             return Err(DataPlaneError::InstanceSuperseded);
         }
         let has_data = base.is_some() || tail.iter().any(|o| o.kind != Kind::Takeover);
-        let restore = has_data && (!db_path.exists() || marker.exists() || newest_epoch < epoch);
+        let restore = has_data
+            && (!db_path.exists() || marker.exists() || unclaimed.exists() || newest_epoch < epoch);
         let parent = db_path.parent().expect("the database path has a parent");
         let mut st = ShipState {
             next_seq,
@@ -895,9 +908,11 @@ impl SpaceShipper {
                     _ => {}
                 }
             }
-            std::fs::File::create(&marker)
-                .and_then(|f| f.sync_all())
-                .map_err(io_err)?;
+            for m in [&marker, &unclaimed] {
+                std::fs::File::create(m)
+                    .and_then(|f| f.sync_all())
+                    .map_err(io_err)?;
+            }
             #[cfg(test)]
             fail_restore_sync(RestoreFault::MarkerSync).map_err(io_err)?;
             sync_dir(parent).map_err(io_err)?;
@@ -954,6 +969,7 @@ impl SpaceShipper {
             pool: uploader.pool.clone(),
             needs_base,
             took_over: restore && newest_epoch < epoch,
+            restored: restore,
         })
     }
 

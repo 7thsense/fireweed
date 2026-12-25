@@ -613,6 +613,57 @@ fn takeover_fences_the_old_writer_before_database_initialization() {
 }
 
 #[test]
+fn work_stored_while_another_host_opens_the_space_survives() {
+    for (name, stop_first_open) in [("race-retry", false), ("race-reopen", true)] {
+        let dir = scratch(name);
+        let store = Arc::new(DirLogStore::new(dir.join("store")));
+        let key = SpaceKey::new("t", "a");
+        let old = shipping_engine(&dir.join("old"), store.clone());
+        assert!(!old.acquire(&key, 1).unwrap());
+        old.session()
+            .blocking_apply_schema("t", "a", &schema(), None)
+            .unwrap();
+        assert_owner_keeps_writing(&old, &key, "before");
+
+        let next = shipping_engine(&dir.join("next"), store.clone());
+        let held = holding_open();
+        next.shared
+            .prepared_hook
+            .lock()
+            .unwrap()
+            .insert(key.clone(), held.hook);
+        let acquiring = next.clone();
+        let acquiring_key = key.clone();
+        let (opener, opened) = spawn_result(move || acquiring.acquire(&acquiring_key, 1));
+        recv(&held.inside);
+        next.shared.prepared_hook.lock().unwrap().remove(&key);
+        if stop_first_open {
+            next.release(&key).unwrap();
+        }
+        assert_owner_keeps_writing(&old, &key, "during");
+        held.go.lock().unwrap().send(()).unwrap();
+        let first = recv(&opened);
+        opener.join().unwrap();
+        if stop_first_open {
+            assert!(matches!(first, Err(Error::NotOwner)), "{name}: {first:?}");
+            assert!(next.acquire(&key, 1).unwrap(), "{name}");
+        } else {
+            assert!(first.unwrap(), "{name}");
+        }
+
+        let mut s = next.session();
+        s.set_now(Some(T0)).unwrap();
+        for request in ["before", "during"] {
+            let r = s.blocking_execute("t", "a", &claim_prog(request)).unwrap();
+            assert!(r.replayed, "{name}: the work of {request} was lost");
+        }
+        next.release(&key).unwrap();
+        assert_restores(&dir, store, &key, 2, "during");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
 fn an_open_released_after_its_restore_does_not_disturb_the_next_owner() {
     let dir = scratch("release-prepared");
     let store = Arc::new(DirLogStore::new(dir.join("store")));
