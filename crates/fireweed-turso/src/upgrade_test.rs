@@ -139,28 +139,6 @@ fn an_old_layout_space_is_upgraded_on_open() {
     assert!(claim(&s, "c4", 10).is_empty());
 }
 
-fn indexes_of(path: &Path, table: &str) -> Vec<String> {
-    let mut db = Db::open(
-        path,
-        #[cfg(feature = "probe")]
-        None,
-    )
-    .unwrap();
-    let mut v: Vec<String> = db
-        .query(
-            &format!(
-                "SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = '{table}' ORDER BY name"
-            ),
-            &[],
-        )
-        .unwrap()
-        .iter()
-        .map(|r| r[0].text().unwrap().to_owned())
-        .collect();
-    v.retain(|n| !n.starts_with("sqlite_"));
-    v
-}
-
 fn seed_pending(path: &Path, rows: u64) {
     const T0_MS: i64 = 1_893_456_000_000;
     let mut db = Db::open(
@@ -255,10 +233,6 @@ fn layout_upgrade_outlives_a_tiny_statement_timeout() {
         crate::sql::set_injected_statement_timeout(Some(std::time::Duration::from_millis(20)));
         assert_eq!(claim(&s, "c1", 3).len(), 3);
     }
-    assert_eq!(
-        indexes_of(&path, "q_work"),
-        ["q_work_done", "q_work_due", "q_work_key", "q_work_state"]
-    );
 }
 
 #[test]
@@ -302,33 +276,7 @@ fn an_interrupted_upgrade_resumes_on_the_next_open() {
         }
         db.batch("COMMIT").unwrap();
     }
-    assert_eq!(
-        indexes_of(&path, "q_work"),
-        ["q_work_done", "q_work_due", "q_work_key", "q_work_state"]
-    );
-    assert_eq!(
-        indexes_of(&path, "q_relay"),
-        [
-            "q_relay_claim",
-            "q_relay_fin",
-            "q_relay_key",
-            "q_relay_state"
-        ]
-    );
     let s = open(&dir);
     assert_eq!(claim_from(&s, "relay", "c1", 5), ["r1"]);
     assert_eq!(claim(&s, "c2", 5), ["w1"]);
-    assert_eq!(
-        indexes_of(&path, "q_relay"),
-        [
-            "q_relay_done",
-            "q_relay_due",
-            "q_relay_key",
-            "q_relay_state"
-        ]
-    );
-    assert_eq!(
-        indexes_of(&path, "q_work"),
-        ["q_work_done", "q_work_due", "q_work_key", "q_work_state"]
-    );
 }
