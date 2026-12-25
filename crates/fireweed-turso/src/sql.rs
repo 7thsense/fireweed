@@ -707,6 +707,15 @@ impl Db {
         self.conn.set_query_timeout(d);
     }
 
+    /// Limits the statements of one transaction; [`Db::reset_statement_limit`] ends it.
+    pub fn limit_statements(&self, d: Duration) {
+        self.conn.set_query_timeout(d);
+    }
+
+    pub fn reset_statement_limit(&self) {
+        self.conn.set_query_timeout(self.timeout);
+    }
+
     pub fn begin(&mut self) -> DpResult<()> {
         self.batch("BEGIN CONCURRENT")
     }

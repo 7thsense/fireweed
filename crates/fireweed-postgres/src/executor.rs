@@ -1,11 +1,11 @@
 use std::future::Future;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use fireweed_dsl::check;
 use fireweed_dsl::time::Clock;
 use fireweed_dsl::{
-    Applied, BoxFuture, Error, Executor, Program, QueueAddress, Response, Result, Schema,
-    SpaceAddress, Swept,
+    Applied, BoxFuture, Error, Executor, Opened, Program, QueueAddress, Response, Result, Schema,
+    ScopeOptions, ScopeSupport, SpaceAddress, Swept,
 };
 use tokio_postgres::{Client, NoTls};
 
@@ -19,10 +19,37 @@ type Connect = Box<
 /// dropped part way drops its connection, so no open transaction is reused.
 pub struct PgExecutor {
     connect: Connect,
-    idle: Mutex<Vec<Client>>,
-    max_idle: usize,
+    idle: Idle,
     clock: Option<Clock>,
     max_spaces: u32,
+}
+
+#[derive(Clone)]
+pub(crate) struct Idle {
+    clients: Arc<Mutex<Vec<Client>>>,
+    max: usize,
+}
+
+impl Idle {
+    fn take(&self) -> Option<Client> {
+        let mut clients = self.clients.lock().unwrap_or_else(|p| p.into_inner());
+        while let Some(c) = clients.pop() {
+            if !c.is_closed() {
+                return Some(c);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn give(&self, c: Client) {
+        if c.is_closed() {
+            return;
+        }
+        let mut clients = self.clients.lock().unwrap_or_else(|p| p.into_inner());
+        if clients.len() < self.max {
+            clients.push(c);
+        }
+    }
 }
 
 impl PgExecutor {
@@ -48,8 +75,10 @@ impl PgExecutor {
     {
         Self {
             connect: Box::new(move || Box::pin(connect())),
-            idle: Mutex::new(Vec::new()),
-            max_idle: 16,
+            idle: Idle {
+                clients: Arc::default(),
+                max: 16,
+            },
             clock: None,
             max_spaces: crate::MAX_SPACES,
         }
@@ -57,7 +86,7 @@ impl PgExecutor {
 
     /// How many idle connections to keep between calls (default 16).
     pub fn max_idle(mut self, n: usize) -> Self {
-        self.max_idle = n;
+        self.idle.max = n;
         self
     }
 
@@ -76,13 +105,8 @@ impl PgExecutor {
     }
 
     async fn take(&self) -> Result<Client> {
-        loop {
-            let c = self.idle.lock().unwrap_or_else(|p| p.into_inner()).pop();
-            match c {
-                Some(c) if c.is_closed() => continue,
-                Some(c) => return Ok(c),
-                None => break,
-            }
+        if let Some(c) = self.idle.take() {
+            return Ok(c);
         }
         (self.connect)()
             .await
@@ -90,13 +114,7 @@ impl PgExecutor {
     }
 
     fn give(&self, c: Client) {
-        if c.is_closed() {
-            return;
-        }
-        let mut idle = self.idle.lock().unwrap_or_else(|p| p.into_inner());
-        if idle.len() < self.max_idle {
-            idle.push(c);
-        }
+        self.idle.give(c);
     }
 }
 
@@ -211,6 +229,32 @@ impl Executor for PgExecutor {
             let r = crate::list_spaces(&c).await;
             self.give(c);
             r
+        })
+    }
+
+    fn scope_support(&self) -> ScopeSupport {
+        ScopeSupport::HostSql
+    }
+
+    fn open_scope<'a>(
+        &'a self,
+        tenant: &'a str,
+        space: &'a str,
+        options: &'a ScopeOptions,
+    ) -> BoxFuture<'a, Result<Opened>> {
+        Box::pin(async move {
+            check::space_ids(tenant, space)?;
+            let request = check::scope(options)?;
+            let c = self.take().await?;
+            crate::scope::open(
+                c,
+                self.idle.clone(),
+                (tenant, space),
+                options,
+                request,
+                self.clock.clone(),
+            )
+            .await
         })
     }
 }

@@ -15,6 +15,10 @@ pub const DEFAULT_UPDATE_LIMIT: u32 = 1_000;
 pub const MAX_PROGRAM_BYTES: usize = 8 << 20;
 pub const MAX_BATCH: usize = 64;
 pub const MAX_SWEEP_BATCH: u32 = 10_000;
+pub const MAX_DIGEST_BYTES: usize = 1_024;
+
+const MIN_SCOPE_LIMIT: std::time::Duration = std::time::Duration::from_millis(1);
+const MAX_SCOPE_LIMIT: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 pub fn valid_name(n: &str) -> bool {
     let b = n.as_bytes();
@@ -503,12 +507,122 @@ pub struct RInsertTable {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RClaim {
-    pub queue: QueueObj,
-    pub limit: u32,
+    pub due: RDue,
     pub lease_ms: i64,
     pub worker: String,
+}
+
+/// Which due items to take from a queue, in claim order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RDue {
+    pub queue: QueueObj,
+    pub limit: u32,
     pub filter: Option<RPred>,
     pub eligible_at: Option<Operand>,
+    /// Items that the scope has taken already.
+    pub held: Vec<i64>,
+}
+
+/// One statement for a list of rows (API-008 §Statements of a scope).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RList {
+    pub obj: Obj,
+    /// The unique column or columns that address a row.
+    pub by: Vec<Column>,
+    pub items: Vec<RListItem>,
+    /// Every param that the statement reads from its items.
+    pub params: Vec<(String, FieldType)>,
+    pub filter: Option<RPred>,
+    pub set: Vec<(Column, Expr)>,
+    pub body: Vec<RPatch>,
+    pub patches: Vec<(Column, Vec<RPatch>)>,
+    pub action: ListAction,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RListItem {
+    /// One value for each column of [`RList::by`].
+    pub at: Vec<Value>,
+    pub params: BTreeMap<String, Value>,
+}
+
+/// What a list does to its rows. An `outcome` is the text `complete` or `fail`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ListAction {
+    Mark { lease_ms: i64, worker: String },
+    Defer { due: Operand },
+    Finish { outcome: Operand },
+    Change { leased: LeasedPolicy },
+}
+
+impl RList {
+    /// The merge rules of the columns that the list sets.
+    pub fn merge_rules(&self) -> impl Iterator<Item = (&Column, &Expr, MergeRule)> {
+        self.set.iter().filter_map(|(c, e)| {
+            let rule = self.obj.fields().get(&c.name)?.merge?;
+            Some((c, e, rule))
+        })
+    }
+
+    /// The assignments whose column can't hold null: an item without a value does not fit.
+    pub fn required(&self) -> impl Iterator<Item = (&Column, &Expr)> {
+        self.set
+            .iter()
+            .filter(|(c, _)| c.system)
+            .map(|(c, e)| (c, e))
+    }
+}
+
+/// The handles that one scope has given out (API-008 §Statements of a scope).
+#[derive(Debug)]
+pub struct Handles {
+    scope: u64,
+    items: Vec<(String, i64)>,
+}
+
+impl Default for Handles {
+    fn default() -> Self {
+        use std::hash::BuildHasher;
+        Self {
+            scope: std::hash::RandomState::new().hash_one(std::process::id()),
+            items: vec![],
+        }
+    }
+}
+
+impl Handles {
+    /// Adds a handle to every item that the program's locks returned.
+    pub fn give(&mut self, r: &Resolved, results: &mut [Value]) {
+        for (st, res) in r.statements.iter().zip(results) {
+            let (RStatement::Lock(d), Value::Array(items)) = (st, res) else {
+                continue;
+            };
+            for it in items {
+                it["handle"] = Value::from(format!("{:016x}-{}", self.scope, self.items.len()));
+                let id = it["id"].as_i64().expect("an item has an id");
+                self.items.push((d.queue.name.clone(), id));
+            }
+        }
+    }
+
+    fn held(&self, queue: &str) -> Vec<i64> {
+        let mine = self.items.iter().filter(|(q, _)| q == queue);
+        mine.map(|(_, id)| *id).collect()
+    }
+
+    fn item(&self, queue: &str, handle: &str) -> Result<i64> {
+        let known = handle.split_once('-').and_then(|(scope, n)| {
+            let mine = scope == format!("{:016x}", self.scope);
+            self.items.get(n.parse::<usize>().ok().filter(|_| mine)?)
+        });
+        match known {
+            Some((q, id)) if q == queue => Ok(*id),
+            Some((q, _)) => invalid(format!("the handle {handle:?} is for an item of {q}")),
+            None => Err(Error::NotInScope(format!(
+                "the handle {handle:?}; this scope did not give it out"
+            ))),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -591,6 +705,8 @@ pub enum RStatement {
     Assert(RAssert),
     Select(RSelect),
     SetPaused(RSetPaused),
+    Lock(RDue),
+    List(RList),
 }
 
 impl RStatement {
@@ -599,11 +715,13 @@ impl RStatement {
             RStatement::InsertTable(s) => Some(&s.table.name),
             RStatement::Update(s) => s.obj.table_name(),
             RStatement::Delete(s) => s.obj.table_name(),
+            RStatement::List(s) => s.obj.table_name(),
             RStatement::InsertQueue(_)
             | RStatement::Claim(_)
             | RStatement::Settle(_)
             | RStatement::Renew(_)
             | RStatement::SetPaused(_)
+            | RStatement::Lock(_)
             | RStatement::Assert(_)
             | RStatement::Select(_) => None,
         }
@@ -657,10 +775,7 @@ pub fn request(p: &Program) -> Result<Request> {
         return invalid("request_id can't be empty");
     }
     let issued_at = issued_at(p)?;
-    let canonical = serde_json::to_vec(p).map_err(|e| Error::Invalid(e.to_string()))?;
-    if canonical.len() > MAX_PROGRAM_BYTES {
-        return invalid("program larger than 8 MiB");
-    }
+    let canonical = check_size(p)?;
     let fingerprint = p.request_id.is_some().then(|| {
         sha2::Sha256::digest(&canonical)
             .iter()
@@ -677,37 +792,118 @@ fn issued_at(p: &Program) -> Result<Option<i64>> {
     match &p.issued_at {
         None if p.request_id.is_some() => invalid("a request_id needs issued_at"),
         None => Ok(None),
-        Some(t) => match time::parse(t) {
-            Some(us) => Ok(Some(us)),
-            None => invalid(format!("issued_at {t:?} is not an RFC 3339 time")),
-        },
+        Some(t) => issued_time(t).map(Some),
     }
 }
 
-pub fn resolve(s: &Schema, p: &Program) -> Result<Resolved> {
+fn issued_time(t: &str) -> Result<i64> {
+    time::parse(t).ok_or_else(|| Error::Invalid(format!("issued_at {t:?} is not an RFC 3339 time")))
+}
+
+/// What an executor stores and compares for a scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopeRequest {
+    /// Never equal to the fingerprint of a program.
+    pub fingerprint: String,
+    pub issued_at: i64,
+}
+
+pub fn scope(o: &ScopeOptions) -> Result<ScopeRequest> {
+    if o.request_id.is_empty() {
+        return invalid("a scope needs a request_id");
+    }
+    if o.digest.is_empty() || o.digest.len() > MAX_DIGEST_BYTES {
+        return invalid("the digest of a scope has 1 to 1,024 bytes");
+    }
+    let l = &o.limits;
+    for (name, d) in [
+        ("lock_wait", l.lock_wait),
+        ("statement", l.statement),
+        ("idle", l.idle),
+    ] {
+        if !(MIN_SCOPE_LIMIT..=MAX_SCOPE_LIMIT).contains(&d) {
+            return invalid(format!("the limit {name} is between 1 ms and 24 hours"));
+        }
+    }
+    Ok(ScopeRequest {
+        fingerprint: format!("scope:{}", o.digest),
+        issued_at: issued_time(&o.issued_at)?,
+    })
+}
+
+/// The answer of a scope as JSON text.
+pub fn scope_answer(answer: &Value) -> Result<String> {
+    let text = answer.to_string();
+    if text.len() > MAX_PROGRAM_BYTES {
+        return invalid("the answer of a scope is larger than 8 MiB");
+    }
+    Ok(text)
+}
+
+/// Checks a program that runs in a scope (API-008 §Scopes).
+pub fn resolve_in_scope(s: &Schema, p: &Program, handles: &Handles) -> Result<Resolved> {
+    let refuse = |what: &str| Err(Error::NotInScope(what.into()));
+    if p.request_id.is_some() {
+        return refuse("a program's request_id; the scope has one for all of them");
+    }
+    if p.durability.is_some() {
+        return refuse("a program's durability; it is an option of the scope");
+    }
+    if p.statements
+        .iter()
+        .any(|st| matches!(st, Statement::Page(_)))
+    {
+        return refuse("a page; run it as a program of its own");
+    }
+    check_size(p)?;
+    let mut locked = BTreeSet::new();
+    if p.statements
+        .iter()
+        .any(|st| matches!(st, Statement::Lock(l) if !locked.insert(&l.from)))
+    {
+        return invalid("a program locks items of a queue once; ask for more in the next program");
+    }
+    resolve_statements(s, p, Some(handles))
+}
+
+fn check_size(p: &Program) -> Result<Vec<u8>> {
     let canonical = serde_json::to_vec(p).map_err(|e| Error::Invalid(e.to_string()))?;
     if canonical.len() > MAX_PROGRAM_BYTES {
         return invalid("program larger than 8 MiB");
     }
+    Ok(canonical)
+}
+
+pub fn resolve(s: &Schema, p: &Program) -> Result<Resolved> {
+    check_size(p)?;
     resolve_checked(s, p)
 }
 
 pub fn resolve_checked(s: &Schema, p: &Program) -> Result<Resolved> {
-    if p.statements.is_empty() || p.statements.len() > MAX_STATEMENTS {
-        return invalid("a program has 1 to 64 statements");
-    }
     if p.request_id.as_deref() == Some("") {
         return invalid("request_id can't be empty");
     }
-    let writes = p.statements.iter().any(Statement::writes);
+    if let Some(i) = p.statements.iter().position(Statement::needs_scope) {
+        return invalid(format!(
+            "statement {i}: lock, mark, defer, finish and change run in a scope only (API-008 §Scopes)"
+        ));
+    }
     if p.request_id.is_none() && p.statements.iter().any(|st| !st.allows_no_request_id()) {
         return invalid("a program that writes needs a request_id");
     }
     issued_at(p)?;
+    resolve_statements(s, p, None)
+}
+
+fn resolve_statements(s: &Schema, p: &Program, handles: Option<&Handles>) -> Result<Resolved> {
+    if p.statements.is_empty() || p.statements.len() > MAX_STATEMENTS {
+        return invalid("a program has 1 to 64 statements");
+    }
+    let writes = p.statements.iter().any(Statement::writes);
     let mut statements = vec![];
     let mut sequenced = false;
     for (i, st) in p.statements.iter().enumerate() {
-        let r = statement(s, st, &p.params).map_err(|e| match e {
+        let r = statement(s, st, &p.params, handles).map_err(|e| match e {
             Error::Invalid(m) => Error::Invalid(format!("statement {i}: {m}")),
             other => other,
         })?;
@@ -729,7 +925,7 @@ struct Ctx<'a> {
     schema: &'a Schema,
     obj: Obj,
     params: &'a Params,
-    item_params: Option<&'a [RLeaseItem]>,
+    item_params: Option<Vec<&'a Params>>,
 }
 
 fn ctx<'a>(s: &'a Schema, name: &str, params: &'a Params) -> Result<Ctx<'a>> {
@@ -882,13 +1078,11 @@ impl Ctx<'_> {
             let name = pname
                 .as_str()
                 .ok_or_else(|| Error::Invalid("param names are strings".into()))?;
-            if let Some(items) = self.item_params
-                && items
-                    .first()
-                    .is_some_and(|first| first.params.contains_key(name))
+            if let Some(items) = &self.item_params
+                && items.first().is_some_and(|first| first.contains_key(name))
             {
                 for it in items {
-                    literal(it.params[name].clone(), ty)?;
+                    literal(it[name].clone(), ty)?;
                 }
                 return Ok(Operand::ItemParam(name.to_owned(), ty));
             }
@@ -1087,6 +1281,42 @@ impl Ctx<'_> {
         self.json_patches(ps)
     }
 
+    fn column_patches(
+        &self,
+        fields: &BTreeMap<String, Vec<Patch>>,
+        set: &BTreeMap<String, Value>,
+        body: &[Patch],
+    ) -> Result<Vec<(Column, Vec<RPatch>)>> {
+        let mut patches = Vec::with_capacity(fields.len());
+        for (field_name, ops) in fields {
+            let col = self.column(field_name)?;
+            if col.system && col.name != "body" {
+                return invalid(format!("{field_name} is a system column"));
+            }
+            if col.ty != FieldType::Json {
+                return invalid(format!("{field_name} is not a json field"));
+            }
+            if self
+                .obj
+                .table()
+                .is_some_and(|t| t.decl.key.contains(field_name))
+            {
+                return invalid(format!("{field_name} is a key field"));
+            }
+            if set.contains_key(field_name) {
+                return invalid(format!("{field_name} cannot be both set and patched"));
+            }
+            if col.system && col.name == "body" && !body.is_empty() {
+                return invalid("body cannot be patched in both body and patches");
+            }
+            if ops.is_empty() {
+                return invalid("patch list cannot be empty");
+            }
+            patches.push((col, self.json_patches(ops)?));
+        }
+        Ok(patches)
+    }
+
     fn json_patches(&self, ps: &[Patch]) -> Result<Vec<RPatch>> {
         ps.iter()
             .map(|p| {
@@ -1109,20 +1339,31 @@ impl Ctx<'_> {
             .collect()
     }
 
+    fn item_param_names<'p>(&self, items: impl IntoIterator<Item = &'p Params>) -> Result<()> {
+        let mut items = items.into_iter();
+        let Some(first) = items.next() else {
+            return Ok(());
+        };
+        for k in first.keys() {
+            if !valid_name(k) {
+                return invalid(format!("item param name {k:?}"));
+            }
+            if self.params.contains_key(k) {
+                return invalid(format!("item param {k:?} is also a program param"));
+            }
+        }
+        if items.any(|it| !it.keys().eq(first.keys())) {
+            return invalid("every item must carry the same param names");
+        }
+        Ok(())
+    }
+
     fn items(&self, items: &[ItemRef]) -> Result<Vec<RLeaseItem>> {
         if items.is_empty() || items.len() > MAX_ROWS {
             return invalid("1 to 1000 items");
         }
         let mut seen_ids = BTreeSet::new();
-        let expected_keys: BTreeSet<&String> = items[0].params.keys().collect();
-        for k in &expected_keys {
-            if !valid_name(k) {
-                return invalid(format!("item param name {k:?}"));
-            }
-            if self.params.contains_key(*k) {
-                return invalid(format!("item param {k:?} is also a program param"));
-            }
-        }
+        self.item_param_names(items.iter().map(|it| &it.params))?;
         items
             .iter()
             .map(|i| {
@@ -1146,11 +1387,6 @@ impl Ctx<'_> {
                         _ => return invalid("a version is an integer literal or a param"),
                     },
                 };
-                if i.params.len() != expected_keys.len()
-                    || !i.params.keys().all(|k| expected_keys.contains(k))
-                {
-                    return invalid("every item must carry the same param names");
-                }
                 Ok(RLeaseItem {
                     id,
                     token,
@@ -1720,6 +1956,13 @@ fn literal(v: Value, ty: FieldType) -> Result<Value> {
     }
 }
 
+fn key_value(v: &Value, ty: FieldType) -> String {
+    match v.as_f64() {
+        Some(f) if ty == FieldType::Float => (f + 0.0).to_string(),
+        _ => v.to_string(),
+    }
+}
+
 fn limit(n: Option<u32>, default: u32, max: u32) -> Result<u32> {
     let n = n.unwrap_or(default);
     if n == 0 || n > max {
@@ -1728,7 +1971,234 @@ fn limit(n: Option<u32>, default: u32, max: u32) -> Result<u32> {
     Ok(n)
 }
 
-fn statement(s: &Schema, st: &Statement, params: &Params) -> Result<RStatement> {
+fn due(
+    c: &Ctx<'_>,
+    n: u32,
+    filter: &Option<Pred>,
+    eligible_at: &Option<Value>,
+    held: Vec<i64>,
+) -> Result<RDue> {
+    let filter = filter.as_ref().map(|p| c.pred(p)).transpose()?;
+    if let Some(p) = &filter
+        && !c.has_access(p)
+        && !exclusion_only(p)
+    {
+        return invalid("a claim's where needs an access term (API-008 §Index rule)");
+    }
+    Ok(RDue {
+        queue: c.queue()?,
+        limit: limit(Some(n), 1, MAX_CLAIM)?,
+        filter,
+        eligible_at: eligible_at
+            .as_ref()
+            .map(|v| c.operand(v, FieldType::Timestamp))
+            .transpose()?,
+        held,
+    })
+}
+
+struct List<'a> {
+    items: &'a [ListItem],
+    filter: &'a Option<Pred>,
+    set: &'a BTreeMap<String, Value>,
+    body: &'a [Patch],
+    patches: &'a BTreeMap<String, Vec<Patch>>,
+}
+
+fn addressed(c: &Ctx<'_>, items: &[ListItem]) -> Result<Vec<Column>> {
+    let by_handle = items[0].handle.is_some();
+    if items
+        .iter()
+        .any(|it| it.handle.is_some() != by_handle || it.key.is_some() == by_handle)
+    {
+        return invalid("a list names every item by its handle, or every one by its key");
+    }
+    match &c.obj {
+        Obj::Queue(_) => Ok(vec![c.column(if by_handle { "id" } else { "key" })?]),
+        Obj::Table(_) if by_handle => invalid("handles are for queues"),
+        Obj::Table(t) if t.decl.sequenced => invalid("rows of a sequenced table have no key"),
+        Obj::Table(t) => t.decl.key.iter().map(|k| c.column(k)).collect(),
+    }
+}
+
+fn address(c: &Ctx<'_>, it: &ListItem, by: &[Column], handles: &Handles) -> Result<Vec<Value>> {
+    if let Some(h) = &it.handle {
+        return Ok(vec![Value::from(handles.item(c.obj.name(), h)?)]);
+    }
+    let key = it.key.as_ref().expect("a handle or a key");
+    let one = |v: &Value, col: &Column| match c.operand(v, col.ty)? {
+        Operand::Literal(Value::Null, _) => invalid(format!("{} is null in a key", col.name)),
+        Operand::Literal(v, _) => Ok(v),
+        _ => invalid("a key is a literal or a param"),
+    };
+    if c.obj.kind() == Kind::Queue {
+        return Ok(vec![one(key, &by[0])?]);
+    }
+    let m = key
+        .as_object()
+        .filter(|m| m.len() == by.len())
+        .ok_or_else(|| Error::Invalid("a table key is an object of its key fields".into()))?;
+    by.iter()
+        .map(|col| match m.get(&col.name) {
+            Some(v) => one(v, col),
+            None => invalid(format!("key field {} missing", col.name)),
+        })
+        .collect()
+}
+
+fn list<'a>(
+    mut c: Ctx<'a>,
+    l: List<'a>,
+    handles: &Handles,
+    action: impl FnOnce(&Ctx<'_>) -> Result<ListAction>,
+) -> Result<RStatement> {
+    if l.items.is_empty() || l.items.len() > MAX_ROWS {
+        return invalid("1 to 1000 items");
+    }
+    c.item_param_names(l.items.iter().map(|it| &it.params))?;
+    let by = addressed(&c, l.items)?;
+    let by_handle = l.items[0].handle.is_some();
+    let mut seen = BTreeSet::new();
+    let mut items = l
+        .items
+        .iter()
+        .map(|it| {
+            let at = address(&c, it, &by, handles)?;
+            let key = at.iter().zip(&by).map(|(v, col)| key_value(v, col.ty));
+            if !seen.insert(key.collect::<Vec<_>>()) {
+                return invalid(format!("an item appears twice in the list: {at:?}"));
+            }
+            let params = it.params.clone();
+            Ok(RListItem { at, params })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    c.item_params = Some(l.items.iter().map(|it| &it.params).collect());
+    let action = action(&c)?;
+    match &action {
+        ListAction::Mark { .. } | ListAction::Defer { .. } if !by_handle => {
+            return invalid("mark and defer take the handles of a lock");
+        }
+        ListAction::Change { .. } if by_handle => return invalid("change takes keys"),
+        _ => {}
+    }
+    let schedule = c.obj.kind() == Kind::Queue
+        && matches!(&action, ListAction::Change { leased } if *leased != LeasedPolicy::Preserve);
+    if let Obj::Table(t) = &c.obj
+        && let Some(k) = l.set.keys().find(|k| t.decl.key.contains(k))
+    {
+        return invalid(format!("{k} is a key field"));
+    }
+    let mut r = RList {
+        filter: l.filter.as_ref().map(|p| c.pred(p)).transpose()?,
+        set: c.assignments(l.set, schedule)?,
+        body: c.body_patches(l.body)?,
+        patches: c.column_patches(l.patches, l.set, l.body)?,
+        obj: c.obj.clone(),
+        params: vec![],
+        items: vec![],
+        by,
+        action,
+    };
+    if r.filter.as_ref().is_some_and(looks_elsewhere) {
+        return invalid("the where of a list reads the row itself, so it takes no exists");
+    }
+    r.params = item_params(&r);
+    for (name, _) in r.params.iter().filter(|(_, t)| *t == FieldType::Timestamp) {
+        for it in &mut items {
+            let v = it.params.get_mut(name).expect("checked");
+            *v = literal(v.take(), FieldType::Timestamp)?;
+        }
+    }
+    r.items = items;
+    Ok(RStatement::List(r))
+}
+
+fn looks_elsewhere(p: &RPred) -> bool {
+    match p {
+        RPred::And(ps) | RPred::Or(ps) => ps.iter().any(looks_elsewhere),
+        RPred::Not(p) => looks_elsewhere(p),
+        RPred::Exists { .. } => true,
+        _ => false,
+    }
+}
+
+fn item_params(l: &RList) -> Vec<(String, FieldType)> {
+    fn pred<'p>(p: &'p RPred, out: &mut Vec<&'p Operand>) {
+        match p {
+            RPred::And(ps) | RPred::Or(ps) => ps.iter().for_each(|p| pred(p, out)),
+            RPred::Not(p) => pred(p, out),
+            RPred::Cmp(_, a, b) | RPred::Contains(a, b) => out.extend([a, b]),
+            RPred::In(a, vs) => {
+                out.push(a);
+                out.extend(vs);
+            }
+            RPred::IsNull(a) | RPred::NotNull(a) => out.push(a),
+            RPred::Exists { .. } => {}
+        }
+    }
+    let mut used = vec![];
+    if let Some(p) = &l.filter {
+        pred(p, &mut used);
+    }
+    for (_, e) in &l.set {
+        match e {
+            Expr::Operand(o) | Expr::SetAdd(o) | Expr::SetRemove(o) => used.push(o),
+            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Coalesce(a, b) => used.extend([a, b]),
+        }
+    }
+    for p in l.body.iter().chain(l.patches.iter().flat_map(|(_, ps)| ps)) {
+        match p {
+            RPatch::Set(_, o) | RPatch::Append(_, o, _) | RPatch::Replace(o) => used.push(o),
+            RPatch::Remove(_) => {}
+        }
+    }
+    match &l.action {
+        ListAction::Defer { due: o } | ListAction::Finish { outcome: o } => used.push(o),
+        ListAction::Mark { .. } | ListAction::Change { .. } => {}
+    }
+    let mut out = vec![];
+    for o in used {
+        if let Operand::ItemParam(name, t) = o
+            && !out.contains(&(name.clone(), *t))
+        {
+            out.push((name.clone(), *t));
+        }
+    }
+    out
+}
+
+fn list_outcome(c: &Ctx<'_>, v: &Value) -> Result<Operand> {
+    let o = c.operand(v, FieldType::Text)?;
+    let known = |v: &Value| matches!(v.as_str(), Some("complete" | "fail"));
+    let ok = match &o {
+        Operand::Literal(v, _) => known(v),
+        Operand::ItemParam(name, _) => {
+            let mut items = c.item_params.iter().flatten();
+            items.all(|it| known(&it[name]))
+        }
+        _ => false,
+    };
+    if !ok {
+        return invalid("outcome is complete or fail");
+    }
+    Ok(o)
+}
+
+fn positive_lease(d: Duration) -> Result<i64> {
+    if d.0 <= 0 {
+        return invalid("a lease is longer than 0");
+    }
+    Ok(d.0)
+}
+
+fn statement(
+    s: &Schema,
+    st: &Statement,
+    params: &Params,
+    handles: Option<&Handles>,
+) -> Result<RStatement> {
+    let none = BTreeMap::new();
+    let scope = || handles.ok_or_else(|| Error::Invalid("runs in a scope only".into()));
     Ok(match st {
         Statement::Insert(i) => {
             let c = ctx(s, &i.into, params)?;
@@ -1796,7 +2266,8 @@ fn statement(s: &Schema, st: &Statement, params: &Params) -> Result<RStatement> 
                     let mut seen = BTreeSet::new();
                     if !t.sequenced
                         && rows.iter().any(|r| {
-                            !seen.insert(t.key.iter().map(|k| r[k].to_string()).collect::<Vec<_>>())
+                            let key = t.key.iter().map(|k| key_value(&r[k], t.fields[k].ty));
+                            !seen.insert(key.collect::<Vec<_>>())
                         })
                     {
                         return invalid("a key appears twice in one insert");
@@ -1823,34 +2294,87 @@ fn statement(s: &Schema, st: &Statement, params: &Params) -> Result<RStatement> 
         }
         Statement::Claim(cl) => {
             let c = ctx(s, &cl.from, params)?;
-            let queue = c.queue()?;
-            if cl.lease.0 <= 0 {
-                return invalid("a lease is longer than 0");
-            }
-            let eligible_at = cl
-                .eligible_at
-                .as_ref()
-                .map(|v| c.operand(v, FieldType::Timestamp))
-                .transpose()?;
+            c.queue()?;
             RStatement::Claim(RClaim {
-                limit: limit(Some(cl.limit), 1, MAX_CLAIM)?,
-                lease_ms: cl.lease.0,
+                lease_ms: positive_lease(cl.lease)?,
                 worker: cl.worker.clone(),
-                filter: match &cl.filter {
-                    None => None,
-                    Some(p) => {
-                        let p = c.pred(p)?;
-                        if !c.has_access(&p) && !exclusion_only(&p) {
-                            return invalid(
-                                "a claim's where needs an access term (API-008 §Index rule)",
-                            );
-                        }
-                        Some(p)
-                    }
-                },
-                eligible_at,
-                queue,
+                due: due(&c, cl.limit, &cl.filter, &cl.eligible_at, vec![])?,
             })
+        }
+        Statement::Lock(l) => {
+            let c = ctx(s, &l.from, params)?;
+            c.queue()?;
+            if c.declared().contains_key("handle") {
+                return invalid("lock answers with a handle: rename the field handle");
+            }
+            let held = scope()?.held(&l.from);
+            RStatement::Lock(due(&c, l.limit, &l.filter, &l.eligible_at, held)?)
+        }
+        Statement::Mark(m) => {
+            let c = ctx(s, &m.queue, params)?;
+            c.queue()?;
+            let l = List {
+                items: &m.items,
+                filter: &m.filter,
+                set: &m.set,
+                body: &m.body,
+                patches: &none,
+            };
+            list(c, l, scope()?, |_| {
+                Ok(ListAction::Mark {
+                    lease_ms: positive_lease(m.lease)?,
+                    worker: m.worker.clone(),
+                })
+            })?
+        }
+        Statement::Defer(d) => {
+            let c = ctx(s, &d.queue, params)?;
+            c.queue()?;
+            let l = List {
+                items: &d.items,
+                filter: &d.filter,
+                set: &d.set,
+                body: &d.body,
+                patches: &none,
+            };
+            list(c, l, scope()?, |c| {
+                let due = c.operand(&d.due, FieldType::Timestamp)?;
+                Ok(ListAction::Defer { due })
+            })?
+        }
+        Statement::Finish(f) => {
+            let c = ctx(s, &f.queue, params)?;
+            c.queue()?;
+            let l = List {
+                items: &f.items,
+                filter: &f.filter,
+                set: &f.set,
+                body: &f.body,
+                patches: &none,
+            };
+            list(c, l, scope()?, |c| {
+                let outcome = list_outcome(c, &f.outcome)?;
+                Ok(ListAction::Finish { outcome })
+            })?
+        }
+        Statement::Change(u) => {
+            let c = ctx(s, &u.target, params)?;
+            if c.obj.kind() == Kind::Table && u.leased != LeasedPolicy::Skip {
+                return invalid("leased is for queues");
+            }
+            if u.set.is_empty() && u.body.is_empty() && u.patches.is_empty() {
+                return invalid("a change sets or patches at least one field");
+            }
+            let l = List {
+                items: &u.items,
+                filter: &u.filter,
+                set: &u.set,
+                body: &u.body,
+                patches: &u.patches,
+            };
+            list(c, l, scope()?, |_| {
+                Ok(ListAction::Change { leased: u.leased })
+            })?
         }
         Statement::Settle(x) => {
             let mut c = ctx(s, &x.queue, params)?;
@@ -1859,7 +2383,7 @@ fn statement(s: &Schema, st: &Statement, params: &Params) -> Result<RStatement> 
                 return invalid("after is for retry and release");
             }
             let items = c.items(&x.items)?;
-            c.item_params = Some(&items);
+            c.item_params = Some(items.iter().map(|it| &it.params).collect());
             let set = c.assignments(&x.set, false)?;
             let body = c.body_patches(&x.body)?;
             RStatement::Settle(RSettle {
@@ -1884,7 +2408,7 @@ fn statement(s: &Schema, st: &Statement, params: &Params) -> Result<RStatement> 
                 return invalid("a lease is longer than 0");
             }
             let items = c.items(&r.items)?;
-            c.item_params = Some(&items);
+            c.item_params = Some(items.iter().map(|it| &it.params).collect());
             let set = c.assignments(&r.set, false)?;
             let body = c.body_patches(&r.body)?;
             RStatement::Renew(RRenew {
@@ -1920,32 +2444,7 @@ fn statement(s: &Schema, st: &Statement, params: &Params) -> Result<RStatement> 
             }
             let schedule = c.obj.kind() == Kind::Queue && u.leased != LeasedPolicy::Preserve;
             let body = c.body_patches(&u.body)?;
-            let mut patches = Vec::with_capacity(u.patches.len());
-            for (field_name, ops) in &u.patches {
-                let col = c.column(field_name)?;
-                if col.system && col.name != "body" {
-                    return invalid(format!("{field_name} is a system column"));
-                }
-                if col.ty != FieldType::Json {
-                    return invalid(format!("{field_name} is not a json field"));
-                }
-                if c.obj
-                    .table()
-                    .is_some_and(|t| t.decl.key.contains(field_name))
-                {
-                    return invalid(format!("{field_name} is a key field"));
-                }
-                if u.set.contains_key(field_name) {
-                    return invalid(format!("{field_name} cannot be both set and patched"));
-                }
-                if col.system && col.name == "body" && !u.body.is_empty() {
-                    return invalid("body cannot be patched in both body and patches");
-                }
-                if ops.is_empty() {
-                    return invalid("patch list cannot be empty");
-                }
-                patches.push((col, c.json_patches(ops)?));
-            }
+            let patches = c.column_patches(&u.patches, &u.set, &u.body)?;
             RStatement::Update(RUpdate {
                 sel: c.selection(&u.filter, &u.ids, &u.keys)?,
                 set: c.assignments(&u.set, schedule)?,

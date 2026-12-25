@@ -1,11 +1,11 @@
 use fireweed_dsl::{
-    Applied, BoxFuture, Error, Executor, Program, QueueAddress, Response, Result, Schema,
-    SpaceAddress, Swept,
+    Applied, BoxFuture, Error, Executor, Opened, Program, QueueAddress, Response, Result, Schema,
+    ScopeOptions, ScopeSupport, SpaceAddress, Swept,
 };
 
 use crate::{Session, TursoExecutor};
 
-fn blocking<T: Send + 'static>(
+pub(crate) fn blocking<T: Send + 'static>(
     s: Session,
     f: impl FnOnce(Session) -> Result<T> + Send + 'static,
 ) -> BoxFuture<'static, Result<T>> {
@@ -83,6 +83,20 @@ macro_rules! executor {
 
             fn list_spaces(&self) -> BoxFuture<'_, Result<Vec<SpaceAddress>>> {
                 blocking(self.session(), |s| s.blocking_list_spaces())
+            }
+
+            fn scope_support(&self) -> ScopeSupport {
+                ScopeSupport::Programs
+            }
+
+            fn open_scope<'a>(
+                &'a self,
+                tenant: &'a str,
+                space: &'a str,
+                options: &'a ScopeOptions,
+            ) -> BoxFuture<'a, Result<Opened>> {
+                let (t, sp, o) = (tenant.to_owned(), space.to_owned(), options.clone());
+                blocking(self.session(), move |s| s.blocking_open_scope(&t, &sp, &o))
             }
         }
     };
