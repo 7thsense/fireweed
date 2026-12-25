@@ -2453,3 +2453,106 @@ async fn upgrade_revision_carries_a_space_wide_counter_forward() {
     drop(c);
     drop_own_db(&pg.url, &db_name).await;
 }
+
+fn transactions(c: &mut PgConn) -> i64 {
+    c.rt.block_on(async {
+        let cl = c.c();
+        cl.batch_execute("SELECT pg_stat_force_next_flush(); SELECT pg_stat_clear_snapshot();")
+            .await
+            .unwrap();
+        cl.query_one(
+            "SELECT (xact_commit + xact_rollback)::bigint FROM pg_stat_database WHERE datname = current_database()",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0)
+    })
+}
+
+/// Transactions the call took on the connection, beyond the two reads around it.
+fn cost(c: &mut PgConn, queues: &[fireweed_dsl::QueueAddress]) -> i64 {
+    let idle = {
+        let a = transactions(c);
+        transactions(c) - a
+    };
+    let before = transactions(c);
+    let got = c.next_due(queues).unwrap();
+    assert!(got.iter().all(|r| r.as_ref().is_ok_and(Option::is_some)));
+    transactions(c) - before - idle
+}
+
+#[test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+fn next_due_takes_as_many_statements_for_fifty_queues_as_for_one() {
+    use fireweed_dsl::QueueAddress;
+    let pg = Pg::require();
+    let mut c = pg.connect();
+    let s: Schema = from_yaml(SCHEMA).unwrap();
+    let spaces: Vec<String> = (0..50).map(|i| space(&format!("budget-{i}"))).collect();
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+    for (i, sp) in spaces.iter().enumerate() {
+        c.apply_schema("t", sp, &s, None).unwrap();
+        let p = fireweed_conformance::program(
+            &mut c,
+            sp,
+            &format!(
+                "request_id: b{i}\nstatements:\n  - insert: {{into: work, rows: [{{key: a, due: \"2030-01-02T00:00:00Z\"}}]}}\n"
+            ),
+        );
+        c.execute("t", sp, &p).unwrap();
+    }
+    let one: Vec<_> = spaces[..1]
+        .iter()
+        .map(|sp| QueueAddress::new("t", sp, "work"))
+        .collect();
+    let fifty: Vec<_> = spaces
+        .iter()
+        .map(|sp| QueueAddress::new("t", sp, "work"))
+        .collect();
+    let many: Vec<_> = fifty.iter().cycle().take(250).cloned().collect();
+    assert!(cost(&mut c, &one) <= 2, "one queue");
+    assert!(cost(&mut c, &fifty) <= 2, "fifty queues");
+    assert!(cost(&mut c, &many) <= 4, "250 queues in three groups");
+}
+
+#[test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+fn next_due_answers_for_a_space_that_is_gone_or_half_removed() {
+    use fireweed_dsl::{Error, QueueAddress};
+    let pg = Pg::require();
+    let mut c = pg.connect();
+    let s: Schema = from_yaml(SCHEMA).unwrap();
+    let (keep, removed, half) = (space("gone-keep"), space("gone-row"), space("gone-schema"));
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+    for (i, sp) in [&keep, &removed, &half].into_iter().enumerate() {
+        c.apply_schema("t", sp, &s, None).unwrap();
+        let p = fireweed_conformance::program(
+            &mut c,
+            sp,
+            &format!(
+                "request_id: g{i}\nstatements:\n  - insert: {{into: work, rows: [{{key: a, due: \"2030-01-02T00:00:00Z\"}}]}}\n"
+            ),
+        );
+        c.execute("t", sp, &p).unwrap();
+    }
+    let (removed_schema, half_schema) = (c.schema_name("t", &removed), c.schema_name("t", &half));
+    c.rt.block_on(async {
+        let cl = c.c();
+        cl.batch_execute(&format!(
+            "DROP SCHEMA \"{removed_schema}\" CASCADE; DELETE FROM fireweed.spaces WHERE tenant = 't' AND space = '{removed}'; DROP SCHEMA \"{half_schema}\" CASCADE;"
+        ))
+        .await
+        .unwrap();
+    });
+    let got = c
+        .next_due(&[
+            QueueAddress::new("t", &removed, "work"),
+            QueueAddress::new("t", &keep, "work"),
+            QueueAddress::new("t", &half, "work"),
+        ])
+        .unwrap();
+    assert!(matches!(got[0], Err(Error::SpaceNotFound)));
+    assert!(got[1].as_ref().is_ok_and(Option::is_some));
+    assert!(matches!(got[2], Err(Error::SpaceNotFound)));
+}

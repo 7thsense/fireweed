@@ -217,12 +217,12 @@ pub fn next_due_answers_many_queues_and_missing_spaces<E: Harness>(e: &E) {
     let got = c.next_due(&asked).unwrap();
     assert_eq!(got.len(), 5);
     assert_eq!(
-        got[0].as_ref().unwrap().as_deref().map(|t| at(t)),
+        got[0].as_ref().unwrap().as_deref().map(at),
         Some(at("2030-03-01T00:00:00Z"))
     );
     assert!(matches!(got[1], Err(Error::SpaceNotFound)));
     assert_eq!(
-        got[2].as_ref().unwrap().as_deref().map(|t| at(t)),
+        got[2].as_ref().unwrap().as_deref().map(at),
         Some(at("2030-02-01T00:00:00Z"))
     );
     assert!(matches!(got[3], Err(Error::Invalid(_))));

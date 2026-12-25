@@ -981,10 +981,6 @@ async fn sweep_with_clock(
 /// Queues one statement looks at.
 const NEXT_DUE_CHUNK: usize = 100;
 
-/// Times the same queue lookup is repeated when a space is removed between the
-/// two statements.
-const NEXT_DUE_ATTEMPTS: usize = 3;
-
 /// The earliest time a claim gets an item from each queue, in the order asked
 /// (API-008 §Next due): one statement for the schema names of the whole list,
 /// then one statement per 100 queues. It writes nothing.
@@ -997,47 +993,49 @@ pub async fn next_due(c: &Client, queues: &[QueueAddress]) -> Result<Vec<Result<
             Err(e) => out[i] = Some(Err(e)),
         }
     }
-    for attempt in 0..NEXT_DUE_ATTEMPTS {
-        if open.is_empty() {
-            break;
-        }
-        let spaces = resolve_spaces(c, queues, &open).await?;
-        let mut ready: Vec<(usize, String, MaxAttempts, String)> = Vec::new();
-        for &i in &open {
-            let q = &queues[i];
-            match spaces.get(&(q.tenant.as_str(), q.space.as_str())) {
-                None => out[i] = Some(Err(Error::SpaceNotFound)),
-                Some((id, schema)) => match schema.queues.get(&q.queue) {
-                    None => {
-                        out[i] = Some(Err(Error::Invalid(format!("unknown queue {:?}", q.queue))));
-                    }
-                    Some(decl) => ready.push((
+    let spaces = resolve_spaces(c, queues, &open).await?;
+    let mut ready: Vec<(usize, String, MaxAttempts, String)> = Vec::new();
+    for &i in &open {
+        let q = &queues[i];
+        match spaces.get(&(q.tenant.as_str(), q.space.as_str())) {
+            None => out[i] = Some(Err(Error::SpaceNotFound)),
+            Some((id, schema)) => match schema.queues.get(&q.queue) {
+                None => {
+                    out[i] = Some(Err(Error::Invalid(format!("unknown queue {:?}", q.queue))));
+                }
+                Some(decl) => {
+                    let schema_name = ddl::schema_name(*id);
+                    ready.push((
                         i,
-                        ddl::queue_table(&ddl::schema_name(*id), &q.queue),
+                        ddl::queue_table(&schema_name, &q.queue),
                         decl.max_attempts,
-                        ddl::schema_name(*id),
-                    )),
-                },
-            }
+                        schema_name,
+                    ));
+                }
+            },
         }
-        open.clear();
-        for chunk in ready.chunks(NEXT_DUE_CHUNK) {
-            match due_chunk(c, queues, chunk).await {
-                Ok(times) => {
-                    for ((i, ..), t) in chunk.iter().zip(times) {
-                        out[*i] = Some(Ok(t));
-                    }
+    }
+    for chunk in ready.chunks(NEXT_DUE_CHUNK) {
+        match due_chunk(c, queues, chunk).await {
+            Ok(times) => {
+                for ((i, ..), t) in chunk.iter().zip(times) {
+                    out[*i] = Some(Ok(t));
                 }
-                Err(e) if missing_object(&e) && attempt + 1 < NEXT_DUE_ATTEMPTS => {
-                    open.extend(chunk.iter().map(|(i, ..)| *i));
-                }
-                Err(e) if missing_object(&e) => {
-                    for (i, ..) in chunk {
-                        out[*i] = Some(Err(Error::SpaceNotFound));
-                    }
-                }
-                Err(e) => return Err(db(e)),
             }
+            // A space was removed after its name was read: one of the
+            // group is gone, so ask for each of them alone.
+            Err(e) if missing_object(&e) => {
+                for item in chunk {
+                    out[item.0] = Some(
+                        match due_chunk(c, queues, std::slice::from_ref(item)).await {
+                            Ok(mut t) => Ok(t.remove(0)),
+                            Err(e) if missing_object(&e) => Err(Error::SpaceNotFound),
+                            Err(e) => return Err(db(e)),
+                        },
+                    );
+                }
+            }
+            Err(e) => return Err(db(e)),
         }
     }
     Ok(out
