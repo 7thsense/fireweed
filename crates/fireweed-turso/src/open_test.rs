@@ -664,6 +664,185 @@ fn work_stored_while_another_host_opens_the_space_survives() {
 }
 
 #[test]
+fn a_host_with_its_own_database_keeps_the_work_of_the_host_that_created_the_space() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Case {
+        Retry,
+        Reopen,
+        CreatorHasTakenOver,
+    }
+    for case in [Case::Retry, Case::Reopen, Case::CreatorHasTakenOver] {
+        let dir = scratch(&format!("create-race-{case:?}"));
+        let store = Arc::new(DirLogStore::new(dir.join("store")));
+        let key = SpaceKey::new("t", "a");
+        let local = TursoExecutor::open(Config::new(dir.join("next"))).unwrap();
+        local
+            .session()
+            .blocking_apply_schema("t", "a", &schema(), None)
+            .unwrap();
+        local.close().unwrap();
+
+        let creator = shipping_engine(&dir.join("creator"), store.clone());
+        assert!(!creator.acquire(&key, 1).unwrap());
+        let creating = holding_open();
+        creator
+            .shared
+            .fenced_hook
+            .lock()
+            .unwrap()
+            .insert(key.clone(), creating.hook);
+        let create = || {
+            let creator = creator.clone();
+            let created = spawn_result(move || {
+                creator
+                    .session()
+                    .blocking_apply_schema("t", "a", &schema(), None)
+            });
+            recv(&creating.inside);
+            created
+        };
+        let mut created = (case == Case::CreatorHasTakenOver).then(&create);
+
+        let next = shipping_engine(&dir.join("next"), store.clone());
+        let held = holding_open();
+        next.shared
+            .prepared_hook
+            .lock()
+            .unwrap()
+            .insert(key.clone(), held.hook);
+        let acquiring = next.clone();
+        let acquiring_key = key.clone();
+        let (opener, opened) = spawn_result(move || acquiring.acquire(&acquiring_key, 1));
+        recv(&held.inside);
+        next.shared.prepared_hook.lock().unwrap().remove(&key);
+        if case == Case::Reopen {
+            next.release(&key).unwrap();
+        }
+        let (creating_thread, created) = created.take().unwrap_or_else(&create);
+        creating.go.lock().unwrap().send(()).unwrap();
+        recv(&created).unwrap();
+        creating_thread.join().unwrap();
+        assert_owner_keeps_writing(&creator, &key, "during");
+        held.go.lock().unwrap().send(()).unwrap();
+        let first = recv(&opened);
+        opener.join().unwrap();
+        if case == Case::Reopen {
+            assert!(matches!(first, Err(Error::NotOwner)), "{first:?}");
+            assert!(next.acquire(&key, 1).unwrap());
+        } else {
+            assert!(first.unwrap(), "{case:?}");
+        }
+
+        let mut s = next.session();
+        s.set_now(Some(T0)).unwrap();
+        let r = s.blocking_execute("t", "a", &claim_prog("during")).unwrap();
+        assert!(r.replayed, "{case:?}: the creator's work was lost");
+        next.release(&key).unwrap();
+        assert_restores(&dir, store, &key, 2, "during");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+struct HeldUploads {
+    inner: DirLogStore,
+    first: Mutex<Option<HoldingOpen>>,
+    stored: Mutex<mpsc::Sender<()>>,
+}
+
+impl LogStore for HeldUploads {
+    fn put_if_absent(&self, key: &str, body: &[u8]) -> Result<bool, String> {
+        self.inner.put_if_absent(key, body)
+    }
+
+    fn put_if_absent_body(&self, key: &str, body: &crate::ship::Body) -> Result<bool, String> {
+        let held = if key.contains("/log/") {
+            self.first.lock().unwrap().take()
+        } else {
+            None
+        };
+        if let Some(held) = &held {
+            (held.hook)();
+        }
+        let r = self.inner.put_if_absent_body(key, body);
+        if held.is_some() {
+            let _ = self.stored.lock().unwrap().send(());
+        }
+        r
+    }
+
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        self.inner.get(key)
+    }
+
+    fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
+        self.inner.list(prefix)
+    }
+}
+
+#[test]
+fn local_work_survives_a_late_upload_of_its_own_host() {
+    let dir = scratch("late-upload");
+    let key = SpaceKey::new("t", "a");
+    let mut upload = holding_open();
+    let uploading = std::mem::replace(&mut upload.inside, mpsc::channel().1);
+    let upload_go = upload.go.clone();
+    let (stored_tx, stored) = mpsc::channel();
+    let store = Arc::new(HeldUploads {
+        inner: DirLogStore::new(dir.join("store")),
+        first: Mutex::new(Some(upload)),
+        stored: Mutex::new(stored_tx),
+    });
+    let mut shipping = Shipping::new(store, "handoff", Ownership::Granted);
+    shipping.interval = Duration::from_millis(2);
+    shipping.durable_wait = Duration::from_millis(50);
+    let mut cfg = Config::new(dir.join("db"));
+    cfg.shipping = Some(shipping);
+    let eng = TursoExecutor::open(cfg).unwrap();
+    assert!(!eng.acquire(&key, 1).unwrap());
+    let mut s = eng.session();
+    s.set_now(Some(T0)).unwrap();
+    s.blocking_apply_schema("t", "a", &schema(), None).unwrap();
+    recv(&uploading);
+    s.blocking_execute("t", "a", &claim_prog("c1")).unwrap();
+    assert!(eng.release(&key).is_err());
+
+    let held = holding_open();
+    eng.shared
+        .prepared_hook
+        .lock()
+        .unwrap()
+        .insert(key.clone(), held.hook);
+    let acquiring = eng.clone();
+    let acquiring_key = key.clone();
+    let (opener, opened) = spawn_result(move || acquiring.acquire(&acquiring_key, 1));
+    recv(&held.inside);
+    eng.shared.prepared_hook.lock().unwrap().remove(&key);
+    upload_go.lock().unwrap().send(()).unwrap();
+    recv(&stored);
+    held.go.lock().unwrap().send(()).unwrap();
+    assert!(recv(&opened).unwrap());
+    opener.join().unwrap();
+    let r = s.blocking_execute("t", "a", &claim_prog("c1")).unwrap();
+    assert!(r.replayed, "the local work was lost");
+    let deadline = Instant::now() + WAIT;
+    while let Err(e) = eng.shipper(&key).unwrap().flush() {
+        assert!(
+            Instant::now() < deadline,
+            "the local work was not stored: {e:?}"
+        );
+    }
+    eng.release(&key).unwrap();
+    assert_restores(
+        &dir,
+        Arc::new(DirLogStore::new(dir.join("store"))),
+        &key,
+        2,
+        "c1",
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn an_open_released_after_its_restore_does_not_disturb_the_next_owner() {
     let dir = scratch("release-prepared");
     let store = Arc::new(DirLogStore::new(dir.join("store")));

@@ -719,6 +719,25 @@ fn unclaimed_marker(db_path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.unclaimed", db_path.display()))
 }
 
+fn owner_record(db_path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.owner", db_path.display()))
+}
+
+fn read_if_exists(path: &Path) -> DpResult<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_err(e)),
+    }
+}
+
+fn replace_synced(path: &Path, bytes: &[u8]) -> DpResult<()> {
+    let new = PathBuf::from(format!("{}.new", path.display()));
+    write_synced(&new, bytes)?;
+    std::fs::rename(&new, path).map_err(io_err)?;
+    sync_dir(path.parent().expect("the path has a parent")).map_err(io_err)
+}
+
 fn sync_dir(path: &Path) -> std::io::Result<()> {
     let d = std::fs::File::open(path)?;
     d.sync_all()
@@ -771,7 +790,6 @@ pub(crate) struct PreparedShipper {
     pool: Arc<Pool>,
     needs_base: bool,
     took_over: bool,
-    restored: bool,
 }
 
 impl PreparedShipper {
@@ -782,20 +800,24 @@ impl PreparedShipper {
             epoch: self.epoch,
             generation: st.generation,
             start: 0,
-            payload: vec![],
+            payload: nonce().to_le_bytes().to_vec(),
         };
+        replace_synced(&owner_record(&self.db_path), &takeover.payload)?;
+        let takeover = takeover.encode();
         let key = format!("{}{:020}", self.log_prefix, st.next_seq);
         if !self
             .cfg
             .store
-            .put_if_absent(&key, &takeover.encode())
+            .put_if_absent(&key, &takeover)
             .map_err(store_err)?
+            && self.cfg.store.get(&key).map_err(store_err)?.as_ref() != Some(&takeover)
         {
             return Ok(None);
         }
-        if self.restored {
+        let unclaimed = unclaimed_marker(&self.db_path);
+        if unclaimed.exists() {
             let parent = self.db_path.parent();
-            std::fs::remove_file(unclaimed_marker(&self.db_path))
+            std::fs::remove_file(unclaimed)
                 .and_then(|()| sync_dir(parent.expect("the database path has a parent")))
                 .map_err(io_err)?;
         }
@@ -861,8 +883,27 @@ impl SpaceShipper {
             return Err(DataPlaneError::InstanceSuperseded);
         }
         let has_data = base.is_some() || tail.iter().any(|o| o.kind != Kind::Takeover);
+        let owner = read_if_exists(&owner_record(db_path))?;
+        let is_foreign = |o: &Obj| o.kind == Kind::Takeover && owner.as_ref() != Some(&o.payload);
+        let superseded = || -> DpResult<bool> {
+            let Some(since) = read_if_exists(&unclaimed)? else {
+                return Ok(false);
+            };
+            let Ok(since) = <[u8; 8]>::try_from(since).map(u64::from_le_bytes) else {
+                return Ok(true);
+            };
+            for k in keys.iter().rev() {
+                if seq_of(k)? < since {
+                    break;
+                }
+                if is_foreign(&get_obj(cfg, k)?) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
         let restore = has_data
-            && (!db_path.exists() || marker.exists() || unclaimed.exists() || newest_epoch < epoch);
+            && (!db_path.exists() || marker.exists() || newest_epoch < epoch || superseded()?);
         let parent = db_path.parent().expect("the database path has a parent");
         let mut st = ShipState {
             next_seq,
@@ -945,6 +986,14 @@ impl SpaceShipper {
             false
         } else {
             remove_staged(db_path);
+            if db_path.exists() {
+                let since = if !has_data && tail.last().is_some_and(is_foreign) {
+                    0
+                } else {
+                    next_seq
+                };
+                replace_synced(&unclaimed, &since.to_le_bytes())?;
+            }
             st.generation = tail
                 .iter()
                 .map(|o| o.generation)
@@ -969,7 +1018,6 @@ impl SpaceShipper {
             pool: uploader.pool.clone(),
             needs_base,
             took_over: restore && newest_epoch < epoch,
-            restored: restore,
         })
     }
 

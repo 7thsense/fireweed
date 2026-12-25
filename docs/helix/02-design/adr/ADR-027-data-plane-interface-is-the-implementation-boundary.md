@@ -558,6 +558,11 @@ decides which node writes a space and fences old writers (D15, D28):
   the same epoch keeps local files and ships a fresh base. Restored files
   belong to the opener only once its `Takeover` is stored: an open that lost
   that sequence to another commit, or stopped before it, restores again.
+  Kept local files follow the same rule when another opener's `Takeover`
+  arrived in the meantime: the stored work wins and the local files are
+  replaced. Each `Takeover` carries a random id, which the opener also records
+  beside its database, so a late upload of the host's own earlier opening does
+  not count as another opener.
 - **Backpressure.** When unshipped bytes exceed `max_unshipped_bytes`
   (default 64 MiB, `crates/fireweed-turso/src/ship.rs`), new writes fail with
   `retry_later { after_ms }` until the uploader catches up.
