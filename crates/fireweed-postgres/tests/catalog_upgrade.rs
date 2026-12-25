@@ -119,6 +119,26 @@ impl Db {
         (db, c)
     }
 
+    async fn login_role(&mut self) -> (String, Config) {
+        let role = space("runtime");
+        let password: String = self
+            .admin
+            .query_one("SELECT gen_random_uuid()::text", &[])
+            .await
+            .unwrap()
+            .get(0);
+        self.admin
+            .batch_execute(&format!(
+                "CREATE ROLE \"{role}\" LOGIN PASSWORD '{password}'"
+            ))
+            .await
+            .unwrap();
+        self.role = Some(role.clone());
+        let mut config = self.config.clone();
+        config.user(&role).password(&password);
+        (role, config)
+    }
+
     async fn drop(self) {
         self.admin
             .batch_execute(&format!("DROP DATABASE \"{}\" WITH (FORCE)", self.name))
@@ -301,16 +321,15 @@ async fn a_scope_on_an_older_catalog_is_refused_until_the_upgrade_call() {
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn a_role_that_may_not_replace_the_catalog_changes_nothing() {
     let (mut db, mut c) = Db::at_revision_2().await;
-    let role = space("runtime");
+    let (role, config) = db.login_role().await;
     db.admin
         .batch_execute(&format!(
-            "CREATE ROLE \"{role}\" LOGIN; GRANT CREATE ON DATABASE \"{}\" TO \"{role}\"",
+            "GRANT CREATE ON DATABASE \"{}\" TO \"{role}\"",
             db.name
         ))
         .await
         .unwrap();
-    db.role = Some(role.clone());
-    let mut limited = connect(db.config.clone().user(&role)).await;
+    let mut limited = connect(&config).await;
 
     let e = upgrade_revision(&mut limited, &[]).await.unwrap_err();
     assert!(
@@ -397,15 +416,14 @@ async fn a_build_from_before_revisions_that_puts_its_catalog_back_is_noticed() {
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn a_runtime_role_runs_body_path_programs_after_the_upgrade_without_public_execute() {
     let (mut db, mut c) = Db::at_revision_2().await;
-    let role = space("runtime");
+    let (role, config) = db.login_role().await;
     let schema: String = c
         .query_one("SELECT 'fws_' || id FROM fireweed.spaces", &[])
         .await
         .unwrap()
         .get(0);
     c.batch_execute(&format!(
-        "CREATE ROLE \"{role}\" LOGIN; \
-         ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC; \
+        "ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC; \
          REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA fireweed FROM PUBLIC; \
          GRANT USAGE ON SCHEMA fireweed, {schema} TO \"{role}\"; \
          GRANT SELECT ON fireweed.spaces TO \"{role}\"; \
@@ -415,8 +433,7 @@ async fn a_runtime_role_runs_body_path_programs_after_the_upgrade_without_public
     ))
     .await
     .unwrap();
-    db.role = Some(role.clone());
-    let mut runtime = connect(db.config.clone().user(&role)).await;
+    let mut runtime = connect(&config).await;
     outdated(run(&mut runtime, READ).await);
 
     upgrade_revision(&mut c, &[&role]).await.unwrap();
