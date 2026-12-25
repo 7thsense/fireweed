@@ -20,7 +20,11 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
   of reading it whole; earlier requests are answered before the run fails.
 - `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`: added `Executor::next_due` (API-008 §Next due), which takes a list of queues, each named by tenant, space and queue (`QueueAddress`), and answers for each the earliest time a claim would get an item, or none. PostgreSQL answers 1 to 50 queues with two read statements and one more per further 100 queues, and writes nothing. Breaking for code that implements `Executor`.
 
-- `fireweed-dsl`, `fireweed-postgres`: a PostgreSQL database holds at most 512 spaces (`fireweed_postgres::MAX_SPACES`). `apply_schema` for a further new space fails with the new `Error::SpaceLimitReached { limit }` (`space_limit_reached`) and creates nothing. Existing spaces, also in a database that already holds more, keep working and can still change their schemas. The limit is not configurable.
+- `fireweed-dsl`, `fireweed-postgres`: a PostgreSQL database holds at most 512 spaces (`fireweed_postgres::MAX_SPACES`). `apply_schema` for a further new space fails with the new `Error::SpaceLimitReached { limit }` (`space_limit_reached`) and creates nothing. Existing spaces, also in a database that already holds more, keep working and can still change their schemas. `PgExecutor::max_spaces(n)`, `apply_schema_limited` and `max_spaces` in the facade's `PostgresConfig` lower the limit; a number above 512 counts as 512.
+
+- `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`: added `Executor::list_spaces` (API-008 §List spaces), which names every space of the store once. Breaking for code that implements `Executor`.
+
+- `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`: a `page` whose only condition is a range on the indexed field that leads its order is served, on a keyed table in the order of the field and then the key (API-008 §Seek paging, Range pages). PostgreSQL spaces need no upgrade. Turso adds an index to an existing space when it opens it.
 
 - `fireweed-dsl`: added `Error::code()`, which returns the stable code API-008 lists for each error, such as `space_limit_reached`.
 

@@ -638,7 +638,8 @@ offset; a `page` with an `offset` is refused by the parser.
   `name`, because it would walk the `name` index and discard rows. When no
   index serves the order, the statement is refused with
   `Error::UnservableOrder` (wire code `unservable_order`), and the executor
-  emits no statement for it that orders by anything but the index. What the
+  emits no statement for it that orders by anything but the index. The one
+  exception is a range page of a keyed table on PostgreSQL (Range pages, below). What the
   executor guarantees is the statement it emits: a keyset predicate and an
   `ORDER BY` that are the index's own columns and direction, with a `LIMIT`.
   Which plan the database runs for it is the planner's choice. The
@@ -683,24 +684,33 @@ offset; a `page` with an `offset` is refused by the parser.
 - **Range pages.** A `page` whose `where` is only range bounds on one
   `index: true` field, the field that leads `order_by`, is served without an
   equality: `where: {and: [{ge: [tier, 2]}, {lt: [tier, 5]}]}` with
-  `order_by: [tier, email]`. The rows come in the order of that field, then the
-  key; `after` continues after the last row as in any page. The statement's
-  `WHERE` bounds the first column of the index it reads, so each engine reads
-  only the part of the index inside the range, and rows with a null field are
-  not read: a range excludes them, so the page has no null segment. A range
-  on any other column than the one that leads the order, a range mixed with
-  other conditions, and a filter on a column without an index stay `invalid`,
-  as does a range alone on a `select`, `update`, `delete`, `assert` or `claim`.
-  The key decides between equal values because a keyed table stores a second
-  index for each `index: true` field: `(field, key fields)`, the key fields
-  without `field`, in key order. It is unique, so `order_by: [tier, email]`
-  (for key `[email]`) needs no `id`, and the `(field, id)` order of the same
-  field still works. A field that leads the key is served by the key index.
-  Queues have no such index: their `key` is nullable, so a queue page by a
-  range orders by the field and then the row `id`. Turso creates the index
-  when it opens an existing space that lacks it. On PostgreSQL a space made
-  before this index has none until its table is re-created; its range page
-  still gives the right rows and order, but PostgreSQL then sorts the range.
+  `order_by: [tier, email]`. On a table with a key the rows come in the order
+  of that field, then the key. `order_by` may name the field alone or with the
+  first key fields: the key fields it leaves out are added at its end, in key
+  order and without the range field, where another page adds `id`. They belong
+  to the position: they must be in `fields`, and `after` has a value for each.
+  `order_by: [tier, id]` names `id` itself and is ordered by it. A queue, or a
+  table without a key, orders by the field and then the row `id`. A range
+  excludes rows with a null field, so the page has no null segment and `after`
+  takes no null.
+
+  A range on another column than the one that leads the order, a range mixed
+  with other conditions, an empty `and`, a filter on a column without an index,
+  and the order `[tier, email]` without a range are refused, `invalid` or
+  `unservable_order` as for any page. A range alone stays `invalid` on a
+  `select`, `update`, `delete`, `assert` or `claim`.
+
+  **What a range page reads.** Turso stores one more index for each
+  `index: true` field of a keyed table that does not lead the key, `(field, key
+  fields)`, and creates it when it opens a space that lacks it. PostgreSQL
+  stores none: an index entry there is limited to about 2,700 bytes, and
+  one of a field and a key together would refuse rows that each of them alone
+  takes. Its page reads the `(field, id)` index inside the range and orders the
+  rows of one value by key: first the rest of the value `after` stands in, for
+  which PostgreSQL may walk the key index instead, then the values behind it.
+  So a page costs up to the number of rows that share its value, whatever the
+  range or the table holds beyond that. Every PostgreSQL space serves range
+  pages without an upgrade.
 - **Indexes the order check does not offer.** A seek is served by `id`, a
   table's unique key, and the `(field, id)` index of each `index: true`
   field that is not a text set (a table's first key field has no such index;
@@ -945,7 +955,7 @@ committed (§Transactions and request ids):
 | `invalid` | No | Schema/program validation failure (carries reason). |
 | `unservable_order` | No | A `page` whose order no stored index serves as an ordered seek (§`page`). |
 | `space_not_found` | No | Space does not exist. |
-| `space_limit_reached` | No | PostgreSQL only: `apply_schema` would create a space in a database that already holds 512 (or the lower `max_spaces` the executor was opened with: `PgExecutor::max_spaces(n)`, `postgres.max_spaces` in the facade's `PostgresConfig`). Nothing is created. Existing spaces keep working and can still change their schemas. |
+| `space_limit_reached` | No | PostgreSQL only: `apply_schema` would create a space in a database that already holds 512 (or the lower `max_spaces` the executor was opened with: `PgExecutor::max_spaces(n)`, `postgres.max_spaces` in the facade's `PostgresConfig`; a number above 512 counts as 512). Nothing is created. Existing spaces keep working and can still change their schemas. |
 | `schema_conflict` | No | `expected` version did not match current schema version. |
 | `request_id_conflict` | No | Same `request_id` reused with a different program/fingerprint. |
 | `request_expired` | No | `issued_at` is older than the space's horizon or `request_retention`. |
@@ -1116,10 +1126,16 @@ list, and so does a PostgreSQL database without Fireweed's catalog.
 - The local engine reads its directory: one directory per space, named by the
   hex of tenant and space id. A directory counts when its database holds a
   stored schema; a directory that a failed creation left (no schema, or no
-  database) is not a space. The database of a space this engine does not hold
-  open is read and closed again: the space is not acquired, and calls that run
+  database) is not a space. Each engine writes into the lock file of a
+  directory it holds whether the directory holds a space. A directory marked so
+  is listed without a look; the database of any other that nobody holds is read
+  and closed again. The space is not acquired, and calls of this engine that run
   at the same time are not refused. A space that another process or a later
-  owner holds is listed without a look.
+  owner holds is listed, and a creation that failed there is not.
+- The list is complete or the call fails with `unavailable`, naming the
+  directory: when a directory cannot be read, or when another engine holds one
+  for a second without a mark (one that is opening it for the first time, or an
+  older build).
 - A local engine that ships its log lists the spaces of its own directory only.
   A space that exists only in the shipped log, and has not been opened here, is
   not named: the log store has no catalog, and the call must not open spaces.
