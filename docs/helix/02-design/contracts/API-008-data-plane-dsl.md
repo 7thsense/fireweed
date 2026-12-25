@@ -897,9 +897,10 @@ body: [{set: /note, value: "held back"}]
   that cannot be computed at all, such as text in the `body` read as an `int`
   on PostgreSQL, is an error and ends the scope.
 - **Locks.** Every list locks its rows in the order of their ids, whatever
-  the order of its items, so two lists cannot block each other. A list waits
-  for a row that another transaction holds, up to the scope's `lock_wait`, and
-  then judges the row as that transaction left it. Rows of several lists are
+  the order of its items, so two lists cannot block each other. A list
+  locks every row it names, also one that turns out not to fit. It waits for a
+  row that another transaction holds, up to the scope's `lock_wait`, and then
+  judges the row as that transaction left it. Rows of several lists are
   locked list by list. Scopes that write the same rows with several lists
   should lock something of their own first, or take the lists in the same
   order.

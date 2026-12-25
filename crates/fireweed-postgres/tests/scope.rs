@@ -501,3 +501,38 @@ async fn a_list_that_waited_judges_the_item_as_it_is_now() {
     commit(late).await;
     assert_eq!(item(&e, &sp, "a").await["state"], "leased");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn a_list_waits_for_a_held_item_whether_or_not_it_fits_yet() {
+    let e = executor();
+    for (stored, expected) in [(true, [true, false]), (false, [false, true])] {
+        let sp = new_space(&e, "list-fits").await;
+        add(&e, &sp, &["a", "b"]).await;
+        let mut holder = open(&e, &sp, &options("m/1")).await;
+        let step = json!({"change": {"target": "work", "set": {"step": 1},
+            "items": [{"key": "a"}, {"key": "b"}]}});
+        run(&mut *holder, step).await;
+
+        let mut o = options("m/2");
+        o.limits.lock_wait = Duration::from_secs(4);
+        let mut late = open(&e, &sp, &o).await;
+        let save = json!({"finish": {"queue": "work", "outcome": "complete",
+            "where": {"eq": ["step", {"param": "step"}]},
+            "items": [{"key": "a", "params": {"step": 1}}, {"key": "b", "params": {"step": 0}}]}});
+        let (answer, ()) = tokio::join!(run(&mut *late, save), async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if stored {
+                commit(holder).await;
+            } else {
+                holder.rollback().await.unwrap();
+            }
+        });
+        assert_eq!(changed(&answer), expected, "stored: {stored}");
+        commit(late).await;
+        for (key, done) in ["a", "b"].into_iter().zip(expected) {
+            let state = if done { "complete" } else { "pending" };
+            assert_eq!(item(&e, &sp, key).await["state"], state, "{key}");
+        }
+    }
+}

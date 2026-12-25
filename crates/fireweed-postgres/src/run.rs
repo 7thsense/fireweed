@@ -360,9 +360,14 @@ async fn list(tx: &Client, sp: &Space, l: &RList) -> R {
         _ => "NULL::text",
     };
     q.sql = format!(
-        "WITH m AS (
-           SELECT o.id, i.ord, i.params FROM jsonb_to_recordset({recs}) AS i({defs})
-           JOIN {t} o ON {on} WHERE {fits} ORDER BY o.id FOR UPDATE OF o)
+        "WITH held AS (
+           SELECT o.*, i.ord AS item_ord, i.params AS item_params
+           FROM jsonb_to_recordset({recs}) AS i({defs})
+           JOIN {t} o ON {on} ORDER BY o.id FOR UPDATE OF o),
+         m AS (
+           SELECT o.id, i.ord, i.params FROM held o
+           CROSS JOIN LATERAL (SELECT o.item_ord AS ord, o.item_params AS params) i
+           WHERE {fits})
          UPDATE {t} o SET {sets} FROM m i WHERE o.id = i.id
          RETURNING i.ord, o.id, o.version, {token}",
         t = ob.table,
