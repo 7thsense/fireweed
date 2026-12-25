@@ -4505,7 +4505,7 @@ pub fn page_cost_does_not_grow_with_depth<E: Harness>(e: &E) {
     );
 }
 
-const RETIRE_SCHEMA: &str = r#"
+pub(crate) const RETIRE_SCHEMA: &str = r#"
 version: 1
 queues:
   sends:

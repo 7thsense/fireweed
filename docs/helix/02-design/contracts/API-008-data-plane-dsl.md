@@ -1175,9 +1175,9 @@ match executor.open_scope(tenant, space, &options).await? {
   constraint, is `invalid` with the SQLSTATE in front.
 - **One at a time on Turso.** A space has one writer, so a second scope waits
   for the first one, up to its `lock_wait`, and then gets `busy`. Programs,
-  sweeps, `next_due`, `get_schema`, `release` and `close` wait for an open
-  scope without that limit. A scope that nobody uses frees the space after its
-  `idle` limit.
+  sweeps, retirements, `next_due`, `get_schema`, `release` and `close` wait for
+  an open scope without that limit. A scope that nobody uses frees the space
+  after its `idle` limit.
 
 ## Time
 
@@ -1347,14 +1347,17 @@ retention. The caller invokes it when it closes the run.
   call, which then judges and removes by the new declaration, or after it.
   On PostgreSQL a call that has rows to remove therefore holds off the writing
   programs and schema changes of the space during its last check and its
-  commit. It waits at most one second for those already running, then starts
-  over, and fails with `Error::Contention` after five tries. A program that
-  reads with `select`, `page` or declared reads and writes nothing takes no
-  row lock and never waits for a retirement. An [`assert`](#assert) locks the
-  rows it matches, so a program with one, read-only or not, can wait until the
-  retirement ends; the `assert` then sees its result. On Turso a space runs one
+  commit. It waits at most half a second for each lock that one already
+  running holds, then starts over, and fails with `Error::Contention` after
+  five tries. An open [scope](#scopes) that has written holds a retirement off
+  until it ends; opening a scope records its request, which is a write. A
+  program that reads with `select`, `page` or declared reads and writes nothing
+  takes no row lock and never waits for a retirement. An [`assert`](#assert)
+  locks the rows it matches, so a program with one, read-only or not, can wait
+  until the transaction of that one call ends (a retirement of much data is many
+  calls); the `assert` then sees its result. On Turso a space runs one
   transaction at a time, so every program of the space, reads included, waits
-  while a call's transaction runs.
+  while a call's transaction runs, and a call waits while a scope is open.
 - **Bounded steps.** One call is one transaction. It checks every queue again
   and deletes at most `batch` rows (1 to 10,000) from each object of the type.
   It returns `Retired { deleted, more }`; the caller repeats the same call

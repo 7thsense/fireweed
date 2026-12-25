@@ -1108,12 +1108,15 @@ async fn retire_with_clock(
 ) -> Result<Retired> {
     check::space_ids(tenant, space)?;
     for _ in 0..RETRIES {
-        let settings = setup(SyncCommit::ForceOn, clock)?;
+        let mut settings = setup(SyncCommit::ForceOn, clock)?;
+        settings.push_str(&format!(
+            " SET LOCAL lock_timeout = '{RETIRE_LOCK_TIMEOUT_MS}ms';"
+        ));
         let tx = begin(c, false).await?;
         let progress = match retire_in(&tx, (tenant, space), &settings, kind, value, batch).await {
             Ok(p) => p,
-            Err(Attempt::Retry { .. }) => continue,
-            Err(Attempt::Failed(e) | Attempt::LockWait(e)) => return Err(e),
+            Err(Attempt::Retry { .. } | Attempt::LockWait(_)) => continue,
+            Err(Attempt::Failed(e)) => return Err(e),
         };
         match tx.commit().await {
             Ok(()) => return Ok(progress.retired),

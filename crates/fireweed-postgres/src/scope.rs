@@ -13,7 +13,9 @@ use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Client, Row};
 
 use crate::executor::Idle;
-use crate::{Attempt, FLUSH_RECORD, FORCE_SYNC_ON, Space, clock_setting, db, ddl, run};
+use crate::{
+    Attempt, FLUSH_RECORD, FORCE_SYNC_ON, Space, clock_setting, db, ddl, run, share_with_retire,
+};
 
 struct PgScope {
     client: Option<Client>,
@@ -109,7 +111,8 @@ pub(crate) async fn open(
     clock: Option<Clock>,
 ) -> Result<Opened> {
     let durability = reached(options.durability);
-    let begin = opening(options, clock.as_ref())?;
+    let mut begin = opening(options, clock.as_ref())?;
+    begin.push_str(&share_with_retire(at.0, at.1));
     let space = match find(&client, &begin, at, options, &request).await {
         Ok(Found::Fresh(space)) => space,
         Ok(Found::Stored(answer)) => {

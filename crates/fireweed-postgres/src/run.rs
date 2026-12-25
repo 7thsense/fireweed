@@ -845,9 +845,8 @@ pub(crate) async fn hold_off_writers(
     lock_key: i64,
 ) -> std::result::Result<(), Attempt> {
     let lock = format!(
-        "SET LOCAL lock_timeout = '{}ms'; SELECT pg_catalog.pg_advisory_xact_lock({lock_key}); \
+        "SELECT pg_catalog.pg_advisory_xact_lock({lock_key}); \
          LOCK TABLE \"{}\".fw_revision IN EXCLUSIVE MODE",
-        crate::RETIRE_LOCK_TIMEOUT_MS,
         sp.schema_name,
     );
     tx.batch_execute(&lock).await.map_err(|e| match e.code() {
