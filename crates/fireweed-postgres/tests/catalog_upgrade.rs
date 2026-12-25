@@ -1,6 +1,9 @@
-use fireweed_conformance::{SCHEMA, space};
-use fireweed_dsl::{Error, Program, Response, Result, Schema, Status, from_yaml};
-use fireweed_postgres::{RevisionUpgrade, apply_schema, execute, execute_batch, upgrade_revision};
+use fireweed_conformance::scope::{open, options};
+use fireweed_conformance::{SCHEMA, TENANT, space};
+use fireweed_dsl::{Error, Executor, Opened, Program, Response, Result, Schema, Status, from_yaml};
+use fireweed_postgres::{
+    PgExecutor, RevisionUpgrade, apply_schema, execute, execute_batch, upgrade_revision,
+};
 use serde_json::json;
 use tokio_postgres::{Client, Config, NoTls};
 
@@ -240,6 +243,56 @@ async fn an_older_catalog_is_refused_until_the_upgrade_call_installs_the_new_one
     assert_eq!(
         items(&mut c).await,
         json!(["alpha", "beta", "gamma", ["delta"]])
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn a_scope_on_an_older_catalog_is_refused_until_the_upgrade_call() {
+    let (db, mut c) = Db::at_revision_2().await;
+    let e = PgExecutor::new(db.config.clone());
+    let set: Program = from_yaml(
+        "statements:\n  - update: {target: work, keys: [a], body: [{set: /items/9, value: gamma}]}\n",
+    )
+    .unwrap();
+    let first = options("m/1");
+    let mut future = options("m/2");
+    future.issued_at = "2999-01-01T00:00:00Z".into();
+
+    outdated(e.open_scope(TENANT, "s", &first).await);
+    outdated(e.open_scope(TENANT, "s", &future).await);
+    outdated(e.open_scope(TENANT, "absent", &first).await);
+
+    upgrade_revision(&mut c, &[]).await.unwrap();
+    let absent = e.open_scope(TENANT, "absent", &first).await;
+    assert!(matches!(absent, Err(Error::SpaceNotFound)), "{absent:?}");
+    let late = e.open_scope(TENANT, "s", &future).await;
+    assert!(matches!(late, Err(Error::Invalid(_))), "{late:?}");
+    assert_eq!(items(&mut c).await, json!(["alpha", "beta"]));
+    let mut other = first.clone();
+    other.digest = "digest-2".into();
+    let unused = open(&e, "s", &other).await;
+    unused.rollback().await.unwrap();
+
+    let mut s = open(&e, "s", &first).await;
+    let read = s.execute(&from_yaml(READ).unwrap()).await.unwrap();
+    assert_eq!(
+        read.results[0],
+        json!([{"body": {"items": ["alpha", "beta"]}}])
+    );
+    s.execute(&set).await.unwrap();
+    s.commit(json!("done")).await.unwrap();
+    assert_eq!(items(&mut c).await, json!(["alpha", "beta", "gamma"]));
+
+    c.batch_execute(REVISION_0).await.unwrap();
+    outdated_at(0, e.open_scope(TENANT, "s", &first).await);
+    outdated_at(0, e.open_scope(TENANT, "s", &options("m/3")).await);
+    upgrade_revision(&mut c, &[]).await.unwrap();
+    let again = e.open_scope(TENANT, "s", &first).await.unwrap();
+    assert!(
+        matches!(&again, Opened::Stored { answer, .. } if *answer == json!("done")),
+        "{again:?}"
     );
     db.drop().await;
 }

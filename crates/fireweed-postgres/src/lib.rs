@@ -137,6 +137,16 @@ fn check_catalog(installed: i64) -> Result<()> {
     Ok(())
 }
 
+fn open_statement() -> String {
+    format!(
+        "SELECT o.space_id, o.schema_doc, o.fingerprint, o.response, o.fresh, o.expired, c.installed \
+         FROM (SELECT {} AS installed OFFSET 0) c, \
+         LATERAL fireweed.open_space($1, $2, CASE WHEN c.installed >= {} THEN $3 END, $4, $5::timestamptz) o",
+        ddl::installed_revision(),
+        ddl::CATALOG_REVISION
+    )
+}
+
 fn denied(needs: &str, e: tokio_postgres::Error) -> Error {
     match e.as_db_error() {
         Some(d) if d.code().code() == "42501" => {
@@ -913,13 +923,7 @@ async fn program(
         let rid = p.request_id.clone();
         let fp = request.fingerprint.clone().unwrap_or_default();
         let issued = request.issued_at.map(fireweed_dsl::time::format);
-        let open = format!(
-            "SELECT o.space_id, o.schema_doc, o.fingerprint, o.response, o.fresh, o.expired, c.installed \
-             FROM (SELECT {} AS installed OFFSET 0) c, \
-             LATERAL fireweed.open_space($1, $2, CASE WHEN c.installed >= {} THEN $3 END, $4, $5::timestamptz) o",
-            ddl::installed_revision(),
-            ddl::CATALOG_REVISION
-        );
+        let open = open_statement();
         let open_params: [(&(dyn ToSql + Sync), Type); 5] = [
             (&tenant, Type::TEXT),
             (&space, Type::TEXT),

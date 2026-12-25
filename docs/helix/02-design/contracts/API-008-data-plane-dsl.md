@@ -805,7 +805,8 @@ offset; a `page` with an `offset` is refused by the parser.
   an `apply_schema` that installed the catalog.
   A program that meets a catalog older than its build needs is refused with
   `Error::CatalogOutdated { installed, needed }`, reads and writes alike, and
-  nothing is stored; `installed` is 0 for a catalog from before revisions were
+  nothing is stored. A scope (§Scopes) is refused the same way when it is
+  opened. `installed` is 0 for a catalog from before revisions were
   recorded. A build of 0.46.0 or earlier that runs `apply_schema` after the
   upgrade puts its own catalog back, and the new build refuses programs again
   until the call is repeated or the new build runs `apply_schema`. Call it again after an

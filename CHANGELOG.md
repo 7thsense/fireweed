@@ -13,7 +13,7 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
   old build, run `fireweed_postgres::upgrade_revision(client, runtime_roles)` or
   `fireweed::upgrade_postgres_revision(config, runtime_roles)` as the role that owns the
   `fireweed` schema, then start the new build. Until then the new build refuses every program
-  with `Error::CatalogOutdated`, which names both revisions, and stores nothing.
+  and every scope with `Error::CatalogOutdated`, which names both revisions, and stores nothing.
 - `fireweed-postgres`, `fireweed`: `upgrade_revision` and `upgrade_postgres_revision` install
   the catalog of the build where it is missing or older, then restore the counters, in one
   transaction. The result has a new field, `catalog_revision`. A role that may not replace the
