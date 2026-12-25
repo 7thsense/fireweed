@@ -5006,7 +5006,12 @@ pub fn a_batch_moves_the_revision_once_and_last<E: Harness>(e: &E) {
     c.execute_batch(TENANT, &sp, &batch).unwrap();
     let (rows, r4) = revision_of(&mut c, &sp);
     assert_eq!(r4, r3 + 1);
-    assert!(rows.iter().all(|r| r["email"] != "z"));
+    for key in ["x", "y", "z"] {
+        assert!(
+            rows.iter().all(|r| r["email"] != key),
+            "the rejected program of {key} left a row"
+        );
+    }
 }
 
 pub fn page_refuses_a_where_that_turns_on_the_clock<E: Harness>(e: &E) {
