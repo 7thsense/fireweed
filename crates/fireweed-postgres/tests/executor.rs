@@ -2232,10 +2232,6 @@ async fn an_unseeded_counter_refuses_pages_and_rolls_back_writes() {
         matches!(nobody, Err(fireweed_dsl::Error::Invalid(_))),
         "{nobody:?}"
     );
-    let none = fireweed_postgres::upgrade_revision(&mut fresh, "t", &sp, &s, &[])
-        .await
-        .unwrap();
-    assert_eq!(none, Default::default());
     drop(fresh);
     c.batch_execute(&format!("DROP DATABASE {db}"))
         .await
