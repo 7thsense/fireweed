@@ -140,7 +140,14 @@ fn drain_keys(s: &Session, tag: &str) -> BTreeSet<String> {
             "statements": [{"claim": {"from": "work", "limit": 1000, "lease": "60s", "worker": "w"}}],
         }))
         .unwrap();
-        let r = s.blocking_execute("t", "s", &p).unwrap();
+        let mut result = s.blocking_execute("t", "s", &p);
+        for _ in 0..4 {
+            if !matches!(result, Err(Error::Unavailable(_))) {
+                break;
+            }
+            result = s.blocking_execute("t", "s", &p);
+        }
+        let r = result.unwrap();
         let items = r.results[0].as_array().unwrap().clone();
         if items.is_empty() {
             break;
