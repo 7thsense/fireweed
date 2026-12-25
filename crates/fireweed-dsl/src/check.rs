@@ -14,6 +14,7 @@ pub const MAX_SELECT: u32 = 10_000;
 pub const DEFAULT_UPDATE_LIMIT: u32 = 1_000;
 pub const MAX_PROGRAM_BYTES: usize = 8 << 20;
 pub const MAX_BATCH: usize = 64;
+pub const MAX_SWEEP_BATCH: u32 = 10_000;
 
 pub fn valid_name(n: &str) -> bool {
     let b = n.as_bytes();

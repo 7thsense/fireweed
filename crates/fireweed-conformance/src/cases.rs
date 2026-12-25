@@ -1,6 +1,6 @@
 //! The cases. Each takes an executor and uses its own space.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fireweed_dsl::{
     Durability, Error, InsertStatus, LeaseStatus, Program, RejectReason, Response, Schema,
@@ -4103,6 +4103,53 @@ pub fn empty_ids_are_refused<E: Harness>(e: &E) {
 
     let r = c.execute(TENANT, &sp, &read).unwrap();
     assert_eq!(r.status, Status::Committed);
+}
+
+pub fn sweep_caps_a_batch_above_the_limit<E: Harness>(e: &E) {
+    let mut c = e.connect();
+    let sp = space("sweep-cap");
+    let schema: Schema = from_yaml(
+        "version: 1\nrequest_retention: 100000d\ntables:\n  bulk:\n    key: [name]\n    expire_after_write: 1h\n    fields:\n      name: {type: text}\n",
+    )
+    .unwrap();
+    c.apply_schema(TENANT, &sp, &schema, None).unwrap();
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+
+    let total = fireweed_dsl::check::MAX_SWEEP_BATCH as u64 + 1_000;
+    let mut statements = Vec::new();
+    let mut written = 0u64;
+    while written < total {
+        let rows = (written..)
+            .take(fireweed_dsl::check::MAX_ROWS)
+            .map(|i| json!({"name": format!("row-{i}")}))
+            .collect::<Vec<_>>();
+        statements.push(
+            serde_json::from_value(json!({"insert": {"into": "bulk", "rows": rows}})).unwrap(),
+        );
+        written += rows.len() as u64;
+    }
+    let fill = Program {
+        request_id: Some("fill-cap".into()),
+        issued_at: Some("2030-01-01T00:00:00Z".into()),
+        durability: None,
+        params: BTreeMap::new(),
+        statements,
+    };
+    assert_eq!(
+        c.execute(TENANT, &sp, &fill).unwrap().status,
+        Status::Committed
+    );
+
+    c.set_now(Some("2030-01-01T02:00:00Z"));
+    let swept = c.sweep(TENANT, &sp, u32::MAX).unwrap();
+    assert_eq!(swept.expired_leases, 0);
+    assert_eq!(swept.deleted, fireweed_dsl::check::MAX_SWEEP_BATCH as u64);
+
+    let rest = c.sweep(TENANT, &sp, u32::MAX).unwrap();
+    assert_eq!(
+        rest.deleted,
+        total - fireweed_dsl::check::MAX_SWEEP_BATCH as u64
+    );
 }
 
 const PAGE_SCHEMA: &str = r#"

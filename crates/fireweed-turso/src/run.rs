@@ -8,7 +8,7 @@ use fireweed_dsl::check::{
 use fireweed_dsl::exec::{StatementOutcome as Outcome, unmet, with_met};
 use fireweed_dsl::{
     DeleteLeasedPolicy, Error, FieldType, LeasedPolicy, MergeRule, OnConflict, OnLimit,
-    Outcome as Settle, PriorityOrder, RejectReason, Response, Result, Schema, StepOrder, Swept,
+    Outcome as Settle, PriorityOrder, RejectReason, Response, Result, Schema, StepOrder,
 };
 use serde_json::{Value, json};
 
@@ -80,6 +80,8 @@ pub struct Run<'a> {
 }
 
 const MAX_PARAMS: usize = 32_766;
+
+pub const SWEEP_CHUNK: i64 = 1_000;
 
 enum Piece {
     Row(usize),
@@ -1649,88 +1651,107 @@ impl Run<'_> {
 }
 
 impl Run<'_> {
-    pub fn sweep(&mut self, batch: i64, request_retention_ms: i64) -> Result<Swept> {
-        let mut out = Swept::default();
+    pub fn sweep_leases(&mut self, queue: &str, limit: i64) -> Result<u64> {
         let schema = self.schema;
-        for (name, decl) in &schema.queues {
-            let mut moved = false;
-            let o = DslObj::Queue(QueueObj {
-                name: name.clone(),
-                decl: decl.clone(),
-            });
-            let ob = Obj::new(&o, "").for_write();
-            let a = &ob.alias;
-            let ids: Vec<i64> = self
-                .db
-                .query(
-                    &format!(
-                        "SELECT id FROM \"{}\" WHERE state = 'leased' AND due_at <= ?1 LIMIT ?2",
-                        ob.table
-                    ),
-                    &[Val::I(self.now), Val::I(batch)],
-                )?
-                .iter()
-                .map(|r| r[0].int())
-                .collect::<std::result::Result<_, _>>()?;
-            if !ids.is_empty() {
-                let version = self.version()?;
-                let exh = ob.exhausted();
-                self.db.exec(
-                    &format!(
-                        "UPDATE \"{t}\" SET state = CASE WHEN {exh} THEN 'failed' ELSE 'pending' END, \
-                         finished_at = CASE WHEN {exh} THEN {a}.due_at END, \
-                         lease_token = NULL, lease_owner = NULL, version = ?1 \
-                         WHERE id IN (SELECT value FROM json_each(?2))",
-                        t = ob.table
-                    ),
-                    &[Val::I(version), ids_json(&ids)],
-                )?;
-                out.expired_leases += ids.len() as u64;
-                moved = true;
-            }
-            let bound = self.now - decl.retention.0.saturating_mul(1000);
-            let ids: Vec<i64> = self
-                .db
-                .query(
-                    &format!(
-                        "SELECT id FROM \"{}\" WHERE finished_at IS NOT NULL AND finished_at <= ?1 LIMIT ?2",
-                        ob.table
-                    ),
-                    &[Val::I(bound), Val::I(batch)],
-                )?
-                .iter()
-                .map(|r| r[0].int())
-                .collect::<std::result::Result<_, _>>()?;
-            let gone = self.delete_rows(&ob, &ids)?;
-            moved |= gone > 0;
-            out.deleted += gone;
-            if moved {
-                self.bump_revision([name])?;
-            }
+        let Some(decl) = schema.queues.get(queue) else {
+            return Ok(0);
+        };
+        let o = DslObj::Queue(QueueObj {
+            name: queue.to_owned(),
+            decl: decl.clone(),
+        });
+        let ob = Obj::new(&o, "").for_write();
+        let a = &ob.alias;
+        let ids: Vec<i64> = self
+            .db
+            .query(
+                &format!(
+                    "SELECT id FROM \"{}\" WHERE state = 'leased' AND due_at <= ?1 LIMIT ?2",
+                    ob.table
+                ),
+                &[Val::I(self.now), Val::I(limit)],
+            )?
+            .iter()
+            .map(|r| r[0].int())
+            .collect::<std::result::Result<_, _>>()?;
+        if ids.is_empty() {
+            return Ok(0);
         }
-        for (name, decl) in &schema.tables {
-            if decl.expire_after_write.is_none() {
-                continue;
-            }
-            let o = DslObj::Table(TableObj {
-                name: name.clone(),
-                decl: decl.clone(),
-            });
-            let ob = Obj::new(&o, "").for_write();
-            let ids: Vec<i64> = self
-                .db
-                .query(
-                    &format!(
-                        "SELECT id FROM \"{}\" WHERE expires_at <= ?1 LIMIT ?2",
-                        ob.table
-                    ),
-                    &[Val::I(self.now), Val::I(batch)],
-                )?
-                .iter()
-                .map(|r| r[0].int())
-                .collect::<std::result::Result<_, _>>()?;
-            out.deleted += self.delete_rows(&ob, &ids)?;
+        let version = self.version()?;
+        let exh = ob.exhausted();
+        self.db.exec(
+            &format!(
+                "UPDATE \"{t}\" SET state = CASE WHEN {exh} THEN 'failed' ELSE 'pending' END, \
+                 finished_at = CASE WHEN {exh} THEN {a}.due_at END, \
+                 lease_token = NULL, lease_owner = NULL, version = ?1 \
+                 WHERE id IN (SELECT value FROM json_each(?2))",
+                t = ob.table
+            ),
+            &[Val::I(version), ids_json(&ids)],
+        )?;
+        self.bump_revision([&queue.to_owned()])?;
+        Ok(ids.len() as u64)
+    }
+
+    pub fn sweep_finished(&mut self, queue: &str, limit: i64) -> Result<u64> {
+        let schema = self.schema;
+        let Some(decl) = schema.queues.get(queue) else {
+            return Ok(0);
+        };
+        let o = DslObj::Queue(QueueObj {
+            name: queue.to_owned(),
+            decl: decl.clone(),
+        });
+        let ob = Obj::new(&o, "").for_write();
+        let bound = self.now - decl.retention.0.saturating_mul(1000);
+        let ids: Vec<i64> = self
+            .db
+            .query(
+                &format!(
+                    "SELECT id FROM \"{}\" WHERE finished_at IS NOT NULL AND finished_at <= ?1 LIMIT ?2",
+                    ob.table
+                ),
+                &[Val::I(bound), Val::I(limit)],
+            )?
+            .iter()
+            .map(|r| r[0].int())
+            .collect::<std::result::Result<_, _>>()?;
+        let gone = self.delete_rows(&ob, &ids)?;
+        if gone > 0 {
+            self.bump_revision([&queue.to_owned()])?;
         }
+        Ok(gone)
+    }
+
+    pub fn sweep_expired(&mut self, table: &str, limit: i64) -> Result<u64> {
+        let schema = self.schema;
+        let Some(decl) = schema.tables.get(table) else {
+            return Ok(0);
+        };
+        if decl.expire_after_write.is_none() {
+            return Ok(0);
+        }
+        let o = DslObj::Table(TableObj {
+            name: table.to_owned(),
+            decl: decl.clone(),
+        });
+        let ob = Obj::new(&o, "").for_write();
+        let ids: Vec<i64> = self
+            .db
+            .query(
+                &format!(
+                    "SELECT id FROM \"{}\" WHERE expires_at <= ?1 LIMIT ?2",
+                    ob.table
+                ),
+                &[Val::I(self.now), Val::I(limit)],
+            )?
+            .iter()
+            .map(|r| r[0].int())
+            .collect::<std::result::Result<_, _>>()?;
+        self.delete_rows(&ob, &ids)
+    }
+
+    pub fn sweep_requests(&mut self, limit: i64, request_retention_ms: i64) -> Result<u64> {
         let h = self.now - request_retention_ms.saturating_mul(1000);
         self.db.exec(
             "UPDATE fw_space SET horizon = max(coalesce(horizon, ?1), ?1)",
@@ -1739,10 +1760,9 @@ impl Run<'_> {
         let gone = self.db.query(
             "DELETE FROM fw_requests WHERE request_id IN (SELECT request_id FROM fw_requests \
              WHERE issued_at < (SELECT horizon FROM fw_space) LIMIT ?1) RETURNING 1",
-            &[Val::I(batch)],
+            &[Val::I(limit)],
         )?;
-        out.deleted += gone.len() as u64;
-        Ok(out)
+        Ok(gone.len() as u64)
     }
 
     pub fn rehydrate_claims(&mut self, r: &Resolved, resp: &mut Response) -> Result<()> {

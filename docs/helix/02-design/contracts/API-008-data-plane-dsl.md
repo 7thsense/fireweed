@@ -968,7 +968,16 @@ Time-driven transitions are lazy predicates over stored timestamps
 - Expired table rows (`expires_at <= now`) are invisible to reads and yield
   their keys to inserts.
 - `sweep(tenant, space, batch)` materializes expired lease states and
-  deletes up to `batch` rows per object past retention/expiry/horizon.
+  deletes up to `batch` rows per object past retention/expiry/horizon, capped
+  at `MAX_SWEEP_BATCH` (10,000) rows per object per call; a larger batch does
+  at most that many and reports the number done, so callers sweep again to
+  finish. Loop until `sweep` returns zero; do not stop when the number deleted
+  is below `batch`, because a `batch` above 10,000 is clamped.
+  PostgreSQL sweeps in one transaction. Turso commits a call in chunks of at
+  most 1,000 rows, so when a Turso sweep returns an error, earlier chunks can
+  already be committed; the error does not carry how many rows they covered,
+  and no `sweep_finished` event is emitted. That work stays done, and calling
+  `sweep` again continues with what is left.
   Correctness never depends on when `sweep` runs.
 
 ## Durability
@@ -1116,7 +1125,7 @@ SQL, user values, error text, paths, object names, and epochs.
 | `execute_batch_finished` (INFO; both) | `elapsed_us: u64`, `outcome: &str` (`ok`, `error`, `not_owner`), `program_count: u64`, `item_errors: u64` | One per normal batch return, with the same timing boundary. `ok` means the outer result succeeded; `item_errors` counts errors in its returned vector, or zero without a vector. DSL rejections are responses. |
 | `contention_retry` (WARN; PostgreSQL) | `operation: &str` (`execute`, `execute_batch`), `phase: &str` (`load`, `program`, `commit`), `sqlstate: &str` (`40001`, `40P01`), `next_attempt: u64` | A retry that will actually run; the next attempt is one-based (2–5). Batch item retries are reported after successful commit. |
 | `statement_canceled` (WARN; PostgreSQL) | `reason: &str` (`lock_timeout`, `cancel_cause_unknown`), `configured_limit_ms: u64` | Once per mapped PostgreSQL error with SQLSTATE `57014` or `55P03`. The limit is zero for `cancel_cause_unknown`. |
-| `sweep_finished` (INFO; both) | `expired_leases: u64`, `deleted: u64` | After successful sweep commit, including zero counts. |
+| `sweep_finished` (INFO; both) | `expired_leases: u64`, `deleted: u64` | After successful sweep commit, including zero counts. On Turso, after the last chunk commits; a sweep that fails part way emits none. |
 | `shipping_backlog` (DEBUG; Turso) | `unshipped_bytes: u64`, `max_unshipped_bytes: u64`, `change: &str` (`captured`, `stored`) | After a nonzero byte change and release of the ship-state lock; samples may arrive out of mutation order. |
 | `checkpoint_finished` (DEBUG; Turso) | `mode: &str` (`passive`, `truncate`), `elapsed_us: u64`, `ok: bool` | Once for the full checkpoint sequence on success or error. Shipped truncate includes capture and image queueing; upload is asynchronous. |
 | `ownership_fenced` (WARN; Turso) | `reason: &str` (`newer_owner`) | Once after a conflicting upload fences the writer, notifies waiters and releases the ship-state lock. |
