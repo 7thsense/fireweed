@@ -13,7 +13,8 @@ use fireweed_dsl::check;
 use fireweed_dsl::exec::{TxPages, pending_revision, plan_pages};
 use fireweed_dsl::time::{self, Clock};
 use fireweed_dsl::{
-    Applied, Durability, Error, MaxAttempts, Program, QueueAddress, Response, Result, Schema, Swept,
+    Applied, Durability, Error, MaxAttempts, Program, QueueAddress, Response, Result, Retired,
+    Schema, Swept,
 };
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Client, Row, Transaction};
@@ -976,6 +977,66 @@ async fn sweep_with_clock(
     #[cfg(feature = "telemetry")]
     telemetry::sweep(&out);
     Ok(out)
+}
+
+/// Removes a finished run's or campaign's rows by its declared type, at most `batch`
+/// rows per object, in one durable transaction (API-008 §Retiring finished data).
+pub async fn retire(
+    c: &mut Client,
+    tenant: &str,
+    space: &str,
+    kind: &str,
+    value: &serde_json::Value,
+    batch: u32,
+) -> Result<Retired> {
+    retire_with_clock(c, tenant, space, kind, value, batch, None).await
+}
+
+async fn retire_with_clock(
+    c: &mut Client,
+    tenant: &str,
+    space: &str,
+    kind: &str,
+    value: &serde_json::Value,
+    batch: u32,
+    clock: Option<&Clock>,
+) -> Result<Retired> {
+    check::space_ids(tenant, space)?;
+    for _ in 0..RETRIES {
+        let settings = setup(SyncCommit::ForceOn, clock)?;
+        let tx = begin(c, false).await?;
+        let progress = match retire_in(&tx, (tenant, space), &settings, kind, value, batch).await {
+            Ok(p) => p,
+            Err(Attempt::Retry { .. }) => continue,
+            Err(Attempt::Failed(e)) => return Err(e),
+        };
+        match tx.commit().await {
+            Ok(()) => return Ok(progress.retired),
+            Err(e) if retryable(&e) => continue,
+            Err(e) => return Err(db(e)),
+        }
+    }
+    Err(Error::Contention)
+}
+
+async fn retire_in(
+    tx: &Transaction<'_>,
+    (tenant, space): (&str, &str),
+    settings: &str,
+    kind: &str,
+    value: &serde_json::Value,
+    batch: u32,
+) -> std::result::Result<fireweed_dsl::retire::Progress, Attempt> {
+    let sp = load_in_tx(tx, tenant, space, settings)
+        .await?
+        .ok_or(Error::SpaceNotFound)?;
+    let mut progress = fireweed_dsl::retire::Progress::default();
+    for st in &fireweed_dsl::retire::plan(&sp.schema, kind, value, batch)? {
+        progress.record(st, run::statement(tx, &sp, st).await?)?;
+    }
+    run::bump_revision(tx, &sp.schema_name, &progress.written).await?;
+    tx.batch_execute(FORCE_SYNC_ON).await?;
+    Ok(progress)
 }
 
 const NEXT_DUE_CHUNK: usize = 100;

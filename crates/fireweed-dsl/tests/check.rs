@@ -1428,3 +1428,63 @@ fn malformed_documents_are_refused() {
         from_yaml::<Schema>,
     );
 }
+
+#[test]
+fn retire_types_name_indexed_fields_of_a_queue_and_only_grow() {
+    let with = |version: i64, retire: &str| -> Schema {
+        from_yaml(&format!(
+            r#"
+version: {version}
+queues:
+  sends:
+    fields: {{run: {{type: text, index: true}}, plain: {{type: text}}, score: {{type: float, index: true}}, n: {{type: int, index: true}}}}
+tables:
+  chunks:
+    key: [run, n]
+    fields: {{run: {{type: text}}, n: {{type: int}}}}
+  other:
+    key: [n]
+    fields: {{n: {{type: int}}, run: {{type: int, index: true}}}}
+retire: {retire}
+"#
+        ))
+        .unwrap()
+    };
+    let small = with(1, "{run: {field: run, objects: [sends]}}");
+    let grown = with(2, "{run: {field: run, objects: [chunks, sends]}}");
+    check::schema(&small).unwrap();
+    check::schema(&grown).unwrap();
+    check::change(&small, &grown).unwrap();
+    for (why, retire) in [
+        ("no objects", "{r: {field: run, objects: []}}"),
+        (
+            "unknown object",
+            "{r: {field: run, objects: [sends, nosuch]}}",
+        ),
+        ("listed twice", "{r: {field: run, objects: [sends, sends]}}"),
+        ("unknown field", "{r: {field: nosuch, objects: [sends]}}"),
+        ("unindexed", "{r: {field: plain, objects: [sends]}}"),
+        (
+            "unindexed key part",
+            "{r: {field: n, objects: [sends, chunks]}}",
+        ),
+        ("not text or int", "{r: {field: score, objects: [sends]}}"),
+        ("two types", "{r: {field: run, objects: [sends, other]}}"),
+        ("no queue", "{r: {field: run, objects: [chunks]}}"),
+        ("bad name", "{Run-1: {field: run, objects: [sends]}}"),
+    ] {
+        let r = check::schema(&with(1, retire));
+        assert!(matches!(r, Err(Error::Invalid(_))), "{why}: {r:?}");
+    }
+    for (why, retire) in [
+        ("removed", "{}"),
+        (
+            "another field",
+            "{run: {field: n, objects: [chunks, sends]}}",
+        ),
+        ("an object dropped", "{run: {field: run, objects: [sends]}}"),
+    ] {
+        let r = check::change(&grown, &with(3, retire));
+        assert!(matches!(r, Err(Error::Invalid(_))), "{why}: {r:?}");
+    }
+}

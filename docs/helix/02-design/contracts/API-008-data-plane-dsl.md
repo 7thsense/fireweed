@@ -175,6 +175,24 @@ A declared read is a named, versioned `select` with typed `params`
 (ADR-027 D10). A `(name, version)` pair is immutable once declared; a new
 version is a new entry.
 
+### Retire types
+
+`retire` declares, by name, the kinds of finished data the space may remove
+with [`Executor::retire`](#retiring-finished-data):
+
+```yaml
+retire:
+  campaign: {field: campaign, objects: [sends, audience]}
+  run:      {field: run, objects: [instances, chunks]}
+```
+
+- `field` names the run or campaign. Every listed object declares it with the
+  same type, `text` or `int`, and indexes it: `index: true`, or the first
+  field of the table's key.
+- `objects` lists 1 to 32 queues and tables. A call removes rows from these
+  only, so leave out an object whose rows must outlive the run.
+- At least one object is a queue: its items say whether the work is finished.
+
 ### Changing a schema
 
 `apply_schema(tenant, space, schema, expected)` creates a space
@@ -183,7 +201,8 @@ Changes may only add (ADR-027 D22):
 - new queues and tables (with any indexes);
 - new unindexed fields on existing queues and tables;
 - new reads and new read versions;
-- higher `request_retention` or queue `retention`.
+- higher `request_retention` or queue `retention`;
+- new retire types, and more objects in an existing one.
 
 Existing fields never change, and fields added to a live object cannot be
 indexed (avoiding blocking index builds). Anything else is refused.
@@ -918,6 +937,8 @@ committed (§Transactions and request ids):
 | `schema_conflict` | No | `expected` version did not match current schema version. |
 | `request_id_conflict` | No | Same `request_id` reused with a different program/fingerprint. |
 | `request_expired` | No | `issued_at` is older than the space's horizon or `request_retention`. |
+| `unknown_retire_type` | No | `retire` named a type the schema does not declare. |
+| `unfinished` | No | `retire` of work with a pending or leased item; carries the queue. |
 | `contention` | Yes | Lock/deadlock contention persisted after retries. |
 | `not_owner` | Recheck placement | This executor does not hold the space or was fenced by a newer owner (local/sharded executors, ADR-027 §10). A `durable` write can fail this way after committing locally, so its outcome is unknown. |
 | `retry_later` | Yes (after `after_ms`) | Backpressure: log shipping is behind. |
@@ -951,7 +972,7 @@ Each space uses the executor's storage clock by default (ADR-027 D2).
 Hosts can supply a clock at startup through
 `fireweed::open_with_clock(&config, clock)` on PostgreSQL or Turso.
 `fireweed::Clock` is an `Arc` wrapping a thread-safe callback that returns
-an RFC 3339 timestamp. A program, batch, or sweep samples the callback
+an RFC 3339 timestamp. A program, batch, sweep, or retire samples the callback
 once per transaction attempt. All statements in the transaction observe
 the same `now`, including claim eligibility, insert timestamp defaults,
 and the future and retention limits on `issued_at`. Callers using a shared
@@ -1056,6 +1077,8 @@ pub trait Executor: Send + Sync {
         programs: &'a [Program]) -> BoxFuture<'a, Result<Vec<Result<Response>>>>;
     fn sweep<'a>(&'a self, tenant: &'a str, space: &'a str, batch: u32)
         -> BoxFuture<'a, Result<Swept>>;
+    fn retire<'a>(&'a self, tenant: &'a str, space: &'a str, kind: &'a str,
+        value: &'a Value, batch: u32) -> BoxFuture<'a, Result<Retired>>;
     fn next_due<'a>(&'a self, queues: &'a [QueueAddress])
         -> BoxFuture<'a, Result<Vec<Result<Option<String>>>>>;
 }
@@ -1063,6 +1086,44 @@ pub trait Executor: Send + Sync {
 
 Calls may run concurrently across Tokio tasks. Dropping a future mid-call
 must never leave a leaked transaction or poisoned connection.
+
+### Retiring finished data
+
+`retire(tenant, space, kind, value, batch)` removes a finished run's or
+campaign's rows. `kind` is one of the schema's
+[retire types](#retire-types) and `value` is the run or campaign, matched
+against the type's `field`. It serves data that no `retention` or
+`expire_after_write` removes, and removes the type's queue items ahead of their
+retention. The caller invokes it when it closes the run.
+
+- **Finished.** Work is finished when no queue of the type holds a `pending` or
+  `leased` item for the value, by effective state (§Time). Otherwise the call
+  removes nothing and fails with `Error::Unfinished { queue }`. A type the
+  schema does not declare fails with `Error::UnknownRetireType`.
+- **Bounded steps.** One call is one transaction. It checks every queue again,
+  then deletes at most `batch` rows (1 to 10,000) from each object of the type.
+  It returns `Retired { deleted, more }`; the caller repeats the same call
+  while `more` is true.
+- **Idempotent.** It takes no `request_id`. A repeat after a crash or an
+  `unavailable` continues where the last commit stopped, and a repeat after
+  everything is gone returns `deleted: 0, more: false`. So does a value that
+  never existed.
+- **Scope.** Rows of other values, of objects the type does not list, and of
+  other spaces are untouched.
+- **After it.** Reads no longer see the rows, and their keys are free: an
+  insert with the key of a retired item is a new item. Request records stay
+  until `request_retention`.
+- **Stop writing to the run first.** An item inserted while a call runs can
+  commit after that call's check. The item is kept, and the next call answers
+  `Unfinished`, but table rows removed before it are gone.
+- **Page revision.** A call that removes rows from an object moves that
+  object's revision by one, as any committed write does; an object that lost
+  nothing keeps its revision. Retiring queue items therefore leaves every
+  table's pages valid. Retiring audience rows advances the audience table's
+  revision, and a cursor taken before it is stale.
+- **Durability.** The call returns once the removal is `durable`, or `tracked`
+  on Turso without shipping. If shipping does not confirm it in time, the call
+  fails with `unavailable`, and a repeat waits again.
 
 ### Next due
 

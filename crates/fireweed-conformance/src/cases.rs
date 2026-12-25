@@ -4458,6 +4458,231 @@ pub fn page_cost_does_not_grow_with_depth<E: Harness>(e: &E) {
     );
 }
 
+const RETIRE_SCHEMA: &str = r#"
+version: 1
+queues:
+  sends:
+    max_attempts: 1
+    fields:
+      campaign: {type: text, index: true}
+      run:      {type: int, index: true}
+  jobs:
+    fields:
+      campaign: {type: text, index: true}
+tables:
+  audience:
+    key: [campaign, email]
+    fields:
+      campaign: {type: text}
+      email:    {type: text}
+  notes:
+    key: [name]
+    fields:
+      name:     {type: text}
+      campaign: {type: text, index: true}
+  chunks:
+    key: [run, chunk]
+    fields:
+      run:   {type: int}
+      chunk: {type: int}
+retire:
+  campaign: {field: campaign, objects: [sends, jobs, audience]}
+  sends:    {field: campaign, objects: [sends]}
+  run:      {field: run, objects: [sends, chunks]}
+"#;
+
+fn retire_setup<C: Conn>(c: &mut C, tag: &str) -> String {
+    let sp = space(tag);
+    let s: Schema = from_yaml(RETIRE_SCHEMA).unwrap();
+    c.apply_schema(TENANT, &sp, &s, None).unwrap();
+    run(
+        c,
+        &sp,
+        r#"
+request_id: seed
+statements:
+  - insert: {into: sends, rows: [{key: a1, campaign: a, run: 1}, {key: a2, campaign: a, run: 1}, {key: a3, campaign: a, run: 1}, {key: b1, campaign: b, run: 2}]}
+  - insert: {into: jobs, rows: [{key: ja, campaign: a}, {key: jb, campaign: b}]}
+  - insert: {into: audience, rows: [{campaign: a, email: x}, {campaign: a, email: y}, {campaign: b, email: x}]}
+  - insert: {into: notes, rows: [{name: n, campaign: a}]}
+  - insert: {into: chunks, rows: [{run: 1, chunk: 1}, {run: 2, chunk: 1}]}
+"#,
+    );
+    sp
+}
+
+fn finish<C: Conn>(c: &mut C, sp: &str, queue: &str, campaign: &str, outcome: &str) {
+    let r = run(
+        c,
+        sp,
+        &format!(
+            "statements:\n  - claim: {{from: {queue}, where: {{eq: [campaign, {campaign}]}}, limit: 100, lease: 30s, worker: w}}\n"
+        ),
+    );
+    let refs: Vec<String> = rows(&r, 0)
+        .iter()
+        .map(|i| {
+            format!(
+                "{{id: {}, token: \"{}\"}}",
+                i["id"],
+                i["token"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert!(!refs.is_empty(), "nothing to finish in {queue}/{campaign}");
+    run(
+        c,
+        sp,
+        &format!(
+            "statements:\n  - settle: {{queue: {queue}, outcome: {outcome}, items: [{}]}}\n",
+            refs.join(", ")
+        ),
+    );
+}
+
+/// What a caller can read: how many rows each object holds for a campaign, then the
+/// chunks of runs 1 and 2.
+fn retire_counts<C: Conn>(c: &mut C, sp: &str, campaign: &str) -> Vec<i64> {
+    let mut doc = "statements:\n".to_owned();
+    for o in ["sends", "jobs", "audience", "notes"] {
+        doc += &format!(
+            "  - select: {{from: {o}, where: {{eq: [campaign, {campaign}]}}, aggregate: {{n: count}}, limit: 1}}\n"
+        );
+    }
+    doc +=
+        "  - select: {from: chunks, where: {in: [run, [1, 2]]}, aggregate: {n: count}, limit: 1}\n";
+    let r = run(c, sp, &doc);
+    (0..5)
+        .map(|i| rows(&r, i)[0]["n"].as_i64().unwrap())
+        .collect()
+}
+
+pub fn retire_removes_a_finished_run_and_nothing_else<E: Harness>(e: &E) {
+    let mut c = e.connect();
+    let sp = retire_setup(&mut c, "retire");
+    let other = retire_setup(&mut c, "retire-other");
+    for s in [&sp, &other] {
+        finish(&mut c, s, "sends", "a", "complete");
+        finish(&mut c, s, "jobs", "a", "fail");
+    }
+    let mut deleted = 0;
+    let mut calls = 0;
+    loop {
+        let r = c.retire(TENANT, &sp, "campaign", &json!("a"), 2).unwrap();
+        deleted += r.deleted;
+        calls += 1;
+        assert!(calls < 10, "retire does not end");
+        if !r.more {
+            break;
+        }
+        assert!(r.deleted > 0);
+    }
+    assert!(calls > 1, "three sends at two per call");
+    assert_eq!(deleted, 6);
+    assert_eq!(retire_counts(&mut c, &sp, "a"), [0, 0, 0, 1, 2]);
+    assert_eq!(retire_counts(&mut c, &sp, "b"), [1, 1, 1, 0, 2]);
+    assert_eq!(retire_counts(&mut c, &other, "a"), [3, 1, 2, 1, 2]);
+
+    for value in [json!("a"), json!("never-existed")] {
+        let again = c.retire(TENANT, &sp, "campaign", &value, 2).unwrap();
+        assert_eq!(again, Retired::default(), "{value}");
+    }
+
+    let r = run(
+        &mut c,
+        &sp,
+        "request_id: reuse\nstatements:\n  - insert: {into: sends, rows: [{key: a1, campaign: c, run: 3}]}\n",
+    );
+    assert_eq!(rows(&r, 0)[0]["status"], "inserted", "the key is free");
+
+    let r = c.retire(TENANT, &other, "run", &json!(1), 100).unwrap();
+    assert_eq!((r.deleted, r.more), (4, false), "an int type");
+    assert_eq!(retire_counts(&mut c, &other, "a"), [0, 1, 2, 1, 1]);
+}
+
+pub fn retire_refuses_unfinished_work_and_unknown_types<E: Harness>(e: &E) {
+    let mut c = e.connect();
+    let sp = retire_setup(&mut c, "retire-refuse");
+    let full = [3, 1, 2, 1, 2];
+    let unfinished = |c: &mut E::Conn, queue: &str, what: &str| {
+        let r = c.retire(TENANT, &sp, "campaign", &json!("a"), 100);
+        let want = Error::Unfinished {
+            queue: queue.to_owned(),
+        };
+        assert_eq!(r, Err(want), "{what}");
+        assert_eq!(retire_counts(c, &sp, "a"), full, "{what}");
+    };
+    unfinished(&mut c, "sends", "pending items");
+    finish(&mut c, &sp, "sends", "a", "complete");
+    unfinished(&mut c, "jobs", "one queue finished, the other not");
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+    run(
+        &mut c,
+        &sp,
+        "statements:\n  - claim: {from: jobs, where: {eq: [campaign, a]}, limit: 1, lease: 30s, worker: w}\n",
+    );
+    unfinished(&mut c, "jobs", "a leased item");
+    c.set_now(Some("2030-01-01T01:00:00Z"));
+    unfinished(&mut c, "jobs", "a lapsed lease that can be claimed again");
+    c.set_now(None);
+
+    let r = c.retire(TENANT, &sp, "nosuch", &json!("a"), 100);
+    assert_eq!(r, Err(Error::UnknownRetireType("nosuch".into())));
+    for (value, batch) in [(json!(null), 100), (json!(7), 100), (json!("a"), 0)] {
+        let r = c.retire(TENANT, &sp, "campaign", &value, batch);
+        assert!(
+            matches!(r, Err(Error::Invalid(_))),
+            "{value} {batch}: {r:?}"
+        );
+    }
+    let r = c.retire(TENANT, "no-such-space", "campaign", &json!("a"), 100);
+    assert_eq!(r, Err(Error::SpaceNotFound));
+    assert_eq!(retire_counts(&mut c, &sp, "a"), full);
+
+    c.set_now(Some("2030-02-01T00:00:00Z"));
+    run(
+        &mut c,
+        &sp,
+        "statements:\n  - claim: {from: sends, where: {eq: [campaign, b]}, limit: 1, lease: 30s, worker: w}\n",
+    );
+    c.set_now(Some("2030-02-01T01:00:00Z"));
+    let r = c.retire(TENANT, &sp, "sends", &json!("b"), 100).unwrap();
+    assert_eq!(
+        r.deleted, 1,
+        "a lapsed lease with no attempts left has failed"
+    );
+    c.set_now(None);
+}
+
+pub fn retire_moves_only_the_revision_of_what_it_removed<E: Harness>(e: &E) {
+    let mut c = e.connect();
+    let sp = retire_setup(&mut c, "retire-revision");
+    let audience = |c: &mut E::Conn| {
+        page_of(
+            &run(
+                c,
+                &sp,
+                "statements:\n  - page: {from: audience, fields: [campaign, email], order_by: [{field: campaign}, {field: email}], limit: 10}\n",
+            ),
+            0,
+        )
+    };
+    finish(&mut c, &sp, "sends", "a", "complete");
+    finish(&mut c, &sp, "jobs", "a", "complete");
+    let (_, r0) = audience(&mut c);
+    let r = c.retire(TENANT, &sp, "sends", &json!("a"), 100).unwrap();
+    assert_eq!(r.deleted, 3);
+    let (page, r1) = audience(&mut c);
+    assert_eq!((page.len(), r1), (3, r0), "queue items only");
+    let r = c.retire(TENANT, &sp, "campaign", &json!("a"), 100).unwrap();
+    assert_eq!(r.deleted, 3);
+    let (page, r2) = audience(&mut c);
+    assert_eq!(page.len(), 1);
+    assert!(r2 > r1, "audience rows were removed: {r1} then {r2}");
+    c.retire(TENANT, &sp, "campaign", &json!("a"), 100).unwrap();
+    assert_eq!(audience(&mut c).1, r2, "a repeat changes nothing");
+}
+
 const AUDIENCE_SCHEMA: &str = r#"
 version: 1
 queues:

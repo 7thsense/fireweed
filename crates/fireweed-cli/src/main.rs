@@ -15,7 +15,7 @@
 //! ```
 //!
 //! Requests name an `op` (`apply_schema`, `get_schema`, `execute`,
-//! `execute_batch`, `sweep`), a `space`, an optional `tenant` (default
+//! `execute_batch`, `sweep`, `retire`), a `space`, an optional `tenant` (default
 //! `default`), the op's arguments as the [`Executor`] takes them, and an
 //! optional `id` the response repeats. `acquire` (with an `epoch`) and
 //! `release` grant and end this engine's ownership of the space, as
@@ -71,6 +71,12 @@ enum Op {
     Sweep {
         batch: u32,
     },
+    Retire {
+        #[serde(rename = "type")]
+        kind: String,
+        value: Value,
+        batch: u32,
+    },
     Acquire {
         epoch: u64,
     },
@@ -119,6 +125,10 @@ async fn run(b: &Arc<Backend>, req: Request) -> R<Value> {
         Op::Sweep { batch } => {
             let w = e.sweep(t, s, batch).await?;
             json!({"expired_leases": w.expired_leases, "deleted": w.deleted})
+        }
+        Op::Retire { kind, value, batch } => {
+            let r = e.retire(t, s, &kind, &value, batch).await?;
+            json!({"deleted": r.deleted, "more": r.more})
         }
         Op::Acquire { epoch } => {
             let b = b.clone();

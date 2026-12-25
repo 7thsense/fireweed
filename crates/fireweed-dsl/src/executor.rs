@@ -3,6 +3,8 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use serde_json::Value;
+
 use crate::{Applied, Program, Response, Result, Schema};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -11,6 +13,14 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub struct Swept {
     pub expired_leases: u64,
     pub deleted: u64,
+}
+
+/// What one call of [`Executor::retire`] removed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Retired {
+    pub deleted: u64,
+    /// Rows remain: call again with the same arguments.
+    pub more: bool,
 }
 
 /// One queue, named the way a program names it: tenant, space and queue.
@@ -74,6 +84,18 @@ pub trait Executor: Send + Sync {
         batch: u32,
     ) -> BoxFuture<'a, Result<Swept>>;
 
+    /// Removes a finished run's or campaign's rows, at most `batch` per object: `kind` is a
+    /// type of the schema's `retire`, `value` names the run. Repeat while `more`; a repeat
+    /// after that removes nothing (API-008 §Retiring finished data).
+    fn retire<'a>(
+        &'a self,
+        tenant: &'a str,
+        space: &'a str,
+        kind: &'a str,
+        value: &'a Value,
+        batch: u32,
+    ) -> BoxFuture<'a, Result<Retired>>;
+
     fn next_due<'a>(
         &'a self,
         queues: &'a [QueueAddress],
@@ -120,6 +142,16 @@ impl<E: Executor + ?Sized> Executor for std::sync::Arc<E> {
         batch: u32,
     ) -> BoxFuture<'a, Result<Swept>> {
         (**self).sweep(tenant, space, batch)
+    }
+    fn retire<'a>(
+        &'a self,
+        tenant: &'a str,
+        space: &'a str,
+        kind: &'a str,
+        value: &'a Value,
+        batch: u32,
+    ) -> BoxFuture<'a, Result<Retired>> {
+        (**self).retire(tenant, space, kind, value, batch)
     }
     fn next_due<'a>(
         &'a self,

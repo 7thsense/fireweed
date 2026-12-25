@@ -1084,6 +1084,7 @@ fn fireweed_actions_extension_composes_with_portable_umf() {
             ),
         ]),
         reads: Vec::new(),
+        retire: BTreeMap::new(),
     };
     fireweed_dsl::check::schema(&schema).expect("valid extension test schema");
     backend.apply_schema(&space, &schema);
@@ -1583,6 +1584,7 @@ fn queue_schema() -> fireweed_dsl::Schema {
         )]),
         tables: BTreeMap::new(),
         reads: Vec::new(),
+        retire: BTreeMap::new(),
     }
 }
 

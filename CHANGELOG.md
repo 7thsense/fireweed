@@ -9,6 +9,7 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 ## [Unreleased]
 
 - `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`: added `Executor::next_due` (API-008 §Next due), which takes a list of queues, each named by tenant, space and queue (`QueueAddress`), and answers for each the earliest time a claim would get an item, or none. PostgreSQL answers 1 to 50 queues with two read statements and one more per further 100 queues, and writes nothing. Breaking for code that implements `Executor`.
+- `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`, `fireweed-umf`, `fireweed-cli`: added typed retirement of finished run and campaign data (API-008 §Retiring finished data). A schema declares its types under `retire`, each an indexed field and the queues and tables it covers, and `Executor::retire` removes the rows of one value in bounded, repeatable steps. It refuses work with pending or leased items (`Error::Unfinished`) and undeclared types (`Error::UnknownRetireType`). Breaking for code that implements `Executor` or builds a `Schema` literal. A build older than this one cannot read the stored schema of a space that declares `retire`.
 
 ## [0.46.0] - 2026-12-24
 

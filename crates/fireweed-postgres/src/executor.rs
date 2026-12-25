@@ -4,7 +4,8 @@ use std::sync::Mutex;
 use fireweed_dsl::check;
 use fireweed_dsl::time::Clock;
 use fireweed_dsl::{
-    Applied, BoxFuture, Error, Executor, Program, QueueAddress, Response, Result, Schema, Swept,
+    Applied, BoxFuture, Error, Executor, Program, QueueAddress, Response, Result, Retired, Schema,
+    Swept,
 };
 use tokio_postgres::{Client, NoTls};
 
@@ -58,7 +59,7 @@ impl PgExecutor {
         self
     }
 
-    /// Uses the supplied clock for program and sweep transactions.
+    /// Uses the supplied clock for program, sweep and retire transactions.
     pub fn with_clock(mut self, clock: Clock) -> Self {
         self.clock = Some(clock);
         self
@@ -169,6 +170,25 @@ impl Executor for PgExecutor {
             let mut c = self.take().await?;
             let r =
                 crate::sweep_with_clock(&mut c, tenant, space, batch, self.clock.as_ref()).await;
+            self.give(c);
+            r
+        })
+    }
+
+    fn retire<'a>(
+        &'a self,
+        tenant: &'a str,
+        space: &'a str,
+        kind: &'a str,
+        value: &'a serde_json::Value,
+        batch: u32,
+    ) -> BoxFuture<'a, Result<Retired>> {
+        Box::pin(async move {
+            check::space_ids(tenant, space)?;
+            let mut c = self.take().await?;
+            let clock = self.clock.as_ref();
+            let r =
+                crate::retire_with_clock(&mut c, tenant, space, kind, value, batch, clock).await;
             self.give(c);
             r
         })

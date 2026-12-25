@@ -6,10 +6,11 @@ pub mod check;
 mod doc;
 pub mod exec;
 mod executor;
+pub mod retire;
 pub mod time;
 
 pub use doc::*;
-pub use executor::{BoxFuture, Executor, QueueAddress, Swept};
+pub use executor::{BoxFuture, Executor, QueueAddress, Retired, Swept};
 
 /// Errors that change nothing and are not recorded (API-008 §Transactions).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,6 +28,12 @@ pub enum Error {
     RequestIdConflict,
     /// Refused rather than run twice: its record may be gone (ADR-027 D61).
     RequestExpired,
+    /// `retire` named a type the space's schema doesn't declare.
+    UnknownRetireType(String),
+    /// `retire` of work that still has a pending or leased item in this queue.
+    Unfinished {
+        queue: String,
+    },
     /// A guarded program kept failing to serialize.
     Contention,
     /// Recheck placement: another owner holds the space (ADR-027 §10).
@@ -48,6 +55,10 @@ impl std::fmt::Display for Error {
             }
             Error::RequestIdConflict => write!(f, "request id reused with a different program"),
             Error::RequestExpired => write!(f, "request expired"),
+            Error::UnknownRetireType(t) => write!(f, "unknown retire type {t:?}"),
+            Error::Unfinished { queue } => {
+                write!(f, "unfinished: queue {queue} has pending or leased items")
+            }
             Error::Contention => write!(f, "contention"),
             Error::NotOwner => write!(f, "not owner: this process does not hold the space"),
             Error::RetryLater { after_ms } => write!(f, "retry later: after {after_ms} ms"),

@@ -104,6 +104,19 @@ impl fireweed_dsl::Executor for OneConn {
             fireweed_postgres::sweep(&mut c, tenant, space, batch).await
         })
     }
+    fn retire<'a>(
+        &'a self,
+        tenant: &'a str,
+        space: &'a str,
+        kind: &'a str,
+        value: &'a serde_json::Value,
+        batch: u32,
+    ) -> BoxFuture<'a, Result<fireweed_dsl::Retired>> {
+        Box::pin(async move {
+            let mut c = self.0.lock().await;
+            fireweed_postgres::retire(&mut c, tenant, space, kind, value, batch).await
+        })
+    }
     fn next_due<'a>(
         &'a self,
         queues: &'a [fireweed_dsl::QueueAddress],

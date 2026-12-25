@@ -74,6 +74,36 @@ pub struct Schema {
     pub tables: BTreeMap<String, TableDecl>,
     #[serde(default)]
     pub reads: Vec<ReadDecl>,
+    /// The types of finished data `Executor::retire` may remove, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub retire: BTreeMap<String, RetireDecl>,
+}
+
+/// One retire type, such as a run or a campaign (API-008 §Retiring finished data).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetireDecl {
+    /// The indexed `text` or `int` field that names the run or campaign in every object.
+    pub field: String,
+    /// The queues and tables whose rows are removed; at least one queue, whose items say whether the work is finished.
+    pub objects: Vec<String>,
+}
+
+impl RetireDecl {
+    pub(crate) fn ty(&self, s: &Schema) -> crate::Result<FieldType> {
+        self.objects
+            .first()
+            .and_then(|o| s.fields_of(o)?.get(&self.field))
+            .map(|f| f.ty)
+            .ok_or_else(|| crate::Error::Invalid(format!("no field {:?}", self.field)))
+    }
+}
+
+impl Schema {
+    pub(crate) fn fields_of(&self, object: &str) -> Option<&BTreeMap<String, FieldDecl>> {
+        let queue = self.queues.get(object).map(|q| &q.fields);
+        queue.or_else(|| self.tables.get(object).map(|t| &t.fields))
+    }
 }
 
 fn default_request_retention() -> Duration {
