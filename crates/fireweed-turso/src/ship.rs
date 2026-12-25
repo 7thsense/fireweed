@@ -689,8 +689,6 @@ fn nonce() -> u64 {
     h.finish()
 }
 
-/// Whether the store holds data for the space. Takeovers alone are the mark of
-/// a first open that stopped before its base.
 pub(crate) fn has_remote_data(cfg: &Shipping, key: &SpaceKey) -> DpResult<bool> {
     for k in cfg.store.list(&log_prefix(cfg, key)).map_err(store_err)? {
         if get_obj(cfg, &k)?.kind != Kind::Takeover {
