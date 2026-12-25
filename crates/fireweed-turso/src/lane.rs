@@ -20,6 +20,20 @@ impl<T> Reply<T> {
     }
 }
 
+pub(crate) struct Pending<T> {
+    done: Receiver<Result<T, Box<dyn Any + Send>>>,
+}
+
+impl<T> Pending<T> {
+    pub(crate) fn wait(self) -> T {
+        match self.done.recv() {
+            Ok(Ok(v)) => v,
+            Ok(Err(p)) => resume_unwind(p),
+            Err(_) => panic!("the space thread ended with a transaction queued"),
+        }
+    }
+}
+
 type Queue = Arc<Mutex<Option<Sender<Job>>>>;
 
 #[derive(Default)]
@@ -36,10 +50,18 @@ impl Lane {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn run_reply<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Reply<T>) + Send + 'static,
     ) -> T {
+        self.start(f).wait()
+    }
+
+    pub(crate) fn start<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Reply<T>) + Send + 'static,
+    ) -> Pending<T> {
         let (done_tx, done_rx) = sync_channel::<Result<T, Box<dyn Any + Send>>>(1);
         let fallback_tx = done_tx.clone();
         let job: Job = Box::new(move || {
@@ -52,11 +74,7 @@ impl Lane {
             }
         });
         self.send(job);
-        match done_rx.recv() {
-            Ok(Ok(v)) => v,
-            Ok(Err(p)) => resume_unwind(p),
-            Err(_) => panic!("the space thread ended with a transaction queued"),
-        }
+        Pending { done: done_rx }
     }
 
     fn send(&self, job: Job) {
