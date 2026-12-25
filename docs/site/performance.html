@@ -23,6 +23,7 @@
         <nav class="site-nav" aria-label="Primary">
         <a href="index.html">Home</a>
         <a href="why.html">Why</a>
+        <a href="architecture.html">Architecture</a>
         <a href="concepts.html">Concepts</a>
         <a href="get-started.html">Get started</a>
         <a href="examples/index.html">Examples</a>
@@ -47,10 +48,12 @@
 
         <div class="callout">
           <p>
-            <strong>Measurement basis (2026-12-08, v0.40.0):</strong>
+            <strong>Measurement basis (2026-12-08, measured on v0.40.0; current workspace release v0.46.0):</strong>
             Apple M2 Ultra (24 cores, macOS, local NVMe) · 400 B item body + 1 KB sequenced audit row (queue.py); shared schema.yaml (dsl_patterns.py).
             Every figure below is produced by committed scripts in
-            <code>scripts/perf/</code>.
+            <code>scripts/perf/</code>. For PostgreSQL 18 multi-space catalog
+            scaling measurements (<code>SPIKE-002</code>), see
+            <a href="architecture.html#data-design">Architecture &amp; data design</a>.
           </p>
         </div>
 

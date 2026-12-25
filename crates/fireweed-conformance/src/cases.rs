@@ -93,6 +93,137 @@ fn fill<C: Conn>(c: &mut C, sp: &str, tag: &str, items: impl Iterator<Item = Str
     }
 }
 
+fn due(c: &mut impl Conn, sp: &str) -> Option<i64> {
+    let r = c
+        .next_due(&[QueueAddress::new(TENANT, sp, "work")])
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    r.map(|t| fireweed_dsl::time::parse(&t).expect("RFC 3339"))
+}
+
+fn w(body: &str) -> String {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!(
+        "request_id: due-{}\n{body}",
+        N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    )
+}
+
+fn at(t: &str) -> i64 {
+    fireweed_dsl::time::parse(t).unwrap()
+}
+
+fn claim_at(c: &mut impl Conn, sp: &str, now: &str, lease: &str) -> usize {
+    c.set_now(Some(now));
+    let doc = w(&format!(
+        "statements:\n  - claim: {{from: work, limit: 10, lease: {lease}, worker: w}}\n"
+    ));
+    rows(&run(c, sp, &doc), 0).len()
+}
+
+pub fn next_due_names_the_time_a_claim_succeeds<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "due-first");
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+    assert_eq!(due(&mut c, &sp), None, "an empty queue");
+    run(
+        &mut c,
+        &sp,
+        &w(
+            "statements:\n  - insert: {into: work, rows: [{key: a, due: \"2030-01-01T10:00:00Z\"}, {key: b, due: \"2030-01-01T09:00:00Z\"}, {key: c, due: \"2030-01-01T11:00:00Z\"}]}\n",
+        ),
+    );
+    assert_eq!(due(&mut c, &sp), Some(at("2030-01-01T09:00:00Z")));
+    assert_eq!(claim_at(&mut c, &sp, "2030-01-01T08:59:59Z", "30s"), 0);
+    assert_eq!(due(&mut c, &sp), Some(at("2030-01-01T09:00:00Z")));
+    assert_eq!(claim_at(&mut c, &sp, "2030-01-01T09:00:00Z", "30s"), 1);
+    assert_eq!(due(&mut c, &sp), Some(at("2030-01-01T09:00:30Z")));
+    assert_eq!(claim_at(&mut c, &sp, "2030-01-01T09:00:29Z", "30s"), 0);
+    assert_eq!(claim_at(&mut c, &sp, "2030-01-01T09:00:30Z", "30s"), 1);
+}
+
+pub fn next_due_skips_what_cannot_be_claimed<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "due-skip");
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+    run(
+        &mut c,
+        &sp,
+        &w(
+            "statements:\n  - insert: {into: work, rows: [{key: a, due: \"2030-01-01T00:00:00Z\"}]}\n",
+        ),
+    );
+    c.set_now(Some("2030-01-01T05:00:00Z"));
+    assert_eq!(due(&mut c, &sp), Some(at("2030-01-01T00:00:00Z")));
+    assert_eq!(claim_at(&mut c, &sp, "2030-01-01T05:00:00Z", "10s"), 1);
+    assert_eq!(due(&mut c, &sp), Some(at("2030-01-01T05:00:10Z")));
+    assert_eq!(claim_at(&mut c, &sp, "2030-01-01T05:00:10Z", "10s"), 1);
+    assert_eq!(due(&mut c, &sp), None, "attempts used up");
+    assert_eq!(claim_at(&mut c, &sp, "2030-01-01T05:01:00Z", "10s"), 0);
+    run(
+        &mut c,
+        &sp,
+        &w(
+            "statements:\n  - insert: {into: work, rows: [{key: b, due: \"2030-01-01T07:00:00Z\"}]}\n",
+        ),
+    );
+    assert_eq!(due(&mut c, &sp), Some(at("2030-01-01T07:00:00Z")));
+    run(&mut c, &sp, &w("statements:\n  - pause: {queue: work}\n"));
+    assert_eq!(due(&mut c, &sp), None);
+    assert_eq!(claim_at(&mut c, &sp, "2030-01-01T08:00:00Z", "10s"), 0);
+    run(&mut c, &sp, &w("statements:\n  - resume: {queue: work}\n"));
+    assert_eq!(due(&mut c, &sp), Some(at("2030-01-01T07:00:00Z")));
+    run(
+        &mut c,
+        &sp,
+        &w("statements:\n  - update: {target: work, keys: [b], set: {state: complete}}\n"),
+    );
+    assert_eq!(due(&mut c, &sp), None);
+}
+
+pub fn next_due_answers_many_queues_and_missing_spaces<E: Harness>(e: &E) {
+    let (mut c, one) = setup(e, "due-many-a");
+    let two = space("due-many-b");
+    let s: Schema = from_yaml(SCHEMA).unwrap();
+    c.apply_schema(TENANT, &two, &s, None).unwrap();
+    let gone = space("due-many-gone");
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+    run(
+        &mut c,
+        &one,
+        &w(
+            "statements:\n  - insert: {into: work, rows: [{key: a, due: \"2030-02-01T00:00:00Z\"}]}\n",
+        ),
+    );
+    run(
+        &mut c,
+        &two,
+        &w(
+            "statements:\n  - insert: {into: work, rows: [{key: a, due: \"2030-03-01T00:00:00Z\"}]}\n",
+        ),
+    );
+    let asked = [
+        QueueAddress::new(TENANT, &two, "work"),
+        QueueAddress::new(TENANT, &gone, "work"),
+        QueueAddress::new(TENANT, &one, "work"),
+        QueueAddress::new(TENANT, &one, "nope"),
+        QueueAddress::new("", &one, "work"),
+    ];
+    let got = c.next_due(&asked).unwrap();
+    assert_eq!(got.len(), 5);
+    assert_eq!(
+        got[0].as_ref().unwrap().as_deref().map(at),
+        Some(at("2030-03-01T00:00:00Z"))
+    );
+    assert!(matches!(got[1], Err(Error::SpaceNotFound)));
+    assert_eq!(
+        got[2].as_ref().unwrap().as_deref().map(at),
+        Some(at("2030-02-01T00:00:00Z"))
+    );
+    assert!(matches!(got[3], Err(Error::Invalid(_))));
+    assert!(matches!(got[4], Err(Error::Invalid(_))));
+    assert!(c.next_due(&[]).unwrap().is_empty());
+}
+
 pub fn schema_changes_only_add<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "ddl");
     let mut s: Schema = from_yaml(SCHEMA).unwrap();
@@ -106,7 +237,6 @@ pub fn schema_changes_only_add<E: Harness>(e: &E) {
         c.apply_schema(TENANT, &sp, &s, Some(5)),
         Err(Error::SchemaConflict { current: Some(1) })
     );
-    // An index on a live object would block its writes while it builds.
     assert!(matches!(
         c.apply_schema(TENANT, &sp, &s, Some(1)),
         Err(Error::Invalid(_))
@@ -116,14 +246,12 @@ pub fn schema_changes_only_add<E: Harness>(e: &E) {
         .unwrap()
         .fields
         .insert("region".into(), from_yaml("{type: text}").unwrap());
-    // A new queue may come with indexes.
     s.queues.insert(
         "later".into(),
         from_yaml("{fields: {tag: {type: text, index: true}}}").unwrap(),
     );
     assert!(c.apply_schema(TENANT, &sp, &s, Some(1)).unwrap().changed);
     assert_eq!(c.get_schema(TENANT, &sp).unwrap().unwrap().version, 2);
-    // The new field and queue are usable.
     let r = run(
         &mut c,
         &sp,
@@ -138,14 +266,12 @@ statements:
     );
     assert_eq!(rows(&r, 2), vec![json!({"region": "eu"})]);
     assert_eq!(rows(&r, 3), vec![json!({"key": "l1"})]);
-    // Removing a field is refused.
     s.version = 3;
     s.queues.get_mut("work").unwrap().fields.remove("step");
     assert!(matches!(
         c.apply_schema(TENANT, &sp, &s, Some(2)),
         Err(Error::Invalid(_))
     ));
-    // A new space with an expected version conflicts; an unknown one has no schema.
     let other = space("ddl-new");
     assert_eq!(
         c.apply_schema(TENANT, &other, &s, Some(1)),
@@ -187,7 +313,6 @@ statements:
         "request_id: c1\nstatements:\n  - claim: {from: work, limit: 5, lease: 30s, worker: w1}\n",
     );
     let got = rows(&r, 0);
-    // c is not due; b (priority 1) before a (priority 2).
     assert_eq!(keys(&r, 0), ["b", "a"]);
     assert_eq!(got[1]["body"], json!({"n": 1}));
     assert_eq!(got[0]["attempts"], json!(1));
@@ -239,8 +364,6 @@ statements:
             json!({"state": "pending", "n": 1}),
         ]
     );
-    // Inserted, claimed, then settled: each write takes a new version from
-    // the space's sequence, so the version is past the insert's.
     let row = &rows(&r, 1)[0];
     assert_eq!(
         (&row["state"], &row["step"]),
@@ -248,7 +371,6 @@ statements:
     );
     assert!(row["version"].as_i64().unwrap() >= 3, "{row}");
 
-    // A paused queue claims nothing.
     run(
         &mut c,
         &sp,
@@ -265,7 +387,6 @@ statements:
         &sp,
         "request_id: p2\nstatements:\n  - resume: {queue: work}\n",
     );
-    // eligible_at makes the delayed item due; the leased one stays leased.
     let r = run(
         &mut c,
         &sp,
@@ -319,10 +440,8 @@ pub fn lease_expiry_reclaims_then_fails_at_max_attempts<E: Harness>(e: &E) {
     };
     let r = run(&mut c, &sp, &claim(1));
     let first = rows(&r, 0)[0].clone();
-    // Still leased: nothing to claim.
     assert!(rows(&run(&mut c, &sp, &claim(2)), 0).is_empty());
     c.set_now(Some("2030-01-01T00:00:11Z"));
-    // The renew comes too late: the lease expired.
     let r = run(
         &mut c,
         &sp,
@@ -336,7 +455,6 @@ pub fn lease_expiry_reclaims_then_fails_at_max_attempts<E: Harness>(e: &E) {
     let r = run(&mut c, &sp, &claim(3));
     assert_eq!(rows(&r, 0)[0]["attempts"], json!(2));
     c.set_now(Some("2030-01-01T00:00:30Z"));
-    // Attempts used up: the item counts as failed and is not claimed.
     assert!(rows(&run(&mut c, &sp, &claim(4)), 0).is_empty());
     let state =
         "statements:\n  - select: {from: work, where: {eq: [key, x]}, fields: [state], limit: 1}\n";
@@ -362,7 +480,6 @@ pub fn replay_conflict_and_recorded_rejection<E: Harness>(e: &E) {
     let other = "request_id: r1\nstatements:\n  - insert: {into: work, rows: [{key: b}]}\n";
     assert_eq!(try_run(&mut c, &sp, other), Err(Error::RequestIdConflict));
 
-    // A rejection rolls back the inserts before it, and is recorded.
     let rej = r#"
 request_id: r2
 statements:
@@ -408,7 +525,6 @@ statements:
     let third = run(&mut c, &sp, &bump(3));
     assert_eq!(third.rejected.unwrap().reason, RejectReason::ExpectUnmet);
 
-    // non_decreasing: lowering the count rejects unless overridden.
     let lower = |id: &str, ov: bool| {
         format!(
             r#"
@@ -430,7 +546,6 @@ statements:
         Status::Committed
     );
 
-    // add_only sets: set_add works; set_remove rejects.
     let r = run(
         &mut c,
         &sp,
@@ -449,7 +564,6 @@ statements:
         "request_id: s2\nstatements:\n  - update: {target: supp, keys: [{address: x}], set: {reasons: {set_remove: [stop]}}}\n",
     );
     assert_eq!(r.rejected.unwrap().reason, RejectReason::MergeViolation);
-    // on_conflict update under merge rules: adding passes, lowering rejects.
     let r = run(
         &mut c,
         &sp,
@@ -466,7 +580,6 @@ statements:
         "request_id: s4\nstatements:\n  - insert: {into: supp, rows: [{address: x, reasons: [spam]}], on_conflict: update}\n",
     );
     assert_eq!(r.rejected.unwrap().reason, RejectReason::MergeViolation);
-    // A send's guard: the address is suppressed, so the program rejects.
     let r = run(
         &mut c,
         &sp,
@@ -479,7 +592,6 @@ statements:
     );
     assert_eq!(r.rejected.unwrap().reason, RejectReason::ExpectUnmet);
 
-    // Stepped bulk update over 25 items, 10 at a time.
     fill(
         &mut c,
         &sp,
@@ -507,14 +619,12 @@ statements:
         after = out["last"].as_i64();
     }
     assert_eq!((steps, total), (3, 25));
-    // Without step, the same update rejects at the limit.
     let r = run(
         &mut c,
         &sp,
         "request_id: big\nstatements:\n  - update: {target: work, where: {eq: [campaign, bulk]}, set: {step: 2}, limit: 10}\n",
     );
     assert_eq!(r.rejected.unwrap().reason, RejectReason::LimitExceeded);
-    // A delete is bounded the same way, and counts what it removes.
     let r = run(
         &mut c,
         &sp,
@@ -603,33 +713,19 @@ statements:
 pub fn programs_that_break_the_rules_are_refused<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "refuse");
     let bad = [
-        // No index on step.
         "statements:\n  - select: {from: work, where: {eq: [step, 1]}, fields: [id], limit: 1}\n",
-        // A write without a request id.
         "statements:\n  - insert: {into: work, rows: [{key: a}]}\n",
-        // A system column can't be set.
         "request_id: x\nstatements:\n  - update: {target: work, ids: [1], set: {version: 3}}\n",
-        // A queue item has no such state.
         "request_id: x\nstatements:\n  - update: {target: work, ids: [1], set: {state: done}}\n",
-        // Type mismatch.
         "statements:\n  - select: {from: work, where: {eq: [campaign, 3]}, fields: [id], limit: 1}\n",
-        // Unknown field.
         "statements:\n  - select: {from: work, where: {eq: [nope, a]}, fields: [id], limit: 1}\n",
-        // due_at's only index is the claim index, so it isn't an access term.
         "statements:\n  - select: {from: work, where: {lt: [due_at, {now: {}}]}, fields: [id], limit: 1}\n",
-        // A range alone can match everything.
         "statements:\n  - select: {from: work, where: {ge: [id, 0]}, fields: [id], limit: 1}\n",
-        // Comparing a column with itself isn't an access term.
         "statements:\n  - select: {from: work, where: {eq: [campaign, {field: campaign}]}, fields: [id], limit: 1}\n",
-        // A claim filter without an access term.
         "request_id: x\nstatements:\n  - claim: {from: work, limit: 1, lease: 30s, worker: w, where: {eq: [step, 1]}}\n",
-        // A lookup must use an index of the other object (email isn't indexed).
         "statements:\n  - select: {from: work, where: {and: [{eq: [campaign, c]}, {exists: {in: work, match: {email: x}}}]}, fields: [id], limit: 1}\n",
-        // A key twice in one insert.
         "request_id: x\nstatements:\n  - insert: {into: work, rows: [{key: a}, {key: a}]}\n",
-        // A write after a sequenced insert.
         "request_id: x\nstatements:\n  - insert: {into: timeline, rows: [{instance: 1, event: a}]}\n  - insert: {into: work, rows: [{key: a}]}\n",
-        // A timestamp that isn't one.
         "request_id: y\nstatements:\n  - insert: {into: slots, rows: [{contact: c, hour: \"not a time\"}]}\n",
     ];
     for doc in bad {
@@ -648,9 +744,7 @@ pub fn programs_that_break_the_rules_are_refused<E: Harness>(e: &E) {
     );
 }
 
-/// Claims, indexed selects and keyed updates never scan a whole table
-/// (ADR-027 D41): the count of statements that read the queue table whole
-/// doesn't move while they run over 5,000 items.
+/// Claims, indexed selects and keyed updates never scan the queue table whole (ADR-027 D41).
 pub fn statements_use_indexes_not_table_scans<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "index");
     fill(
@@ -683,7 +777,6 @@ statements:
   - select: {from: work, where: {eq: [key, k3-3]}, fields: [id, state], limit: 1}
 "#,
     );
-    // Leases expire; the sweep writes them back through the state index.
     c.set_now(Some("2100-01-01T00:00:00Z"));
     let swept = c.sweep(TENANT, &sp, 100).unwrap();
     assert_eq!(swept.expired_leases, 15);
@@ -695,12 +788,8 @@ statements:
     );
 }
 
-/// A claim reads only a handful of claim-index entries, whether the queue is
-/// mostly sleeping or mostly due: the scan stops after `limit` claimable
-/// items.
 pub fn claims_read_few_index_entries<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "sleepy");
-    // 5,000 sleeping items, then 3 due ones.
     fill(
         &mut c,
         &sp,
@@ -734,8 +823,6 @@ pub fn claims_read_few_index_entries<E: Harness>(e: &E) {
     }
 }
 
-/// Settling or renewing one item reads that item, not every lease in the
-/// queue, even when the planner's statistics predate the leases.
 pub fn lease_writes_read_only_their_items<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "leases");
     fill(
@@ -744,7 +831,6 @@ pub fn lease_writes_read_only_their_items<E: Harness>(e: &E) {
         "f",
         (0..5000).map(|i| format!("{{key: k{i}}}")),
     );
-    // Statistics from before the claims say that nothing is leased.
     c.analyze(TENANT, &sp);
     let mut held = vec![];
     for i in 0..5 {
@@ -780,7 +866,6 @@ pub fn lease_writes_read_only_their_items<E: Harness>(e: &E) {
     }
 }
 
-/// An update reschedules and reprioritises unleased items in bulk.
 pub fn update_reschedules_unleased_items<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "resched");
     run(
@@ -808,7 +893,6 @@ statements:
             json!({"key": "b", "priority": 7, "state": "pending", "due_at": "2100-01-01T00:00:00+00:00"}),
         ]
     );
-    // Cancelling: state complete; finished items are not claimed.
     let r = run(
         &mut c,
         &sp,
@@ -822,7 +906,6 @@ statements:
     );
     assert_eq!(rows(&r, 1), vec![json!({"state": "complete"})]);
     assert!(rows(&r, 2).is_empty());
-    // Back to pending and due: claimable again.
     let r = run(
         &mut c,
         &sp,
@@ -836,8 +919,7 @@ statements:
     assert_eq!(keys(&r, 1), ["a"]);
 }
 
-/// An update never leaves a matched item holding a lapsed lease: the old
-/// token can't settle afterwards (ADR-027 D6).
+/// An update retires lapsed leases: the old token can't settle afterwards (ADR-027 D6).
 pub fn update_retires_lapsed_leases<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "lapsed");
     c.set_now(Some("2030-01-01T00:00:00Z"));
@@ -877,8 +959,6 @@ statements:
     assert_eq!(rows(&r, 0)[0]["status"], "stale");
 }
 
-/// A replayed claim returns the items with the tokens it granted, re-read:
-/// the record keeps only ids and tokens.
 pub fn replayed_claims_reread_their_items<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "replay-claim");
     run(
@@ -896,8 +976,6 @@ pub fn replayed_claims_reread_their_items<E: Harness>(e: &E) {
     assert!(!stored.contains("\"body\""), "{stored}");
 }
 
-/// `on_unmet: report`: an unmet expectation changes nothing for that
-/// statement and reports `met: false`; the rest of the program commits.
 pub fn unmet_expectations_can_report_instead_of_rejecting<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "report");
     let r = run(
@@ -936,9 +1014,6 @@ statements:
     );
 }
 
-/// Guards read other objects of the space through indexed lookups:
-/// a claim skips suppressed contacts and contacts whose resolved entity
-/// already has a completed item, and an assert checks one address.
 pub fn guards_look_up_other_objects_in_the_space<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "lookups");
     run(
@@ -957,7 +1032,6 @@ statements:
         - {key: d, email: d2@x, entity: e1}
 "#,
     );
-    // Complete the first e1 item, so e1 is already served.
     let r = run(
         &mut c,
         &sp,
@@ -992,12 +1066,10 @@ statements:
   - assert: {target: supp, keys: [{address: b@x}], expect: {max: 0, on_unmet: report}}
 "#,
     );
-    // b is suppressed; d's entity e1 already has a completed item.
     assert_eq!(keys(&r, 0), ["a"]);
     assert_eq!(r.results[1], json!({"matched": 1, "met": false}));
 }
 
-/// Negation includes unknown comparisons, even in a correlated lookup.
 pub fn negation_includes_null_comparisons<E: Harness>(e: &E) {
     let lookup =
         "{exists: {in: work, match: {key: {field: email}}, where: {not: {eq: [step, 1]}}}}";
@@ -1060,8 +1132,6 @@ statements:
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Counts need no equality term when one index holds every column they read,
-/// and they count every row: no cap. Expired leases count as pending.
 pub fn counts_read_an_index<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "counts");
     fill(
@@ -1091,7 +1161,6 @@ statements:
     assert_eq!(rows(&r, 1).len(), 4);
     assert_eq!(rows(&r, 1)[0], json!({"campaign": "c0", "n": 1250}));
     assert_eq!(rows(&r, 2), vec![json!({"n": 2500})]);
-    // Once the leases lapse they count as pending, with nothing written.
     c.set_now(Some("2100-01-01T00:00:00Z"));
     let r = run(&mut c, &sp, &format!("request_id: n2{count}"));
     assert_eq!(rows(&r, 0), vec![json!({"state": "pending", "n": 5000})]);
@@ -1101,7 +1170,6 @@ statements:
         before,
         "a count scanned the whole queue table"
     );
-    // A column outside the index needs an equality term.
     let e = try_run(
         &mut c,
         &sp,
@@ -1111,9 +1179,8 @@ statements:
     assert!(matches!(e, Error::Invalid(_)), "{e}");
 }
 
-/// A request issued before the horizon is refused, not run again, even
-/// after its record is swept and the clock goes back; one issued far ahead
-/// of the clock is invalid (ADR-027 D61).
+/// Requests past the horizon are refused, not rerun, even after their record is swept
+/// and the clock goes back; one issued far ahead of the clock is invalid (ADR-027 D61).
 pub fn expired_requests_are_refused_not_rerun<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "expiry");
     c.set_now(Some("2030-01-01T00:00:00Z"));
@@ -1130,7 +1197,6 @@ pub fn expired_requests_are_refused_not_rerun<E: Harness>(e: &E) {
     let doc = insert("once", "2030-01-01T00:00:00Z");
     assert!(!run(&mut c, &sp, &doc).replayed);
     assert!(run(&mut c, &sp, &doc).replayed);
-    // Past retention the record may be gone, so the id is refused.
     c.set_now(Some("2030-01-03T00:00:00Z"));
     assert_eq!(
         try_run(&mut c, &sp, &doc).unwrap_err(),
@@ -1138,7 +1204,6 @@ pub fn expired_requests_are_refused_not_rerun<E: Harness>(e: &E) {
     );
     let swept = c.sweep(TENANT, &sp, 100).unwrap();
     assert!(swept.deleted >= 1, "{swept:?}");
-    // The horizon is stored, so a clock that goes back can't let it run again.
     c.set_now(Some("2030-01-01T00:00:01Z"));
     assert_eq!(
         try_run(&mut c, &sp, &doc).unwrap_err(),
@@ -1152,10 +1217,8 @@ pub fn expired_requests_are_refused_not_rerun<E: Harness>(e: &E) {
     assert_eq!(rows(&r, 0), vec![json!({"n": 1})]);
 }
 
-/// A timestamp is RFC 3339 and means the same instant on every backend
-/// (API-008 §Documents). A word the database would read as a time of its own,
-/// such as `now`, would give a retry a new `issued_at` and let it past the
-/// horizon (ADR-027 D61).
+/// A timestamp means the same instant on every backend (API-008 §Documents); a backend-local
+/// word such as `now` would give a retry a new `issued_at` and slip past the horizon (ADR-027 D61).
 pub fn timestamps_are_rfc3339<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "times");
     c.set_now(Some("2030-01-01T00:00:00Z"));
@@ -1189,8 +1252,6 @@ pub fn timestamps_are_rfc3339<E: Harness>(e: &E) {
             }
         }
     }
-    // Retrying can't help a request id without issued_at, so it is invalid,
-    // not unavailable.
     let mut p = insert("none", at, at);
     p.issued_at = None;
     let r = c.execute(TENANT, &sp, &p);
@@ -1199,7 +1260,6 @@ pub fn timestamps_are_rfc3339<E: Harness>(e: &E) {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 
-    // In a batch, only the program with the bad time fails.
     let batch = [
         insert("b1", at, at),
         insert("b2", "now", at),
@@ -1209,8 +1269,6 @@ pub fn timestamps_are_rfc3339<E: Harness>(e: &E) {
     assert!(out[0].is_ok() && out[2].is_ok(), "{out:?}");
     assert!(matches!(out[1], Err(Error::Invalid(_))), "{out:?}");
 
-    // Digits past the microsecond are dropped, and any offset names the same
-    // instant.
     run(
         &mut c,
         &sp,
@@ -1227,8 +1285,7 @@ pub fn timestamps_are_rfc3339<E: Harness>(e: &E) {
     );
 }
 
-/// Versions never repeat for a key, even after a delete and a reinsert, so a
-/// stale compare-and-set can't match the new row (ADR-027 D61).
+/// Versions never repeat for a key, so a stale compare-and-set can't match a reinserted row (ADR-027 D61).
 pub fn versions_never_repeat_after_reinsert<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "versions");
     let version = |r: &Response| rows(r, 1)[0]["version"].as_i64().unwrap();
@@ -1254,7 +1311,6 @@ pub fn versions_never_repeat_after_reinsert<E: Harness>(e: &E) {
         ),
     );
     assert!(version(&r) > first, "{} after {first}", version(&r));
-    // A compare-and-set holding the old version matches nothing.
     let r = run(
         &mut c,
         &sp,
@@ -1265,8 +1321,7 @@ pub fn versions_never_repeat_after_reinsert<E: Harness>(e: &E) {
     assert_eq!(r.rejected.unwrap().reason, RejectReason::ExpectUnmet);
 }
 
-/// A batch commits once; each program succeeds, rejects or fails on its own
-/// (ADR-027 D62).
+/// A batch commits once; each program succeeds, rejects or fails on its own (ADR-027 D62).
 pub fn batch_programs_are_independent<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "batch");
     let docs = [
@@ -1290,15 +1345,12 @@ pub fn batch_programs_are_independent<E: Harness>(e: &E) {
         "statements:\n  - select: {from: work, where: {in: [key, [k1, k2, k3]]}, aggregate: {n: count}, limit: 1}\n",
     );
     assert_eq!(rows(&r, 0), vec![json!({"n": 2})]);
-    // Sent again, every recorded program replays; the rejection too.
     let again = c.execute_batch(TENANT, &sp, &programs).unwrap();
     assert!(again[0].as_ref().unwrap().replayed);
     assert!(again[1].as_ref().unwrap().replayed);
     assert!(again[3].as_ref().unwrap().replayed);
 }
 
-/// Every type comes back as written: text, ints, floats, sets (sorted and
-/// without duplicates), JSON bodies, and timestamps in UTC.
 pub fn values_round_trip_by_type<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "types");
     let r = run(
@@ -1331,7 +1383,6 @@ statements:
     assert_eq!(rows(&r, 5), vec![json!({"n": 1})]);
 }
 
-/// Aggregates by group: count, sum, min, max, avg and exact percentiles.
 pub fn aggregates_and_percentiles<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "aggs");
     run(
@@ -1384,7 +1435,6 @@ statements:
     }
 }
 
-/// Body paths read values by type, and patches build what they address.
 pub fn body_paths_and_patches<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "paths");
     let r = run(
@@ -1421,13 +1471,8 @@ statements:
     assert_eq!(rows(&r, 5), vec![json!({"body": {"only": true}})]);
 }
 
-/// A timestamp stored in a body compares as the exact instant it spells:
-/// offsets, lower-case markers, sub-millisecond digits, and instants before
-/// the epoch all land on the same microsecond `time::parse` reads.
 pub fn body_timestamp_paths_are_exact<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "exactpaths");
-    // Each case: how `at` is stored, that instant in UTC, and one microsecond
-    // later than it.
     let cases = [
         (
             "2030-01-01T00:00:05Z",
@@ -1512,7 +1557,6 @@ pub fn body_timestamp_paths_are_exact<E: Harness>(e: &E) {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Body timestamps use the same grammar and instant as timestamp literals.
 pub fn body_timestamp_paths_follow_literal_grammar<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "timestampgrammar");
     let shapes = [
@@ -1599,7 +1643,6 @@ pub fn body_timestamp_paths_follow_literal_grammar<E: Harness>(e: &E) {
     );
 }
 
-/// An invalid body timestamp must never let a claim lease the row.
 pub fn invalid_body_timestamps_cannot_match_claims<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "invalidpaths");
     let mut matched = vec![];
@@ -1635,9 +1678,6 @@ pub fn invalid_body_timestamps_cannot_match_claims<E: Harness>(e: &E) {
     );
 }
 
-/// A patch whose value is null writes a JSON null at its path and keeps the
-/// rest of the body, whether the null is a literal, a param or a path that
-/// isn't there.
 pub fn null_patches_keep_the_body<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "nulls");
     let r = run(
@@ -1670,7 +1710,6 @@ statements:
         ]
     );
     assert_eq!(rows(&r, 5), vec![json!({"body": null})]);
-    // A settle patches the same way.
     let r = run(
         &mut c,
         &sp,
@@ -1699,7 +1738,6 @@ pub fn patches_apply_in_order<E: Harness>(e: &E) {
     c.apply_schema(TENANT, &sp, &s, Some(1)).unwrap();
     let path = |p: &str| json!({"path": p, "type": "json"});
     let cases = [
-        // A value set, appended or removed by an earlier patch.
         (
             json!({"a": 1}),
             json!([{"set": "/a", "value": 2}, {"set": "/b", "value": path("/a")}]),
@@ -1716,7 +1754,6 @@ pub fn patches_apply_in_order<E: Harness>(e: &E) {
             json!([{"remove": "/a"}, {"set": "/b", "value": path("/a")}]),
             json!({"b": null}),
         ),
-        // The whole body, and a body replaced by part of itself.
         (
             json!({"a": 1}),
             json!([{"set": "/a", "value": 2}, {"set": "/was", "value": {"field": "body"}}]),
@@ -1727,7 +1764,6 @@ pub fn patches_apply_in_order<E: Harness>(e: &E) {
             json!([{"set": "/in/y", "value": 2}, {"replace": path("/in")}, {"set": "/z", "value": path("/y")}]),
             json!({"x": 1, "y": 2, "z": 2}),
         ),
-        // A patch that replaces the value it reads with a parent.
         (
             json!({"s": 5}),
             json!([{"set": "/s/t/u", "value": path("/s")}]),
@@ -1738,13 +1774,11 @@ pub fn patches_apply_in_order<E: Harness>(e: &E) {
             json!([{"append": "/s/t/u", "value": path("/s/t")}]),
             json!({"s": {"t": {"u": [5]}}}),
         ),
-        // A field the same statement sets.
         (
             json!({}),
             json!([{"set": "/m", "value": {"field": "meta"}}]),
             json!({"m": {"new": true}}),
         ),
-        // Many patches, each reading the one before.
         (
             json!({"v0": 1}),
             (0..40)
@@ -1761,7 +1795,6 @@ pub fn patches_apply_in_order<E: Harness>(e: &E) {
         )
     };
     for (i, (before, patches, after)) in cases.iter().enumerate() {
-        // By `update`, then by `settle`.
         for settle in [false, true] {
             let key = format!("k{i}{settle}");
             let set = json!({"meta": {"new": true}, "step": {"coalesce": [{"path": "/a", "type": "int"}, 0]}});
@@ -1795,8 +1828,7 @@ pub fn patches_apply_in_order<E: Harness>(e: &E) {
     }
 }
 
-/// The sweep deletes finished items past retention and expired table rows;
-/// before it runs, an insert already takes over such a key.
+/// An insert takes over a past-retention or expired key before any sweep runs.
 pub fn sweep_deletes_what_retention_expired<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "sweep");
     c.set_now(Some("2030-01-01T00:00:00Z"));
@@ -1831,7 +1863,6 @@ statements:
             refs.join(", ")
         ),
     );
-    // Eight days on: past the queue's 7d retention and the table's 7d expiry.
     c.set_now(Some("2030-01-09T00:00:00Z"));
     let r = run(
         &mut c,
@@ -1850,7 +1881,6 @@ statements:
     assert_eq!(rows(&r, 2), vec![json!({"count": 0})]);
     c.set_now(Some("2030-01-17T00:00:00Z"));
     let swept = c.sweep(TENANT, &sp, 100).unwrap();
-    // b finished past retention; the new slots row expired.
     assert!(swept.deleted >= 2, "{swept:?}");
     let r = run(
         &mut c,
@@ -1871,9 +1901,6 @@ statements:
     assert_eq!(rows(&r, 1), vec![json!({"n": 0})]);
 }
 
-/// A queue with `priority: desc` claims high priorities first among items
-/// due together; `eligible_at` may be relative to now; a renew in time
-/// extends the lease.
 pub fn priority_desc_and_eligible_at<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "desc");
     let mut s: Schema = from_yaml(SCHEMA).unwrap();
@@ -1915,7 +1942,6 @@ statements:
         ),
     );
     assert_eq!(rows(&r, 0)[0]["status"], "ok");
-    // Past the first lease, inside the renewed one: still leased.
     c.set_now(Some("2030-01-01T00:00:40Z"));
     let r = run(
         &mut c,
@@ -1925,11 +1951,6 @@ statements:
     assert_eq!(rows(&r, 0), vec![json!({"state": "leased", "attempts": 1})]);
 }
 
-/// A worker changes a leased item's fields and body only while it holds the
-/// lease: one program updates the item, keeping the lease, and renews it
-/// with `require_all: true`. A wrong token, an expired lease or a lease
-/// another worker now holds rejects the program with `stale_lease`, and the
-/// update rolls back with it.
 pub fn fenced_renew_updates_only_under_a_live_lease<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "fence");
     c.set_now(Some("2030-01-01T00:00:00Z"));
@@ -1959,24 +1980,20 @@ pub fn fenced_renew_updates_only_under_a_live_lease<E: Harness>(e: &E) {
         assert!(r.results.is_empty());
     };
 
-    // The lease is live: the update and the renew commit together.
     c.set_now(Some("2030-01-01T00:00:05Z"));
     let r = run(&mut c, &sp, &fenced("u1", 1, &token));
     assert_eq!(r.status, Status::Committed);
     assert_eq!(r.results[0]["matched"], json!(1));
     assert_eq!(rows(&r, 1)[0]["status"], "ok");
-    // Past the first lease, inside the renewed one: still leased, changed.
     c.set_now(Some("2030-01-01T00:00:20Z"));
     assert_eq!(
         rows(&run(&mut c, &sp, state), 0),
         vec![json!({"state": "leased", "step": 1, "body": {"n": 1}, "attempts": 1})]
     );
 
-    // A wrong token: rejected, and the update is rolled back.
     stale(&run(&mut c, &sp, &fenced("u2", 2, "not-the-token")));
     assert_eq!(rows(&run(&mut c, &sp, state), 0)[0]["step"], json!(1));
 
-    // The renewed lease has expired: the token no longer fences anything.
     c.set_now(Some("2030-01-01T00:00:40Z"));
     stale(&run(&mut c, &sp, &fenced("u3", 3, &token)));
     assert_eq!(
@@ -1984,8 +2001,6 @@ pub fn fenced_renew_updates_only_under_a_live_lease<E: Harness>(e: &E) {
         json!({"n": 1})
     );
 
-    // Another worker claims the item: the first worker's token is stale,
-    // and the new holder's token works.
     let it2 = rows(&run(&mut c, &sp, &claim(2, "w2")), 0)[0].clone();
     assert_eq!(it2["id"], id);
     let token2 = it2["token"].as_str().unwrap().to_owned();
@@ -1999,7 +2014,6 @@ pub fn fenced_renew_updates_only_under_a_live_lease<E: Harness>(e: &E) {
     );
 }
 
-/// The microsite's example documents run as their pages describe.
 pub fn site_examples_run_as_their_pages_describe<E: Harness>(e: &E) {
     use crate::site::*;
     use fireweed_dsl::Program;
@@ -2007,7 +2021,6 @@ pub fn site_examples_run_as_their_pages_describe<E: Harness>(e: &E) {
     fn doc(text: &str) -> Program {
         from_yaml(text).unwrap()
     }
-    // Runs `p` with the database clock at its `issued_at`, as if sent then.
     fn go<C: Conn>(c: &mut C, sp: &str, p: &Program) -> Response {
         let at = p.issued_at.as_deref().unwrap_or("2026-11-16T09:32:00Z");
         c.set_now(Some(at));
@@ -2027,7 +2040,6 @@ pub fn site_examples_run_as_their_pages_describe<E: Harness>(e: &E) {
     let schema: Schema = from_yaml(SCHEMA).unwrap();
     c.apply_schema("site", &sp, &schema, None).unwrap();
 
-    // Enqueue, claim, settle.
     let enqueue = doc(ENQUEUE);
     let r = go(&mut c, &sp, &enqueue);
     assert_eq!(r.status, Status::Committed);
@@ -2057,13 +2069,11 @@ pub fn site_examples_run_as_their_pages_describe<E: Harness>(e: &E) {
         assert!(rows(&r, i).iter().all(|x| x["status"] == "ok"), "{r:?}");
     }
 
-    // Guarded updates.
     let create = doc(CREATE_CHUNK);
     assert_eq!(go(&mut c, &sp, &create).status, Status::Committed);
     let r = go(&mut c, &sp, &again(create, "r1-chunk-3-second-admitter"));
     assert_eq!(rejected(&r), Some((0, RejectReason::KeyConflict)));
 
-    // The page's version is illustrative; read the row's real one.
     let r = c
         .execute(
             "site",
@@ -2076,7 +2086,6 @@ pub fn site_examples_run_as_their_pages_describe<E: Harness>(e: &E) {
     advance.params.insert("seen_version".into(), version);
     let r = go(&mut c, &sp, &advance);
     assert_eq!(r.results[0], json!({"matched": 1, "met": true}), "{r:?}");
-    // The version moved, so the same compare-and-set from another writer fails.
     let r = go(&mut c, &sp, &again(advance, "r1-chunk-3-advance-stale"));
     assert_eq!(rejected(&r), Some((0, RejectReason::ExpectUnmet)));
 
@@ -2092,16 +2101,12 @@ pub fn site_examples_run_as_their_pages_describe<E: Harness>(e: &E) {
     let r = go(&mut c, &sp, &again(send, "c7-enqueue-dee-again"));
     assert_eq!(rejected(&r), Some((0, RejectReason::ExpectUnmet)));
 
-    // Indexed counts after the examples above.
     let r = go(&mut c, &sp, &doc(COUNTS));
     let by_state = json!([{"state": "complete", "n": 1}, {"state": "pending", "n": 3}]);
     assert_eq!(r.results[0], by_state, "{r:?}");
     assert_eq!(r.results[1], json!([{"campaign": "c7", "n": 4}]));
     assert_eq!(r.results[2], by_state);
 }
-
-// The microsite's worked examples, each in its own space, run as their
-// pages describe (docs/site/_meta/example-manifest.yaml).
 
 const SITE: &str = "site";
 
@@ -2117,15 +2122,12 @@ fn site_doc(text: &str) -> fireweed_dsl::Program {
     from_yaml(text).unwrap()
 }
 
-/// Runs `p` with the database clock at its `issued_at`, as if sent then; a
-/// read-only program runs at `at`.
 fn site_run<C: Conn>(c: &mut C, sp: &str, p: &fireweed_dsl::Program, at: &str) -> Response {
     c.set_now(Some(p.issued_at.as_deref().unwrap_or(at)));
     c.execute(SITE, sp, p)
         .unwrap_or_else(|e| panic!("{e}\n{p:?}"))
 }
 
-/// The page's program with a new request id and, optionally, a new time.
 fn resent(mut p: fireweed_dsl::Program, id: &str, at: Option<&str>) -> fireweed_dsl::Program {
     p.request_id = Some(id.into());
     if let Some(at) = at {
@@ -2134,8 +2136,6 @@ fn resent(mut p: fireweed_dsl::Program, id: &str, at: Option<&str>) -> fireweed_
     p
 }
 
-/// Fills `<name>` and `<name>_token` from claimed items, as a caller does
-/// with the ids and tokens a claim returned.
 fn with_items(mut p: fireweed_dsl::Program, items: &[(&str, &Value)]) -> fireweed_dsl::Program {
     for (name, item) in items {
         p.params.insert((*name).into(), item["id"].clone());
@@ -2156,7 +2156,6 @@ fn site_rejected(r: &Response) -> Option<(usize, RejectReason)> {
     r.rejected.as_ref().map(|x| (x.statement, x.reason))
 }
 
-/// Create a queue: apply the schema, then insert and read back one item.
 pub fn site_create_queue<E: Harness>(e: &E) {
     use crate::site::*;
     let mut c = e.connect();
@@ -2178,7 +2177,6 @@ pub fn site_create_queue<E: Harness>(e: &E) {
     );
 }
 
-/// Enqueue exactly once: client keys and request ids.
 pub fn site_enqueue_once<E: Harness>(e: &E) {
     use crate::site::*;
     let (mut c, sp) = site_space(e, "site-once");
@@ -2188,7 +2186,6 @@ pub fn site_enqueue_once<E: Harness>(e: &E) {
     assert_eq!(statuses(&r, 0), ["inserted", "inserted"]);
     let bo = rows(&r, 0)[1]["id"].clone();
     assert!(site_run(&mut c, &sp, &first, "").replayed);
-    // The same request id with other rows is refused, and changes nothing.
     let other = site_doc(&ONCE_ENQUEUE.replace("bo@example.com", "bob@example.com"));
     c.set_now(first.issued_at.as_deref());
     assert_eq!(c.execute(SITE, &sp, &other), Err(Error::RequestIdConflict));
@@ -2221,7 +2218,6 @@ pub fn site_enqueue_once<E: Harness>(e: &E) {
     );
 }
 
-/// Schedule work for later: priority, `after` and `due`.
 pub fn site_schedule<E: Harness>(e: &E) {
     use crate::site::*;
     let (mut c, sp) = site_space(e, "site-schedule");
@@ -2232,7 +2228,6 @@ pub fn site_schedule<E: Harness>(e: &E) {
     assert_eq!(keys(&r, 0), ["c9-alert", "c9-digest"]);
     let r = site_run(&mut c, &sp, &site_doc(CLAIM_LATER), "");
     assert_eq!(keys(&r, 0), ["c9-followup"]);
-    // At noon the reminder is due.
     let noon = resent(
         site_doc(CLAIM_LATER),
         "w1-claim-c9-noon",
@@ -2242,8 +2237,6 @@ pub fn site_schedule<E: Harness>(e: &E) {
     assert!(keys(&r, 0).contains(&"c9-reminder".to_owned()), "{r:?}");
 }
 
-/// Keep a lease while working: renew, a checkpoint fenced by the lease,
-/// then complete.
 pub fn site_long_work<E: Harness>(e: &E) {
     use crate::site::*;
     let (mut c, sp) = site_space(e, "site-long");
@@ -2262,7 +2255,6 @@ pub fn site_long_work<E: Harness>(e: &E) {
     assert_eq!(statuses(&r, 0), ["ok"]);
     assert!(rows(&r, 0)[0]["version"].is_i64());
 
-    // With a wrong token the renew rejects with stale_lease and writes nothing.
     let mut forged = resent(
         checkpoint,
         "w3-checkpoint-forged",
@@ -2295,7 +2287,6 @@ pub fn site_long_work<E: Harness>(e: &E) {
     );
 }
 
-/// Retry, fail and release.
 pub fn site_retries<E: Harness>(e: &E) {
     use crate::site::*;
     let (mut c, sp) = site_space(e, "site-retries");
@@ -2326,7 +2317,6 @@ pub fn site_retries<E: Harness>(e: &E) {
             json!({"key": "c11-cy", "state": "pending", "attempts": 0}),
         ]
     );
-    // Five minutes on, Ana is due again; Cy waits for the hour.
     let later = resent(
         site_doc(RETRY_CLAIM),
         "w1-claim-c11-2",
@@ -2337,7 +2327,6 @@ pub fn site_retries<E: Harness>(e: &E) {
     assert_eq!(rows(&r, 0)[0]["attempts"], 2);
 }
 
-/// Claim one campaign, skipping suppressed addresses.
 pub fn site_filtered_claim<E: Harness>(e: &E) {
     use crate::site::*;
     let (mut c, sp) = site_space(e, "site-filter");
@@ -2348,7 +2337,6 @@ pub fn site_filtered_claim<E: Harness>(e: &E) {
     assert_eq!(keys(&r, 0), ["c12-ana"]);
 }
 
-/// Operate a queue: pause, reschedule and resume, then cancel in steps.
 pub fn site_operate<E: Harness>(e: &E) {
     use crate::site::*;
     let (mut c, sp) = site_space(e, "site-ops");
@@ -2398,7 +2386,6 @@ pub fn site_operate<E: Harness>(e: &E) {
     assert_eq!(rows(&r, 0), vec![json!({"state": "failed", "n": 3})]);
 }
 
-/// Add a field and a read, then use them.
 pub fn site_schema_change<E: Harness>(e: &E) {
     use crate::site::*;
     let (mut c, sp) = site_space(e, "site-v2");
@@ -2413,9 +2400,6 @@ pub fn site_schema_change<E: Harness>(e: &E) {
     );
 }
 
-/// At-most-once batch dispatch: durable ingress, unrecorded tracked claim,
-/// unified batch `renew` with per-item params and version check, unrecorded
-/// `settle`, and stepped `delete` skipping live leases.
 pub fn site_batch_dispatch<E: Harness>(e: &E) {
     use crate::site::*;
     let (mut c, sp) = site_space(e, "site-batch-dispatch");
@@ -2465,7 +2449,6 @@ pub fn site_batch_dispatch<E: Harness>(e: &E) {
     assert_eq!((a.matched, a.more), (1, Some(true)));
     assert!(a.last.is_some());
 
-    // c16-cy is still leased; c16-bo (the second finished row) remains until step 2.
     let rem = site_run(
         &mut c,
         &sp,
@@ -2483,10 +2466,7 @@ pub fn site_batch_dispatch<E: Harness>(e: &E) {
     );
 }
 
-/// Unified `renew` with `set`/`body` and optional `lease`, returning each
-/// applied item's new `version`; `version` checks in `renew` and `settle`
-/// under `require_all: false` and `true`; and a committed batch containing a
-/// `Stale` item alongside an `Applied` one (ADR-027 D71, D73).
+/// Version-checked fenced renew and mixed Applied/Stale batches (ADR-027 D71, D73).
 pub fn renew_patches_fenced_and_version_checked<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "renew-d71");
     c.set_now(Some("2030-01-01T00:00:00Z"));
@@ -2518,9 +2498,6 @@ pub fn renew_patches_fenced_and_version_checked<E: Harness>(e: &E) {
     );
     let a_due = rows(&due_sel, 0)[0]["due_at"].clone();
 
-    // 1. Token-fenced renew WITHOUT `lease`: updates `set` and `body`, keeps
-    //    `due_at`, `state`, `lease_owner`, `attempts`, advances `version` once,
-    //    and returns the new version.
     c.set_now(Some("2030-01-01T00:00:10Z"));
     let r = run(
         &mut c,
@@ -2558,8 +2535,6 @@ statements:
     assert_eq!(row_a["step"], 1);
     assert_eq!(row_a["body"], json!({"n": 1}));
 
-    // 2. Old claim version fails check (`stale` under require_all: false);
-    //    mixed batch with live `b` commits with Applied + Stale!
     let mixed_doc = format!(
         r#"
 request_id: rn2
@@ -2588,8 +2563,6 @@ statements:
     let b_ver2 = res[1].version.expect("applied renew returns version");
     assert!(b_ver2 > b_ver);
 
-    // 3. `require_all: true` rejects with `stale_lease` on version mismatch and
-    //    rolls back the live sibling too.
     let r = run(
         &mut c,
         &sp,
@@ -2620,10 +2593,8 @@ statements:
     );
     assert_eq!(rows(&check_b, 0)[0]["step"], 2, "rolled back");
     assert_eq!(rows(&check_b, 0)[0]["version"], b_ver2);
-    // `b`'s lease was extended by 60s at 00:00:10 -> 00:01:10; `a`'s was not (00:00:30).
     assert_ne!(rows(&check_b, 0)[0]["due_at"], a_due);
 
-    // 4. Returned `a_ver2` passes a `settle` version check; stale `b_ver` does not.
     let r = run(
         &mut c,
         &sp,
@@ -2648,10 +2619,7 @@ statements:
     );
 }
 
-/// One `renew` and one `settle` write distinct per-item `params` across all
-/// field types (`text`, `int`, `float`, `bool`, `timestamp`, `json`,
-/// `text_set`) and JSON `null` in body patches, and reindex `text_set` fields
-/// (ADR-027 D71).
+/// Distinct per-item params across every field type, and indexed set reindexing (ADR-027 D71).
 pub fn per_item_params_for_settle_and_renew<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "item-params");
     let mut s: Schema = from_yaml(SCHEMA).unwrap();
@@ -2683,7 +2651,6 @@ pub fn per_item_params_for_settle_and_renew<E: Harness>(e: &E) {
         items[1]["token"].as_str().unwrap(),
     );
 
-    // Batch `renew` with distinct per-item params for every field type + JSON null.
     let r = run(
         &mut c,
         &sp,
@@ -2749,7 +2716,6 @@ pub fn per_item_params_for_settle_and_renew<E: Harness>(e: &E) {
             .all(|x| x["status"] == "ok" && x["version"].is_i64())
     );
 
-    // Verify all written fields and indexed text_set lookup.
     let r = run(
         &mut c,
         &sp,
@@ -2803,7 +2769,6 @@ statements:
     );
     assert_eq!(rows(&r, 1), vec![json!({"key": "x"})]);
 
-    // Batch `settle` with per-item params (no request_id needed!).
     let r = run(
         &mut c,
         &sp,
@@ -2837,11 +2802,7 @@ statements:
     assert_eq!(rows(&r, 0)[1]["body"]["done"], Value::Null);
 }
 
-/// Omitting `request_id` on `claim`, `settle` and lease-only `renew` writes no
-/// `fw_requests` row; `renew` with `set`/`body` without `request_id` is
-/// `invalid`; a resent unrecorded `settle` reports `stale`; and a recorded
-/// `renew` with body `append` replays cleanly without double-appending when
-/// resent after a lost response (ADR-027 D72).
+/// Omitted request ids record nothing, and a lost-response replay applies once (ADR-027 D72).
 pub fn optional_request_id_and_lost_response_replay<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "opt-rid");
     c.set_now(Some("2030-01-01T00:00:00Z"));
@@ -2850,7 +2811,6 @@ pub fn optional_request_id_and_lost_response_replay<E: Harness>(e: &E) {
         &sp,
         "request_id: ins1\nstatements:\n  - insert: {into: work, rows: [{key: k1, body: {events: []}}]}\n",
     );
-    // `claim` without request_id commits with durability and writes no record.
     let cl = run(
         &mut c,
         &sp,
@@ -2862,7 +2822,6 @@ pub fn optional_request_id_and_lost_response_replay<E: Harness>(e: &E) {
     let id = rows(&cl, 0)[0]["id"].as_i64().unwrap();
     let tok = rows(&cl, 0)[0]["token"].as_str().unwrap().to_owned();
 
-    // Lease-only `renew` without request_id succeeds.
     let rn = run(
         &mut c,
         &sp,
@@ -2873,7 +2832,6 @@ pub fn optional_request_id_and_lost_response_replay<E: Harness>(e: &E) {
     assert_eq!(rn.status, Status::Committed);
     assert_eq!(rows(&rn, 0)[0]["status"], "ok");
 
-    // `renew` with `set` or `body` without request_id is refused as `invalid`.
     let bad = try_run(
         &mut c,
         &sp,
@@ -2883,8 +2841,6 @@ pub fn optional_request_id_and_lost_response_replay<E: Harness>(e: &E) {
     );
     assert!(matches!(bad, Err(Error::Invalid(_))), "{bad:?}");
 
-    // Lost response: recorded `renew` with body `append` resent identically
-    // replays and appends only once!
     let append_doc = format!(
         r#"
 request_id: rn-append
@@ -2908,7 +2864,6 @@ statements:
     );
     assert_eq!(rows(&body, 0)[0]["body"], json!({"events": ["sent"]}));
 
-    // Unrecorded `settle` succeeds; resending it reports `stale` and changes nothing.
     let settle_doc = format!(
         "statements:\n  - settle: {{queue: work, outcome: complete, items: [{{id: {id}, token: \"{tok}\"}}], set: {{step: 7}}}}\n"
     );
@@ -2919,16 +2874,11 @@ statements:
     assert_eq!(rows(&s2, 0), vec![json!({"id": id, "status": "stale"})]);
 }
 
-/// Unrecorded read-only programs report no durability (`committed_at_least` is
-/// `false`) unless they ask for `durable`, and `Response::statement_result`
-/// decodes every statement without changing the wire JSON, including fresh vs.
-/// replayed claims with surviving and deleted items (ADR-027 D73).
+/// Read-only durability reporting and typed statement_result decoding (ADR-027 D73).
 pub fn read_only_durability_and_statement_result<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "read-typed");
     c.set_now(Some("2030-01-01T00:00:00Z"));
 
-    // Unrecorded reads with omitted, fire_and_forget, or tracked durability
-    // report `durability: None` and `committed_at_least(_) == false`.
     for dur in [None, Some("fire_and_forget"), Some("tracked")] {
         let mut v = json!({
             "statements": [{"select": {"from": "work", "where": {"eq": ["key", "none"]}, "fields": ["id"], "limit": 5}}]
@@ -2945,7 +2895,6 @@ pub fn read_only_durability_and_statement_result<E: Harness>(e: &E) {
         assert!(!r.committed_at_least(Durability::Durable));
     }
 
-    // Explicit `durability: durable` read waits and reports achieved durability.
     let p_dur: Program = serde_json::from_value(json!({
         "durability": "durable",
         "statements": [{"select": {"from": "work", "where": {"eq": ["key", "none"]}, "fields": ["id"], "limit": 5}}]
@@ -2955,7 +2904,6 @@ pub fn read_only_durability_and_statement_result<E: Harness>(e: &E) {
     assert_eq!(r_dur.durability, Some(e.expected_durable()));
     assert!(r_dur.committed_at_least(e.expected_durable()));
 
-    // Typed `statement_result` across insert, claim, assert, select, pause, resume, delete.
     let setup_prog = program(
         &mut c,
         &sp,
@@ -2988,7 +2936,6 @@ statements:
         StatementResult::Empty
     ));
 
-    // Recorded claim: fresh vs. replayed with one mutated item and one deleted item.
     let claim_prog = program(
         &mut c,
         &sp,
@@ -3006,7 +2953,6 @@ statements:
     let a_id = fresh_items[0].id;
     let b_id = fresh_items[1].id;
 
-    // Mutate `a` and delete `b`, then replay `claim_prog`.
     run(
         &mut c,
         &sp,
@@ -3038,8 +2984,7 @@ statements:
     );
 }
 
-/// Symmetric `delete` supports `leased: skip` on queues and `on_limit: step`
-/// with `more: true` and `last` cursor (API-008 §delete).
+/// Stepped delete pages by cursor and skips leased items (API-008 §delete).
 pub fn delete_stepped_and_skip_leased<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "del-step");
     c.set_now(Some("2030-01-01T00:00:00Z"));
@@ -3061,7 +3006,6 @@ statements:
 "#,
     );
 
-    // Step 1: delete at most 2 unleased items in campaign c1 (`d2` is leased and skipped).
     let step1_prog = program(
         &mut c,
         &sp,
@@ -3083,7 +3027,6 @@ statements:
     assert_eq!((a1.matched, a1.more), (2, Some(true)));
     let last1 = a1.last.expect("stepped delete returns last");
 
-    // Step 2: continue past `last1`; remaining 2 unleased items deleted, `more` is None.
     let step2_prog = program(
         &mut c,
         &sp,
@@ -3106,7 +3049,6 @@ statements:
     };
     assert_eq!((a2.matched, a2.more), (2, None));
 
-    // Only the leased item `d2` remains!
     let rem = run(
         &mut c,
         &sp,
@@ -3115,15 +3057,12 @@ statements:
     assert_eq!(rows(&rem, 0), vec![json!({"key": "d2", "state": "leased"})]);
 }
 
-/// Every arm reports the durability it reached for omitted/`durable`,
-/// `tracked`, and `fire_and_forget` writes, and `fire_and_forget` commits
-/// and replays cleanly (API-008 §Durability).
+/// Every durability level commits and replays cleanly (API-008 §Durability).
 pub fn durability_levels_and_fire_and_forget<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "durability");
     c.set_now(Some("2030-01-01T00:00:00Z"));
     let expected = e.expected_durable();
 
-    // Omitted durability defaults to `durable` and reaches the arm's top level.
     let r_default = run(
         &mut c,
         &sp,
@@ -3133,7 +3072,6 @@ pub fn durability_levels_and_fire_and_forget<E: Harness>(e: &E) {
     assert_eq!(r_default.durability, Some(expected));
     assert!(r_default.committed_at_least(expected));
 
-    // Explicit `durable` reaches the same level.
     let r_durable = run(
         &mut c,
         &sp,
@@ -3141,7 +3079,6 @@ pub fn durability_levels_and_fire_and_forget<E: Harness>(e: &E) {
     );
     assert_eq!(r_durable.durability, Some(expected));
 
-    // `tracked` reaches at least `tracked`.
     let r_tracked = run(
         &mut c,
         &sp,
@@ -3149,7 +3086,6 @@ pub fn durability_levels_and_fire_and_forget<E: Harness>(e: &E) {
     );
     assert!(r_tracked.committed_at_least(Durability::Tracked));
 
-    // `fire_and_forget` commits, persists, reports `fire_and_forget`, and replays.
     let faf = "request_id: d-faf\ndurability: fire_and_forget\nstatements:\n  - insert: {into: work, rows: [{key: k-faf}]}\n";
     let r_faf = run(&mut c, &sp, faf);
     assert_eq!(r_faf.status, Status::Committed);
@@ -3161,7 +3097,6 @@ pub fn durability_levels_and_fire_and_forget<E: Harness>(e: &E) {
     assert!(r_faf_replay.replayed);
     assert_eq!(r_faf_replay.status, Status::Committed);
 
-    // Every inserted key is readable.
     let seen = run(
         &mut c,
         &sp,
@@ -3178,10 +3113,7 @@ pub fn durability_levels_and_fire_and_forget<E: Harness>(e: &E) {
     );
 }
 
-/// Every API-008 limit (`MAX_STATEMENTS`, `MAX_ROWS`, `MAX_CLAIM`,
-/// `MAX_UPDATE`, `MAX_SELECT`, `MAX_BATCH`) and schema-change refusal (field
-/// type change, `request_retention` decrease, queue `retention` decrease) is
-/// enforced on every executor (API-008 §Limits, §Changing a schema).
+/// Every API-008 limit and schema-change refusal is enforced (§Limits, §Changing a schema).
 pub fn contract_limits_and_schema_refusals<E: Harness>(e: &E) {
     use fireweed_dsl::check::{
         MAX_BATCH, MAX_CLAIM, MAX_ROWS, MAX_SELECT, MAX_STATEMENTS, MAX_UPDATE,
@@ -3190,7 +3122,6 @@ pub fn contract_limits_and_schema_refusals<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "limits");
     c.set_now(Some("2030-01-01T00:00:00Z"));
 
-    // > MAX_STATEMENTS statements.
     let too_many_stmts = Program {
         request_id: Some("lim-stmts".into()),
         issued_at: Some("2030-01-01T00:00:00Z".into()),
@@ -3208,7 +3139,6 @@ pub fn contract_limits_and_schema_refusals<E: Harness>(e: &E) {
         Err(Error::Invalid(_))
     ));
 
-    // > MAX_ROWS rows in one insert.
     let too_many_rows = Program {
         request_id: Some("lim-rows".into()),
         issued_at: Some("2030-01-01T00:00:00Z".into()),
@@ -3229,7 +3159,6 @@ pub fn contract_limits_and_schema_refusals<E: Harness>(e: &E) {
         Err(Error::Invalid(_))
     ));
 
-    // > MAX_CLAIM, > MAX_UPDATE, > MAX_SELECT.
     for (name, doc) in [
         (
             "claim",
@@ -3257,7 +3186,6 @@ pub fn contract_limits_and_schema_refusals<E: Harness>(e: &E) {
         assert!(matches!(err, Error::Invalid(_)), "{name}: {err}");
     }
 
-    // > MAX_BATCH programs in execute_batch.
     let batch: Vec<Program> = (0..=MAX_BATCH)
         .map(|_| {
             from_yaml(
@@ -3271,7 +3199,6 @@ pub fn contract_limits_and_schema_refusals<E: Harness>(e: &E) {
         Err(Error::Invalid(_))
     ));
 
-    // Schema refusals: field type change, request_retention decrease, queue retention decrease.
     let base = c.get_schema(TENANT, &sp).unwrap().unwrap();
     let mut bad_type = base.clone();
     bad_type.version += 1;
@@ -3306,16 +3233,10 @@ pub fn contract_limits_and_schema_refusals<E: Harness>(e: &E) {
     ));
 }
 
-/// Same `request_id` with a different `issued_at` fails with
-/// `RequestIdConflict`; a far-ahead `issued_at` is rejected as `Invalid`
-/// without recording so the same id is accepted once the clock catches up;
-/// concurrent calls with the same `request_id` converge on one commit; and
-/// batch members report `RequestExpired` / `RequestIdConflict` independently.
 pub fn request_id_issued_at_conflict_future_and_concurrent_replay<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "reqid-rules");
     c.set_now(Some("2030-01-01T12:00:00Z"));
 
-    // 1. Far-ahead issued_at (> 5 minutes) fails as Invalid and is NOT recorded.
     let future_prog: Program = from_yaml(
         r#"
 request_id: future-id
@@ -3329,13 +3250,11 @@ statements:
         c.execute(TENANT, &sp, &future_prog),
         Err(Error::Invalid(_))
     ));
-    // Once the clock catches up, the same request_id is accepted cleanly.
     c.set_now(Some("2030-01-01T12:08:00Z"));
     let r_ok = c.execute(TENANT, &sp, &future_prog).unwrap();
     assert_eq!(r_ok.status, Status::Committed);
     assert!(!r_ok.replayed);
 
-    // 2. Reusing the same request_id with a different issued_at returns RequestIdConflict.
     let shifted_prog: Program = from_yaml(
         r#"
 request_id: future-id
@@ -3350,7 +3269,6 @@ statements:
         Err(Error::RequestIdConflict)
     );
 
-    // 3. Concurrent calls with the same request_id execute once and both see Committed.
     let same_prog: Program = from_yaml(
         r#"
 request_id: conc-id
@@ -3388,7 +3306,6 @@ statements:
     );
     assert_eq!(rows(&tl, 0).len(), 1, "concurrent duplicate inserted once");
 
-    // 4. execute_batch reports RequestExpired and RequestIdConflict per member without aborting siblings.
     let expired: Program = from_yaml(
         r#"
 request_id: batch-old
@@ -3416,9 +3333,6 @@ statements:
     assert_eq!(out[2].as_ref().unwrap().status, Status::Committed);
 }
 
-/// `update` with `leased: break` breaks active leases, `max_attempts: unlimited`
-/// never fails items across repeated expiries, and `sweep` drains large backlogs
-/// across multiple bounded calls.
 pub fn leased_break_unlimited_attempts_and_multi_call_sweep<E: Harness>(e: &E) {
     let mut c = e.connect();
     let sp = space("break-unlim");
@@ -3436,7 +3350,6 @@ queues:
     c.apply_schema(TENANT, &sp, &schema, None).unwrap();
     c.set_now(Some("2030-01-01T00:00:00Z"));
 
-    // 1. `leased: break` breaks an active lease; old token becomes stale and item can be reclaimed.
     run(
         &mut c,
         &sp,
@@ -3471,7 +3384,6 @@ queues:
     assert_eq!(rows(&cl2, 0).len(), 1);
     assert_eq!(rows(&cl2, 0)[0]["tag"], "b");
 
-    // 2. `max_attempts: unlimited` never transitions to `failed` across 5 lease expiries.
     for round in 1..=5 {
         c.set_now(Some(&format!("2030-01-01T00:{:02}:00Z", round * 5)));
         let r = run(
@@ -3485,7 +3397,6 @@ queues:
         assert!(rows(&r, 0)[0]["attempts"].as_i64().unwrap() >= round + 2);
     }
 
-    // 3. `sweep` with batch=3 drains 10 expired leases across 4 calls (3+3+3+1, then 0).
     c.set_now(Some("2030-01-02T00:00:00Z"));
     let batch_rows: Vec<Value> = (0..10)
         .map(|i| json!({"key": format!("sw-{i}"), "tag": "sw"}))
@@ -3497,7 +3408,6 @@ queues:
     }))
     .unwrap();
     c.execute(TENANT, &sp, &ins).unwrap();
-    // Claim all 10 (plus k1 which expired) -> 11 leased items, then let them expire.
     let cl_all = run(
         &mut c,
         &sp,
@@ -3526,11 +3436,7 @@ queues:
     );
 }
 
-/// ADR-027 §14 suppression propagation: `insert ... on_conflict: merge`
-/// propagates a batch of suppression events and a cursor update in one program
-/// within API-008 limits, unions `add_only` `text_set` fields, takes the max
-/// of `non_decreasing` fields, updates plain fields only when `non_decreasing`
-/// fields advance, and converges identically regardless of event arrival order.
+/// Suppression merges converge regardless of event arrival order (ADR-027 §14).
 pub fn suppression_propagation_converges_out_of_order<E: Harness>(e: &E) {
     let schema: Schema = from_yaml(
         r#"
@@ -3556,14 +3462,12 @@ tables:
     )
     .unwrap();
 
-    // Run two spaces receiving the same events in opposite order (in-order vs out-of-order).
     let run_order = |tag: &str, forward: bool| -> (Value, Value, Vec<Value>) {
         let mut c = e.connect();
         let sp = space(tag);
         c.apply_schema(TENANT, &sp, &schema, None).unwrap();
         c.set_now(Some("2030-01-01T00:00:00Z"));
 
-        // Event A (seq 10): bounce, not lifted.
         let batch_a = json!({
             "request_id": "prop-a",
             "issued_at": "2030-01-01T00:00:00Z",
@@ -3587,7 +3491,6 @@ tables:
                 }
             ]
         });
-        // Event B (seq 20): complaint + lifted_at set on alice, plus 150 more contacts in one batch.
         let mut rows_b = vec![json!({
             "address": "alice@x",
             "reasons": ["complaint"],
@@ -3644,7 +3547,6 @@ tables:
             &sp,
             "statements:\n  - select: {from: host_cursors, where: {eq: [source, suppression]}, fields: [source, seq], limit: 1}\n",
         );
-        // Indexed `contains` on merged `reasons` sees both "bounce" and "complaint".
         let by_bounce = run(
             &mut c,
             &sp,
@@ -3658,7 +3560,6 @@ tables:
         );
         assert_eq!(rows(&by_complaint, 0).len(), 1);
 
-        // Send guard excludes suppressed bob@x and allows unsuppressed carol@x.
         run(
             &mut c,
             &sp,
@@ -3709,9 +3610,7 @@ statements:
     assert_eq!(cl_rev[0]["key"], "s-carol");
 }
 
-/// Keyed tables may declare a user field named `id`, and stepped `update` /
-/// `delete` with `step_by: key` pages strictly in declared key order even when
-/// rows were inserted out of key order (API-008 §Tables, §update, §delete).
+/// Key-ordered stepping and user `id` fields on keyed tables (API-008 §Tables).
 pub fn keyed_table_user_id_and_key_ordered_stepping<E: Harness>(e: &E) {
     let mut c = e.connect();
     let sp = space("key-step");
@@ -3736,7 +3635,6 @@ tables:
     .unwrap();
     c.apply_schema(TENANT, &sp, &schema, None).unwrap();
 
-    // Insert intentionally out of key order so row id order != key order.
     run(
         &mut c,
         &sp,
@@ -3759,7 +3657,6 @@ statements:
 "#,
     );
 
-    // Step 1: lock first 2 entries in key order -> must lock e-1, e-2 (not e-3, e-1!).
     let p1 = program(
         &mut c,
         &sp,
@@ -3803,7 +3700,6 @@ statements:
         .collect();
     assert_eq!(ids1, vec!["e-1", "e-2"]);
 
-    // Step 2: resume with {gt: [id, "e-2"]} -> locks e-3, e-4 with more: None, last_key: "e-4".
     let p2 = program(
         &mut c,
         &sp,
@@ -3827,7 +3723,6 @@ statements:
     assert_eq!(a2.more, None);
     assert_eq!(a2.last_key, Some(json!("e-4")));
 
-    // Stepped delete in key order on entries: first page deletes e-1, e-2.
     let d1 = program(
         &mut c,
         &sp,
@@ -3867,7 +3762,6 @@ statements:
     let rem_ids: Vec<&str> = rem_rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
     assert_eq!(rem_ids, vec!["e-3", "e-4"]);
 
-    // Composite key step_by: key returns last_key as an object in declared key order.
     let cp1 = program(
         &mut c,
         &sp,
@@ -3892,9 +3786,6 @@ statements:
     assert_eq!(acp1.last_key, Some(json!({"grp": "g1", "seq": 20})));
 }
 
-/// `update.patches` atomically patches any declared `json` column on a keyed
-/// table (or queue), including `set` (top-level and nested), `append` with
-/// `keep_last`, `remove`, and `replace`, starting from `NULL` or existing JSON.
 pub fn table_json_column_patches<E: Harness>(e: &E) {
     let mut c = e.connect();
     let sp = space("json-patches");
@@ -3936,8 +3827,6 @@ statements:
 "#,
     );
 
-    // 1. Patch initially-NULL `prefs` on u1 (top-level set, nested set, deep nested set,
-    //    append with keep_last, JSON null) alongside `set` on `label` and `meta`.
     let r1 = run(
         &mut c,
         &sp,
@@ -3983,8 +3872,6 @@ statements:
         })]
     );
 
-    // 2. Patch existing `prefs` on u2 (overwrite, nested merge, append with keep_last,
-    //    remove, and self-read in order).
     let r2 = run(
         &mut c,
         &sp,
@@ -4024,7 +3911,6 @@ statements:
         })]
     );
 
-    // 3. Replace with an object, then replace with null, then remove on NULL.
     let r3 = run(
         &mut c,
         &sp,
@@ -4070,7 +3956,6 @@ statements:
     assert_eq!(rows(&r3, 3), vec![json!({"prefs": null})]);
     assert_eq!(rows(&r3, 5), vec![json!({"prefs": {}})]);
 
-    // 4. Patch a declared `json` field on a queue alongside `body`.
     let r4 = run(
         &mut c,
         &sp,
@@ -4102,9 +3987,6 @@ statements:
     );
 }
 
-/// An empty selection addresses no rows: update, delete and assert over
-/// `keys: []` or `ids: []` match nothing and change nothing, on every
-/// executor.
 pub fn empty_selections_match_no_rows<E: Harness>(e: &E) {
     let schema: Schema = from_yaml(
         r#"
@@ -4136,8 +4018,6 @@ statements:
 "#,
     );
 
-    // Empty table keys address no slot row: nothing updates or deletes, an
-    // assertion over them sees zero rows, and the stored row is untouched.
     let r = run(
         &mut c,
         &sp,
@@ -4159,7 +4039,6 @@ statements:
     assert_eq!(r.results[1]["matched"], json!(0));
     assert_eq!(rows(&r, 3), vec![json!({"count": 0})]);
 
-    // The same holds for empty id lists on a queue.
     let r = run(
         &mut c,
         &sp,
@@ -4182,9 +4061,7 @@ statements:
     assert_eq!(rows(&r, 3), vec![json!({"step": 1})]);
 }
 
-/// Space and tenant ids are any non-empty UTF-8 string (API-008 §Names):
-/// every executor entry point refuses an empty one with `Error::Invalid`,
-/// before it touches storage, so an empty id can never alias a real space.
+/// Empty space and tenant ids are refused before storage is touched (API-008 §Names).
 pub fn empty_ids_are_refused<E: Harness>(e: &E) {
     let (mut c, sp) = setup(e, "empty-ids");
     c.set_now(Some("2030-01-01T00:00:00Z"));
@@ -4224,7 +4101,1317 @@ pub fn empty_ids_are_refused<E: Harness>(e: &E) {
         );
     }
 
-    // A well-formed pair still runs.
     let r = c.execute(TENANT, &sp, &read).unwrap();
     assert_eq!(r.status, Status::Committed);
+}
+
+const PAGE_SCHEMA: &str = r#"
+version: 1
+queues:
+  jobs:
+    max_attempts: 2
+    fields:
+      rank: {type: int, index: true}
+      note: {type: text}
+tables:
+  members:
+    key: [email]
+    fields:
+      email: {type: text}
+      tier: {type: int, index: true}
+"#;
+
+fn page_setup<E: Harness>(e: &E, tag: &str) -> (E::Conn, String) {
+    let mut c = e.connect();
+    let sp = space(tag);
+    let s: Schema = from_yaml(PAGE_SCHEMA).unwrap();
+    c.apply_schema(TENANT, &sp, &s, None).unwrap();
+    (c, sp)
+}
+
+fn page_of(r: &Response, i: usize) -> (Vec<Value>, i64) {
+    let page = &r.results[i];
+    (
+        page["rows"].as_array().cloned().unwrap(),
+        page["revision"].as_i64().unwrap(),
+    )
+}
+
+fn walk<C: Conn>(
+    c: &mut C,
+    sp: &str,
+    head: &str,
+    key_of: impl Fn(&Value) -> Vec<Value>,
+    size: usize,
+) -> (Vec<Value>, Vec<i64>) {
+    let mut all = vec![];
+    let mut revisions = vec![];
+    let mut after: Option<Vec<Value>> = None;
+    loop {
+        let after_yaml = after
+            .as_ref()
+            .map(|a| format!(", after: {}", Value::Array(a.clone())))
+            .unwrap_or_default();
+        let r = run(
+            c,
+            sp,
+            &format!("statements:\n  - page: {{{head}{after_yaml}, limit: {size}}}\n"),
+        );
+        let (rows, revision) = page_of(&r, 0);
+        revisions.push(revision);
+        if let Some(last) = rows.last() {
+            after = Some(key_of(last));
+        }
+        let done = rows.len() < size;
+        all.extend(rows);
+        if done {
+            return (all, revisions);
+        }
+    }
+}
+
+pub fn page_seeks_after_a_key_in_a_total_order<E: Harness>(e: &E) {
+    let (mut c, sp) = page_setup(e, "page-order");
+    let ranks: Vec<Option<i64>> = (0..47)
+        .map(|i| {
+            if i % 7 == 3 {
+                None
+            } else {
+                Some((i % 5) as i64)
+            }
+        })
+        .collect();
+    let rows: Vec<String> = ranks
+        .iter()
+        .enumerate()
+        .map(|(i, r)| match r {
+            Some(r) => format!("{{key: j{i}, rank: {r}, note: n{i}}}"),
+            None => format!("{{key: j{i}, note: n{i}}}"),
+        })
+        .collect();
+    run(
+        &mut c,
+        &sp,
+        &format!(
+            "request_id: page-order-seed\nstatements:\n  - insert: {{into: jobs, rows: [{}]}}\n",
+            rows.join(", ")
+        ),
+    );
+    let mut expected: Vec<(Option<i64>, i64)> = ranks
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (*r, i as i64 + 1))
+        .collect();
+    let rank_key = |r: &Option<i64>| (r.is_none(), r.unwrap_or(0));
+    expected.sort_by_key(|(r, id)| (rank_key(r), *id));
+    let key_of = |row: &Value| vec![row["rank"].clone(), row["id"].clone()];
+
+    let head = "from: jobs, fields: [id, rank], order_by: [{field: rank}]";
+    for size in [1, 4, 47, 50] {
+        let (got, _) = walk(&mut c, &sp, head, key_of, size);
+        let got: Vec<(Option<i64>, i64)> = got
+            .iter()
+            .map(|r| (r["rank"].as_i64(), r["id"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(got, expected, "ascending, page size {size}");
+    }
+
+    let head = "from: jobs, fields: [id, rank], order_by: [{field: rank, desc: true}]";
+    let mut reversed = expected.clone();
+    reversed.reverse();
+    for size in [1, 5, 46] {
+        let (got, _) = walk(&mut c, &sp, head, key_of, size);
+        let got: Vec<(Option<i64>, i64)> = got
+            .iter()
+            .map(|r| (r["rank"].as_i64(), r["id"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(got, reversed, "descending, page size {size}");
+    }
+
+    let head =
+        "from: jobs, where: {eq: [rank, 2]}, fields: [id], order_by: [{field: id, desc: true}]";
+    let (got, _) = walk(&mut c, &sp, head, |r| vec![r["id"].clone()], 3);
+    let want: Vec<i64> = expected
+        .iter()
+        .filter(|(r, _)| *r == Some(2))
+        .map(|(_, id)| *id)
+        .rev()
+        .collect();
+    assert_eq!(
+        got.iter()
+            .map(|r| r["id"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        want
+    );
+
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: page-members
+statements:
+  - insert:
+      into: members
+      rows: [{email: d, tier: 1}, {email: b, tier: 2}, {email: a, tier: 2}, {email: c, tier: 1}]
+"#,
+    );
+    assert_eq!(r.status, Status::Committed);
+    let (got, _) = walk(
+        &mut c,
+        &sp,
+        "from: members, fields: [email], order_by: [{field: email}]",
+        |r| vec![r["email"].clone()],
+        3,
+    );
+    let emails: Vec<&str> = got.iter().map(|r| r["email"].as_str().unwrap()).collect();
+    assert_eq!(emails, ["a", "b", "c", "d"]);
+    let (got, _) = walk(
+        &mut c,
+        &sp,
+        "from: members, fields: [id, tier], order_by: [{field: tier, desc: true}]",
+        |r| vec![r["tier"].clone(), r["id"].clone()],
+        3,
+    );
+    let tiers: Vec<(i64, i64)> = got
+        .iter()
+        .map(|r| (r["tier"].as_i64().unwrap(), r["id"].as_i64().unwrap()))
+        .collect();
+    assert_eq!(tiers, [(2, 3), (2, 2), (1, 4), (1, 1)]);
+}
+
+pub fn page_reports_the_space_revision_of_its_read<E: Harness>(e: &E) {
+    let (mut c, sp) = page_setup(e, "page-revision");
+    let head = "page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 10}";
+    let read = |c: &mut E::Conn| page_of(&run(c, &sp, &format!("statements:\n  - {head}\n")), 0);
+    run(
+        &mut c,
+        &sp,
+        "request_id: rev-seed\nstatements:\n  - insert: {into: jobs, rows: [{key: a, rank: 1}, {key: b, rank: 2}]}\n",
+    );
+    let (rows, r1) = read(&mut c);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(read(&mut c).1, r1, "a read does not move the revision");
+    run(
+        &mut c,
+        &sp,
+        "request_id: rev-more\nstatements:\n  - insert: {into: jobs, rows: [{key: c, rank: 3}]}\n",
+    );
+    let (_, r2) = read(&mut c);
+    assert!(r2 > r1, "an insert moves it: {r1} then {r2}");
+    run(
+        &mut c,
+        &sp,
+        "request_id: rev-edit\nstatements:\n  - update: {target: jobs, where: {eq: [rank, 3]}, set: {rank: 0}}\n",
+    );
+    let (_, r3) = read(&mut c);
+    assert!(r3 > r2, "an update moves it: {r2} then {r3}");
+    run(
+        &mut c,
+        &sp,
+        "request_id: rev-drop\nstatements:\n  - delete: {target: jobs, where: {eq: [rank, 0]}}\n",
+    );
+    let (rows, r4) = read(&mut c);
+    assert_eq!(rows.len(), 2);
+    assert!(r4 > r3, "a delete moves it: {r3} then {r4}");
+    let after = run(
+        &mut c,
+        &sp,
+        "statements:\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], after: [1, 1], limit: 10}\n",
+    );
+    assert_eq!(page_of(&after, 0).1, r4);
+}
+
+pub fn page_refuses_orders_no_index_serves<E: Harness>(e: &E) {
+    let (mut c, sp) = page_setup(e, "page-refuse");
+    for (what, page) in [
+        (
+            "unindexed field",
+            "from: jobs, fields: [id, note], order_by: [{field: note}], limit: 5",
+        ),
+        (
+            "two fields",
+            "from: jobs, fields: [id, rank, note], order_by: [{field: rank}, {field: note}], limit: 5",
+        ),
+        (
+            "mixed directions",
+            "from: jobs, fields: [id, rank], order_by: [{field: rank}, {field: id, desc: true}], limit: 5",
+        ),
+        (
+            "system column without an index",
+            "from: jobs, fields: [id, priority], order_by: [{field: priority}], limit: 5",
+        ),
+        (
+            "id before another field",
+            "from: jobs, fields: [id, rank], order_by: [{field: id}, {field: rank}], limit: 5",
+        ),
+    ] {
+        let r = try_run(&mut c, &sp, &format!("statements:\n  - page: {{{page}}}\n"));
+        assert!(matches!(r, Err(Error::UnservableOrder(_))), "{what}: {r:?}");
+    }
+    for (what, page) in [
+        (
+            "key missing from fields",
+            "from: jobs, fields: [rank], order_by: [{field: rank}], limit: 5",
+        ),
+        (
+            "filter without an access term",
+            "from: jobs, where: {eq: [note, x]}, fields: [id, rank], order_by: [{field: rank}], limit: 5",
+        ),
+        (
+            "no order",
+            "from: jobs, fields: [id], order_by: [], limit: 5",
+        ),
+        (
+            "wrong length after",
+            "from: jobs, fields: [id, rank], order_by: [{field: rank}], after: [1], limit: 5",
+        ),
+        (
+            "null id in after",
+            "from: jobs, fields: [id, rank], order_by: [{field: rank}], after: [1, null], limit: 5",
+        ),
+    ] {
+        let r = try_run(&mut c, &sp, &format!("statements:\n  - page: {{{page}}}\n"));
+        assert!(matches!(r, Err(Error::Invalid(_))), "{what}: {r:?}");
+    }
+}
+
+pub fn page_takes_no_offset<E: Harness>(_: &E) {
+    let doc = "statements:\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], offset: 5, limit: 5}\n";
+    assert!(matches!(from_yaml::<Program>(doc), Err(Error::Invalid(_))));
+    let doc = "statements:\n  - select: {from: jobs, fields: [id, rank], where: {eq: [rank, 1]}, offset: 5, limit: 5}\n";
+    assert!(matches!(from_yaml::<Program>(doc), Err(Error::Invalid(_))));
+}
+
+pub fn page_cost_does_not_grow_with_depth<E: Harness>(e: &E) {
+    use std::time::Instant;
+    let total: usize = std::env::var("FIREWEED_PAGE_ROWS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100_000);
+    let size = 100;
+    let (mut c, sp) = setup(e, "page-depth");
+    for (n, start) in (0..total).step_by(1000).enumerate() {
+        let batch: Vec<String> = (start..(start + 1000).min(total))
+            .map(|i| format!("{{entity: \"e{i:08}\"}}"))
+            .collect();
+        run(
+            &mut c,
+            &sp,
+            &format!(
+                "request_id: depth-seed-{n}\nstatements:\n  - insert: {{into: work, rows: [{}]}}\n",
+                batch.join(", ")
+            ),
+        );
+    }
+    c.analyze(TENANT, &sp);
+    let head = "from: work, fields: [id, entity], order_by: [{field: entity}]";
+    let depth_key = |c: &mut E::Conn, depth: usize| -> Option<Vec<Value>> {
+        if depth == 0 {
+            return None;
+        }
+        let r = run(
+            c,
+            &sp,
+            &format!(
+                "statements:\n  - select: {{from: work, where: {{eq: [entity, \"e{:08}\"]}}, fields: [id, entity], limit: 1}}\n",
+                depth - 1
+            ),
+        );
+        let row = &rows(&r, 0)[0];
+        Some(vec![row["entity"].clone(), row["id"].clone()])
+    };
+    let timed = |c: &mut E::Conn, depth: usize| -> (f64, usize) {
+        let after = depth_key(c, depth);
+        let after_yaml = after
+            .map(|a| format!(", after: {}", Value::Array(a)))
+            .unwrap_or_default();
+        let doc = format!("statements:\n  - page: {{{head}{after_yaml}, limit: {size}}}\n");
+        let mut samples = vec![];
+        let mut got = 0;
+        for _ in 0..15 {
+            let p = program(c, &sp, &doc);
+            let t = Instant::now();
+            let r = c.execute(TENANT, &sp, &p).unwrap();
+            samples.push(t.elapsed().as_secs_f64() * 1000.0);
+            let (page, _) = page_of(&r, 0);
+            got = page.len();
+            assert_eq!(
+                page.first().unwrap()["entity"].as_str().unwrap(),
+                format!("e{depth:08}")
+            );
+        }
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        (samples[samples.len() / 2], got)
+    };
+    let mut results = vec![];
+    for depth in [0, total / 2, total - size] {
+        let (ms, got) = timed(&mut c, depth);
+        assert_eq!(got, size);
+        results.push((depth, ms));
+    }
+    eprintln!("page cost over {total} rows, page size {size}: {results:?} (median ms of 15)");
+    let (shallow, deep) = (results[0].1, results[2].1);
+    assert!(
+        deep < shallow * 5.0 + 5.0,
+        "a page at depth {} took {deep} ms against {shallow} ms at depth 0",
+        results[2].0
+    );
+}
+
+const AUDIENCE_SCHEMA: &str = r#"
+version: 1
+queues:
+  jobs:
+    max_attempts: 2
+    fields:
+      rank: {type: int, index: true}
+tables:
+  members:
+    key: [tenant, email]
+    fields:
+      tenant: {type: text}
+      email: {type: text}
+      domain: {type: text, index: true}
+      name: {type: text, index: true}
+      note: {type: text}
+      meta: {type: json}
+      tags: {type: text_set}
+  contacts:
+    key: [domain, subject_key]
+    fields:
+      domain: {type: text}
+      subject_key: {type: text}
+  roster:
+    key: [domain, name]
+    fields:
+      domain: {type: text}
+      name: {type: text}
+  mailbox:
+    key: [domain, email]
+    fields:
+      domain: {type: text}
+      email: {type: text}
+  sessions:
+    key: [owner]
+    expire_after_write: 1h
+    fields:
+      owner: {type: text}
+  shadow:
+    key: [email]
+    fields:
+      email: {type: text}
+      id: {type: text}
+"#;
+
+fn audience_setup<E: Harness>(e: &E, tag: &str) -> (E::Conn, String) {
+    let mut c = e.connect();
+    let sp = space(tag);
+    let s: Schema = from_yaml(AUDIENCE_SCHEMA).unwrap();
+    c.apply_schema(TENANT, &sp, &s, None).unwrap();
+    (c, sp)
+}
+
+pub fn page_seeks_a_unique_key_prefix_and_an_equality_prefix<E: Harness>(e: &E) {
+    let (mut c, sp) = audience_setup(e, "page-prefix");
+    let shapes = [
+        ("members", "tenant", "email"),
+        ("contacts", "domain", "subject_key"),
+        ("roster", "domain", "name"),
+        ("mailbox", "domain", "email"),
+    ];
+    for (n, (table, lead, field)) in shapes.into_iter().enumerate() {
+        let order = [5, 2, 8, 0, 7, 3, 9, 1, 6, 4];
+        let mut rows: Vec<String> = order
+            .iter()
+            .map(|i| format!("{{{lead}: pref, {field}: v{i:02}}}"))
+            .collect();
+        rows.extend((0..4).map(|i| format!("{{{lead}: other, {field}: v{i:02}}}")));
+        run(
+            &mut c,
+            &sp,
+            &format!(
+                "request_id: prefix-seed-{n}\nstatements:\n  - insert: {{into: {table}, rows: [{}]}}\n",
+                rows.join(", ")
+            ),
+        );
+        let want: Vec<String> = (0..10).map(|i| format!("v{i:02}")).collect();
+        let values = |rows: &[Value]| -> Vec<String> {
+            rows.iter()
+                .map(|r| r[field].as_str().unwrap().to_owned())
+                .collect()
+        };
+        for fields in [format!("[{field}]"), format!("[id, {field}]")] {
+            let head = format!(
+                "from: {table}, where: {{eq: [{lead}, pref]}}, fields: {fields}, order_by: [{{field: {field}}}]"
+            );
+            for size in [1, 3, 10, 11] {
+                let (got, _) = walk(&mut c, &sp, &head, |r| vec![r[field].clone()], size);
+                assert_eq!(
+                    values(&got),
+                    want,
+                    "{table} {fields} ascending, size {size}"
+                );
+            }
+            let head = format!(
+                "from: {table}, where: {{eq: [{lead}, pref]}}, fields: {fields}, order_by: [{{field: {field}, desc: true}}]"
+            );
+            let (got, _) = walk(&mut c, &sp, &head, |r| vec![r[field].clone()], 4);
+            let mut down = want.clone();
+            down.reverse();
+            assert_eq!(values(&got), down, "{table} {fields} descending");
+        }
+        let head = format!(
+            "from: {table}, where: {{eq: [{lead}, pref]}}, fields: [{lead}, {field}], order_by: [{{field: {lead}}}, {{field: {field}}}]"
+        );
+        let (got, _) = walk(
+            &mut c,
+            &sp,
+            &head,
+            |r| vec![r[lead].clone(), r[field].clone()],
+            3,
+        );
+        assert_eq!(values(&got), want, "{table} full key");
+    }
+}
+
+pub fn page_unservable_orders_are_refused_before_other_errors<E: Harness>(e: &E) {
+    let (mut c, sp) = audience_setup(e, "page-unservable");
+    let try_page = |c: &mut E::Conn, page: &str| {
+        try_run(c, &sp, &format!("statements:\n  - page: {{{page}}}\n"))
+    };
+    for (what, page) in [
+        (
+            "unindexed order, key not projected",
+            "from: members, fields: [email], order_by: [{field: note}], limit: 5",
+        ),
+        (
+            "unindexed json field",
+            "from: members, fields: [id], order_by: [{field: meta}], limit: 5",
+        ),
+        (
+            "text_set field",
+            "from: members, fields: [id], order_by: [{field: tags}], limit: 5",
+        ),
+        (
+            "field shadowing the row id",
+            "from: shadow, fields: [email], order_by: [{field: id}], limit: 5",
+        ),
+        (
+            "order field absent from the fields",
+            "from: members, fields: [email], order_by: [{field: name, desc: true}, {field: note}], limit: 5",
+        ),
+        (
+            "equality prefix the order's index does not hold",
+            "from: members, where: {eq: [domain, x]}, fields: [id, name], order_by: [{field: name}], limit: 5",
+        ),
+        (
+            "key prefix equality with an id order",
+            "from: members, where: {eq: [tenant, a]}, fields: [id], order_by: [{field: id}], limit: 5",
+        ),
+        (
+            "prefix equality, order past the key's next field",
+            "from: contacts, where: {eq: [domain, x]}, fields: [id, domain], order_by: [{field: domain}, {field: id}], limit: 5",
+        ),
+        (
+            "expiring table",
+            "from: sessions, fields: [id], order_by: [{field: id}], limit: 5",
+        ),
+    ] {
+        let r = try_page(&mut c, page);
+        assert!(matches!(r, Err(Error::UnservableOrder(_))), "{what}: {r:?}");
+    }
+    for (what, page) in [
+        (
+            "key not projected",
+            "from: members, fields: [name], order_by: [{field: name}], limit: 5",
+        ),
+        (
+            "filter with no access term",
+            "from: members, where: {eq: [note, x]}, fields: [id, name], order_by: [{field: name}], limit: 5",
+        ),
+    ] {
+        let r = try_page(&mut c, page);
+        assert!(matches!(r, Err(Error::Invalid(_))), "{what}: {r:?}");
+    }
+    for page in [
+        "from: members, where: {eq: [domain, x]}, fields: [id, domain], order_by: [{field: domain}], limit: 5",
+        "from: members, where: {eq: [tenant, a]}, fields: [email], order_by: [{field: email}], limit: 5",
+        "from: members, where: {eq: [domain, x]}, fields: [id], order_by: [{field: id}], limit: 5",
+    ] {
+        let r = try_page(&mut c, page);
+        assert!(r.is_ok(), "{page}: {r:?}");
+    }
+}
+
+pub fn page_revision_changes_when_a_write_commits_between_pages<E: Harness>(e: &E) {
+    let (mut c, sp) = audience_setup(e, "page-between");
+    run(
+        &mut c,
+        &sp,
+        "request_id: between-seed\nstatements:\n  - insert: {into: jobs, rows: [{key: a, rank: 1}, {key: b, rank: 2}, {key: c, rank: 3}]}\n",
+    );
+    let first = run(
+        &mut c,
+        &sp,
+        "statements:\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 2}\n",
+    );
+    let (rows, r1) = page_of(&first, 0);
+    assert_eq!(rows.len(), 2);
+    run(
+        &mut c,
+        &sp,
+        "request_id: between-write\nstatements:\n  - insert: {into: jobs, rows: [{key: d, rank: 9}]}\n",
+    );
+    let last = rows.last().unwrap();
+    let second = run(
+        &mut c,
+        &sp,
+        &format!(
+            "statements:\n  - page: {{from: jobs, fields: [id, rank], order_by: [{{field: rank}}], after: [{}, {}], limit: 2}}\n",
+            last["rank"], last["id"]
+        ),
+    );
+    let (rest, r2) = page_of(&second, 0);
+    assert_eq!(rest.len(), 2);
+    assert_ne!(r1, r2, "a write committed between the pages");
+    assert!(r2 > r1);
+}
+
+pub fn the_revision_moves_with_any_committed_write_statement<E: Harness>(e: &E) {
+    let (mut c, sp) = page_setup(e, "page-any-write");
+    run(
+        &mut c,
+        &sp,
+        "request_id: any-seed\nstatements:\n  - insert: {into: jobs, rows: [{key: a, rank: 1}, {key: b, rank: 2}]}\n  - insert: {into: members, rows: [{email: x, tier: 1}]}\n",
+    );
+    let (_, mut last) = revision_of(&mut c, &sp);
+    for (n, (what, st)) in [
+        (
+            "an update that matches no row (where)",
+            "update: {target: jobs, where: {eq: [rank, 99]}, set: {note: z}}",
+        ),
+        (
+            "an update that matches no row (keys)",
+            "update: {target: jobs, keys: [nobody], set: {note: z}}",
+        ),
+        (
+            "an update of a field no order reads",
+            "update: {target: jobs, where: {eq: [rank, 1]}, set: {note: z}}",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        run(
+            &mut c,
+            &sp,
+            &format!("request_id: any-{n}\nstatements:\n  - {st}\n"),
+        );
+        let (_, now) = revision_of(&mut c, &sp);
+        assert_eq!(now, last + 1, "{what}");
+        last = now;
+    }
+    for (n, st) in [
+        "update: {target: members, keys: [{email: nobody}], set: {tier: 2}}",
+        "update: {target: members, keys: [{email: x}], set: {tier: 2}}",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        run(
+            &mut c,
+            &sp,
+            &format!("request_id: any-other-{n}\nstatements:\n  - {st}\n"),
+        );
+        assert_eq!(
+            revision_of(&mut c, &sp).1,
+            last,
+            "a write to another object: {st}"
+        );
+    }
+    assert_eq!(revision_of(&mut c, &sp).1, last);
+}
+
+pub fn a_tables_revision_ignores_queue_and_other_table_writes<E: Harness>(e: &E) {
+    let (mut c, sp) = audience_setup(e, "page-table-rev");
+    let members = |c: &mut E::Conn| {
+        page_of(
+            &run(
+                c,
+                &sp,
+                "statements:\n  - page: {from: members, fields: [tenant, email], order_by: [{field: tenant}, {field: email}], limit: 100}\n",
+            ),
+            0,
+        )
+    };
+    run(
+        &mut c,
+        &sp,
+        "request_id: tr-seed\nstatements:\n  - insert: {into: members, rows: [{tenant: t, email: a}, {tenant: t, email: b}]}\n  - insert: {into: contacts, rows: [{domain: d, subject_key: s}]}\n  - insert: {into: jobs, rows: [{key: j1, rank: 1}, {key: j2, rank: 2}, {key: j3, rank: 3}]}\n",
+    );
+    let (seen, r0) = members(&mut c);
+    assert_eq!(seen.len(), 2);
+
+    run(
+        &mut c,
+        &sp,
+        "request_id: tr-enq\nstatements:\n  - insert: {into: jobs, rows: [{key: j4, rank: 4}]}\n",
+    );
+    let claimed = run(
+        &mut c,
+        &sp,
+        "request_id: tr-claim\nstatements:\n  - claim: {from: jobs, limit: 3, lease: 30s, worker: w}\n",
+    );
+    let items = rows(&claimed, 0);
+    assert_eq!(items.len(), 3);
+    let refs: Vec<String> = items
+        .iter()
+        .map(|i| {
+            format!(
+                "{{id: {}, token: \"{}\"}}",
+                i["id"],
+                i["token"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(members(&mut c).1, r0, "a claim");
+    run(
+        &mut c,
+        &sp,
+        &format!(
+            "request_id: tr-renew\nstatements:\n  - renew: {{queue: jobs, lease: 60s, items: [{}]}}\n",
+            refs.join(", ")
+        ),
+    );
+    assert_eq!(members(&mut c).1, r0, "a lease write-back");
+    run(
+        &mut c,
+        &sp,
+        &format!(
+            "request_id: tr-settle\nstatements:\n  - settle: {{queue: jobs, outcome: complete, items: [{}]}}\n",
+            refs[..2].join(", ")
+        ),
+    );
+    assert_eq!(members(&mut c).1, r0, "a delivery-state transition");
+    run(
+        &mut c,
+        &sp,
+        "request_id: tr-pause\nstatements:\n  - pause: {queue: jobs}\n  - resume: {queue: jobs}\n  - update: {target: jobs, where: {eq: [rank, 4]}, set: {rank: 5}}\n",
+    );
+    assert_eq!(members(&mut c).1, r0, "a pause, a resume, a queue update");
+    run(
+        &mut c,
+        &sp,
+        "request_id: tr-claim\nstatements:\n  - claim: {from: jobs, limit: 3, lease: 30s, worker: w}\n",
+    );
+    assert_eq!(members(&mut c).1, r0, "a replayed claim");
+
+    run(
+        &mut c,
+        &sp,
+        "request_id: tr-other\nstatements:\n  - delete: {target: contacts, keys: [{domain: d, subject_key: s}]}\n  - insert: {into: roster, rows: [{domain: d, name: n}]}\n",
+    );
+    assert_eq!(members(&mut c).1, r0, "a write to another table");
+    let rejected = run(
+        &mut c,
+        &sp,
+        "request_id: tr-rb\nstatements:\n  - insert: {into: members, rows: [{tenant: t, email: z}]}\n  - insert: {into: members, rows: [{tenant: t, email: a}], on_conflict: reject}\n",
+    );
+    assert_eq!(rejected.status, Status::Rejected);
+    assert_eq!(members(&mut c).1, r0, "a rolled-back write");
+
+    let mut last = r0;
+    for (n, st) in [
+        "update: {target: members, where: {eq: [domain, nobody]}, set: {note: z}}",
+        "insert: {into: members, rows: [{tenant: t, email: c}]}",
+        "update: {target: members, keys: [{tenant: t, email: a}], set: {note: z}}",
+        "delete: {target: members, keys: [{tenant: t, email: c}]}",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        run(
+            &mut c,
+            &sp,
+            &format!("request_id: tr-edit-{n}\nstatements:\n  - {st}\n"),
+        );
+        let now = members(&mut c).1;
+        assert_eq!(now, last + 1, "an edit of the table: {st}");
+        last = now;
+    }
+    let jobs = |c: &mut E::Conn| revision_of(c, &sp).1;
+    let j0 = jobs(&mut c);
+    run(
+        &mut c,
+        &sp,
+        "request_id: tr-both\nstatements:\n  - insert: {into: members, rows: [{tenant: t, email: d}]}\n  - insert: {into: jobs, rows: [{key: j9, rank: 9}]}\n  - update: {target: members, keys: [{tenant: t, email: d}], set: {note: y}}\n",
+    );
+    let r_end = members(&mut c).1;
+    assert_eq!(r_end, last + 1);
+    assert_eq!(jobs(&mut c), j0 + 1);
+
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+    let swept = c.sweep(TENANT, &sp, 100).unwrap();
+    assert!(swept.expired_leases > 0, "{swept:?}");
+    assert_eq!(members(&mut c).1, r_end, "a sweep of the queue");
+    c.set_now(None);
+}
+
+pub fn sweeps_of_paged_queue_rows_move_the_revision<E: Harness>(e: &E) {
+    let (mut c, sp) = audience_setup(e, "page-sweep");
+    let revision = |c: &mut E::Conn| {
+        page_of(
+            &run(
+                c,
+                &sp,
+                "statements:\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 10}\n",
+            ),
+            0,
+        )
+    };
+    c.set_now(Some("2030-01-01T00:00:00Z"));
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: sweep-seed
+statements:
+  - insert: {into: jobs, rows: [{key: a, rank: 1}, {key: b, rank: 2}]}
+  - claim: {from: jobs, limit: 2, lease: 30s, worker: w}
+"#,
+    );
+    let items = rows(&r, 1);
+    let (_, r0) = revision(&mut c);
+    c.set_now(Some("2030-01-01T00:01:00Z"));
+    let swept = c.sweep(TENANT, &sp, 100).unwrap();
+    assert_eq!(swept.expired_leases, 2, "{swept:?}");
+    let (_, r1) = revision(&mut c);
+    assert!(r1 > r0, "lease expiry moves it: {r0} then {r1}");
+    c.set_now(Some("2030-01-01T00:02:00Z"));
+    let r = run(
+        &mut c,
+        &sp,
+        "request_id: sweep-claim\nstatements:\n  - claim: {from: jobs, limit: 2, lease: 30s, worker: w}\n",
+    );
+    let refs: Vec<String> = rows(&r, 0)
+        .iter()
+        .map(|i| {
+            format!(
+                "{{id: {}, token: \"{}\"}}",
+                i["id"],
+                i["token"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(refs.len(), items.len());
+    run(
+        &mut c,
+        &sp,
+        &format!(
+            "request_id: sweep-done\nstatements:\n  - settle: {{queue: jobs, outcome: complete, items: [{}]}}\n",
+            refs.join(", ")
+        ),
+    );
+    let (rows_before, r2) = revision(&mut c);
+    assert_eq!(rows_before.len(), 2);
+    c.set_now(Some("2030-01-20T00:00:00Z"));
+    let swept = c.sweep(TENANT, &sp, 100).unwrap();
+    assert!(swept.deleted >= 2, "{swept:?}");
+    let (gone, r3) = revision(&mut c);
+    assert!(gone.is_empty());
+    assert!(r3 > r2, "retention removal moves it: {r2} then {r3}");
+    c.set_now(None);
+}
+
+pub fn queue_work_on_another_connection_does_not_stale_a_table_walk<E: Harness>(e: &E) {
+    let (mut reader, sp) = audience_setup(e, "page-queue-walk");
+    let mut worker = e.connect();
+    let page = |c: &mut E::Conn, after: Option<(Value, Value)>| {
+        let after = after
+            .map(|(t, m)| format!(", after: [{t}, {m}]"))
+            .unwrap_or_default();
+        page_of(
+            &run(
+                c,
+                &sp,
+                &format!(
+                    "statements:\n  - page: {{from: members, fields: [tenant, email], order_by: [{{field: tenant}}, {{field: email}}]{after}, limit: 2}}\n"
+                ),
+            ),
+            0,
+        )
+    };
+    run(
+        &mut worker,
+        &sp,
+        "request_id: qw-seed\nstatements:\n  - insert: {into: members, rows: [{tenant: t, email: a}, {tenant: t, email: b}, {tenant: t, email: c}, {tenant: t, email: d}]}\n  - insert: {into: jobs, rows: [{key: j1, rank: 1}, {key: j2, rank: 2}]}\n",
+    );
+    let (one, r1) = page(&mut reader, None);
+    assert_eq!(one.len(), 2);
+    let last = one.last().unwrap();
+    let after = Some((last["tenant"].clone(), last["email"].clone()));
+    let claimed = run(
+        &mut worker,
+        &sp,
+        "request_id: qw-claim\nstatements:\n  - claim: {from: jobs, limit: 2, lease: 5m, worker: w}\n",
+    );
+    let items = rows(&claimed, 0);
+    assert_eq!(items.len(), 2);
+    let refs: Vec<String> = items
+        .iter()
+        .map(|i| {
+            format!(
+                "{{id: {}, token: \"{}\"}}",
+                i["id"],
+                i["token"].as_str().unwrap()
+            )
+        })
+        .collect();
+    run(
+        &mut worker,
+        &sp,
+        &format!(
+            "request_id: qw-settle\nstatements:\n  - settle: {{queue: jobs, outcome: complete, items: [{}]}}\n",
+            refs.join(", ")
+        ),
+    );
+    let (two, r2) = page(&mut reader, after.clone());
+    assert_eq!(r2, r1, "queue claims and settles do not stale the walk");
+    assert_eq!(two.len(), 2);
+    run(
+        &mut worker,
+        &sp,
+        "request_id: qw-edit\nstatements:\n  - insert: {into: members, rows: [{tenant: t, email: bb}]}\n",
+    );
+    let (_, r3) = page(&mut reader, after);
+    assert!(r3 > r1, "an edit of the table is detected: {r1} then {r3}");
+}
+
+pub fn two_connection_paging_detects_commits_and_removals_not_rollbacks<E: Harness>(e: &E) {
+    let (mut reader, sp) = audience_setup(e, "page-two-conn");
+    let mut writer = e.connect();
+    let page = |c: &mut E::Conn, after: Option<(Value, Value)>| {
+        let after = after
+            .map(|(r, i)| format!(", after: [{r}, {i}]"))
+            .unwrap_or_default();
+        page_of(
+            &run(
+                c,
+                &sp,
+                &format!(
+                    "statements:\n  - page: {{from: jobs, fields: [id, rank], order_by: [{{field: rank}}]{after}, limit: 2}}\n"
+                ),
+            ),
+            0,
+        )
+    };
+    run(
+        &mut writer,
+        &sp,
+        "request_id: tc-seed\nstatements:\n  - insert: {into: jobs, rows: [{key: a, rank: 1}, {key: b, rank: 2}, {key: c, rank: 3}, {key: d, rank: 4}]}\n",
+    );
+    let (one, r1) = page(&mut reader, None);
+    assert_eq!(one.len(), 2);
+    let last = one.last().unwrap();
+    let next = Some((last["rank"].clone(), last["id"].clone()));
+
+    let rej = run(
+        &mut writer,
+        &sp,
+        "request_id: tc-rollback\nstatements:\n  - insert: {into: jobs, rows: [{key: e, rank: 0}]}\n  - insert: {into: jobs, rows: [{key: a, rank: 1}], on_conflict: reject}\n",
+    );
+    assert_eq!(rej.status, Status::Rejected);
+    let (two, r2) = page(&mut reader, next.clone());
+    assert_eq!(r2, r1, "a rolled-back write leaves the revision");
+    let ranks: Vec<_> = two.iter().map(|r| r["rank"].as_i64().unwrap()).collect();
+    assert_eq!(ranks, [3, 4], "and loses no rows");
+    let (again, r1b) = page(&mut reader, None);
+    assert_eq!(
+        (again, r1b),
+        (one.clone(), r1),
+        "the rolled-back row never shows"
+    );
+
+    run(
+        &mut writer,
+        &sp,
+        "request_id: tc-commit\nstatements:\n  - insert: {into: jobs, rows: [{key: f, rank: 3}]}\n",
+    );
+    let (three, r3) = page(&mut reader, next.clone());
+    assert!(
+        r3 > r1,
+        "a commit is detectable on the next page: {r1} then {r3}"
+    );
+    assert_eq!(three.len(), 2);
+    let seen: Vec<i64> = one
+        .iter()
+        .chain(&two)
+        .map(|r| r["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(
+        three[0], two[0],
+        "the earlier row of rank 3 is where it was"
+    );
+    assert_eq!(three[1]["rank"].as_i64(), Some(3), "the new row has rank 3");
+    let new_id = three[1]["id"].as_i64().unwrap();
+    assert!(
+        seen.iter().all(|id| *id < new_id),
+        "the new row is a row not seen before: {new_id} among {seen:?}"
+    );
+
+    reader.set_now(Some("2030-01-01T00:00:00Z"));
+    writer.set_now(Some("2030-01-01T00:00:00Z"));
+    let claimed = run(
+        &mut writer,
+        &sp,
+        "request_id: tc-claim\nstatements:\n  - claim: {from: jobs, limit: 10, lease: 30s, worker: w}\n",
+    );
+    let refs: Vec<String> = rows(&claimed, 0)
+        .iter()
+        .map(|i| {
+            format!(
+                "{{id: {}, token: \"{}\"}}",
+                i["id"],
+                i["token"].as_str().unwrap()
+            )
+        })
+        .collect();
+    run(
+        &mut writer,
+        &sp,
+        &format!(
+            "request_id: tc-settle\nstatements:\n  - settle: {{queue: jobs, outcome: complete, items: [{}]}}\n",
+            refs.join(", ")
+        ),
+    );
+    let (_, r4) = page(&mut reader, None);
+    writer.set_now(Some("2030-01-20T00:00:00Z"));
+    let swept = writer.sweep(TENANT, &sp, 100).unwrap();
+    assert!(swept.deleted >= 5, "{swept:?}");
+    let (left, r5) = page(&mut reader, next);
+    assert!(r5 > r4, "a removal invalidates the paging: {r4} then {r5}");
+    assert!(left.is_empty());
+    reader.set_now(None);
+}
+
+fn revision_of<C: Conn>(c: &mut C, sp: &str) -> (Vec<Value>, i64) {
+    page_of(
+        &run(
+            c,
+            sp,
+            "statements:\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 100}\n",
+        ),
+        0,
+    )
+}
+
+pub fn page_in_a_writing_program_reports_the_pending_revision<E: Harness>(e: &E) {
+    let (mut c, sp) = audience_setup(e, "page-pending-rev");
+    run(
+        &mut c,
+        &sp,
+        "request_id: pr-seed\nstatements:\n  - insert: {into: jobs, rows: [{key: a, rank: 1}, {key: b, rank: 2}]}\n",
+    );
+    let (_, r0) = revision_of(&mut c, &sp);
+
+    let r = run(
+        &mut c,
+        &sp,
+        "request_id: pr-wp\nstatements:\n  - insert: {into: jobs, rows: [{key: c, rank: 3}]}\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 100}\n",
+    );
+    let (inside, rev) = page_of(&r, 1);
+    assert_eq!(inside.len(), 3, "the page reads the program's own row");
+    assert_eq!(rev, r0 + 1, "and reports the revision it will publish");
+    let (after, r1) = revision_of(&mut c, &sp);
+    assert_eq!(r1, r0 + 1, "which is the committed one");
+    assert_eq!(after, inside, "over the same rows");
+
+    let r = run(
+        &mut c,
+        &sp,
+        "request_id: pr-pw\nstatements:\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 100}\n  - insert: {into: jobs, rows: [{key: d, rank: 4}]}\n",
+    );
+    let (inside, rev) = page_of(&r, 0);
+    assert_eq!((inside.len(), rev), (3, r1));
+    let (_, r2) = revision_of(&mut c, &sp);
+    assert_eq!(r2, r1 + 1, "the program moved it once");
+
+    run(
+        &mut c,
+        &sp,
+        "request_id: pr-many\nstatements:\n  - insert: {into: jobs, rows: [{key: e, rank: 5}]}\n  - insert: {into: jobs, rows: [{key: f, rank: 6}]}\n  - delete: {target: jobs, keys: [e]}\n",
+    );
+    let (_, r3) = revision_of(&mut c, &sp);
+    assert_eq!(r3, r2 + 1);
+
+    let refused = try_run(
+        &mut c,
+        &sp,
+        "request_id: pr-wpw\nstatements:\n  - insert: {into: jobs, rows: [{key: g, rank: 7}]}\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 100}\n  - insert: {into: jobs, rows: [{key: h, rank: 8}]}\n",
+    );
+    assert!(
+        matches!(&refused, Err(Error::Invalid(m)) if m.contains("pending revision")),
+        "{refused:?}"
+    );
+    let (rows_now, r4) = revision_of(&mut c, &sp);
+    assert_eq!(r4, r3, "a refused program changes nothing");
+    assert!(rows_now.iter().all(|r| r["rank"] != 7 && r["rank"] != 8));
+
+    let rej = run(
+        &mut c,
+        &sp,
+        "request_id: pr-rej\nstatements:\n  - insert: {into: jobs, rows: [{key: i, rank: 9}]}\n  - insert: {into: jobs, rows: [{key: a, rank: 1}], on_conflict: reject}\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 100}\n",
+    );
+    assert_eq!(rej.status, Status::Rejected);
+    assert_eq!(revision_of(&mut c, &sp).1, r3);
+}
+
+pub fn a_batch_moves_the_revision_once_and_last<E: Harness>(e: &E) {
+    let (mut c, sp) = audience_setup(e, "page-batch-rev");
+    run(
+        &mut c,
+        &sp,
+        "request_id: br-seed\nstatements:\n  - insert: {into: jobs, rows: [{key: a, rank: 1}]}\n",
+    );
+    let (_, r0) = revision_of(&mut c, &sp);
+    let prog = |doc: &str, c: &mut E::Conn| program(c, &sp, doc);
+    let write = |key: &str, rank: i32| {
+        format!(
+            "request_id: br-{key}\nstatements:\n  - insert: {{into: jobs, rows: [{{key: {key}, rank: {rank}}}]}}\n"
+        )
+    };
+    let page = "statements:\n  - page: {from: jobs, fields: [id, rank], order_by: [{field: rank}], limit: 100}\n";
+
+    let batch = vec![
+        prog(&write("b", 2), &mut c),
+        prog(&write("c", 3), &mut c),
+        prog(page, &mut c),
+    ];
+    let out = c.execute_batch(TENANT, &sp, &batch).unwrap();
+    let seen = out[2].as_ref().unwrap();
+    let (rows, rev) = page_of(seen, 0);
+    assert_eq!(rows.len(), 3, "the page reads the batch's writes");
+    assert_eq!(rev, r0 + 1, "and the revision the batch publishes");
+    let (_, r1) = revision_of(&mut c, &sp);
+    assert_eq!(r1, r0 + 1, "two writing programs moved it once");
+
+    let batch = vec![
+        prog(page, &mut c),
+        prog(&write("d", 4), &mut c),
+        prog(&write("e", 5), &mut c),
+    ];
+    let out = c.execute_batch(TENANT, &sp, &batch).unwrap();
+    let (rows, rev) = page_of(out[0].as_ref().unwrap(), 0);
+    assert_eq!((rows.len(), rev), (3, r1));
+    let (_, r2) = revision_of(&mut c, &sp);
+    assert_eq!(r2, r1 + 1);
+
+    let batch = vec![
+        prog(&write("f", 6), &mut c),
+        prog(page, &mut c),
+        prog(&write("g", 7), &mut c),
+    ];
+    let out = c.execute_batch(TENANT, &sp, &batch).unwrap();
+    assert!(out[0].is_ok() && out[1].is_ok());
+    assert!(
+        matches!(&out[2], Err(Error::Invalid(m)) if m.contains("pending revision")),
+        "{:?}",
+        out[2]
+    );
+    let (rows, r3) = revision_of(&mut c, &sp);
+    assert_eq!(r3, r2 + 1);
+    assert!(rows.iter().any(|r| r["rank"] == 6) && rows.iter().all(|r| r["rank"] != 7));
+
+    let rejects = |key: &str| {
+        format!(
+            "request_id: br-rej-{key}\nstatements:\n  - insert: {{into: jobs, rows: [{{key: {key}, rank: 0}}]}}\n  - insert: {{into: jobs, rows: [{{key: a, rank: 1}}], on_conflict: reject}}\n"
+        )
+    };
+    let batch = vec![prog(&rejects("x"), &mut c), prog(&rejects("y"), &mut c)];
+    let out = c.execute_batch(TENANT, &sp, &batch).unwrap();
+    assert!(
+        out.iter()
+            .all(|r| r.as_ref().unwrap().status == Status::Rejected)
+    );
+    assert_eq!(revision_of(&mut c, &sp).1, r3);
+
+    let batch = vec![prog(&rejects("z"), &mut c), prog(&write("h", 8), &mut c)];
+    c.execute_batch(TENANT, &sp, &batch).unwrap();
+    let (rows, r4) = revision_of(&mut c, &sp);
+    assert_eq!(r4, r3 + 1);
+    assert!(rows.iter().all(|r| r["rank"] != 0));
+}
+
+pub fn page_refuses_a_where_that_turns_on_the_clock<E: Harness>(e: &E) {
+    let (mut c, sp) = audience_setup(e, "page-clock");
+    let page = |c: &mut E::Conn, page: &str| {
+        try_run(c, &sp, &format!("statements:\n  - page: {{{page}}}\n"))
+    };
+    for (what, page_doc) in [
+        (
+            "queue state",
+            "from: jobs, where: {and: [{eq: [rank, 1]}, {ne: [state, leased]}]}, fields: [id, rank], order_by: [{field: rank}], limit: 5",
+        ),
+        (
+            "queue state, negated",
+            "from: jobs, where: {and: [{eq: [rank, 1]}, {not: {eq: [state, leased]}}]}, fields: [id, rank], order_by: [{field: rank}], limit: 5",
+        ),
+        (
+            "now",
+            "from: jobs, where: {and: [{eq: [rank, 1]}, {lt: [due_at, {now: {}}]}]}, fields: [id, rank], order_by: [{field: rank}], limit: 5",
+        ),
+        (
+            "now with an offset",
+            "from: members, where: {and: [{eq: [domain, x]}, {gt: [created_at, {now: -1h}]}]}, fields: [id, domain], order_by: [{field: domain}], limit: 5",
+        ),
+        (
+            "a lookup into an expiring table",
+            "from: members, where: {and: [{eq: [domain, x]}, {exists: {in: sessions, match: {owner: {field: email}}}}]}, fields: [id, domain], order_by: [{field: domain}], limit: 5",
+        ),
+        (
+            "a negated lookup into an expiring table",
+            "from: members, where: {and: [{eq: [domain, x]}, {not: {exists: {in: sessions, match: {owner: {field: email}}}}}]}, fields: [id, domain], order_by: [{field: domain}], limit: 5",
+        ),
+        (
+            "a lookup that reads a queue's state",
+            "from: members, where: {and: [{eq: [domain, x]}, {exists: {in: jobs, match: {key: {field: email}}, where: {eq: [state, pending]}}}]}, fields: [id, domain], order_by: [{field: domain}], limit: 5",
+        ),
+    ] {
+        let r = page(&mut c, page_doc);
+        assert!(
+            matches!(&r, Err(Error::Invalid(m)) if m.contains("clock")),
+            "{what}: {r:?}"
+        );
+    }
+    for page_doc in [
+        "from: members, where: {and: [{eq: [domain, x]}, {exists: {in: mailbox, match: {domain: {field: domain}}}}]}, fields: [id, domain], order_by: [{field: domain}], limit: 5",
+        "from: jobs, where: {and: [{eq: [rank, 1]}, {gt: [attempts, 0]}]}, fields: [id, rank], order_by: [{field: rank}], limit: 5",
+    ] {
+        let r = page(&mut c, page_doc);
+        assert!(r.is_ok(), "{page_doc}: {r:?}");
+    }
+    let lookup = "statements:\n  - page: {from: members, where: {and: [{eq: [domain, x]}, {exists: {in: mailbox, match: {domain: {field: domain}}}}]}, fields: [id, domain], order_by: [{field: domain}], limit: 5}\n";
+    let sum = |c: &mut E::Conn| page_of(&run(c, &sp, lookup), 0).1;
+    assert_eq!(sum(&mut c), 0);
+    run(
+        &mut c,
+        &sp,
+        "request_id: lk-m\nstatements:\n  - insert: {into: members, rows: [{tenant: a, email: a, domain: x}]}\n",
+    );
+    run(
+        &mut c,
+        &sp,
+        "request_id: lk-b1\nstatements:\n  - insert: {into: mailbox, rows: [{domain: x, email: a}]}\n",
+    );
+    run(
+        &mut c,
+        &sp,
+        "request_id: lk-b2\nstatements:\n  - insert: {into: mailbox, rows: [{domain: x, email: b}]}\n",
+    );
+    assert_eq!(sum(&mut c), 3, "one move for members, two for mailbox");
+    let pending = run(
+        &mut c,
+        &sp,
+        &format!(
+            "request_id: lk-both\nstatements:\n  - insert: {{into: members, rows: [{{tenant: a, email: b, domain: x}}]}}\n  - insert: {{into: mailbox, rows: [{{domain: x, email: c}}]}}\n{}",
+            lookup.split_once('\n').unwrap().1
+        ),
+    );
+    assert_eq!(
+        page_of(&pending, 2).1,
+        5,
+        "committed 3 plus one for each object written"
+    );
+    assert_eq!(sum(&mut c), 5);
+    for select in [
+        "from: jobs, where: {and: [{eq: [rank, 1]}, {eq: [state, pending]}]}, fields: [id], limit: 5",
+        "from: members, where: {and: [{eq: [domain, x]}, {exists: {in: sessions, match: {owner: {field: email}}}}]}, fields: [id], limit: 5",
+    ] {
+        let r = try_run(
+            &mut c,
+            &sp,
+            &format!("statements:\n  - select: {{{select}}}\n"),
+        );
+        assert!(r.is_ok(), "{select}: {r:?}");
+    }
+}
+
+pub fn page_order_is_judged_before_every_other_fault<E: Harness>(e: &E) {
+    let (mut c, sp) = audience_setup(e, "page-first");
+    let page = |c: &mut E::Conn, page: &str| {
+        try_run(c, &sp, &format!("statements:\n  - page: {{{page}}}\n"))
+    };
+    let faults = [
+        ("empty fields", "fields: []"),
+        ("unknown projected field", "fields: [id, nosuch]"),
+        ("unknown field after the key", "fields: [email, nosuch]"),
+        ("limit zero", "fields: [id], limit: 0"),
+        (
+            "position of the wrong length",
+            "fields: [id], after: [1, 2, 3, 4]",
+        ),
+        (
+            "position of the wrong type",
+            "fields: [id], after: [{x: 1}]",
+        ),
+    ];
+    for (what, fault) in faults {
+        let limit = if fault.contains("limit") {
+            ""
+        } else {
+            ", limit: 5"
+        };
+        let unservable = format!("from: members, {fault}, order_by: [{{field: note}}]{limit}");
+        let r = page(&mut c, &unservable);
+        assert!(matches!(r, Err(Error::UnservableOrder(_))), "{what}: {r:?}");
+        let unservable = format!("from: sessions, {fault}, order_by: [{{field: id}}]{limit}");
+        let r = page(&mut c, &unservable);
+        assert!(
+            matches!(r, Err(Error::UnservableOrder(_))),
+            "{what}, expiring: {r:?}"
+        );
+        let servable = format!("from: members, {fault}, order_by: [{{field: name}}]{limit}");
+        let r = page(&mut c, &servable);
+        assert!(
+            matches!(r, Err(Error::Invalid(_))),
+            "{what}, servable: {r:?}"
+        );
+    }
+    for (what, filter) in [
+        ("unknown field", "{eq: [nosuch, 1]}"),
+        ("no access term", "{eq: [note, x]}"),
+        ("an unknown operand", "{eq: [domain, {field: nosuch}]}"),
+    ] {
+        let r = page(
+            &mut c,
+            &format!(
+                "from: members, where: {filter}, fields: [id], order_by: [{{field: note}}], limit: 5"
+            ),
+        );
+        assert!(matches!(r, Err(Error::UnservableOrder(_))), "{what}: {r:?}");
+        let r = page(
+            &mut c,
+            &format!(
+                "from: members, where: {filter}, fields: [id, name], order_by: [{{field: name}}], limit: 5"
+            ),
+        );
+        assert!(
+            matches!(r, Err(Error::Invalid(_))),
+            "{what}, servable: {r:?}"
+        );
+    }
+    let r = page(
+        &mut c,
+        "from: members, where: {and: [{eq: [domain, x]}, {eq: [nosuch, 1]}]}, fields: [id, name], order_by: [{field: name}], limit: 5",
+    );
+    assert!(matches!(r, Err(Error::UnservableOrder(_))), "{r:?}");
+    for null in ["{value: null}", "null"] {
+        let r = page(
+            &mut c,
+            &format!(
+                "from: members, where: {{and: [{{eq: [domain, {null}]}}, {{eq: [nosuch, 1]}}]}}, fields: [id, name], order_by: [{{field: name}}], limit: 5"
+            ),
+        );
+        assert!(matches!(r, Err(Error::Invalid(_))), "null {null}: {r:?}");
+    }
 }

@@ -1,21 +1,4 @@
 #!/usr/bin/env python3
-"""Check the microsite's example documents and the pages that show them.
-
-Every example is a set of YAML documents under docs/site/examples/src/,
-listed in docs/site/_meta/example-manifest.yaml. This check fails when:
-
-- a listed file is missing, or a file under examples/src/ is not listed;
-- a document doesn't parse, or breaks API-008's grammar: unknown keys,
-  unknown statements, objects or reads the shared schema (or a schema
-  document earlier on the same page) doesn't declare,
-  a write without request_id and issued_at, names that aren't valid;
-- a committed page differs from what render_site.py renders from the
-  sources, so every page shows each document unchanged.
-
-It doesn't run documents. The conformance suite (crates/fireweed-conformance,
-the site_* cases) runs every one on PostgreSQL 18 and Turso.
-"""
-
 from __future__ import annotations
 
 import re
@@ -41,7 +24,6 @@ PROGRAM_KEYS = {"request_id", "issued_at", "durability", "params", "statements"}
 EXPECT_KEYS = {"on_unmet", "min", "max"}
 DOC_KEYS = {"path", "kind", "note"}
 
-# Statement name -> (allowed keys, key naming its object, object kind).
 STATEMENTS: dict[str, tuple[set[str], str | None, str | None]] = {
     "insert": ({"into", "rows", "on_conflict"}, "into", None),
     "claim": ({"from", "limit", "lease", "worker", "where", "eligible_at"}, "from", "queue"),
@@ -53,14 +35,14 @@ STATEMENTS: dict[str, tuple[set[str], str | None, str | None]] = {
     "renew": ({"queue", "items", "lease", "set", "body", "require_all"}, "queue", "queue"),
     "update": (
         {
-            "target", "where", "ids", "keys", "set", "body", "leased",
-            "limit", "on_limit", "expect", "override_merge",
+            "target", "where", "ids", "keys", "set", "body", "patches", "leased",
+            "limit", "step_by", "on_limit", "expect", "override_merge",
         },
         "target",
         None,
     ),
     "delete": (
-        {"target", "where", "ids", "keys", "leased", "limit", "on_limit", "expect"},
+        {"target", "where", "ids", "keys", "leased", "limit", "step_by", "on_limit", "expect"},
         "target",
         None,
     ),
@@ -200,7 +182,7 @@ def check_program(path: str, p: dict, objects: dict[str, str], reads) -> list[st
 
 def main() -> int:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import render_site  # noqa: E402
+    import render_site
 
     manifest = load_manifest()
     errors: list[str] = []
@@ -223,7 +205,6 @@ def main() -> int:
     errors += schema_errors
     documents = 1
     for example in manifest["examples"]:
-        # A schema document replaces the schema for the documents after it.
         objs, rds = objects, reads
         for doc in example["documents"]:
             documents += 1
@@ -238,6 +219,12 @@ def main() -> int:
             else:
                 errors.append(f"manifest: {doc['path']}: unknown kind {kind!r}")
 
+    for rel, raw in render_site.sync_files().items():
+        path = SITE / rel
+        if not path.is_file():
+            errors.append(f"missing synced asset: docs/site/{rel} (run python3 scripts/site/render_site.py)")
+        elif path.read_bytes() != raw:
+            errors.append(f"stale synced asset: docs/site/{rel} (run python3 scripts/site/render_site.py)")
     for page, content in render_site.render_all().items():
         path = SITE / page
         if not path.is_file():

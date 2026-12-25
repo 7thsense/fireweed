@@ -1,12 +1,3 @@
-//! A space's Turso MVCC database. Statements are prepared once per
-//! connection and cached.
-//!
-//! With the `probe` feature and a [`ScanProbe`], each statement's plan is
-//! read once (`EXPLAIN QUERY PLAN`) and every run of a statement whose plan
-//! reads a space object's table without an index is counted. The crate's
-//! tests use it to check that statements go through indexes (API-008
-//! §Index rule).
-
 use std::collections::HashMap;
 use std::num::NonZero;
 use std::path::Path;
@@ -18,22 +9,14 @@ use std::time::Duration;
 
 use crate::err::{DataPlaneError, DpResult};
 
-/// Per-statement execution timeout (API-008 §Limits).
 pub const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
-// Test-only injection of a shorter initial per-statement timeout, so tests
-// can reproduce statement-cutoff defects without building huge tables.
-// Thread-local: tests running in parallel never see each other's injection.
-// See [`set_injected_statement_timeout`].
 #[cfg(test)]
 thread_local! {
     static INJECTED_STATEMENT_TIMEOUT: std::cell::Cell<Option<Duration>> =
         const { std::cell::Cell::new(None) };
 }
 
-/// Test-only: sets the per-statement timeout a newly opened space starts
-/// with (`None` clears the injection). Clear it again afterwards, even if a
-/// test panics.
 #[cfg(test)]
 pub fn set_injected_statement_timeout(d: Option<Duration>) {
     INJECTED_STATEMENT_TIMEOUT.with(|c| c.set(d));
@@ -44,7 +27,6 @@ fn injected_statement_timeout() -> Option<Duration> {
     INJECTED_STATEMENT_TIMEOUT.with(|c| c.get())
 }
 
-/// A bound parameter.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Val {
     Null,
@@ -53,7 +35,6 @@ pub enum Val {
     T(String),
 }
 
-/// A result column.
 #[derive(Clone, Debug, PartialEq)]
 pub enum V {
     Null,
@@ -97,8 +78,6 @@ fn unavailable(e: impl std::fmt::Display) -> DataPlaneError {
     DataPlaneError::Unavailable(e.to_string())
 }
 
-/// Counts runs of statements whose plan scans a space object's table or walks
-/// a non-covering index whole, plus statement and index-entry read counts.
 #[cfg(feature = "probe")]
 #[derive(Debug, Default)]
 pub struct ScanProbe {
@@ -113,23 +92,16 @@ impl ScanProbe {
         self.scans.load(Ordering::SeqCst)
     }
 
-    /// SQL statements run so far (cache hits included).
     pub fn statements(&self) -> u64 {
         self.statements.load(Ordering::SeqCst)
     }
 
-    /// Index entries / cursor steps read so far across all statements.
     pub fn index_reads(&self) -> u64 {
         self.index_reads.load(Ordering::SeqCst)
     }
 }
 
 #[cfg(feature = "probe")]
-/// True if an `EXPLAIN QUERY PLAN` detail line reads a queue, table or set
-/// index table (aliased `o…`, or named `q_…`, `t_…`, `x_…`) without a
-/// seekable index (a plain `SCAN` or a non-covering whole-index walk
-/// `SCAN ... USING INDEX`). Covering index scans (`USING COVERING INDEX`)
-/// are allowed for index-only counts (ADR-027 D63).
 pub fn is_table_scan(detail: &str) -> bool {
     let Some(rest) = detail.trim().strip_prefix("SCAN ") else {
         return false;
@@ -140,7 +112,6 @@ pub fn is_table_scan(detail: &str) -> bool {
     let target = rest.split_whitespace().next().unwrap_or("");
     let target = target.trim_matches('"');
     let named = ["q_", "t_", "x_"].iter().any(|p| target.starts_with(p));
-    // With an alias: "SCAN t_slots AS o" (Turso) or "SCAN o" (SQLite).
     named || target == "o" || target.starts_with("o_")
 }
 
@@ -153,7 +124,6 @@ fn plan_matters(sql: &str) -> bool {
     ) || head.starts_with("WITH")
 }
 
-/// Plans cached by statement text: how many table scans each run costs.
 #[cfg(feature = "probe")]
 struct Plans {
     probe: Arc<ScanProbe>,
@@ -188,13 +158,6 @@ impl Plans {
     }
 }
 
-/// Wraps Turso's MVCC logical-log storage so Fireweed controls when a
-/// checkpoint may truncate `space.db-log`:
-/// - On non-shipping spaces, background `Passive` checkpoints may truncate.
-/// - On shipping spaces, background `Passive` checkpoints flush MVCC memory to
-///   the B-tree without truncating the logical log (preserving contiguous byte
-///   ranges for `ship.rs`); only explicit `Truncate` checkpoints on the space
-///   lane set `allow_truncate = true` while running.
 #[derive(Debug)]
 struct FireweedStorage {
     inner: turso_core::mvcc::persistent_storage::Storage,
@@ -376,8 +339,6 @@ impl CheckpointGate {
     }
 }
 
-/// A concurrent `Passive` MVCC checkpoint running off the space lane on a
-/// dedicated connection to the same database.
 pub struct PassiveCheckpoint {
     conn: Arc<turso_core::Connection>,
     gate: Arc<CheckpointGate>,
@@ -394,7 +355,6 @@ impl PassiveCheckpoint {
         crate::telemetry::checkpoint(start, "passive", &result);
         #[cfg(not(feature = "telemetry"))]
         let _ = result;
-        // `Drop` releases `gate` even if `checkpoint` returns an error or panics.
     }
 }
 
@@ -404,10 +364,7 @@ impl Drop for PassiveCheckpoint {
     }
 }
 
-/// A space's database connection.
 pub struct Db {
-    // Field order matters: statements drop before the connections, the
-    // connections before the database.
     cache: HashMap<String, turso_core::Statement>,
     conn: Arc<turso_core::Connection>,
     ckpt_conn: Arc<turso_core::Connection>,
@@ -416,7 +373,6 @@ pub struct Db {
     _db: Arc<turso_core::Database>,
     sync: Option<bool>,
     timeout: Duration,
-    /// A call into Turso is running; still set after one that panicked.
     in_call: bool,
     #[cfg(test)]
     pub fault: Option<Fault>,
@@ -430,25 +386,18 @@ impl Drop for Db {
     }
 }
 
-/// What the next matching statement does, in tests.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Fault {
-    /// `ROLLBACK` fails and leaves the transaction open.
     RollbackFails,
-    /// `COMMIT` panics before it runs.
     PanicBeforeCommit,
-    /// `COMMIT` runs, then panics.
     PanicAfterCommit,
+    FailRequestRecord,
 }
 
-/// Prepared statements kept per connection; statement texts vary with the
-/// program, so the cache is cleared when it grows past this.
 const CACHE: usize = 512;
 
 impl Db {
-    /// Opens (creating if needed) a Turso database in MVCC mode with
-    /// passive checkpointing enabled and automatic in-commit checkpoints off.
     pub fn open(
         path: &Path,
         #[cfg(feature = "probe")] probe: Option<Arc<ScanProbe>>,
@@ -459,8 +408,6 @@ impl Db {
         use turso_sqlite::SqliteDialect;
         let p = path.to_str().ok_or_else(|| unavailable("non-UTF-8 path"))?;
         let io: Arc<dyn IO> = Arc::new(turso_core::PlatformIO::new().map_err(unavailable)?);
-        // The journal mode is a persistent database property: set it once on
-        // a plain open, then reopen with MVCC + custom DurableStorage in effect.
         {
             let db = Database::open(io.clone(), p, OpenOptions::new(Arc::new(SqliteDialect)))
                 .map_err(unavailable)?;
@@ -494,8 +441,6 @@ impl Db {
         let conn = db
             .connect(ConnectOpts::new(SessionRole::Superuser))
             .map_err(unavailable)?;
-        // A test may inject a shorter budget to reproduce cutoff defects;
-        // the standard budget otherwise applies (API-008 §Limits).
         #[cfg(test)]
         let conn_timeout = injected_statement_timeout().unwrap_or(STATEMENT_TIMEOUT);
         #[cfg(not(test))]
@@ -523,9 +468,6 @@ impl Db {
                 scans: HashMap::new(),
             }),
         };
-        // Never run an automatic checkpoint inside COMMIT; Fireweed drives
-        // concurrent Passive checkpoints off the commit path and explicit
-        // Truncate checkpoints when cutting a new shipped generation.
         s.batch("PRAGMA mvcc_checkpoint_threshold = -1")?;
         s.set_sync(true)?;
         Ok(s)
@@ -575,7 +517,6 @@ impl Db {
                 .saturating_add(m.fullscan_steps);
             probe.index_reads.fetch_add(steps, Ordering::SeqCst);
         }
-        // Leave the statement idle so it holds no read snapshot.
         let _ = st.reset();
         let rows = rows?;
         rows.into_iter()
@@ -595,8 +536,6 @@ impl Db {
 }
 
 impl Db {
-    /// Runs a call into Turso, noting if it panics (see
-    /// [`Db::interrupted`]).
     fn call<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         self.in_call = true;
         let r = f(self);
@@ -604,14 +543,19 @@ impl Db {
         r
     }
 
-    /// Whether a call into Turso panicked: its state is unknown, so the
-    /// database must be reopened.
     pub fn interrupted(&self) -> bool {
         self.in_call
     }
 
     pub fn query(&mut self, sql: &str, p: &[Val]) -> DpResult<Vec<Vec<V>>> {
         self.call(|db| {
+            #[cfg(test)]
+            if db.fault == Some(Fault::FailRequestRecord)
+                && sql.starts_with("INSERT INTO fw_requests")
+                && matches!(p.first(), Some(Val::T(id)) if id == "boom")
+            {
+                return Err(unavailable("injected: the request record"));
+            }
             #[cfg(feature = "probe")]
             if let Some(plans) = &mut db.plans {
                 plans.probe.statements.fetch_add(1, Ordering::SeqCst);
@@ -644,7 +588,6 @@ impl Db {
         p: &[Val],
     ) -> DpResult<()> {
         plans.note(sql, p, |e, p| {
-            // Plans aren't cached: they are read once per statement text.
             let mut st = conn
                 .prepare(e)
                 .map_err(|x| unavailable(format!("prepare: {x}: {e}")))?;
@@ -667,8 +610,6 @@ impl Db {
         })
     }
 
-    /// Runs statements without parameters or results (DDL, transaction
-    /// control), uncached.
     pub fn batch(&mut self, sql: &str) -> DpResult<()> {
         self.call(|db| {
             #[cfg(test)]
@@ -690,8 +631,6 @@ impl Db {
         })
     }
 
-    /// Rolls back the open transaction, if there is one: a statement that
-    /// fails (`COMMIT` included) may already have ended it.
     pub fn rollback(&mut self) -> DpResult<()> {
         if self.conn.get_auto_commit() {
             return Ok(());
@@ -699,29 +638,23 @@ impl Db {
         self.batch("ROLLBACK")
     }
 
-    /// Lock-free logical log size in bytes.
     pub fn log_offset(&self) -> u64 {
         use turso_core::mvcc::persistent_storage::DurableStorage;
         self.storage.logical_log_offset()
     }
 
-    /// Controls whether passive checkpoints may truncate the logical log.
     pub fn set_allow_truncate(&self, allow: bool) {
         self.storage.set_allow_truncate(allow);
     }
 
-    /// Whether a background `Passive` checkpoint is currently running.
     pub fn is_checkpoint_running(&self) -> bool {
         self.ckpt_gate.is_busy()
     }
 
-    /// Waits for any in-flight background `Passive` checkpoint to finish.
     pub fn wait_checkpoint_idle(&self) {
         self.ckpt_gate.wait_idle();
     }
 
-    /// Claims the background checkpoint slot and returns a runnable handle,
-    /// or `None` if a passive checkpoint is already in flight.
     pub fn try_start_passive_checkpoint(&self) -> Option<PassiveCheckpoint> {
         let mut g = self
             .ckpt_gate
@@ -738,9 +671,6 @@ impl Db {
         })
     }
 
-    /// Runs a `TRUNCATE` checkpoint, outside a transaction. Waits for any
-    /// background passive checkpoint first and temporarily enables logical
-    /// log truncation so both WAL and logical log are cleared.
     pub fn checkpoint(&mut self) -> DpResult<()> {
         struct Restore(Arc<FireweedStorage>, bool);
         impl Drop for Restore {
@@ -752,7 +682,6 @@ impl Db {
         let prev = self.storage.allow_truncate.swap(true, Ordering::AcqRel);
         let _restore = Restore(self.storage.clone(), prev);
         self.call(|db| {
-            // Checkpoints are maintenance work, not a DSL statement.
             db.conn.set_query_timeout(Duration::ZERO);
             let res = db
                 .conn
@@ -772,25 +701,14 @@ impl Db {
         self.conn.set_query_timeout(d);
     }
 
-    /// Starts a write transaction.
     pub fn begin(&mut self) -> DpResult<()> {
-        // One writer per space (ADR-027 §4); the space mutex serializes
-        // programs, so a plain MVCC transaction suffices.
         self.batch("BEGIN CONCURRENT")
     }
 
-    /// Starts a transaction that may change the schema.
     pub fn begin_ddl(&mut self) -> DpResult<()> {
-        // Turso runs DDL only in an exclusive transaction.
         self.batch("BEGIN")
     }
 
-    /// Runs slow maintenance DDL outside the per-statement timeout: a layout
-    /// upgrade builds indexes over tables that can hold millions of rows,
-    /// and a cut-off `CREATE INDEX` fails every later operation on the space.
-    /// The connection's normal budget is reinstated even when `f` fails; a
-    /// panicked call leaves the database unusable anyway (see
-    /// [`Db::interrupted`]).
     pub fn run_unbounded(&mut self, f: impl FnOnce(&mut Self) -> DpResult<()>) -> DpResult<()> {
         self.conn.set_query_timeout(Duration::ZERO);
         let res = f(self);
@@ -798,7 +716,6 @@ impl Db {
         res
     }
 
-    /// Sets whether commits fsync. Called outside a transaction.
     pub fn set_sync(&mut self, fsync: bool) -> DpResult<()> {
         if self.sync != Some(fsync) {
             let v = if fsync { "FULL" } else { "OFF" };
@@ -830,8 +747,6 @@ mod tests {
         .unwrap();
         assert_eq!(db.conn.get_query_timeout_ms(), 5_000);
 
-        // Shrink timeout to 10 ms and run an unbounded recursive CTE: must fail
-        // as Unavailable (retryable per API-008 §Errors) and keep db usable.
         db.set_query_timeout(Duration::from_millis(10));
         let err = db
             .query(
@@ -843,7 +758,6 @@ mod tests {
         let dsl_err: fireweed_dsl::Error = err.into();
         assert!(dsl_err.is_retryable(), "{dsl_err:?}");
 
-        // Restore timeout and verify the connection still serves normal queries.
         db.set_query_timeout(STATEMENT_TIMEOUT);
         let rows = db.query("SELECT 42", &[]).unwrap();
         assert_eq!(rows[0][0].int().unwrap(), 42);

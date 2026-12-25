@@ -1,7 +1,3 @@
-//! The S3 log store against a real S3 API. Needs `--features s3` and
-//! `FIREWEED_S3_TEST_ENDPOINT` (for example `http://127.0.0.1:59000`, a
-//! MinIO with user `spike` / password `spikespike`); without the endpoint
-//! the tests print a notice and pass vacuously.
 #![cfg(feature = "s3")]
 
 use std::collections::BTreeSet;
@@ -104,7 +100,6 @@ fn drain(s: &Session) -> BTreeSet<String> {
     out
 }
 
-/// Durable restore across checkpoints, then the fence, on S3.
 #[test]
 fn restore_and_fence_on_s3() {
     let Some(s) = store() else {
@@ -131,7 +126,6 @@ fn restore_and_fence_on_s3() {
         expect.extend(ks);
     }
     let (b, sb) = engine(&s, &prefix, Ownership::Granted);
-    // The control plane hands the space to `b` at epoch 2.
     assert!(b.acquire(&SpaceKey::new("t", "s"), 2).unwrap());
     let e = enqueue(&sa, "late", &["late".into()], Some(Durability::Durable)).unwrap_err();
     assert_eq!(e, Error::NotOwner);

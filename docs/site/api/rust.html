@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="description" content="The Executor trait every executor implements, the two executors, and the DSL crate&#x27;s types." />
+    <meta name="description" content="The Executor trait, fireweed host facade, fireweed-umf bridge, runtime telemetry, and fireweed-dsl types." />
     <title>Rust crates — Fireweed</title>
     <link rel="stylesheet" href="../assets/site.css" />
   </head>
@@ -23,6 +23,7 @@
         <nav class="site-nav" aria-label="Primary">
         <a href="../index.html">Home</a>
         <a href="../why.html">Why</a>
+        <a href="../architecture.html">Architecture</a>
         <a href="../concepts.html">Concepts</a>
         <a href="../get-started.html">Get started</a>
         <a href="../examples/index.html">Examples</a>
@@ -37,29 +38,36 @@
           <h2>Rust crates</h2>
           <p>
             <code>fireweed-dsl</code> reads and checks documents and defines the
-            <code>Executor</code> trait. <code>fireweed-postgres</code> and
-            <code>fireweed-turso</code> run them. Generate the full docs with
-            <code>cargo doc -p fireweed-dsl -p fireweed-postgres -p fireweed-turso --no-deps --open</code>.
+            <code>Executor</code> trait; <code>fireweed</code> opens either
+            executor from YAML config; <code>fireweed-postgres</code> and
+            <code>fireweed-turso</code> execute programs; and
+            <code>fireweed-umf</code> bridges UMF space schemas and actions.
+            Generate the full docs with
+            <code>cargo doc --workspace --no-deps --open</code>.
           </p>
         </div>
         <div class="prose">
-          <h2>The <code>Executor</code> trait</h2>
+          <h2>The <code>Executor</code> trait &amp; host facade</h2>
           <p>
             Every executor implements <code>fireweed_dsl::Executor</code>, so
             application code holds an <code>Arc&lt;dyn Executor&gt;</code> and
             names no executor. Each method returns a boxed <code>Send</code>
             future of <code>fireweed_dsl::Result</code>, and calls may run
-            concurrently. Neither executor holds rows or schemas between calls:
-            each reads the space's schema, checks the program against it, and
-            runs it.
+            concurrently. <code>PgExecutor</code> keeps no cached rows or
+            schemas between calls; <code>TursoExecutor</code> holds per-space
+            file locks, shipping state, and a version-checked schema cache
+            (<code>OpenSpace.schema</code>) verified against
+            <code>fw_space.version</code> before reuse and cleared on schema
+            apply or close.
           </p>
         </div>
         <div class="table-wrap"><table class="data">
-          <thead><tr><th>Executor</th><th>Start it with</th></tr></thead>
+          <thead><tr><th>Crate / entry point</th><th>Start it with</th></tr></thead>
           <tbody>
-            <tr><td><code>fireweed</code> (config facade)</td><td><code>fireweed::open(&amp;Config::from_yaml(text)?)</code>: selects PostgreSQL 18 or Turso (+ optional S3 log) from one YAML document, returning a <code>Backend</code> whose <code>executor()</code> is an <code>Arc&lt;dyn Executor&gt;</code>.</td></tr>
-            <tr><td><code>fireweed_postgres::PgExecutor</code></td><td><code>PgExecutor::new(config)</code> without TLS, or <code>with_connector</code> for TLS. Calls share a pool of connections.</td></tr>
-            <tr><td><code>fireweed_turso::TursoExecutor</code></td><td><code>TursoExecutor::open(Config::new(dir))</code>: one database per space under <code>dir</code>. Set <code>Config::shipping</code> to ship each space's log to S3 (<code>S3LogStore</code>, feature <code>s3</code>). Each call runs on Tokio's blocking pool; <code>session()</code> gives a <code>Session</code> whose <code>blocking_*</code> methods run on the calling thread.</td></tr>
+            <tr><td><code>fireweed</code> (host facade)</td><td><code>fireweed::open(&amp;Config::from_yaml(text)?)</code> or <code>fireweed::open_with_clock(&amp;config, clock)</code> (<code>fireweed::Clock</code>): selects PostgreSQL 18 (with optional <code>PostgresTlsConfig</code> / <code>PostgresTlsMode</code>: <code>disable | require | verify</code> and PEM <code>ca_cert</code>) or Turso (+ optional S3 log via feature <code>s3</code>), returning a <code>Backend</code> with <code>executor()</code>, <code>acquire(tenant, space, epoch)</code>, <code>release(tenant, space)</code>, and <code>close()</code>.</td></tr>
+            <tr><td><code>fireweed_postgres::PgExecutor</code></td><td><code>PgExecutor::new(config)</code> without TLS, or <code>with_connector</code> for TLS, plus <code>max_idle(n)</code> and <code>with_clock(clock)</code>. Calls share a pool of connections.</td></tr>
+            <tr><td><code>fireweed_turso::TursoExecutor</code></td><td><code>TursoExecutor::open(Config::new(dir))</code> plus <code>with_clock(clock)</code>: one database per space under <code>dir</code>. Set <code>Config::shipping</code> to ship each space's log to S3 (<code>S3LogStore</code>, feature <code>s3</code>) or a directory (<code>DirLogStore</code>). Each call runs on Tokio's blocking pool; <code>session()</code> gives a <code>Session</code> whose <code>blocking_*</code> methods run on the calling thread.</td></tr>
+            <tr><td><code>fireweed_umf</code> (UMF bridge)</td><td><code>resources()</code>, <code>export</code>, <code>load</code>, <code>derive</code>, <code>deployment</code>, <code>Semantics</code> (<a href="index.html#api-009">API-009</a>), and <code>fireweed_umf::actions</code> (<code>pg_capabilities</code>, <code>turso_capabilities</code>, <code>CAP_MERGE_RULES</code>, <code>OUTBOX_TABLE</code>, <code>check_admission</code>, <code>schema_from_record_decls</code>, <code>lower_action_doc</code>, <code>lower_action</code>, <code>lower_fireweed_action</code>, <code>FireweedActionProgram</code>, <code>FireweedEffect</code>, <code>decode_action_response</code> — <a href="index.html#api-010">API-010</a>).</td></tr>
           </tbody>
         </table></div>
         <div class="table-wrap"><table class="data">
@@ -82,11 +90,10 @@
         <div class="prose" id="telemetry">
           <h2>Runtime telemetry</h2>
           <p>Enable the default-off <code>telemetry</code> feature on the facade or
-            directly on an executor. Choose the dependency version appropriate for
-            your project. The host installs a process-wide subscriber so events from
-            Turso worker threads are captured; Fireweed installs none.</p>
+            directly on an executor. The host installs a process-wide subscriber so
+            events from Turso worker threads are captured; Fireweed installs none.</p>
           <pre><code>[dependencies]
-fireweed = { version = "YOUR_VERSION", features = ["telemetry"] }
+fireweed = { version = "0.46", features = ["telemetry"] }
 tracing-subscriber = "0.3"</code></pre>
           <pre><code>// At host startup, before opening an executor:
 tracing_subscriber::fmt().init();</code></pre>
@@ -102,11 +109,13 @@ tracing_subscriber::fmt().init();</code></pre>
           <thead><tr><th>Item</th><th>What it is</th></tr></thead>
           <tbody>
             <tr><td><code>from_yaml&lt;T&gt;(&amp;str)</code></td><td>Reads a YAML or JSON document into a <code>Schema</code> or <code>Program</code>.</td></tr>
-            <tr><td><code>Schema</code>, <code>Program</code>, <code>Statement</code></td><td>The documents, with serde names matching the YAML keys.</td></tr>
+            <tr><td><code>Schema</code>, <code>Program</code>, <code>Statement</code></td><td>The documents, with serde names matching the YAML keys (including <code>OnConflict::Merge</code>, <code>StepOrder::Key</code>, <code>Update.patches</code>, and keyed-table user <code>id</code>).</td></tr>
             <tr><td><code>Response</code></td><td><code>request_id</code>, <code>status</code> (<code>Committed</code> or <code>Rejected</code>), <code>rejected</code>, <code>results: Vec&lt;Value&gt;</code> (wire format preserved), <code>durability</code>, <code>replayed</code>, <code>statement_result(&amp;Program, usize) -&gt; Result&lt;StatementResult&gt;</code>, and <code>committed_at_least(Durability)</code> (false for a read that asked for no level).</td></tr>
+            <tr><td><code>StatementResult</code></td><td>Typed decoded variants: <code>Insert</code>, <code>Claim</code>, <code>LeaseItems</code>, <code>Affected &#123; matched, met, more, last, last_key &#125;</code>, <code>Rows</code>, and <code>Empty</code>.</td></tr>
             <tr><td><code>Applied</code></td><td><code>version</code> and whether the schema <code>changed</code>.</td></tr>
             <tr><td><code>Error</code></td><td><code>Invalid</code>, <code>SpaceNotFound</code>, <code>SchemaConflict</code>, <code>RequestIdConflict</code>, <code>RequestExpired</code>, <code>Contention</code>, <code>NotOwner</code>, <code>RetryLater</code>, <code>Unavailable</code>. Non-exhaustive. <code>is_retryable()</code> says whether sending the same program again may succeed; <code>is_rate_limited()</code>, <code>is_busy()</code> and <code>is_superseded()</code> classify the rest the same way on every executor.</td></tr>
             <tr><td><code>check::resolve(&amp;Schema, &amp;Program)</code></td><td>Checks a program against a schema without a database.</td></tr>
+            <tr><td><code>time::Clock</code></td><td>Shared RFC 3339 timestamp callback (<code>Arc&lt;dyn Fn() -&gt; String + Send + Sync&gt;</code>) accepted by <code>fireweed::open_with_clock</code> and executor <code>with_clock</code> builders.</td></tr>
           </tbody>
         </table></div>
         <div class="prose">

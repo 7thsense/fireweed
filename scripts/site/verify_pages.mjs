@@ -1,21 +1,4 @@
 #!/usr/bin/env node
-/**
- * Playwright verification for the Fireweed microsite.
- *
- * - Loads key routes at common viewports and writes full-page screenshots
- * - Asserts primary landmarks and no horizontal overflow
- * - Crawls microsite HTML links; validates outbound staged docs as leaf URLs (HTTP 200)
- *
- * Usage:
- *   BASE_URL=http://127.0.0.1:4173 node scripts/site/verify_pages.mjs
- *   BASE_URL=https://7thsense.github.io/fireweed node scripts/site/verify_pages.mjs
- *
- * Env:
- *   BASE_URL       required — origin (no trailing slash required)
- *   SCREENSHOT_DIR optional — default target/site-verify/screenshots
- *   REPORT_PATH    optional — default target/site-verify/report.json
- *   SITE_PREFIX    optional — default /site
- */
 
 import { chromium } from "playwright";
 import fs from "node:fs/promises";
@@ -34,7 +17,6 @@ if (!BASE_URL) {
 }
 
 const SITE_PREFIX = (process.env.SITE_PREFIX || "/site").replace(/\/$/, "");
-/** Full URL path prefix including project Pages base (e.g. /fireweed/site). */
 const BASE_PATH = new URL(BASE_URL.endsWith("/") ? BASE_URL : BASE_URL + "/").pathname.replace(
   /\/$/,
   ""
@@ -59,6 +41,7 @@ const VIEWPORTS = [
 const SCREENSHOT_ROUTES = [
   { id: "home", path: "/" },
   { id: "why", path: "/why.html" },
+  { id: "architecture", path: "/architecture.html" },
   { id: "concepts", path: "/concepts.html" },
   { id: "get-started", path: "/get-started.html" },
   { id: "performance", path: "/performance.html" },
@@ -70,6 +53,23 @@ const SCREENSHOT_ROUTES = [
   { id: "support", path: "/support.html" },
   { id: "contribute", path: "/contribute.html" },
 ];
+
+const REQUIRED_ANCHORS = {
+  "/architecture.html": [
+    "architecture",
+    "executors",
+    "data-design",
+    "durability-horizons",
+  ],
+  "/api/": [
+    "api-008",
+    "claim-renew-settle",
+    "merge-rules",
+    "api-009",
+    "api-010",
+    "umf-actions",
+  ],
+};
 
 function siteUrl(p) {
   const suffix = p === "/" ? "/" : p;
@@ -103,7 +103,6 @@ function isSameOrigin(url) {
 }
 
 async function headOrGetOk(page, url) {
-  // Prefer request API (no navigation) for leaf link checks.
   const response = await page.request.get(url, {
     maxRedirects: 5,
     timeout: 30_000,
@@ -113,10 +112,6 @@ async function headOrGetOk(page, url) {
   return { ok: status >= 200 && status < 400, status };
 }
 
-/**
- * Crawl only microsite HTML. Other same-origin links (YAML sources, DESIGN.md)
- * are checked as leaves (status only).
- */
 async function crawlSite(page) {
   const start = siteUrl("/");
   const queue = [start];
@@ -125,7 +120,6 @@ async function crawlSite(page) {
   const results = [];
   const broken = [];
 
-  // Root redirect should resolve
   {
     const root = `${BASE_URL}/`;
     const { ok, status } = await headOrGetOk(page, root);
@@ -174,7 +168,6 @@ async function crawlSite(page) {
         continue;
       }
 
-      // Leaf assets and documents linked from the site
       if (leafChecked.has(n)) continue;
       leafChecked.add(n);
       const leaf = await headOrGetOk(page, bare);
@@ -312,6 +305,20 @@ async function main() {
     const crawl = await crawlSite(crawlPage);
     report.linkCrawl = crawl;
     if (crawl.broken.length) report.ok = false;
+
+    for (const [routePath, anchors] of Object.entries(REQUIRED_ANCHORS)) {
+      const url = siteUrl(routePath);
+      await crawlPage.goto(url, { waitUntil: "domcontentloaded", timeout: 30_000 });
+      for (const anchorId of anchors) {
+        const count = await crawlPage.locator(`#${anchorId}`).count();
+        if (count !== 1) {
+          report.ok = false;
+          report.layoutIssues.push(
+            `anchor #${anchorId} on ${routePath}: expected 1 element, found ${count}`
+          );
+        }
+      }
+    }
     await crawlContext.close();
   } finally {
     await browser.close();

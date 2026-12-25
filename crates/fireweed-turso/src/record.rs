@@ -1,19 +1,8 @@
-//! The stored form of a request record's response.
-//!
-//! A response carries three things a replay already knows (the request id,
-//! the durability the caller asks for, and that it is a replay), and its
-//! results repeat the same keys and values per item. The record keeps the
-//! status, the rejection and the results, with a result that is a list of
-//! like objects written column by column: an id column that counts up is
-//! its first value, and a column that repeats is its runs. A record without
-//! a `v` field is the earlier form, a whole response, and still reads.
-
 use fireweed_dsl::{Durability, Rejection, Response, Status};
 use serde_json::{Map, Value, json};
 
 const VERSION: u64 = 2;
 
-/// The text to store for `resp`, whose claim results are already compact.
 pub fn encode(resp: &Response) -> String {
     let mut rec = Map::new();
     rec.insert("v".into(), json!(VERSION));
@@ -34,7 +23,6 @@ pub fn encode(resp: &Response) -> String {
     Value::Object(rec).to_string()
 }
 
-/// The response a record holds, as a replay returns it.
 pub fn decode(
     text: &str,
     request_id: Option<String>,
@@ -69,9 +57,6 @@ fn scalar(v: &Value) -> bool {
     !matches!(v, Value::Array(_) | Value::Object(_))
 }
 
-/// One result: a list of objects with the same keys and scalar values
-/// becomes columns; any other object is wrapped so it cannot be mistaken
-/// for columns; anything else is kept as it is.
 fn pack(res: &Value) -> Value {
     match res {
         Value::Array(rows) if rows.len() >= 2 => columns(rows).unwrap_or_else(|| res.clone()),
@@ -99,8 +84,6 @@ fn columns(rows: &[Value]) -> Option<Value> {
     Some(json!({"k": keys, "n": rows.len(), "c": cols}))
 }
 
-/// `{"s": first}` for integers counting up by one, `{"r": [[value, count]..]}`
-/// for a column with few runs, else `{"v": [..]}`.
 fn column(vals: Vec<&Value>) -> Value {
     if let Some(first) = vals[0].as_i64()
         && vals

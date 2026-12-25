@@ -1,13 +1,3 @@
-//! One thread per busy space: every transaction on a space runs on that
-//! space's thread, so its MVCC structures stay hot in one core's caches
-//! instead of moving between the threads of the blocking pool. Measured: the
-//! same single-connection work costs 1.8x the CPU when 16 concurrent workers
-//! run it on 16 threads rather than on one.
-//!
-//! A caller still blocks until its own transaction commits and gets its own
-//! result: this changes where the work runs, not what it does. The thread
-//! exits after [`IDLE`] without work and is started again by the next job.
-
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
@@ -18,8 +8,6 @@ const IDLE: Duration = Duration::from_secs(30);
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
-/// Sends the result back to the waiting caller of [`Lane::run_reply`] before
-/// optional post-reply maintenance runs on the lane thread.
 pub(crate) struct Reply<T> {
     tx: Option<SyncSender<Result<T, Box<dyn Any + Send>>>>,
 }
@@ -32,9 +20,6 @@ impl<T> Reply<T> {
     }
 }
 
-/// The running thread's queue. Sending, and the thread's decision to exit
-/// when idle, both happen under this lock, so a job is never sent to a
-/// thread that has decided to exit.
 type Queue = Arc<Mutex<Option<Sender<Job>>>>;
 
 #[derive(Default)]
@@ -43,8 +28,6 @@ pub(crate) struct Lane {
 }
 
 impl Lane {
-    /// Runs `f` on the lane's thread and returns its result. A panic in `f`
-    /// is raised again in the caller.
     #[cfg(test)]
     pub(crate) fn run<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> T {
         self.run_reply(move |reply| {
@@ -53,10 +36,6 @@ impl Lane {
         })
     }
 
-    /// Runs `f` on the lane's thread. `f` calls [`Reply::send`] once its
-    /// caller-visible result is ready, allowing follow-up maintenance (such
-    /// as a checkpoint) to run after the caller wakes up. A panic before
-    /// `send` is raised in the caller.
     pub(crate) fn run_reply<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Reply<T>) + Send + 'static,
