@@ -646,6 +646,7 @@ pub struct SpaceShipper {
 pub(crate) struct Opened {
     pub shipper: Arc<SpaceShipper>,
     pub needs_base: bool,
+    pub restored: bool,
 }
 
 pub(crate) fn hex(s: &str) -> String {
@@ -810,6 +811,14 @@ impl SpaceShipper {
                 ..Default::default()
             };
             let needs_base = if restore {
+                let lock_path = parent.join("space.lock");
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&lock_path)
+                    .and_then(|f| f.sync_all())
+                    .map_err(io_err)?;
                 let base = base.ok_or_else(|| {
                     DataPlaneError::Internal("the space's log has no base".into())
                 })?;
@@ -927,6 +936,7 @@ impl SpaceShipper {
                 return Ok(Opened {
                     shipper,
                     needs_base,
+                    restored: restore,
                 });
             }
         }

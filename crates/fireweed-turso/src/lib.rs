@@ -488,7 +488,7 @@ impl Session {
         if !created {
             mark(&lock_file, b"").map_err(io)?;
         }
-        let (db, shipper) = self.open_db(key, db_path, epoch)?;
+        let (db, shipper, restored) = self.open_db(key, db_path, epoch)?;
         let mut sp = OpenSpace {
             db: Some(db),
             floor: i64::MIN,
@@ -500,7 +500,7 @@ impl Session {
             #[cfg(feature = "probe")]
             last_sync: None,
             lock: Some(lock_file),
-            created,
+            created: created && !restored,
         };
         sp.mark_created();
         Ok(sp)
@@ -511,7 +511,7 @@ impl Session {
         key: &SpaceKey,
         db_path: &Path,
         epoch: Option<u64>,
-    ) -> Result<(Db, Option<Arc<ship::SpaceShipper>>)> {
+    ) -> Result<(Db, Option<Arc<ship::SpaceShipper>>, bool)> {
         let cfg = &self.shared.cfg;
         let open_db = || -> Result<Db> {
             let db = Db::open(
@@ -528,7 +528,7 @@ impl Session {
                 db.batch(&if_not_exists(s))?;
             }
             upgrade_layout(&mut db)?;
-            return Ok((db, None));
+            return Ok((db, None, false));
         };
         let uploader = self
             .shared
@@ -551,7 +551,7 @@ impl Session {
         } else {
             opened.shipper.after_commit()?;
         }
-        Ok((db, Some(opened.shipper)))
+        Ok((db, Some(opened.shipper), opened.restored))
     }
 
     fn ready(&self, key: &SpaceKey, sp: &mut OpenSpace, write: bool) -> Result<()> {
@@ -569,11 +569,15 @@ impl Session {
             sh.flush()?;
         }
         let epoch = sp.shipper.as_ref().map(|sh| sh.epoch());
-        let (db, shipper) = self.open_db(key, &self.path(key).join("space.db"), epoch)?;
+        let (db, shipper, restored) = self.open_db(key, &self.path(key).join("space.db"), epoch)?;
         sp.db = Some(db);
         sp.shipper = shipper;
         sp.last_passive_off = 0;
         sp.passive_pre_flushed = false;
+        if restored {
+            sp.created = false;
+            sp.mark_created();
+        }
         Ok(())
     }
 
@@ -914,14 +918,15 @@ impl Session {
     }
 
     /// [`Executor::list_spaces`](fireweed_dsl::Executor::list_spaces), on the calling
-    /// thread. A space is a directory of the engine that holds a stored schema; a
-    /// directory that a failed creation left is skipped. A space that exists only in
-    /// the shipped log is not named. The lock file of a directory says whether it holds a
-    /// space; where it does not, the files are read without a change to them. No
-    /// space is acquired or opened again, and it does not matter who owns it. When a
-    /// directory cannot be read, or does not show whether a space was created in it, the
-    /// call fails with [`Error::Unavailable`]: the list is never short and names no
-    /// space that was not created.
+    /// thread. The list names the spaces this store holds on this machine. A
+    /// directory that a failed creation left is skipped, and a space that exists
+    /// only in the shipped log is named once it has been opened here. The lock
+    /// file of a directory says whether it holds a space; where it does not, the
+    /// files are read without a change to them. If another engine holds that lock,
+    /// or asks for it, the list does not wait and does not take it: it answers
+    /// from the mark, or fails with [`Error::Unavailable`] and the path. No space
+    /// is acquired or opened again. The list is never short and names no space
+    /// that was not created.
     pub fn blocking_list_spaces(&self) -> Result<Vec<SpaceAddress>> {
         let mut found = Vec::new();
         let tenants = match std::fs::read_dir(&self.shared.cfg.dir) {
@@ -944,7 +949,10 @@ impl Session {
                 let Some(space_id) = space.file_name().to_str().and_then(ship::unhex) else {
                     continue;
                 };
-                if !present(&space.path(), "space.db")?
+                let missing = !present(&space.path(), "space.db")?
+                    && !present(&space.path(), "space.db.restoring")?;
+                if missing
+                    && !present(&space.path(), "space.db")?
                     && !present(&space.path(), "space.db.restoring")?
                 {
                     continue;
@@ -960,16 +968,13 @@ impl Session {
     }
 
     fn holds_schema(&self, key: &SpaceKey) -> Result<bool> {
-        for _ in 0..HOLDER_TRIES {
-            if let Some(found) = self.look_for_schema(key)? {
-                return Ok(found);
-            }
-            std::thread::sleep(HOLDER_WAIT);
+        match self.look_for_schema(key)? {
+            Some(found) => Ok(found),
+            None => Err(Error::Unavailable(format!(
+                "{}: another engine holds this directory and does not say whether it holds a space",
+                self.path(key).display()
+            ))),
         }
-        Err(Error::Unavailable(format!(
-            "{}: another engine holds this directory and does not say whether it holds a space",
-            self.path(key).display()
-        )))
     }
 
     fn look_for_schema(&self, key: &SpaceKey) -> Result<Option<bool>> {
@@ -1326,9 +1331,6 @@ fn if_not_exists(s: &str) -> String {
     s.replacen("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1)
         .replacen("CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ", 1)
 }
-
-const HOLDER_TRIES: u32 = 20;
-const HOLDER_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
 
 fn is_no_directory(e: &std::io::Error) -> bool {
     matches!(

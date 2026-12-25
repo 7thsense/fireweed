@@ -1344,16 +1344,15 @@ list, and so does a PostgreSQL database without Fireweed's catalog.
   run at the same time are not refused. Who owns a space does not matter: one
   that another process or a later owner holds is listed, and a creation that
   failed there is not.
-- The list is complete and names only spaces that were created, or the call
-  fails with `unavailable`, naming the directory: when a directory cannot be
-  read, when a restore from the shipped log was interrupted in one without a
-  mark (open it by its address, which finishes the restore), or when another
-  engine holds one for a second without a mark (one that is opening it for the
-  first time, or an older build).
-- A local engine that ships its log lists the spaces of its own directory only.
-  A space that exists only in the shipped log, and has not been opened here, is
-  not named: the log store has no catalog, and the call must not open spaces.
-  Open it by its address (`get_schema`), after which it is local.
+- The list names the spaces this store holds on this machine. A space that
+  exists only in the shipped log is named once it has been opened here
+  (`get_schema`). The call does not open spaces in order to find them.
+- The list is complete, or the call fails with `unavailable` and the path.
+  That is a directory that cannot be read, a restore from the shipped log
+  that was interrupted without a mark (open it by its address, which finishes
+  the restore), or a directory another engine holds or is asking for when the
+  list cannot already tell whether it holds a space. The list does not wait
+  for that lock and does not take it. It answers from what it can read.
 
 ### Next due
 

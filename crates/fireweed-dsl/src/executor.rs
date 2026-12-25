@@ -39,12 +39,11 @@ impl QueueAddress {
 
 /// A space: its tenant and space id.
 ///
-/// [`Executor::list_spaces`] names every space of the store, once, ordered by
-/// tenant and then space id. It opens and creates nothing; a store without a
-/// space gives an empty list. A space counts once its schema was applied; a
-/// creation that failed leaves none. On the local engine a space is one the
-/// store holds on its own disk: a space that exists only in the shipped log is
-/// not named.
+/// [`Executor::list_spaces`] names the spaces this store holds on this machine,
+/// once, ordered by tenant and then space id. It opens and creates nothing; a
+/// store without a space gives an empty list. A space counts once its schema
+/// was applied; a creation that failed leaves none. A space that exists only
+/// in the shipped log is named once it has been opened here.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SpaceAddress {
     pub tenant: String,

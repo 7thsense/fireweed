@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fireweed_dsl::{Durability, Error, Program, Response, Schema, from_yaml};
 use fireweed_turso::ship::{DirLogStore, LogStore, Ownership, Shipping};
@@ -1969,4 +1969,88 @@ fn listing_spaces_fails_when_an_interrupted_restore_hides_whether_there_is_one()
             assert_eq!(listed(&sb), Ok(want.clone()), "{sp}");
         }
     }
+}
+
+#[test]
+fn listing_spaces_names_a_shipped_space_once_it_has_been_opened_here() {
+    let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(scratch("store")));
+    {
+        let (a, sa) = local(&scratch("origin"), Some(shipping(&store, 1)));
+        create_space(&sa, "remote");
+        insert(&sa, "remote", "seed", 3).unwrap();
+        a.shipper(&SpaceKey::new("t", "remote"))
+            .unwrap()
+            .flush()
+            .unwrap();
+        a.close().unwrap();
+    }
+    let (_b, sb) = local(&scratch("here"), Some(shipping(&store, 2)));
+    assert_eq!(listed(&sb), Ok(vec![]));
+    assert!(sb.blocking_get_schema("t", "remote").unwrap().is_some());
+    assert_eq!(listed(&sb), Ok(vec!["remote".to_string()]));
+}
+
+#[test]
+fn listing_spaces_does_not_wait_or_skip_a_space_while_it_is_restored() {
+    let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(scratch("store")));
+    {
+        let (a, sa) = local(&scratch("origin"), Some(shipping(&store, 1)));
+        create_space(&sa, "restored");
+        for n in 0..20 {
+            let rows: Vec<_> = (0..80)
+                .map(|i| json!({"key": format!("k{n}-{i}"), "body": {"pad": "x".repeat(500)}}))
+                .collect();
+            let p: Program = serde_json::from_value(json!({
+                "request_id": format!("fill-{n}"),
+                "issued_at": T0,
+                "durability": "tracked",
+                "statements": [{"insert": {"into": "work", "rows": rows}}],
+            }))
+            .unwrap();
+            sa.blocking_execute("t", "restored", &p).unwrap();
+        }
+        a.shipper(&SpaceKey::new("t", "restored"))
+            .unwrap()
+            .flush()
+            .unwrap();
+        a.close().unwrap();
+    }
+    let here = scratch("here");
+    let ship = shipping(&store, 2);
+    let (_b, sb) = local(&here, Some(ship.clone()));
+    let (_c, sc) = local(&here, Some(ship));
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            let mut saw = false;
+            loop {
+                let started = Instant::now();
+                let r = listed(&sc);
+                let took = started.elapsed();
+                assert!(
+                    took < Duration::from_millis(300),
+                    "the list waited {took:?}"
+                );
+                match r {
+                    Ok(names) if names.is_empty() => {
+                        assert!(!saw, "a later list left the space out");
+                    }
+                    Ok(names) => {
+                        assert_eq!(names, vec!["restored".to_string()]);
+                        saw = true;
+                    }
+                    Err(Error::Unavailable(_)) => saw = true,
+                    Err(e) => panic!("{e:?}"),
+                }
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        });
+        assert!(sb.blocking_get_schema("t", "restored").unwrap().is_some());
+        stop.store(true, Ordering::Release);
+        handle.join().unwrap();
+    });
+    assert_eq!(listed(&sc), Ok(vec!["restored".to_string()]));
 }
