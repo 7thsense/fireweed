@@ -701,7 +701,7 @@ fn a_host_with_its_own_database_keeps_the_work_of_the_host_that_created_the_spac
             recv(&creating.inside);
             created
         };
-        let mut created = (case == Case::CreatorHasTakenOver).then(&create);
+        let mut created = (case == Case::CreatorHasTakenOver).then(create);
 
         let next = shipping_engine(&dir.join("next"), store.clone());
         let held = holding_open();
@@ -718,7 +718,7 @@ fn a_host_with_its_own_database_keeps_the_work_of_the_host_that_created_the_spac
         if case == Case::Reopen {
             next.release(&key).unwrap();
         }
-        let (creating_thread, created) = created.take().unwrap_or_else(&create);
+        let (creating_thread, created) = created.take().unwrap_or_else(create);
         creating.go.lock().unwrap().send(()).unwrap();
         recv(&created).unwrap();
         creating_thread.join().unwrap();
