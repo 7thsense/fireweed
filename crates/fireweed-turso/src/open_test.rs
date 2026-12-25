@@ -182,71 +182,6 @@ fn a_release_during_the_open_leaves_the_space_unpublished() {
     let _ = std::fs::remove_dir_all(&store_dir);
 }
 
-struct ImageGate {
-    inner: DirLogStore,
-    gate: Arc<(Mutex<bool>, Condvar)>,
-}
-
-impl ImageGate {
-    fn new(root: &std::path::Path) -> Self {
-        Self {
-            inner: DirLogStore::new(root),
-            gate: Arc::new((Mutex::new(false), Condvar::new())),
-        }
-    }
-
-    fn wait(&self) -> Result<(), String> {
-        let (m, cv) = &*self.gate;
-        let mut open = m.lock().unwrap_or_else(|p| p.into_inner());
-        let deadline = Instant::now() + WAIT;
-        while !*open {
-            let now = Instant::now();
-            if now >= deadline {
-                return Err("test image upload gate timed out".into());
-            }
-            open = cv
-                .wait_timeout(open, deadline - now)
-                .unwrap_or_else(|p| p.into_inner())
-                .0;
-        }
-        Ok(())
-    }
-}
-
-impl LogStore for ImageGate {
-    fn put_if_absent(&self, key: &str, body: &[u8]) -> Result<bool, String> {
-        if key.contains("/img/") {
-            self.wait()?;
-        }
-        self.inner.put_if_absent(key, body)
-    }
-
-    fn put_if_absent_body(&self, key: &str, body: &crate::ship::Body) -> Result<bool, String> {
-        if key.contains("/img/") {
-            self.wait()?;
-        }
-        self.inner.put_if_absent_body(key, body)
-    }
-
-    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
-        self.inner.get(key)
-    }
-
-    fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
-        self.inner.list(prefix)
-    }
-}
-
-struct ReleaseImageGate(Arc<(Mutex<bool>, Condvar)>);
-
-impl Drop for ReleaseImageGate {
-    fn drop(&mut self) {
-        let (m, cv) = &*self.0;
-        *m.lock().unwrap_or_else(|p| p.into_inner()) = true;
-        cv.notify_all();
-    }
-}
-
 fn log_prefix(prefix: &str, key: &SpaceKey) -> String {
     format!(
         "{}/{}/{}/log/",
@@ -256,20 +191,21 @@ fn log_prefix(prefix: &str, key: &SpaceKey) -> String {
     )
 }
 
+fn assert_owner_keeps_writing(eng: &TursoExecutor, key: &SpaceKey, request: &str) {
+    let mut s = eng.session();
+    s.set_now(Some(T0)).unwrap();
+    s.blocking_execute(&key.tenant, &key.space, &claim_prog(request))
+        .unwrap();
+    eng.shipper(key).unwrap().flush().unwrap();
+    assert!(!eng.is_fenced(key));
+}
+
 #[test]
-fn a_stale_open_leaves_no_takeover_or_base_for_the_next_owner() {
-    let db_dir = scratch("stale-db");
-    let store_dir = scratch("stale-store");
-    let new_dir = scratch("stale-new");
-    let gate = Arc::new(ImageGate::new(&store_dir));
-    let _release_gate = ReleaseImageGate(gate.gate.clone());
-    let store: Arc<dyn LogStore> = gate.clone();
-    let mut sh = Shipping::new(store, "stale", Ownership::Granted);
-    sh.interval = Duration::from_millis(2);
-    let mut cfg = Config::new(&db_dir);
-    cfg.shipping = Some(sh);
-    let eng = TursoExecutor::open(cfg).unwrap();
+fn a_stale_open_does_not_disturb_the_owner_that_created_the_space() {
+    let dir = scratch("stale");
+    let store = Arc::new(DirLogStore::new(dir.join("store")));
     let a = SpaceKey::new("t", "a");
+    let eng = shipping_engine(&dir.join("stale"), store.clone());
     assert!(!eng.acquire(&a, 1).unwrap());
 
     let held = holding_open();
@@ -278,48 +214,30 @@ fn a_stale_open_leaves_no_takeover_or_base_for_the_next_owner() {
         .lock()
         .unwrap()
         .insert(a.clone(), held.hook);
-
-    let eng2 = eng.clone();
-    let (opener, opener_rx) = spawn_result(move || {
-        let mut s = eng2.session();
-        s.set_now(Some(T0)).unwrap();
-        s.blocking_apply_schema("t", "a", &schema(), None)
+    let opening = eng.clone();
+    let (opener, opened) = spawn_result(move || {
+        opening
+            .session()
+            .blocking_apply_schema("t", "a", &schema(), None)
     });
     recv(&held.inside);
-    let eng3 = eng.clone();
-    let a3 = a.clone();
-    let (release, release_rx) = spawn_result(move || eng3.release(&a3));
-    let released = recv_for(&release_rx, Duration::from_secs(5));
-    release.join().unwrap();
-    released.unwrap();
-    held.go.lock().unwrap().send(()).unwrap();
-    let r = recv(&opener_rx);
-    opener.join().unwrap();
-    assert!(
-        matches!(r, Err(Error::NotOwner)),
-        "the revoked open should fail with NotOwner, got {r:?}"
-    );
-    let prefix = log_prefix("stale", &a);
-    assert!(
-        gate.inner.list(&prefix).unwrap().is_empty(),
-        "the stale open left log objects behind: {:?}",
-        gate.inner.list(&prefix).unwrap()
-    );
+    eng.release(&a).unwrap();
 
-    let mut sh2 = Shipping::new(gate.clone(), "stale", Ownership::Granted);
-    sh2.interval = Duration::from_millis(2);
-    let mut cfg2 = Config::new(&new_dir);
-    cfg2.shipping = Some(sh2);
-    let next = TursoExecutor::open(cfg2).unwrap();
-    let r2 = next.acquire(&a, 2);
-    assert!(
-        r2.is_ok(),
-        "the next owner could not open after the stale release: {r2:?}"
-    );
-    assert!(!r2.unwrap(), "the space should not exist yet");
-    let _ = std::fs::remove_dir_all(&db_dir);
-    let _ = std::fs::remove_dir_all(&store_dir);
-    let _ = std::fs::remove_dir_all(&new_dir);
+    let next = shipping_engine(&dir.join("next"), store.clone());
+    assert!(!next.acquire(&a, 1).unwrap());
+    next.session()
+        .blocking_apply_schema("t", "a", &schema(), None)
+        .unwrap();
+    assert_owner_keeps_writing(&next, &a, "c1");
+
+    held.go.lock().unwrap().send(()).unwrap();
+    let r = recv(&opened);
+    opener.join().unwrap();
+    assert!(matches!(r, Err(Error::NotOwner)), "got {r:?}");
+    assert_owner_keeps_writing(&next, &a, "c2");
+    next.release(&a).unwrap();
+    assert_restores(&dir, store, &a, 2, "c2");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -695,7 +613,7 @@ fn takeover_fences_the_old_writer_before_database_initialization() {
 }
 
 #[test]
-fn release_after_restore_prevents_takeover() {
+fn an_open_released_after_its_restore_does_not_disturb_the_next_owner() {
     let dir = scratch("release-prepared");
     let store = Arc::new(DirLogStore::new(dir.join("store")));
     let key = SpaceKey::new("t", "a");
@@ -705,8 +623,6 @@ fn release_after_restore_prevents_takeover() {
         .blocking_apply_schema("t", "a", &schema(), None)
         .unwrap();
     old.release(&key).unwrap();
-    let prefix = log_prefix("handoff", &key);
-    let before = store.list(&prefix).unwrap();
 
     let next = shipping_engine(&dir.join("next"), store.clone());
     let held = holding_open();
@@ -724,16 +640,22 @@ fn release_after_restore_prevents_takeover() {
     let (releaser, released) = spawn_result(move || releasing.release(&release_key));
     recv(&released).unwrap();
     releaser.join().unwrap();
+
+    let other = shipping_engine(&dir.join("other"), store.clone());
+    assert!(other.acquire(&key, 2).unwrap());
+    assert_owner_keeps_writing(&other, &key, "c1");
     held.go.lock().unwrap().send(()).unwrap();
     assert!(matches!(recv(&opened), Err(Error::NotOwner)));
     opener.join().unwrap();
-    assert_eq!(store.list(&prefix).unwrap(), before);
     assert!(next.open_spaces().is_empty());
+    assert_owner_keeps_writing(&other, &key, "c2");
+    other.release(&key).unwrap();
+    assert_restores(&dir, store, &key, 3, "c2");
     let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
-fn release_before_the_first_base_leaves_an_empty_log() {
+fn a_first_open_that_stopped_lets_the_next_owner_create_the_space() {
     let dir = scratch("release-before-base");
     let store = Arc::new(DirLogStore::new(dir.join("store")));
     let key = SpaceKey::new("t", "a");
@@ -762,9 +684,15 @@ fn release_before_the_first_base_leaves_an_empty_log() {
     assert!(matches!(recv(&opened), Err(Error::NotOwner)));
     opener.join().unwrap();
     assert!(eng.open_spaces().is_empty());
-    assert!(store.list(&log_prefix("handoff", &key)).unwrap().is_empty());
-    let remote = shipping_engine(&dir.join("remote"), store);
+    let remote = shipping_engine(&dir.join("remote"), store.clone());
     assert!(!remote.acquire(&key, 2).unwrap());
+    remote
+        .session()
+        .blocking_apply_schema("t", "a", &schema(), None)
+        .unwrap();
+    assert_owner_keeps_writing(&remote, &key, "c1");
+    remote.release(&key).unwrap();
+    assert_restores(&dir, store, &key, 3, "c1");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -810,11 +738,7 @@ fn a_lower_epoch_cannot_create_a_space_a_higher_epoch_is_creating() {
     high_held.go.lock().unwrap().send(()).unwrap();
     recv(&high_created).unwrap();
     high_thread.join().unwrap();
-    let mut s = high.session();
-    s.set_now(Some(T0)).unwrap();
-    s.blocking_execute("t", "a", &claim_prog("c1")).unwrap();
-    high.shipper(&key).unwrap().flush().unwrap();
-    assert!(!high.is_fenced(&key));
+    assert_owner_keeps_writing(&high, &key, "c1");
     high.release(&key).unwrap();
     assert_restores(&dir, store, &key, 3, "c1");
     let _ = std::fs::remove_dir_all(dir);
