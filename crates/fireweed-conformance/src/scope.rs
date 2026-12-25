@@ -277,12 +277,15 @@ async fn a_scope_refuses_what_it_cannot_take(e: &Store) {
     let page = doc(
         "statements:\n  - page: {from: supp, fields: [address], order_by: [{field: address}], limit: 10}\n",
     );
+    let range_page = doc(
+        "statements:\n  - page: {from: supp, where: {ge: [address, m]}, fields: [address], order_by: [{field: address}], limit: 10}\n",
+    );
     let mut numbered = insert("a");
     numbered.request_id = Some("r1".into());
     numbered.issued_at = Some(options("r1").issued_at);
     let mut durable = insert("a");
     durable.durability = Some(Durability::Durable);
-    for (i, p) in [page, numbered, durable].iter().enumerate() {
+    for (i, p) in [page, range_page, numbered, durable].iter().enumerate() {
         let mut s = open(e, &sp, &options(&format!("m/{i}"))).await;
         s.execute(&insert("b")).await.unwrap();
         let err = s.execute(p).await.unwrap_err();
