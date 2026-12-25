@@ -256,6 +256,7 @@ pub struct PostgresRevisionUpgrade {
     pub created: u64,
     /// The catalog revision now installed: this build's, or a newer one that was already there.
     pub catalog_revision: i64,
+    pub removed: u64,
 }
 
 /// Installs this build's PostgreSQL catalog where it is missing or older, then gives every existing space the per-object revision counters a `page` reads, and
@@ -290,6 +291,7 @@ pub async fn upgrade_postgres_revision(
         spaces: done.spaces,
         created: done.created,
         catalog_revision: done.catalog_revision,
+        removed: done.removed,
     })
 }
 

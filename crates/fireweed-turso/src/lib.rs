@@ -33,7 +33,9 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use fireweed_dsl::exec::{TxPages, pending_revision, plan_pages};
 use fireweed_dsl::time::Clock;
-use fireweed_dsl::{Applied, Durability, Error, Program, Response, Result, Schema, Swept};
+use fireweed_dsl::{
+    Applied, Durability, Error, MaxAttempts, Program, QueueAddress, Response, Result, Schema, Swept,
+};
 use fireweed_dsl::{check, time};
 
 pub use err::SpaceKey;
@@ -835,6 +837,82 @@ impl Session {
         }
     }
 
+    /// [`Executor::next_due`](fireweed_dsl::Executor::next_due), on the calling
+    /// thread: the queues one after the other, reads only.
+    pub fn blocking_next_due(
+        &self,
+        queues: &[QueueAddress],
+    ) -> Result<Vec<Result<Option<String>>>> {
+        let mut schemas: HashMap<(String, String), Option<Arc<Schema>>> = HashMap::new();
+        let mut out = Vec::with_capacity(queues.len());
+        for q in queues {
+            out.push(self.next_due_one(q, &mut schemas));
+        }
+        Ok(out)
+    }
+
+    fn next_due_one(
+        &self,
+        q: &QueueAddress,
+        schemas: &mut HashMap<(String, String), Option<Arc<Schema>>>,
+    ) -> Result<Option<String>> {
+        check::space_ids(&q.tenant, &q.space)?;
+        let key = SpaceKey::new(&q.tenant, &q.space);
+        let Some(h) = self.space(&key, false)? else {
+            return Err(Error::SpaceNotFound);
+        };
+        let mut g = lock(&h);
+        self.ready(&key, &mut g, false)?;
+        let cache_key = (q.tenant.clone(), q.space.clone());
+        let schema = match schemas.get(&cache_key) {
+            Some(s) => s.clone(),
+            None => {
+                let loaded = match g.db().query_opt("SELECT schema_doc FROM fw_space", &[])? {
+                    None => None,
+                    Some(r) => Some(Arc::new(
+                        serde_json::from_str::<Schema>(r[0].text()?)
+                            .map_err(|e| Error::Unavailable(format!("stored schema: {e}")))?,
+                    )),
+                };
+                schemas.insert(cache_key, loaded.clone());
+                loaded
+            }
+        };
+        let schema = schema.ok_or(Error::SpaceNotFound)?;
+        let decl = schema
+            .queues
+            .get(&q.queue)
+            .ok_or_else(|| Error::Invalid(format!("unknown queue {:?}", q.queue)))?;
+        let paused = g
+            .db()
+            .query_opt(
+                "SELECT paused FROM fw_queue_state WHERE queue = ?1",
+                &[Val::T(q.queue.clone())],
+            )?
+            .map(|r| r[0].int())
+            .transpose()?
+            .unwrap_or(0);
+        if paused != 0 {
+            return Ok(None);
+        }
+        let exhausted = match decl.max_attempts {
+            MaxAttempts::Unlimited => "0".to_string(),
+            MaxAttempts::Count(n) => format!("o.attempts >= {n}"),
+        };
+        let table = ddl::queue_table(&q.queue);
+        let sql = format!(
+            "SELECT o.due_at FROM \"{table}\" AS o INDEXED BY \"{}\" \
+             WHERE o.state IN {} AND (o.state = 'pending' OR NOT ({exhausted})) \
+             ORDER BY o.due_at LIMIT 1",
+            ddl::claim_index(&q.queue),
+            lower::ACTIVE
+        );
+        match g.db().query_opt(&sql, &[])? {
+            None => Ok(None),
+            Some(r) => Ok(Some(time::format(r[0].int()?))),
+        }
+    }
+
     /// [`Executor::execute`](fireweed_dsl::Executor::execute), on the calling
     /// thread: runs a program as one transaction (API-008 §Transactions).
     pub fn blocking_execute(&self, tenant: &str, space: &str, p: &Program) -> Result<Response> {
@@ -956,20 +1034,66 @@ impl Session {
         })
     }
 
+    /// Expires lapsed leases and deletes what retention has expired, committing
+    /// in chunks of at most 1,000 rows. An error can leave earlier chunks
+    /// committed without returning their count; call again to continue
+    /// (API-008 §Time).
     pub fn blocking_sweep(&self, tenant: &str, space: &str, batch: u32) -> Result<Swept> {
         check::space_ids(tenant, space)?;
+        let batch = i64::from(batch.min(check::MAX_SWEEP_BATCH));
         let key = SpaceKey::new(tenant, space);
-        let (out, _) =
-            self.transaction(&key, false, true, true, false, move |db, now, counters| {
-                let schema = load_schema(db)?.0;
-                let mut run = Run {
-                    db,
-                    schema: &schema,
-                    now,
-                    counters,
-                };
-                Ok((run.sweep(batch as i64, schema.request_retention.0)?, false))
-            })?;
+        let (schema, _) = self.transaction(&key, false, false, false, false, |db, _, _| {
+            Ok((load_schema(db)?.0, false))
+        })?;
+        let mut steps = Vec::new();
+        for name in schema.queues.keys() {
+            steps.push((Sweep::Leases, name.clone()));
+            steps.push((Sweep::Finished, name.clone()));
+        }
+        for (name, decl) in &schema.tables {
+            if decl.expire_after_write.is_some() {
+                steps.push((Sweep::Expired, name.clone()));
+            }
+        }
+        steps.push((Sweep::Requests, String::new()));
+        let mut out = Swept::default();
+        for (step, name) in steps {
+            let mut left = batch;
+            loop {
+                let limit = left.min(run::SWEEP_CHUNK);
+                if limit == 0 && step != Sweep::Requests {
+                    break;
+                }
+                let name = name.clone();
+                let (done, _) =
+                    self.transaction(&key, false, true, true, false, move |db, now, counters| {
+                        let schema = load_schema(db)?.0;
+                        let mut run = Run {
+                            db,
+                            schema: &schema,
+                            now,
+                            counters,
+                        };
+                        let n = match step {
+                            Sweep::Leases => run.sweep_leases(&name, limit)?,
+                            Sweep::Finished => run.sweep_finished(&name, limit)?,
+                            Sweep::Expired => run.sweep_expired(&name, limit)?,
+                            Sweep::Requests => {
+                                run.sweep_requests(limit, schema.request_retention.0)?
+                            }
+                        };
+                        Ok((n, false))
+                    })?;
+                match step {
+                    Sweep::Leases => out.expired_leases += done,
+                    _ => out.deleted += done,
+                }
+                left -= limit;
+                if done < limit as u64 || left == 0 {
+                    break;
+                }
+            }
+        }
         #[cfg(feature = "telemetry")]
         telemetry::sweep(&out);
         Ok(out)
@@ -1064,6 +1188,14 @@ fn asked_durability(p: &Program) -> Option<Durability> {
     } else {
         None
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sweep {
+    Leases,
+    Finished,
+    Expired,
+    Requests,
 }
 
 fn load_schema(db: &mut Db) -> Result<(Schema, Option<i64>)> {

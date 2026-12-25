@@ -296,9 +296,8 @@ pub fn revision_table(schema: &str) -> String {
 
 pub fn revision_rows(schema: &str, s: &Schema) -> Option<String> {
     let names: Vec<String> = s
-        .queues
+        .tables
         .keys()
-        .chain(s.tables.keys())
         .map(|n| format!("('{}', 0)", n.replace('\'', "''")))
         .collect();
     (!names.is_empty()).then(|| {

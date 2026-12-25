@@ -103,6 +103,15 @@ impl fireweed_dsl::Executor for OneConn {
             fireweed_postgres::sweep(&mut c, tenant, space, batch).await
         })
     }
+    fn next_due<'a>(
+        &'a self,
+        queues: &'a [fireweed_dsl::QueueAddress],
+    ) -> BoxFuture<'a, Result<Vec<Result<Option<String>>>>> {
+        Box::pin(async move {
+            let c = self.0.lock().await;
+            fireweed_postgres::next_due(&c, queues).await
+        })
+    }
 }
 
 struct PgConn {
