@@ -497,8 +497,6 @@ pub struct RSeek {
     /// The first column is a declared field that may be null.
     pub nullable_first: bool,
     pub index: SeekIndex,
-    /// The rows are those of a range on the first column, with no equality.
-    pub ranged: bool,
 }
 
 /// One ordered range of a seek page, read in order until the page has `limit` rows.
@@ -1638,9 +1636,10 @@ impl Ctx<'_> {
             .iter()
             .map(|(n, _)| self.column(n))
             .collect::<Result<Vec<_>>>()?;
-        let ranged = !cols[0].system
-            && self.indexed(&cols[0])
-            && filter.is_some_and(|p| range_only(p, &cols[0]));
+        let lead = &cols[0];
+        let ranged = (lead.name == "id" || !lead.system)
+            && self.indexed(lead)
+            && filter.is_some_and(|p| range_only(p, lead));
         let physical = |c: &Column| {
             if c.system {
                 c.name.clone()
@@ -1781,7 +1780,6 @@ impl Ctx<'_> {
             after,
             nullable_first,
             index,
-            ranged,
         })
     }
 }
