@@ -751,6 +751,7 @@ impl Session {
             .clone();
         let this = self.clone();
         let key = key.clone();
+        let queued_on = Arc::downgrade(&lane);
         let (wait_limit, statement_limit, expired) = match limits {
             Some(limits) => (limits.lock_wait, limits.statement, Error::Busy),
             None => (
@@ -764,7 +765,17 @@ impl Session {
                 if turn.remaining().is_zero() {
                     return Err(expired.clone());
                 }
-                let h = this.space(&key, create)?.ok_or(Error::SpaceNotFound)?;
+                let opened = this.space(&key, create);
+                if !matches!(opened, Ok(Some(_))) {
+                    let mut lanes = lock(&this.shared.lanes);
+                    if lanes
+                        .get(&key)
+                        .is_some_and(|current| queued_on.as_ptr() == Arc::as_ptr(current))
+                    {
+                        lanes.remove(&key);
+                    }
+                }
+                let h = opened?.ok_or(Error::SpaceNotFound)?;
                 let mut sp = lock(&h);
                 this.ready(&key, &mut sp, write)?;
                 let db = sp.db();
