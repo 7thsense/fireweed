@@ -1247,90 +1247,29 @@ impl Run<'_> {
         let (dir, cmp) = if k.desc { ("DESC", "<") } else { ("ASC", ">") };
         let mut out = vec![];
         let ty = k.cols[0].ty;
-        let edges = s
+        let mut segments = k.segments();
+        let mut edges = s
             .filter
             .as_ref()
-            .filter(|_| k.segments().iter().all(|seg| seg.nulls.is_none()))
+            .filter(|_| !k.nullable_first)
             .and_then(|p| range_edges(p, &k.cols[0], self.now));
-        if let Some(edges) = edges {
-            let decision = match k.after.as_ref() {
-                None => Some(false),
-                Some(after) => cursor_is_tighter(k.desc, &edges, &after[0], ty),
-            };
-            if let Some(use_cursor) = decision {
-                let past = use_cursor
-                    && k.after
-                        .as_ref()
-                        .is_some_and(|after| cursor_past_stop(k.desc, &edges, &after[0], ty));
-                if range_is_empty(&edges, ty) || past {
-                    return Ok(Outcome::Done(json!({"rows": out, "revision": revision})));
+        if let Some(bounds) = &mut edges {
+            if range_is_empty(bounds, ty) {
+                segments.clear();
+            } else if let Some(after) = &segments[0].after {
+                match cursor_is_tighter(k.desc, bounds, &after[0], ty) {
+                    Some(true) if cursor_past_stop(k.desc, bounds, &after[0], ty) => {
+                        segments.clear();
+                    }
+                    Some(true) if k.desc => bounds.high = None,
+                    Some(true) => bounds.low = None,
+                    Some(false) => segments[0].after = None,
+                    None => edges = None,
                 }
-                let after = k.after.as_ref().filter(|_| use_cursor);
-                let steps: Vec<Option<usize>> = match after {
-                    Some(after) => (0..after.len()).rev().map(Some).collect(),
-                    None => vec![None],
-                };
-                for step in steps {
-                    let want = s.limit as usize - out.len();
-                    if want == 0 {
-                        break;
-                    }
-                    let mut q = Q::new(self.now);
-                    let mut cond = vec![ob.live(&mut q)];
-                    let key: Vec<String> = k.cols.iter().map(|c| ob.col(&mut q, c)).collect();
-                    if let Some(j) = step {
-                        let after = after.expect("a cursor step has its tuple");
-                        let skip = k.cols.len() - after.len();
-                        for (i, (c, v)) in k.cols[skip..].iter().zip(after).take(j + 1).enumerate()
-                        {
-                            let lit = q.literal(v, c.ty)?;
-                            let op = if i == j { cmp } else { "=" };
-                            cond.push(format!("{} {op} {lit}", key[skip + i]));
-                        }
-                    }
-                    if use_cursor {
-                        if k.desc {
-                            if let Some(edge) = &edges.low {
-                                push_edge(&mut cond, &mut q, &key[0], edge, true, ty)?;
-                            }
-                        } else if let Some(edge) = &edges.high {
-                            push_edge(&mut cond, &mut q, &key[0], edge, false, ty)?;
-                        }
-                    } else {
-                        if let Some(edge) = &edges.low {
-                            push_edge(&mut cond, &mut q, &key[0], edge, true, ty)?;
-                        }
-                        if let Some(edge) = &edges.high {
-                            push_edge(&mut cond, &mut q, &key[0], edge, false, ty)?;
-                        }
-                    }
-                    let cols: Vec<(String, String, FieldType)> = fields
-                        .iter()
-                        .map(|c| (c.name.clone(), ob.col(&mut q, c), c.ty))
-                        .collect();
-                    let order = key
-                        .iter()
-                        .map(|c| format!("{c} {dir}"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let n = q.int(want as i64);
-                    let exprs: Vec<&str> = cols.iter().map(|(_, e, _)| e.as_str()).collect();
-                    q.sql = format!(
-                        "SELECT {} FROM \"{}\" AS o{hint} WHERE {} ORDER BY {order} LIMIT {n}",
-                        exprs.join(", "),
-                        ob.table,
-                        cond.join(" AND ")
-                    );
-                    for r in self.query(&q)? {
-                        out.push(row_json(&cols, &r)?);
-                    }
-                }
-                return Ok(Outcome::Done(json!({"rows": out, "revision": revision})));
             }
         }
         type Range<'a> = (Option<bool>, Option<(usize, usize)>, Option<&'a Vec<Value>>);
         let mut ranges: Vec<Range<'_>> = vec![];
-        let segments = k.segments();
         for seg in &segments {
             match &seg.after {
                 Some(after) => {
@@ -1348,10 +1287,17 @@ impl Run<'_> {
             }
             let mut q = Q::new(self.now);
             let mut cond = vec![ob.live(&mut q)];
-            if let Some(p) = &s.filter {
+            let key: Vec<String> = k.cols.iter().map(|c| ob.col(&mut q, c)).collect();
+            if let Some(bounds) = &edges {
+                if let Some(edge) = &bounds.low {
+                    push_edge(&mut cond, &mut q, &key[0], edge, true, ty)?;
+                }
+                if let Some(edge) = &bounds.high {
+                    push_edge(&mut cond, &mut q, &key[0], edge, false, ty)?;
+                }
+            } else if let Some(p) = &s.filter {
                 cond.push(ob.pred(&mut q, p)?);
             }
-            let key: Vec<String> = k.cols.iter().map(|c| ob.col(&mut q, c)).collect();
             match nulls {
                 Some(true) => cond.push(format!("{} IS NULL", key[0])),
                 Some(false) => cond.push(format!("{} IS NOT NULL", key[0])),

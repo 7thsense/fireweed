@@ -728,14 +728,11 @@ offset; a `page` with an `offset` is refused by the parser.
   and the range narrows it. A range alone stays `invalid` on a `select`,
   `update`, `delete`, `assert` or `claim`.
 
-  **What a range page reads.** The statement every page gets: a keyset
-  predicate and an `ORDER BY` that are the index's own columns and direction,
-  with a `LIMIT`. The range bounds sit on the leading column of the
-  `(field, id)` index, of the key's index when the order is the key, or on
-  `id` when the order is the row `id`. No second index, no sort, and no
-  planner setting. The cost depends neither on the rows outside the range nor
-  on how many rows share a value. There is no upgrade step, and a long row is
-  not refused: no index holds a field and a key together.
+  **What a range page reads.** The seek uses the keyset predicate, the
+  index's column order and direction, and a `LIMIT`. The range bounds sit
+  on the leading column of the `(field, id)` index, on the key's leading
+  column when the order is the key, or on `id` when the order is the row
+  `id`. The cost does not depend on the rows outside the range.
 - **Indexes the order check does not offer.** A seek is served by `id`, a
   table's unique key, and the `(field, id)` index of each `index: true`
   field that is not a text set (a table's first key field has no such index;
@@ -777,10 +774,12 @@ offset; a `page` with an `offset` is refused by the parser.
   that reports revision N holds exactly what was committed up to N. On Turso
   the space has one writer, and the counters are written with the
   transaction's commit.
-  A caller keeps the revision of the first page and rejects the paging when a
-  later page reports a different one. A write to the paged object that
-  commits after a page's snapshot gives the next page a larger revision, so a
-  changed table is never reported as unchanged.
+  A caller keeps the revision of the first page. For a range page on a table,
+  following the cursors at one revision returns each matching row exactly
+  once. A committed write to a table the page reads advances the next
+  page's revision, including an update that moves a row within the range.
+  If a later page reports a different revision, discard that walk and
+  start again with the first page.
   **A page inside a writing transaction** reads the transaction's own rows,
   and the transaction has not moved the revision yet. It is defined to report
   the *pending revision*: the committed revision plus one for each table it
@@ -1438,31 +1437,24 @@ and answers `{"deleted": 1000, "more": true}`.
 ### List spaces
 
 `list_spaces()` answers every space of the store once, as
-`SpaceAddress { tenant, space }`, ordered by tenant and then space id. It
-creates no space and keeps none open. A store without a space answers an empty
-list, and so does a PostgreSQL database without Fireweed's catalog.
+`SpaceAddress { tenant, space }`, ordered by tenant and then space id.
+A store without a space answers an empty list, and so does a PostgreSQL
+database without Fireweed's catalog.
 
-- PostgreSQL reads `fireweed.spaces`: one statement.
-- The local engine reads its directory: one directory per space, named by the
-  hex of tenant and space id. A directory counts when its database holds a
-  stored schema; a directory that a failed creation left (no schema, or no
-  database) is not a space. Each engine writes into the lock file of a
-  directory it holds whether the directory holds a space. A directory marked so
-  is listed without a look; the files of any other that nobody holds, such as
-  one an older build made, are read without a change to them, and the lock file
-  is marked. No space is acquired or opened again, and calls of this engine that
-  run at the same time are not refused. Who owns a space does not matter: one
-  that another process or a later owner holds is listed, and a creation that
-  failed there is not.
-- The list names the spaces this store holds on this machine. A space that
-  exists only in the shipped log is named once it has been opened here
-  (`get_schema`). The call does not open spaces in order to find them.
-- The list is complete, or the call fails with `unavailable` and the path.
-  That is a directory that cannot be read, a restore from the shipped log
-  that was interrupted without a mark (open it by its address, which finishes
-  the restore), or a directory another engine holds or is asking for when the
-  list cannot already tell whether it holds a space. The list does not wait
-  for that lock and does not take it. It answers from what it can read.
+- PostgreSQL reads `fireweed.spaces` in one statement.
+- Turso reads the marks in the store's local space directories. Directory
+  names are the hex encodings of tenant and space id. Opening or creating a
+  space records in its lock file whether a stored schema exists. The list
+  includes directories marked as holding a space regardless of ownership
+  and skips those marked as having no schema, such as a failed creation.
+  A space that exists only in the shipped log appears once it has been
+  opened here with `get_schema`.
+- Turso changes no files and opens no spaces when it lists. It takes no space
+  lock, waits for none, and never makes another engine wait for one.
+- An unreadable directory or a directory without a valid mark causes the
+  whole call to fail with `unavailable` and the path. Opening the space once
+  writes its mark. If a restore was interrupted, opening the space also
+  finishes the restore.
 
 ### Next due
 
