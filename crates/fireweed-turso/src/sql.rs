@@ -390,7 +390,7 @@ pub fn read_only<const N: usize>(path: &Path, queries: [&str; N]) -> Result<bool
     let io: Arc<dyn IO> = Arc::new(turso_core::PlatformIO::new().map_err(text)?);
     let opts = OpenOptions::new(Arc::new(turso_sqlite::SqliteDialect))
         .flags(OpenFlags::ReadOnly)
-        .db_opts(DatabaseOpts::new().with_mvcc(true));
+        .db_opts(DatabaseOpts::new());
     let db = Database::open(io, p, opts).map_err(text)?;
     let conn = db
         .connect(ConnectOpts::new(SessionRole::Superuser))

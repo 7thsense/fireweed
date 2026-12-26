@@ -1943,6 +1943,49 @@ fn listing_spaces_of_an_older_build_leaves_their_files_as_they_are() {
 }
 
 #[test]
+fn listing_an_unmarked_space_does_not_take_it_from_a_reader() {
+    let dir = scratch("list-unmarked");
+    {
+        let (l, s) = local(&dir, None);
+        create_space(&s, "made");
+        l.close().unwrap();
+    }
+    as_an_older_build_leaves_it(&dir, "made");
+    let (_reader_engine, reader) = local(&dir, None);
+    let (_lister_engine, lister) = local(&dir, None);
+    let db = space_dir(&dir, "made").join("space.db");
+    for _ in 0..40 {
+        as_an_older_build_leaves_it(&dir, "made");
+        std::thread::scope(|t| {
+            let listed = t.spawn(|| lister.blocking_list_spaces());
+            let schema = t.spawn(|| reader.blocking_get_schema("t", "made"));
+            let schema = schema.join().unwrap();
+            match &schema {
+                Err(Error::NotOwner) => panic!("the list took the space: {schema:?}"),
+                Err(e) => panic!("the reader failed: {e}"),
+                Ok(None) => panic!("the reader did not see the space"),
+                Ok(Some(_)) => {}
+            }
+            match listed.join().unwrap() {
+                Ok(names) => {
+                    assert!(
+                        names.iter().any(|a| a.space == "made"),
+                        "the list left the space out: {names:?}"
+                    );
+                }
+                Err(Error::Unavailable(msg)) => {
+                    assert!(
+                        msg.contains(&db.display().to_string()),
+                        "an unreadable space names its database: {msg}"
+                    );
+                }
+                Err(e) => panic!("{e:?}"),
+            }
+        });
+    }
+}
+
+#[test]
 fn listing_spaces_fails_when_an_interrupted_restore_hides_whether_there_is_one() {
     let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(scratch("store")));
     {
