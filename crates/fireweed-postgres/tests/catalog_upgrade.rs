@@ -220,7 +220,9 @@ async fn an_older_catalog_is_refused_until_the_upgrade_call_installs_the_new_one
     }
     outdated(execute_batch(&mut c, "t", "absent", &batch).await);
 
-    let done = upgrade_revision(&mut c, &[]).await.unwrap();
+    let done = upgrade_revision(&mut c, "t", "s", &from_yaml(SCHEMA).unwrap(), &[])
+        .await
+        .unwrap();
     assert_eq!(done.catalog_revision, needed);
     for p in &batch {
         let absent = execute(&mut c, "t", "absent", p).await;
@@ -251,7 +253,9 @@ async fn an_older_catalog_is_refused_until_the_upgrade_call_installs_the_new_one
         json!(["alpha", "beta", "gamma", ["delta"]])
     );
 
-    let again = upgrade_revision(&mut c, &[]).await.unwrap();
+    let again = upgrade_revision(&mut c, "t", "s", &from_yaml(SCHEMA).unwrap(), &[])
+        .await
+        .unwrap();
     assert_eq!(
         again,
         RevisionUpgrade {
@@ -280,11 +284,14 @@ async fn a_scope_on_an_older_catalog_is_refused_until_the_upgrade_call() {
     let mut future = options("m/2");
     future.issued_at = "2999-01-01T00:00:00Z".into();
 
+    outdated(e.retire(TENANT, "s", "unknown", &json!("a"), 100).await);
     outdated(e.open_scope(TENANT, "s", &first).await);
     outdated(e.open_scope(TENANT, "s", &future).await);
     outdated(e.open_scope(TENANT, "absent", &first).await);
 
-    upgrade_revision(&mut c, &[]).await.unwrap();
+    upgrade_revision(&mut c, "t", "s", &from_yaml(SCHEMA).unwrap(), &[])
+        .await
+        .unwrap();
     let absent = e.open_scope(TENANT, "absent", &first).await;
     assert!(matches!(absent, Err(Error::SpaceNotFound)), "{absent:?}");
     let late = e.open_scope(TENANT, "s", &future).await;
@@ -308,7 +315,9 @@ async fn a_scope_on_an_older_catalog_is_refused_until_the_upgrade_call() {
     c.batch_execute(REVISION_0).await.unwrap();
     outdated_at(0, e.open_scope(TENANT, "s", &first).await);
     outdated_at(0, e.open_scope(TENANT, "s", &options("m/3")).await);
-    upgrade_revision(&mut c, &[]).await.unwrap();
+    upgrade_revision(&mut c, "t", "s", &from_yaml(SCHEMA).unwrap(), &[])
+        .await
+        .unwrap();
     let again = e.open_scope(TENANT, "s", &first).await.unwrap();
     assert!(
         matches!(&again, Opened::Stored { answer, .. } if *answer == json!("done")),
@@ -331,7 +340,9 @@ async fn a_role_that_may_not_replace_the_catalog_changes_nothing() {
         .unwrap();
     let mut limited = connect(&config).await;
 
-    let e = upgrade_revision(&mut limited, &[]).await.unwrap_err();
+    let e = upgrade_revision(&mut limited, "t", "s", &from_yaml(SCHEMA).unwrap(), &[])
+        .await
+        .unwrap_err();
     assert!(
         matches!(&e, Error::PermissionDenied(m) if m.contains("USAGE on the schema fireweed")),
         "{e:?}"
@@ -345,14 +356,18 @@ async fn a_role_that_may_not_replace_the_catalog_changes_nothing() {
     .await
     .unwrap();
 
-    let e = upgrade_revision(&mut limited, &[]).await.unwrap_err();
+    let e = upgrade_revision(&mut limited, "t", "s", &from_yaml(SCHEMA).unwrap(), &[])
+        .await
+        .unwrap_err();
     assert!(
         matches!(&e, Error::PermissionDenied(m) if m.contains("ownership") && m.contains("owner of")),
         "{e:?}"
     );
     outdated(run(&mut c, READ).await);
 
-    upgrade_revision(&mut c, &[]).await.unwrap();
+    upgrade_revision(&mut c, "t", "s", &from_yaml(SCHEMA).unwrap(), &[])
+        .await
+        .unwrap();
     assert_eq!(items(&mut c).await, json!(["alpha", "beta"]));
     db.drop().await;
 }
@@ -361,7 +376,9 @@ async fn a_role_that_may_not_replace_the_catalog_changes_nothing() {
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn an_older_build_that_puts_its_catalog_back_is_noticed() {
     let (db, mut c) = Db::at_revision_2().await;
-    upgrade_revision(&mut c, &[]).await.unwrap();
+    upgrade_revision(&mut c, "t", "s", &from_yaml(SCHEMA).unwrap(), &[])
+        .await
+        .unwrap();
     let tagged = REVISION_2.find("CREATE OR REPLACE").unwrap();
     c.batch_execute(&REVISION_2[tagged..]).await.unwrap();
     outdated(run(&mut c, READ).await);
@@ -381,7 +398,7 @@ async fn an_older_build_that_puts_its_catalog_back_is_noticed() {
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn a_build_from_before_revisions_that_puts_its_catalog_back_is_noticed() {
     let (db, mut c) = Db::at_revision_2().await;
-    let needed = upgrade_revision(&mut c, &[])
+    let needed = upgrade_revision(&mut c, "t", "s", &from_yaml(SCHEMA).unwrap(), &[])
         .await
         .unwrap()
         .catalog_revision;
@@ -398,7 +415,9 @@ async fn a_build_from_before_revisions_that_puts_its_catalog_back_is_noticed() {
     let batch: Vec<Program> = [READ, &set].map(|p| from_yaml(p).unwrap()).into();
     outdated_at(0, execute_batch(&mut c, "t", "s", &batch).await);
 
-    let done = upgrade_revision(&mut c, &[]).await.unwrap();
+    let done = upgrade_revision(&mut c, "t", "s", &from_yaml(SCHEMA).unwrap(), &[])
+        .await
+        .unwrap();
     assert_eq!(done.catalog_revision, needed);
     let r = run(&mut c, &set).await.unwrap();
     assert!(r.status == Status::Committed && !r.replayed, "{r:?}");
@@ -436,7 +455,9 @@ async fn a_runtime_role_runs_body_path_programs_after_the_upgrade_without_public
     let mut runtime = connect(&config).await;
     outdated(run(&mut runtime, READ).await);
 
-    upgrade_revision(&mut c, &[&role]).await.unwrap();
+    upgrade_revision(&mut c, "t", "s", &from_yaml(SCHEMA).unwrap(), &[&role])
+        .await
+        .unwrap();
     let read = run(&mut runtime, READ).await.unwrap();
     assert_eq!(
         read.results[0],
@@ -462,16 +483,19 @@ async fn a_runtime_role_runs_body_path_programs_after_the_upgrade_without_public
 
 #[tokio::test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
-async fn the_upgrade_call_installs_the_catalog_on_an_empty_database_and_keeps_a_newer_one() {
+async fn the_upgrade_call_refuses_an_unknown_space_and_keeps_a_newer_catalog() {
     let db = Db::create().await;
     let mut c = connect(&db.config).await;
-    let first = upgrade_revision(&mut c, &[]).await.unwrap();
-    assert!(
-        first.spaces == 0 && first.created == 0 && first.removed == 0,
-        "{first:?}"
+    assert_eq!(
+        upgrade_revision(&mut c, "t", "s", &from_yaml(SCHEMA).unwrap(), &[]).await,
+        Err(Error::SpaceNotFound)
     );
+    let schema: Schema = from_yaml(SCHEMA).unwrap();
+    apply_schema(&mut c, "t", "s", &schema, None).await.unwrap();
+    let first = upgrade_revision(&mut c, "t", "s", &schema, &[])
+        .await
+        .unwrap();
     assert!(first.catalog_revision > 2, "{first:?}");
-    assert_eq!(run(&mut c, READ).await, Err(Error::SpaceNotFound));
 
     c.batch_execute(&format!(
         "DO $do$ BEGIN EXECUTE replace(pg_get_functiondef('fireweed.catalog_revision()'::regprocedure), \
@@ -480,10 +504,41 @@ async fn the_upgrade_call_installs_the_catalog_on_an_empty_database_and_keeps_a_
     ))
     .await
     .unwrap();
-    let schema: Schema = from_yaml(SCHEMA).unwrap();
     apply_schema(&mut c, "t", "s", &schema, None).await.unwrap();
-    let newer = upgrade_revision(&mut c, &[]).await.unwrap();
+    let newer = upgrade_revision(&mut c, "t", "s", &schema, &[])
+        .await
+        .unwrap();
     assert_eq!(newer.catalog_revision, 1000);
     assert_eq!(run(&mut c, READ).await.unwrap().status, Status::Committed);
+    db.drop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn an_older_catalog_and_a_table_without_a_counter_upgrade_together() {
+    let (db, mut c) = Db::at_revision_2().await;
+    let mut schema: Schema = from_yaml(SCHEMA).unwrap();
+    schema.tables.get_mut("supp").unwrap().no_revision = true;
+    let e = PgExecutor::new(db.config.clone());
+    let o = options("m/uncounted");
+    outdated(e.open_scope(TENANT, "s", &o).await);
+    upgrade_revision(&mut c, "t", "s", &schema, &[])
+        .await
+        .unwrap();
+
+    let mut scope = open(&e, "s", &o).await;
+    let p = from_yaml("statements:\n  - insert: {into: supp, rows: [{address: a}]}\n  - update: {target: work, keys: [a], body: [{set: /items/9, value: gamma}]}\n").unwrap();
+    assert_eq!(scope.execute(&p).await.unwrap().status, Status::Committed);
+    scope.commit(json!(1)).await.unwrap();
+    assert_eq!(items(&mut c).await, json!(["alpha", "beta", "gamma"]));
+    let read = run(
+        &mut c,
+        "statements:\n  - select: {from: supp, where: {eq: [address, a]}, fields: [address], limit: 10}\n",
+    )
+    .await
+    .unwrap();
+    assert_eq!(read.results[0], json!([{"address": "a"}]));
+    let page = run(&mut c, "statements:\n  - page: {from: supp, fields: [address], order_by: [{field: address}], limit: 10}\n").await;
+    assert!(matches!(page, Err(Error::NoRevision(_))), "{page:?}");
     db.drop().await;
 }

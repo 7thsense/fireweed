@@ -7,7 +7,8 @@ use fireweed_dsl::{
 };
 use serde_json::{Value, json};
 
-use crate::lists::{add, item};
+use crate::cases::NO_COUNTER_SCHEMA;
+use crate::lists::{add, changed, item, run};
 use crate::{SCHEMA, TENANT, space};
 
 type Store = Arc<dyn Executor>;
@@ -73,6 +74,7 @@ fn suppress(address: &str) -> Program {
 pub async fn all(e: Store) {
     assert_ne!(e.scope_support(), ScopeSupport::None);
     programs_are_stored_together(&e).await;
+    a_scope_writes_a_table_without_a_counter(&e).await;
     a_scope_that_does_not_commit_stores_nothing(&e).await;
     the_same_number_gets_the_stored_answer(&e).await;
     the_same_number_waits_for_the_first_scope(&e).await;
@@ -160,6 +162,83 @@ async fn programs_are_stored_together(e: &Store) {
         before["revision"], after["revision"],
         "a reader of pages sees that the table has changed"
     );
+}
+
+async fn a_scope_writes_a_table_without_a_counter(e: &Store) {
+    let sp = space("scope-no-counter");
+    let schema: Schema = from_yaml(NO_COUNTER_SCHEMA).unwrap();
+    e.apply_schema(TENANT, &sp, &schema, None).await.unwrap();
+    let members = doc(
+        "statements:\n  - page: {from: members, where: {eq: [tenant, t]}, fields: [tenant, email], order_by: [{field: tenant}, {field: email}], limit: 10}\n",
+    );
+    let receipts_page = doc(
+        "statements:\n  - page: {from: receipts, fields: [id], order_by: [{field: id}], limit: 10}\n",
+    );
+    let receipts = doc(
+        "statements:\n  - select: {from: receipts, where: {in: [id, [r1, r2, r3]]}, fields: [id, state], order_by: [{field: id}], limit: 10}\n",
+    );
+    let read = async |p: &Program| e.execute(TENANT, &sp, p).await.unwrap().results[0].clone();
+    let revision = async || read(&members).await["revision"].as_i64().unwrap();
+    let before = revision().await;
+
+    let mut s = open(&**e, &sp, &options("m/1")).await;
+    run(
+        &mut *s,
+        json!({"insert": {"into": "receipts", "rows": [
+            {"id": "r1", "state": "new"}, {"id": "r2", "state": "new"}, {"id": "r3", "state": "new"},
+        ]}}),
+    )
+    .await;
+    run(
+        &mut *s,
+        json!({"insert": {"into": "members", "rows": [{"tenant": "t", "email": "a"}]}}),
+    )
+    .await;
+    s.commit(json!(1)).await.unwrap();
+    assert_eq!(
+        read(&members).await["rows"],
+        json!([{"tenant": "t", "email": "a"}])
+    );
+    let both = revision().await;
+    assert_eq!(
+        both,
+        before + 1,
+        "the change of the counted table is noticed"
+    );
+
+    let mut s = open(&**e, &sp, &options("m/2")).await;
+    let r = run(
+        &mut *s,
+        json!({"change": {"target": "receipts", "set": {"state": "sent"}, "items": [{"key": {"id": "r1"}}]}}),
+    )
+    .await;
+    assert_eq!(changed(&r), [true]);
+    run(
+        &mut *s,
+        json!({"update": {"target": "receipts", "where": {"eq": ["id", "r2"]}, "set": {"state": "held"}}}),
+    )
+    .await;
+    run(
+        &mut *s,
+        json!({"delete": {"target": "receipts", "where": {"eq": ["id", "r3"]}}}),
+    )
+    .await;
+    s.commit(json!(1)).await.unwrap();
+    assert_eq!(
+        read(&receipts).await,
+        json!([{"id": "r1", "state": "sent"}, {"id": "r2", "state": "held"}])
+    );
+    assert_eq!(
+        revision().await,
+        both,
+        "readers of the other table are not told of a change"
+    );
+    let refused = e.execute(TENANT, &sp, &receipts_page).await;
+    assert!(matches!(refused, Err(Error::NoRevision(_))), "{refused:?}");
+
+    let mut s = open(&**e, &sp, &options("m/3")).await;
+    let refused = s.execute(&receipts_page).await;
+    assert!(matches!(refused, Err(Error::NotInScope(_))), "{refused:?}");
 }
 
 async fn a_scope_that_does_not_commit_stores_nothing(e: &Store) {
@@ -356,8 +435,11 @@ pub enum Retirement {
 const FINISHED: [i64; 2] = [1, 1];
 
 pub async fn finished_run(e: &dyn Executor, tag: &str) -> String {
+    finished_run_with_schema(e, tag, from_yaml(crate::cases::RETIRE_SCHEMA).unwrap()).await
+}
+
+async fn finished_run_with_schema(e: &dyn Executor, tag: &str, schema: Schema) -> String {
     let sp = space(tag);
-    let schema: Schema = from_yaml(crate::cases::RETIRE_SCHEMA).unwrap();
     e.apply_schema(TENANT, &sp, &schema, None).await.unwrap();
     outside(
         e,
@@ -534,4 +616,24 @@ async fn a_scope_never_builds_on_rows_a_retirement_removed(e: &Store) {
         assert_eq!(there, read, "round {i}: the send of the scope is pending");
         finish_sends(&**e, &sp).await;
     }
+}
+
+pub async fn retirement_after_a_scope_writes_an_uncounted_table(e: Store) {
+    let mut schema: Schema = from_yaml(crate::cases::RETIRE_SCHEMA).unwrap();
+    schema.tables.get_mut("audience").unwrap().no_revision = true;
+    let sp = finished_run_with_schema(&*e, "scope-retire-uncounted", schema).await;
+    let mut s = open(&*e, &sp, &options("m/1")).await;
+    let insert =
+        doc("statements:\n  - insert: {into: audience, rows: [{campaign: a, email: y}]}\n");
+    assert_eq!(s.execute(&insert).await.unwrap().status, Status::Committed);
+    assert_eq!(counted(&s.execute(&count_run()).await.unwrap()), [1, 2]);
+    s.commit(json!(1)).await.unwrap();
+    assert_eq!(
+        retire_run(&*e, &sp).await.unwrap(),
+        Retired {
+            deleted: 3,
+            more: false
+        }
+    );
+    assert_eq!(run_rows(&*e, &sp).await, [0, 0]);
 }

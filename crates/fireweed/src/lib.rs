@@ -263,8 +263,11 @@ pub struct PostgresRevisionUpgrade {
     pub removed: u64,
 }
 
-/// Installs this build's PostgreSQL catalog where it is missing or older, then gives every existing space the per-object revision counters a `page` reads, and
-/// `runtime_roles` the access they need, once, as the schema owner the config connects as.
+/// Installs this build's catalog where missing or older, then gives one existing PostgreSQL space, named by `tenant` and `space`, the per-object revision
+/// counters a `page` reads, takes them from the tables `schema` declares `no_revision`, stores
+/// `schema` as the space's schema, and gives `runtime_roles` the access they need, once, as the
+/// schema owner the config connects as. `schema` may differ from the stored one only in a higher
+/// version and in tables that gain `no_revision`.
 /// Connects with the same `url`, `sslmode` and `tls` rules as [`open`], and closes the
 /// connection when done. Idempotent: a second call creates nothing. Run it before the new
 /// build takes traffic, with every writer of the old build drained.
@@ -273,6 +276,9 @@ pub struct PostgresRevisionUpgrade {
 #[cfg(feature = "postgres")]
 pub async fn upgrade_postgres_revision(
     config: &PostgresConfig,
+    tenant: &str,
+    space: &str,
+    schema: &fireweed_dsl::Schema,
     runtime_roles: &[&str],
 ) -> Result<PostgresRevisionUpgrade, Error> {
     let mut cfg: tokio_postgres::Config = config.url.parse().map_err(err)?;
@@ -288,9 +294,10 @@ pub async fn upgrade_postgres_revision(
             client
         }
     };
-    let done = fireweed_postgres::upgrade_revision(&mut client, runtime_roles)
-        .await
-        .map_err(err)?;
+    let done =
+        fireweed_postgres::upgrade_revision(&mut client, tenant, space, schema, runtime_roles)
+            .await
+            .map_err(err)?;
     Ok(PostgresRevisionUpgrade {
         spaces: done.spaces,
         created: done.created,

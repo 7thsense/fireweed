@@ -318,8 +318,9 @@ pub fn revision_table(schema: &str) -> String {
 pub fn revision_rows(schema: &str, s: &Schema) -> Option<String> {
     let names: Vec<String> = s
         .tables
-        .keys()
-        .map(|n| format!("('{}', 0)", n.replace('\'', "''")))
+        .iter()
+        .filter(|(_, t)| !t.no_revision)
+        .map(|(n, _)| format!("('{}', 0)", n.replace('\'', "''")))
         .collect();
     (!names.is_empty()).then(|| {
         format!(

@@ -489,6 +489,7 @@ fn schema_from_record_decls_inner(
                 key,
                 sequenced,
                 expire_after_write,
+                no_revision: false,
                 fields,
             },
         );
@@ -506,6 +507,7 @@ fn schema_from_record_decls_inner(
                 key: vec!["message_id".to_owned()],
                 sequenced: false,
                 expire_after_write: None,
+                no_revision: false,
                 fields: BTreeMap::from([
                     ("message_id".to_owned(), field(FieldType::Text, true)),
                     ("causation_id".to_owned(), field(FieldType::Text, false)),

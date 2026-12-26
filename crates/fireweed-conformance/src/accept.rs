@@ -92,7 +92,7 @@ fn seed<C: Conn>(c: &mut C, sp: &str) {
 pub fn migration<E: Harness>(
     e: &E,
     pre_counter: impl FnOnce(&mut E::Conn, &str),
-    migrate: impl FnOnce(&mut E::Conn) -> Result<(), String>,
+    migrate: impl FnOnce(&mut E::Conn, &str, &Schema) -> Result<(), String>,
 ) {
     let mut c = e.connect();
     let sp = space("accept-migrate");
@@ -113,7 +113,7 @@ pub fn migration<E: Harness>(
         .is_err()
     ));
     let t = Instant::now();
-    let r = migrate(&mut c);
+    let r = migrate(&mut c, &sp, &s);
     say(format!(
         "MIGRATE upgrade secs={:.3} ok={}",
         t.elapsed().as_secs_f64(),

@@ -56,6 +56,8 @@ reads:
 ```
 
 Durations are milliseconds. A read's `select` is an API-008 select document.
+A table declared `no_revision` (API-008 §Tables) carries `noRevision: true` on
+this payload. The member is absent when the table has a revision counter.
 
 Each queue and table is a core Record with the same id as the object. Its
 members are, in order, its system columns and then its declared fields.

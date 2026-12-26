@@ -181,6 +181,9 @@ pub struct TableDecl {
     pub sequenced: bool,
     #[serde(default)]
     pub expire_after_write: Option<Duration>,
+    /// No revision counter: writes never touch one and a `page` over the table is refused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_revision: bool,
     #[serde(default)]
     pub fields: BTreeMap<String, FieldDecl>,
 }
