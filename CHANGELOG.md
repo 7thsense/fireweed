@@ -34,7 +34,7 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 - `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`: added `Executor::list_spaces` (API-008 §List spaces), which names every space of the store once. Breaking for code that implements `Executor`.
 
-- `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`: a `page` whose only condition is a range on the indexed field that leads its order is served, on a keyed table in the order of the field and then the key (API-008 §Seek paging, Range pages). PostgreSQL spaces need no upgrade. Turso adds an index to an existing space when it opens it.
+- `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`: a `page` whose only condition is a range on the indexed column that leads its order (an `index: true` field, or the row `id`) is served in the order of that column and then the row `id`, using the indexes the space already has (API-008 §Seek paging, Range pages). There is no new index and no upgrade.
 
 - `fireweed-dsl`: added `Error::code()`, which returns the stable code API-008 lists for each error, such as `space_limit_reached`.
 

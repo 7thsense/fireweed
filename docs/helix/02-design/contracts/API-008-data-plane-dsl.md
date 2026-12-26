@@ -300,8 +300,9 @@ Exceptions and rules:
 - Selections by `ids` or `keys` need no `where`.
 - A `page` with no `where` needs no access term: it reads one index range.
   A `page` whose only condition is a range (`gt`, `ge`, `lt`, `le`) on the
-  indexed field that leads its `order_by` needs none either (§`page`, Range
-  pages). No other statement takes a range alone.
+  indexed column that leads its `order_by`, a declared field or the row `id`,
+  needs none either (§`page`, Range pages). No other statement takes a range
+  alone.
 - A `claim` with no `where`, or a `where` composed solely of `not exists`
   exclusions, uses the claim index directly and needs no separate access
   term.
@@ -704,33 +705,37 @@ offset; a `page` with an `offset` is refused by the parser.
   equalities that fix the index prefix are residual filters on that
   range, so rows they exclude are read and skipped.
 - **Range pages.** A `page` whose `where` is only range bounds on one
-  `index: true` field, the field that leads `order_by`, is an ordinary page:
-  `where: {and: [{ge: [tier, 2]}, {lt: [tier, 5]}]}` with `order_by: [tier]`
-  or `order_by: [tier, id]`. The rows come in the order of that field and then
-  the row `id`, as every other page does. The `(field, id)` index serves the
-  bounds, the order and the continuation. `order_by` names the range field
-  alone, or the field and `id`. Key fields after a field that is not part of
-  the key are `unservable_order`, as for any order that no index serves:
-  `order_by: [tier, email]` on a table whose key is `email` is refused. A
-  range on the first field of the key, with the key as the order, is served
-  by the key's own index. A range excludes rows with a null field, so the
-  page has no null segment and `after` takes no null. A page inside a scope
-  is refused, as every page is.
+  indexed column, the column that leads `order_by`, is an ordinary page.
+  The column is an `index: true` field (`where: {and: [{ge: [tier, 2]}, {lt: [tier, 5]}]}`
+  with `order_by: [tier]` or `order_by: [tier, id]`) or the row `id`
+  (`where: {ge: [id, 2]}` with `order_by: [id]`). The rows come in the order
+  of that column and then the row `id`, as every other page does. The
+  `(field, id)` index serves a field's bounds, the order and the continuation;
+  the row `id` serves a range on `id`. `order_by` names the range field alone,
+  or the field and `id`, or `id` alone when the range is on `id`. Key fields
+  after a field that is not part of the key are `unservable_order`, as for any
+  order that no index serves: `order_by: [tier, email]` on a table whose key
+  is `email` is refused. A range on the first field of the key, with the key
+  as the order, is served by the key's own index. A range excludes rows with
+  a null field, so the page has no null segment and `after` takes no null. A
+  page inside a scope is refused, as every page is.
 
   A range on another column than the one that leads the order, a range mixed
-  with other conditions, an empty `and`, a filter on a column without an
-  index, and an order no index serves are refused, `invalid` or
-  `unservable_order` as for any page. A range alone stays `invalid` on a
-  `select`, `update`, `delete`, `assert` or `claim`.
+  with other conditions when the page has no access term, an empty `and`, a
+  filter on a column without an index, and an order no index serves are
+  refused, `invalid` or `unservable_order` as for any page. A range mixed with
+  a valid access term is an ordinary page: the access term chooses the index
+  and the range narrows it. A range alone stays `invalid` on a `select`,
+  `update`, `delete`, `assert` or `claim`.
 
   **What a range page reads.** The statement every page gets: a keyset
   predicate and an `ORDER BY` that are the index's own columns and direction,
   with a `LIMIT`. The range bounds sit on the leading column of the
-  `(field, id)` index, or of the key's index when the order is the key. No
-  second index, no sort, and no planner setting. The cost depends neither on
-  the rows outside the range nor on how many rows share a value. There is no
-  upgrade step, and a long row is not refused: no index holds a field and a
-  key together.
+  `(field, id)` index, of the key's index when the order is the key, or on
+  `id` when the order is the row `id`. No second index, no sort, and no
+  planner setting. The cost depends neither on the rows outside the range nor
+  on how many rows share a value. There is no upgrade step, and a long row is
+  not refused: no index holds a field and a key together.
 - **Indexes the order check does not offer.** A seek is served by `id`, a
   table's unique key, and the `(field, id)` index of each `index: true`
   field that is not a text set (a table's first key field has no such index;
