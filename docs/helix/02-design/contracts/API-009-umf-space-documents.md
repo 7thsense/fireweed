@@ -82,6 +82,9 @@ The other members of each Field:
   semantics (`add_only`, `non_decreasing`, `on_conflict: merge`,
   `override_merge`, `merge_violation`) are also standardized in UMF's
   `umf.actions.merge/1` profile (`CONTRACT-917`, API-010, ADR-028).
+- **Retire types.** The module's `fireweed.space` payload carries API-008's
+  `retire` declaration unchanged, as `retire: {<name>: {field, objects}}`. The
+  member is absent when the schema declares none.
 - **Keys.** A Record's primary Key is `id` (mapping to the SQL identity column
   `id`). When a keyed table declares a user field named `id`, the internal
   identity Field element is named `<object>.fw_id` (still mapping to SQL column

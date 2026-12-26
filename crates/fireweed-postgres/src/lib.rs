@@ -14,8 +14,8 @@ use fireweed_dsl::check;
 use fireweed_dsl::exec::{TxPages, pending_revision, plan_pages};
 use fireweed_dsl::time::{self, Clock};
 use fireweed_dsl::{
-    Applied, Durability, Error, MaxAttempts, Program, QueueAddress, Response, Result, Schema,
-    SpaceAddress, Swept,
+    Applied, Durability, Error, MaxAttempts, Program, QueueAddress, Response, Result, Retired,
+    Schema, SpaceAddress, Swept,
 };
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Client, Row, Transaction};
@@ -32,6 +32,8 @@ pub const MAX_SPACES: u32 = 512;
 const RETRIES: usize = 5;
 
 const SCHEMA_LOCK_TIMEOUT_MS: u64 = 4_000;
+
+const RETIRE_LOCK_TIMEOUT_MS: u64 = 500;
 
 fn db(e: tokio_postgres::Error) -> Error {
     db_with_scope(
@@ -69,11 +71,36 @@ fn reads_a_page(p: &Program) -> bool {
 }
 
 async fn begin(c: &mut Client, page: bool) -> Result<tokio_postgres::Transaction<'_>> {
-    let mut b = c.build_transaction();
-    if page {
-        b = b.isolation_level(tokio_postgres::IsolationLevel::RepeatableRead);
-    }
+    let level = if page {
+        tokio_postgres::IsolationLevel::RepeatableRead
+    } else {
+        tokio_postgres::IsolationLevel::ReadCommitted
+    };
+    let b = c.build_transaction().isolation_level(level);
     b.start().await.map_err(db)
+}
+
+async fn begin_programs<'c>(
+    c: &'c mut Client,
+    (tenant, space): (&str, &str),
+    mut settings: String,
+    paged: bool,
+    writing: bool,
+) -> std::result::Result<(Transaction<'c>, String), Attempt> {
+    if !(paged && writing) {
+        if writing {
+            settings.push_str(&share_with_retire(tenant, space));
+        }
+        return Ok((begin(c, paged).await?, settings));
+    }
+    let (id, _) = load(c, tenant, space).await?.ok_or(Error::SpaceNotFound)?;
+    let tx = begin(c, paged).await?;
+    settings.push_str(&format!(
+        " LOCK TABLE \"{}\".fw_revision IN ROW SHARE MODE;",
+        ddl::schema_name(id)
+    ));
+    tx.batch_execute(&settings).await?;
+    Ok((tx, String::new()))
 }
 
 pub(crate) async fn rows(
@@ -279,6 +306,9 @@ pub async fn apply_schema_limited(
                 });
             }
             check::change(&old, schema)?;
+            tx.batch_execute(&share_with_retire(tenant, space))
+                .await
+                .map_err(db)?;
             tx.batch_execute(&ddl::change(&ddl::schema_name(id), &old, schema))
                 .await
                 .map_err(db)?;
@@ -464,7 +494,14 @@ async fn execute_inner(
     };
     for _attempt in 0..RETRIES {
         let settings = setup(sync, clock)?;
-        let tx = begin(c, reads_a_page(p)).await?;
+        let begun = begin_programs(c, (tenant, space), settings, reads_a_page(p), writes(p)).await;
+        let (tx, settings) = match begun {
+            Ok(x) => x,
+            Err(a) => {
+                settle_attempt(a, "execute", _attempt + 2)?;
+                continue;
+            }
+        };
         match program(
             &tx,
             (tenant, space),
@@ -598,7 +635,15 @@ async fn execute_batch_inner(
         };
         let settings = setup(sync, clock)?;
         let paged = pending.iter().any(|&i| reads_a_page(&programs[i]));
-        let tx = begin(c, paged).await?;
+        let writing = pending.iter().any(|&i| writes(&programs[i]));
+        let begun = begin_programs(c, (tenant, space), settings, paged, writing).await;
+        let (tx, settings) = match begun {
+            Ok(x) => x,
+            Err(a) => {
+                settle_attempt(a, "execute_batch", _attempt + 2)?;
+                continue;
+            }
+        };
         let sp = match load_in_tx(&tx, tenant, space, &settings).await {
             Ok(Some(sp)) => sp,
             Ok(None) => return Err(Error::SpaceNotFound),
@@ -701,7 +746,7 @@ const FORCE_SYNC_ON: &str = concat!(
 );
 
 fn achieved_durability(p: &Program) -> Option<Durability> {
-    if p.request_id.is_none() && !p.statements.iter().any(fireweed_dsl::Statement::writes) {
+    if p.request_id.is_none() && !writes(p) {
         return match p.durability {
             Some(Durability::Durable) => Some(Durability::Durable),
             _ => None,
@@ -730,6 +775,24 @@ fn setup(sync: SyncCommit, clock: Option<&Clock>) -> Result<String> {
         SyncCommit::ForceOn | SyncCommit::Leave => {}
     }
     clock_setting(s, clock)
+}
+
+fn writes(p: &Program) -> bool {
+    p.statements.iter().any(fireweed_dsl::Statement::writes)
+}
+
+fn share_with_retire(tenant: &str, space: &str) -> String {
+    format!(
+        " SELECT pg_catalog.pg_advisory_xact_lock_shared({});",
+        retire_lock_key(tenant, space)
+    )
+}
+
+fn retire_lock_key(tenant: &str, space: &str) -> i64 {
+    let bytes = ["fireweed retire", tenant, space].join("\0");
+    bytes.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    }) as i64
 }
 
 fn clock_setting(mut settings: String, clock: Option<&Clock>) -> Result<String> {
@@ -1058,6 +1121,88 @@ async fn sweep_with_clock(
     #[cfg(feature = "telemetry")]
     telemetry::sweep(&out);
     Ok(out)
+}
+
+/// Removes a finished run's or campaign's rows by its declared type, at most `batch`
+/// rows per object, in one durable transaction (API-008 §Retiring finished data).
+pub async fn retire(
+    c: &mut Client,
+    tenant: &str,
+    space: &str,
+    kind: &str,
+    value: &serde_json::Value,
+    batch: u32,
+) -> Result<Retired> {
+    retire_with_clock(c, tenant, space, kind, value, batch, None).await
+}
+
+async fn retire_with_clock(
+    c: &mut Client,
+    tenant: &str,
+    space: &str,
+    kind: &str,
+    value: &serde_json::Value,
+    batch: u32,
+    clock: Option<&Clock>,
+) -> Result<Retired> {
+    check::space_ids(tenant, space)?;
+    for _ in 0..RETRIES {
+        let mut settings = setup(SyncCommit::ForceOn, clock)?;
+        settings.push_str(&format!(
+            " SET LOCAL lock_timeout = '{RETIRE_LOCK_TIMEOUT_MS}ms';"
+        ));
+        let tx = begin(c, false).await?;
+        let progress = match retire_in(&tx, (tenant, space), &settings, kind, value, batch).await {
+            Ok(p) => p,
+            Err(Attempt::Retry { .. } | Attempt::LockWait(_)) => continue,
+            Err(Attempt::Failed(e)) => return Err(e),
+        };
+        match tx.commit().await {
+            Ok(()) => return Ok(progress.retired),
+            Err(e) if retryable(&e) || lock_timeout(&e) => continue,
+            Err(e) => return Err(db(e)),
+        }
+    }
+    Err(Error::Contention)
+}
+
+async fn retire_in(
+    tx: &Transaction<'_>,
+    (tenant, space): (&str, &str),
+    settings: &str,
+    kind: &str,
+    value: &serde_json::Value,
+    batch: u32,
+) -> std::result::Result<fireweed_dsl::retire::Progress, Attempt> {
+    let sp = load_in_tx(tx, tenant, space, settings)
+        .await?
+        .ok_or(Error::SpaceNotFound)?;
+    let mut progress = fireweed_dsl::retire::Progress::default();
+    let (checks, deletes): (Vec<_>, Vec<_>) =
+        fireweed_dsl::retire::plan(&sp.schema, kind, value, batch)?
+            .into_iter()
+            .partition(|st| matches!(st, check::RStatement::Select(_)));
+    run::refuse_unfinished(tx.client(), &sp, &checks).await?;
+    for st in &deletes {
+        progress.record(st, run::statement(tx.client(), &sp, st).await?)?;
+    }
+    if progress.retired.deleted == 0 {
+        return Ok(progress);
+    }
+    run::hold_off_writers(tx.client(), &sp, retire_lock_key(tenant, space)).await?;
+    let now = load_in_tx(tx, tenant, space, "")
+        .await?
+        .ok_or(Error::SpaceNotFound)?;
+    if now.schema.retire.get(kind) != sp.schema.retire.get(kind) {
+        return Err(Attempt::Retry {
+            #[cfg(feature = "telemetry")]
+            detail: None,
+        });
+    }
+    run::refuse_unfinished(tx.client(), &sp, &checks).await?;
+    run::bump_revision(tx.client(), &sp.schema_name, &progress.written).await?;
+    tx.batch_execute(FORCE_SYNC_ON).await?;
+    Ok(progress)
 }
 
 const NEXT_DUE_CHUNK: usize = 100;

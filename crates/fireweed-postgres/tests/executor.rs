@@ -1,5 +1,8 @@
 use fireweed_conformance::{Conn, Harness, SCHEMA, runtime, space, suite};
-use fireweed_dsl::{Applied, BoxFuture, Program, Response, Result, Schema, Status, from_yaml};
+use fireweed_dsl::{
+    Applied, BoxFuture, Program, Response, Result, Retired, Schema, Status, from_yaml,
+};
+use serde_json::json;
 use tokio::sync::Mutex;
 use tokio_postgres::{Client, NoTls};
 
@@ -102,6 +105,19 @@ impl fireweed_dsl::Executor for OneConn {
         Box::pin(async move {
             let mut c = self.0.lock().await;
             fireweed_postgres::sweep(&mut c, tenant, space, batch).await
+        })
+    }
+    fn retire<'a>(
+        &'a self,
+        tenant: &'a str,
+        space: &'a str,
+        kind: &'a str,
+        value: &'a serde_json::Value,
+        batch: u32,
+    ) -> BoxFuture<'a, Result<fireweed_dsl::Retired>> {
+        Box::pin(async move {
+            let mut c = self.0.lock().await;
+            fireweed_postgres::retire(&mut c, tenant, space, kind, value, batch).await
         })
     }
     fn next_due<'a>(
@@ -249,6 +265,15 @@ suite!(
     #[ignore = "requires FIREWEED_PG_TEST_URL"]
     Some(Pg::require())
 );
+
+#[test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+fn retire_keeps_its_promise_where_the_default_isolation_is_repeatable_read() {
+    let mut pg = Pg::require();
+    pg.session = vec!["SET default_transaction_isolation = 'repeatable read'".into()];
+    fireweed_conformance::cases::retire_never_takes_the_audience_of_work_still_open(&pg);
+    fireweed_conformance::cases::retire_never_takes_the_audience_a_new_item_was_based_on(&pg);
+}
 
 #[test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
@@ -3357,4 +3382,108 @@ async fn a_range_page_takes_no_longer_when_the_table_holds_more_outside_the_rang
     );
     drop(c);
     drop_own_db(&pg.url, &name).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn retire_succeeds_when_a_blocked_deferred_delete_is_released_during_its_attempts() {
+    let pg = Pg::require();
+    let (db_name, cfg) = own_db(&pg.url, "retire_commit_lock").await;
+    let mut setup = client_of(&cfg).await;
+    let sp = space("retire-commit-lock");
+    let s: Schema = from_yaml(
+        "version: 1\nqueues:\n  sends:\n    fields:\n      campaign: {type: text, index: true}\ntables:\n  audience:\n    key: [campaign, email]\n    fields:\n      campaign: {type: text}\n      email: {type: text}\nretire:\n  campaign: {field: campaign, objects: [sends, audience]}\n",
+    )
+    .unwrap();
+    fireweed_postgres::apply_schema(&mut setup, "t", &sp, &s, None)
+        .await
+        .unwrap();
+    let schema = schema_of(&setup, &sp).await;
+    let at: String = setup
+        .query_one("SELECT to_json(now()) #>> '{}'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    run_doc(
+        &mut setup,
+        &sp,
+        format!(
+            "request_id: seed\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: sends, rows: [{{key: a0, campaign: a}}]}}\n  - insert: {{into: audience, rows: [{{campaign: a, email: x}}]}}\n"
+        ),
+    )
+    .await;
+    let claimed = run_doc(
+        &mut setup,
+        &sp,
+        "statements:\n  - claim: {from: sends, where: {eq: [campaign, a]}, limit: 1, lease: 30s, worker: w}\n"
+            .to_string(),
+    )
+    .await;
+    let item = &claimed.results[0].as_array().unwrap()[0];
+    let (id, token) = (
+        item["id"].as_i64().unwrap(),
+        item["token"].as_str().unwrap(),
+    );
+    run_doc(
+        &mut setup,
+        &sp,
+        format!(
+            "request_id: done\nissued_at: \"{at}\"\nstatements:\n  - settle: {{queue: sends, outcome: complete, items: [{{id: {id}, token: \"{token}\"}}]}}\n"
+        ),
+    )
+    .await;
+    setup
+        .batch_execute(&format!(
+            "CREATE FUNCTION {schema}.hold_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN PERFORM pg_advisory_xact_lock(4242002); RETURN NULL; END $$;
+             CREATE CONSTRAINT TRIGGER hold_delete AFTER DELETE ON {schema}.q_sends
+               DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION {schema}.hold_delete();"
+        ))
+        .await
+        .unwrap();
+
+    let mut gate = client_of(&cfg).await;
+    let gate_tx = gate.transaction().await.unwrap();
+    gate_tx
+        .batch_execute("SELECT pg_advisory_xact_lock(4242002)")
+        .await
+        .unwrap();
+
+    let mut retire_c = client_of(&cfg).await;
+    let rsp = sp.clone();
+    let retirement = tokio::spawn(async move {
+        fireweed_postgres::retire(&mut retire_c, "t", &rsp, "campaign", &json!("a"), 100).await
+    });
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_millis(800) {
+        assert!(
+            !retirement.is_finished(),
+            "retire returned while the deferred delete was still blocked: {:?}",
+            retirement.await.unwrap()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    gate_tx.rollback().await.unwrap();
+    let retired = retirement.await.unwrap().unwrap();
+    assert_eq!(
+        retired,
+        Retired {
+            deleted: 2,
+            more: false
+        }
+    );
+    let left = run_doc(
+        &mut setup,
+        &sp,
+        "statements:\n  - select: {from: sends, where: {eq: [campaign, a]}, aggregate: {n: count}, limit: 1}\n  - select: {from: audience, where: {eq: [campaign, a]}, aggregate: {n: count}, limit: 1}\n"
+            .to_string(),
+    )
+    .await;
+    assert_eq!(left.results[0][0]["n"], 0);
+    assert_eq!(left.results[1][0]["n"], 0);
+
+    drop(setup);
+    drop(gate);
+    drop_own_db(&pg.url, &db_name).await;
 }
