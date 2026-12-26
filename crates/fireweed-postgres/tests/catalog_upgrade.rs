@@ -504,12 +504,41 @@ async fn the_upgrade_call_refuses_an_unknown_space_and_keeps_a_newer_catalog() {
     ))
     .await
     .unwrap();
-    let schema: Schema = from_yaml(SCHEMA).unwrap();
     apply_schema(&mut c, "t", "s", &schema, None).await.unwrap();
-    let newer = upgrade_revision(&mut c, "t", "s", &from_yaml(SCHEMA).unwrap(), &[])
+    let newer = upgrade_revision(&mut c, "t", "s", &schema, &[])
         .await
         .unwrap();
     assert_eq!(newer.catalog_revision, 1000);
     assert_eq!(run(&mut c, READ).await.unwrap().status, Status::Committed);
+    db.drop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn an_older_catalog_and_a_table_without_a_counter_upgrade_together() {
+    let (db, mut c) = Db::at_revision_2().await;
+    let mut schema: Schema = from_yaml(SCHEMA).unwrap();
+    schema.tables.get_mut("supp").unwrap().no_revision = true;
+    let e = PgExecutor::new(db.config.clone());
+    let o = options("m/uncounted");
+    outdated(e.open_scope(TENANT, "s", &o).await);
+    upgrade_revision(&mut c, "t", "s", &schema, &[])
+        .await
+        .unwrap();
+
+    let mut scope = open(&e, "s", &o).await;
+    let p = from_yaml("statements:\n  - insert: {into: supp, rows: [{address: a}]}\n  - update: {target: work, keys: [a], body: [{set: /items/9, value: gamma}]}\n").unwrap();
+    assert_eq!(scope.execute(&p).await.unwrap().status, Status::Committed);
+    scope.commit(json!(1)).await.unwrap();
+    assert_eq!(items(&mut c).await, json!(["alpha", "beta", "gamma"]));
+    let read = run(
+        &mut c,
+        "statements:\n  - select: {from: supp, fields: [address], limit: 10}\n",
+    )
+    .await
+    .unwrap();
+    assert_eq!(read.results[0], json!([{"address": "a"}]));
+    let page = run(&mut c, "statements:\n  - page: {from: supp, fields: [address], order_by: [{field: address}], limit: 10}\n").await;
+    assert!(matches!(page, Err(Error::NoRevision(_))), "{page:?}");
     db.drop().await;
 }

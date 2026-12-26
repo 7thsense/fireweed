@@ -850,12 +850,12 @@ offset; a `page` with an `offset` is refused by the parser.
   every writer of the old build; (2) call
   `fireweed_postgres::upgrade_revision(client, tenant, space, schema, runtime_roles)`
   (`fireweed::upgrade_postgres_revision` takes the configuration instead of
-  the client) as the role that owns the fireweed catalog and space schemas, once for each space,
-  with the schema the space is to have; (3) start the new build.
+  the client) as the role that owns the `fireweed` catalog and space schemas, once for each
+  space, with the schema the space is to have; (3) start the new build.
   The call first installs the catalog (the `fireweed` schema: `fireweed.spaces`
   and the functions every program calls) where it is missing or older than the
-  build's, then restores the counters, all in one transaction. An unknown space rolls back the upgrade with `space_not_found`. It leaves a newer
-  catalog as it is, and so does `apply_schema`, which installs a missing or
+  build's, then restores the counters, all in one transaction. An unknown
+  space rolls back the upgrade with `space_not_found`. It leaves a newer catalog as it is, and so does `apply_schema`, which installs a missing or
   older catalog under the same rights. The result's `catalog_revision` is the
   revision now installed. A role without `CREATE` on the database or
   ownership of the catalog gets `Error::PermissionDenied`, which names the

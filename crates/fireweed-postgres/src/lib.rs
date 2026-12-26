@@ -375,12 +375,13 @@ pub struct RevisionUpgrade {
     pub removed: u64,
 }
 
-/// Installs this build's catalog where missing or older, then gives one existing space the per-object revision counters a `page` reads, makes its tables
-/// declared without a revision counter lose theirs, stores `schema` as the space's schema, and gives
-/// the runtime roles the access they need.
+/// Installs this build's catalog where missing or older, then gives one existing space the
+/// per-object revision counters a `page` reads, makes its tables declared without a revision counter
+/// lose theirs, stores `schema` as the space's schema, and gives the runtime roles access to the
+/// counters and catalog functions in one transaction.
 /// `schema` may differ from the stored one only in a higher version and in tables that gain `no_revision`.
 /// Fails with [`Error::PermissionDenied`] if the role may not replace the catalog.
-/// Idempotent: run it once before the new build takes traffic.
+/// Idempotent: run it for each space as the catalog and space owner before the new build takes traffic.
 pub async fn upgrade_revision(
     c: &mut Client,
     tenant: &str,
