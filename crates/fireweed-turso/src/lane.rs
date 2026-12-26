@@ -1,6 +1,5 @@
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,7 +28,6 @@ pub(crate) struct Pending<T> {
 
 pub(crate) struct Turn {
     deadline: Instant,
-    decided: Arc<AtomicBool>,
     ready: SyncSender<()>,
 }
 
@@ -39,9 +37,7 @@ impl Turn {
     }
 
     pub(crate) fn claim(self) -> bool {
-        !self.remaining().is_zero()
-            && !self.decided.swap(true, Ordering::AcqRel)
-            && self.ready.send(()).is_ok()
+        !self.remaining().is_zero() && self.ready.send(()).is_ok()
     }
 }
 
@@ -69,18 +65,12 @@ impl Lane {
         expired: Error,
         f: impl FnOnce(&mut Reply<DslResult<T>>, Turn) + Send + 'static,
     ) -> DslResult<Pending<DslResult<T>>> {
-        let (ready, admitted) = sync_channel(1);
-        let decided = Arc::new(AtomicBool::new(false));
+        let (ready, admitted) = sync_channel(0);
         let deadline = Instant::now() + limit;
-        let turn = Turn {
-            deadline,
-            decided: decided.clone(),
-            ready,
-        };
+        let turn = Turn { deadline, ready };
         let pending = self.start(move |reply| f(reply, turn));
         if admitted.recv_timeout(deadline.saturating_duration_since(Instant::now()))
             == Err(RecvTimeoutError::Timeout)
-            && !decided.swap(true, Ordering::AcqRel)
         {
             return Err(expired);
         }
