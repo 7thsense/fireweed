@@ -21,6 +21,7 @@ pub enum Error {
     /// The document doesn't parse, or the program doesn't check against the schema.
     Invalid(String),
     UnservableOrder(String),
+    NoRevision(String),
     SpaceNotFound,
     SpaceLimitReached {
         limit: u32,
@@ -44,6 +45,11 @@ pub enum Error {
     RetryLater {
         after_ms: u64,
     },
+    CatalogOutdated {
+        installed: i64,
+        needed: i64,
+    },
+    PermissionDenied(String),
     Unavailable(String),
     Busy,
     NotInScope(String),
@@ -55,6 +61,7 @@ impl std::fmt::Display for Error {
         match self {
             Error::Invalid(m) => write!(f, "invalid: {m}"),
             Error::UnservableOrder(m) => write!(f, "unservable order: {m}"),
+            Error::NoRevision(m) => write!(f, "no revision: {m}"),
             Error::SpaceNotFound => write!(f, "space not found"),
             Error::SpaceLimitReached { limit } => {
                 write!(
@@ -74,6 +81,13 @@ impl std::fmt::Display for Error {
             Error::Contention => write!(f, "contention"),
             Error::NotOwner => write!(f, "not owner: this process does not hold the space"),
             Error::RetryLater { after_ms } => write!(f, "retry later: after {after_ms} ms"),
+            Error::CatalogOutdated { installed, needed } => write!(
+                f,
+                "catalog outdated: the database has catalog revision {installed} and this build \
+                 needs {needed}; run upgrade_revision (fireweed::upgrade_postgres_revision) as \
+                 the role that owns the fireweed schema"
+            ),
+            Error::PermissionDenied(m) => write!(f, "permission denied: {m}"),
             Error::Unavailable(m) => write!(f, "unavailable: {m}"),
             Error::Busy => write!(
                 f,
@@ -93,6 +107,7 @@ impl Error {
         match self {
             Error::Invalid(_) => "invalid",
             Error::UnservableOrder(_) => "unservable_order",
+            Error::NoRevision(_) => "no_revision",
             Error::SpaceNotFound => "space_not_found",
             Error::SpaceLimitReached { .. } => "space_limit_reached",
             Error::SchemaConflict { .. } => "schema_conflict",
@@ -103,6 +118,8 @@ impl Error {
             Error::Contention => "contention",
             Error::NotOwner => "not_owner",
             Error::RetryLater { .. } => "retry_later",
+            Error::CatalogOutdated { .. } => "catalog_outdated",
+            Error::PermissionDenied(_) => "permission_denied",
             Error::Unavailable(_) => "unavailable",
             Error::Busy => "busy",
             Error::NotInScope(_) => "not_in_scope",
@@ -155,6 +172,7 @@ mod tests {
         for (e, code) in [
             (Error::Invalid("x".into()), "invalid"),
             (Error::UnservableOrder("x".into()), "unservable_order"),
+            (Error::NoRevision("x".into()), "no_revision"),
             (Error::SpaceNotFound, "space_not_found"),
             (
                 Error::SpaceLimitReached { limit: 512 },
@@ -166,6 +184,14 @@ mod tests {
             (Error::Contention, "contention"),
             (Error::NotOwner, "not_owner"),
             (Error::RetryLater { after_ms: 50 }, "retry_later"),
+            (
+                Error::CatalogOutdated {
+                    installed: 2,
+                    needed: 4,
+                },
+                "catalog_outdated",
+            ),
+            (Error::PermissionDenied("x".into()), "permission_denied"),
             (Error::Unavailable("x".into()), "unavailable"),
         ] {
             assert_eq!(e.code(), code);

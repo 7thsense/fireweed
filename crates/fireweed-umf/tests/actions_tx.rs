@@ -1062,6 +1062,7 @@ fn fireweed_actions_extension_composes_with_portable_umf() {
                     key: vec!["id".to_owned()],
                     sequenced: false,
                     expire_after_write: None,
+                    no_revision: false,
                     fields: BTreeMap::from([
                         ("id".to_owned(), field(FieldType::Text, true)),
                         ("status".to_owned(), field(FieldType::Text, false)),
@@ -1074,6 +1075,7 @@ fn fireweed_actions_extension_composes_with_portable_umf() {
                     key: vec!["message_id".to_owned()],
                     sequenced: false,
                     expire_after_write: None,
+                    no_revision: false,
                     fields: BTreeMap::from([
                         ("message_id".to_owned(), field(FieldType::Text, true)),
                         ("causation_id".to_owned(), field(FieldType::Text, false)),

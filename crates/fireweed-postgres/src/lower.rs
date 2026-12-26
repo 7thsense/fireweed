@@ -118,9 +118,9 @@ impl Obj {
 fn body_timestamp(alias: &str, path: &str) -> String {
     format!(
         r#"(WITH parts AS (
-             SELECT regexp_match(({alias}.body #>> {path}) COLLATE "C",
+             SELECT regexp_match((fireweed.json_get({alias}.body, {path}) #>> '{{}}') COLLATE "C",
                '^([0-9]{{4}})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])[Tt ]([01][0-9]|2[0-3]):([0-5][0-9]):([0-5][0-9]|60)(?:[.]([0-9]+))?(?:[Zz]|([+-])([01][0-9]|2[0-3]):([0-5][0-9]))$') AS p
-             WHERE jsonb_typeof({alias}.body #> {path}) = 'string'
+             WHERE jsonb_typeof(fireweed.json_get({alias}.body, {path})) = 'string'
          ), calendar AS (
              SELECT p, make_date(coalesce(nullif(p[1]::int, 0), -1), p[2]::int, 1)
                        + (p[3]::int - 1) AS day
@@ -199,13 +199,23 @@ impl Obj {
             Operand::Path(p, t) => {
                 let path = q.path(p);
                 match t {
-                    FieldType::Json => format!("({}.body #> {path})", self.alias),
+                    FieldType::Json => format!("fireweed.json_get({}.body, {path})", self.alias),
                     FieldType::TextSet => {
-                        format!("fireweed.text_set({}.body #> {path})", self.alias)
+                        format!(
+                            "fireweed.text_set(fireweed.json_get({}.body, {path}))",
+                            self.alias
+                        )
                     }
-                    FieldType::Text => format!("({}.body #>> {path})", self.alias),
+                    FieldType::Text => format!(
+                        "(fireweed.json_get({}.body, {path}) #>> '{{}}')",
+                        self.alias
+                    ),
                     FieldType::Timestamp => body_timestamp(&self.alias, &path),
-                    other => format!("(({}.body #>> {path})::{})", self.alias, cast(*other)),
+                    other => format!(
+                        "((fireweed.json_get({}.body, {path}) #>> '{{}}')::{})",
+                        self.alias,
+                        cast(*other)
+                    ),
                 }
             }
             Operand::ItemParam(name, t) => {
@@ -321,7 +331,9 @@ impl Obj {
         set: &[(Column, Expr)],
     ) -> String {
         match v {
-            Operand::Path(p, _) if is_body(col) => format!("({cur} #> {})", q.path(p)),
+            Operand::Path(p, _) if is_body(col) => {
+                format!("fireweed.json_get({cur}, {})", q.path(p))
+            }
             Operand::Column(c) if c == col => cur.to_string(),
             Operand::Column(c) => match set.iter().find(|(s, _)| s == c) {
                 Some((_, e)) => self.assigned(q, c, e),
@@ -369,7 +381,7 @@ impl Obj {
                     self.patch_value(q, col, v, &e, set)
                 ),
                 RPatch::Remove(path) => {
-                    format!("(coalesce({e}, '{{}}'::jsonb) #- {})", q.path(path))
+                    format!("fireweed.json_remove({e}, {})", q.path(path))
                 }
                 RPatch::Append(path, v, keep) => {
                     let keep = keep.map_or("NULL::int".to_string(), |k| {

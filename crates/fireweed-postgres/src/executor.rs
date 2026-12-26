@@ -81,9 +81,16 @@ impl PgExecutor {
     }
 
     /// Runs [`crate::upgrade_revision`] on one borrowed connection.
-    pub async fn upgrade_revision(&self, runtime_roles: &[&str]) -> Result<crate::RevisionUpgrade> {
+    pub async fn upgrade_revision(
+        &self,
+        tenant: &str,
+        space: &str,
+        schema: &Schema,
+        runtime_roles: &[&str],
+    ) -> Result<crate::RevisionUpgrade> {
         let mut loan = self.loan().await?;
-        let revised = crate::upgrade_revision(loan.client(), runtime_roles).await;
+        let revised =
+            crate::upgrade_revision(loan.client(), tenant, space, schema, runtime_roles).await;
         crate::pool::hand_back(loan, revised.is_ok()).await;
         revised
     }

@@ -622,3 +622,9 @@ async fn a_list_waits_for_a_held_item_whether_or_not_it_fits_yet() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn retirement_after_a_scope_writes_an_uncounted_table() {
+    scope::retirement_after_a_scope_writes_an_uncounted_table(Arc::new(executor())).await;
+}

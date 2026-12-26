@@ -1727,6 +1727,28 @@ statements:
     assert_eq!(rows(&r, 1), vec![json!({"body": {"x": null, "y": null}})]);
 }
 
+pub fn pointer_keys_are_literal<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "literalkeys");
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: k1
+statements:
+  - insert: {into: work, rows: [{key: p1, body: {'a"b': 1, ab: 2}}, {key: p2, body: {'a\b': 5, ab: 6}}]}
+  - update: {target: work, keys: [p1], body: [{set: '/a"b', value: 9}]}
+  - select: {from: work, where: {eq: [key, p1]}, fields: [body], limit: 1}
+  - update: {target: work, keys: [p2], body: [{set: '/a\b', value: 7}]}
+  - select: {from: work, where: {and: [{eq: [key, p2]}, {eq: [{path: '/a\b', type: int}, 7]}, {eq: [{path: /ab, type: int}, 6]}]}, aggregate: {n: count}, limit: 1}
+  - update: {target: work, keys: [p2], body: [{remove: '/a\b'}]}
+  - select: {from: work, where: {eq: [key, p2]}, fields: [body], limit: 1}
+"#,
+    );
+    assert_eq!(rows(&r, 2), vec![json!({"body": {"a\"b": 9, "ab": 2}})]);
+    assert_eq!(rows(&r, 4), vec![json!({"n": 1})]);
+    assert_eq!(rows(&r, 6), vec![json!({"body": {"ab": 6}})]);
+}
+
 /// `set` reads the item as it was. Then each patch reads what `set` and the
 /// patches before it left, and not its own effect.
 pub fn patches_apply_in_order<E: Harness>(e: &E) {
@@ -1826,6 +1848,139 @@ pub fn patches_apply_in_order<E: Harness>(e: &E) {
             );
         }
     }
+}
+
+pub fn patches_index_arrays<E: Harness>(e: &E) {
+    let (mut c, sp) = setup(e, "indexarrays");
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: ia
+statements:
+  - insert: {into: work, rows: [{key: a, body: {items: [alpha, beta]}}, {key: b, body: {items: [alpha, beta]}}, {key: c, body: {items: [[a], [b]]}}, {key: d, body: {items: {"0": 1}}}]}
+  - update: {target: work, keys: [a], body: [{set: /items/0, value: g}]}
+  - select: {from: work, where: {eq: [key, a]}, fields: [body], limit: 1}
+  - update: {target: work, keys: [b], body: [{remove: /items/0}]}
+  - select: {from: work, where: {eq: [key, b]}, fields: [body], limit: 1}
+  - select: {from: work, where: {and: [{eq: [key, c]}, {eq: [{path: /items/0/0, type: text}, a]}]}, aggregate: {n: count}, limit: 1}
+  - update: {target: work, keys: [c], body: [{append: /items/0, value: z}]}
+  - select: {from: work, where: {eq: [key, c]}, fields: [body], limit: 1}
+  - update: {target: work, keys: [d], body: [{set: /items/0, value: 2}]}
+  - select: {from: work, where: {eq: [key, d]}, fields: [body], limit: 1}
+  - insert: {into: work, rows: [{key: e, body: {items: [alpha, beta]}}]}
+  - select: {from: work, where: {and: [{eq: [key, e]}, {eq: [{path: /items/0, type: text}, alpha]}]}, aggregate: {n: count}, limit: 1}
+  - update: {target: work, keys: [e], body: [{set: /items/2, value: tail}]}
+  - select: {from: work, where: {eq: [key, e]}, fields: [body], limit: 1}
+"#,
+    );
+    assert_eq!(rows(&r, 2), vec![json!({"body": {"items": ["g", "beta"]}})]);
+    assert_eq!(rows(&r, 4), vec![json!({"body": {"items": ["beta"]}})]);
+    assert_eq!(rows(&r, 5), vec![json!({"n": 1})]);
+    assert_eq!(
+        rows(&r, 7),
+        vec![json!({"body": {"items": [["a", "z"], ["b"]]}})]
+    );
+    assert_eq!(rows(&r, 9), vec![json!({"body": {"items": {"0": 2}}})]);
+    assert_eq!(rows(&r, 11), vec![json!({"n": 1})]);
+    assert_eq!(
+        rows(&r, 13),
+        vec![json!({"body": {"items": ["alpha", "beta", "tail"]}})]
+    );
+
+    for (i, patch) in [
+        json!({"set": "/items/x", "value": 1}),
+        json!({"set": "/items/x/y", "value": 1}),
+        json!({"set": "/items/01", "value": 1}),
+        json!({"set": "/items/-1/y", "value": 1}),
+        json!({"set": "/items/", "value": 1}),
+        json!({"remove": "/items/x"}),
+        json!({"remove": "/items/01/y"}),
+        json!({"append": "/items/x", "value": 1}),
+        json!({"append": "/items/+1/y", "value": 1}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bad = try_run(
+            &mut c,
+            &sp,
+            &json!({
+                "request_id": format!("ib{i}"),
+                "statements": [
+                    {"update": {"target": "work", "keys": ["a"], "body": [{"set": "/items/0", "value": "rollback"}]}},
+                    {"update": {"target": "work", "keys": ["a"], "body": [patch]}}
+                ]
+            })
+            .to_string(),
+        );
+        assert!(matches!(bad, Err(Error::Invalid(_))), "{patch}: {bad:?}");
+    }
+    let r = run(
+        &mut c,
+        &sp,
+        "request_id: ic\nstatements:\n  - select: {from: work, where: {eq: [key, a]}, fields: [body], limit: 1}\n",
+    );
+    assert_eq!(rows(&r, 0), vec![json!({"body": {"items": ["g", "beta"]}})]);
+    let r = run(
+        &mut c,
+        &sp,
+        r#"
+request_id: id
+statements:
+  - update: {target: work, keys: [e], body: [{set: /items/99, value: far}, {append: /items/99, value: appended}, {remove: /items/99999999999999999999}]}
+  - select: {from: work, where: {eq: [key, e]}, fields: [body], limit: 1}
+  - insert:
+      into: work
+      rows:
+        - {key: f, body: {items: [[[[[old]]]]]}}
+        - {key: g, body: {items: {"0": {"1": {"2": {"3": {"4": old}}}}}}}
+        - {key: h, body: {items: [8, {other: true}]}}
+  - update: {target: work, keys: [f], body: [{set: /items/0/0/0/0/0, value: deep}, {set: /items/0/0/0/1, value: four}]}
+  - select: {from: work, where: {and: [{eq: [key, f]}, {eq: [{path: /items/0/0/0/0/0, type: text}, deep]}, {eq: [{path: /items/0/0/0/1, type: text}, four]}]}, fields: [body], limit: 1}
+  - update: {target: work, keys: [g], body: [{set: /items/0/1/2/3/4, value: deep}, {set: /items/01/value, value: literal}]}
+  - select: {from: work, where: {and: [{eq: [key, g]}, {eq: [{path: /items/0/1/2/3/4, type: text}, deep]}, {eq: [{path: /items/01/value, type: text}, literal]}]}, fields: [body], limit: 1}
+  - update:
+      target: work
+      keys: [h]
+      body:
+        - {set: /items/0/child/0, value: scalar_parent}
+        - {append: /items/1/new/log, value: missing_parent}
+        - {set: /items/2/child, value: end_parent}
+        - {set: /items/100/child, value: skipped}
+        - {set: /missing/0/1, value: object_parents}
+  - select: {from: work, where: {eq: [key, h]}, fields: [body], limit: 1}
+  - select: {from: work, where: {and: [{eq: [key, h]}, {eq: [{path: /items/01/new/log/0, type: text}, missing_parent]}]}, aggregate: {n: count}, limit: 1}
+  - select: {from: work, where: {and: [{eq: [key, h]}, {eq: [{path: /items/-1/child, type: text}, end_parent]}]}, aggregate: {n: count}, limit: 1}
+  - insert: {into: work, rows: [{key: i, body: {items: []}}]}
+  - update: {target: work, keys: [i], body: [{set: /items/0, value: first}]}
+  - select: {from: work, where: {eq: [key, i]}, fields: [body], limit: 1}
+"#,
+    );
+    assert_eq!(
+        rows(&r, 1),
+        vec![json!({"body": {"items": ["alpha", "beta", "tail", "far", ["appended"]]}})]
+    );
+    assert_eq!(
+        rows(&r, 4),
+        vec![json!({"body": {"items": [[[[["deep"], "four"]]]]}})]
+    );
+    assert_eq!(
+        rows(&r, 6),
+        vec![
+            json!({"body": {"items": {"0": {"1": {"2": {"3": {"4": "deep"}}}}, "01": {"value": "literal"}}}})
+        ]
+    );
+    assert_eq!(
+        rows(&r, 8),
+        vec![json!({"body": {
+            "items": [{"child": {"0": "scalar_parent"}}, {"other": true, "new": {"log": ["missing_parent"]}}, {"child": "end_parent"}],
+            "missing": {"0": {"1": "object_parents"}}
+        }})]
+    );
+    assert_eq!(rows(&r, 9), vec![json!({"n": 0})]);
+    assert_eq!(rows(&r, 10), vec![json!({"n": 0})]);
+    assert_eq!(rows(&r, 13), vec![json!({"body": {"items": ["first"]}})]);
 }
 
 /// An insert takes over a past-retention or expired key before any sweep runs.
@@ -5360,6 +5515,113 @@ pub fn the_revision_moves_with_any_committed_write_statement<E: Harness>(e: &E) 
         );
     }
     assert_eq!(revision_of(&mut c, &sp).1, last);
+}
+
+pub(crate) const NO_COUNTER_SCHEMA: &str = r#"
+version: 1
+tables:
+  members:
+    key: [tenant, email]
+    fields:
+      tenant: {type: text}
+      email: {type: text}
+  receipts:
+    key: [id]
+    no_revision: true
+    fields:
+      id: {type: text}
+      state: {type: text}
+"#;
+
+pub fn a_table_without_a_counter_is_written_but_not_paged<E: Harness>(e: &E) {
+    let mut c = e.connect();
+    let sp = space("no-counter");
+    let s: Schema = from_yaml(NO_COUNTER_SCHEMA).unwrap();
+    c.apply_schema(TENANT, &sp, &s, None).unwrap();
+    run(
+        &mut c,
+        &sp,
+        "request_id: nc-seed\nstatements:\n  - insert: {into: receipts, rows: [{id: r1, state: new}, {id: r2, state: new}]}\n  - insert: {into: members, rows: [{tenant: t, email: a}]}\n",
+    );
+    let refused = try_run(
+        &mut c,
+        &sp,
+        "statements:\n  - page: {from: receipts, fields: [id], order_by: [{field: id}], limit: 10}\n",
+    );
+    assert!(matches!(refused, Err(Error::NoRevision(_))), "{refused:?}");
+    run(
+        &mut c,
+        &sp,
+        "request_id: nc-upd\nstatements:\n  - update: {target: receipts, where: {eq: [id, r1]}, set: {state: sent}}\n  - insert: {into: receipts, rows: [{id: r3, state: new}]}\n  - delete: {target: receipts, where: {eq: [id, r2]}}\n",
+    );
+    let r = run(
+        &mut c,
+        &sp,
+        "statements:\n  - select: {from: receipts, where: {eq: [id, r1]}, fields: [state], limit: 10}\n  - select: {from: receipts, where: {eq: [id, r2]}, fields: [state], limit: 10}\n  - select: {from: receipts, where: {eq: [id, r3]}, fields: [state], limit: 10}\n",
+    );
+    assert_eq!(rows(&r, 0)[0]["state"], "sent");
+    assert!(rows(&r, 1).is_empty(), "the deleted receipt is gone");
+    assert_eq!(rows(&r, 2)[0]["state"], "new");
+}
+
+pub fn a_new_schema_version_cannot_change_whether_a_table_has_a_counter<E: Harness>(e: &E) {
+    let mut c = e.connect();
+    let sp = space("no-counter-change");
+    let s: Schema = from_yaml(NO_COUNTER_SCHEMA).unwrap();
+    c.apply_schema(TENANT, &sp, &s, None).unwrap();
+    let mut next = s.clone();
+    next.version = 2;
+    for (table, no_revision) in [("members", true), ("receipts", false)] {
+        let mut changed = next.clone();
+        changed.tables.get_mut(table).unwrap().no_revision = no_revision;
+        let refused = c.apply_schema(TENANT, &sp, &changed, Some(1));
+        assert!(
+            matches!(refused, Err(Error::Invalid(_))),
+            "{table}: {refused:?}"
+        );
+        assert_eq!(c.get_schema(TENANT, &sp).unwrap().as_ref(), Some(&s));
+    }
+    assert!(
+        c.apply_schema(TENANT, &sp, &next, Some(1)).unwrap().changed,
+        "the same version is accepted when the declarations stay"
+    );
+}
+
+pub fn a_page_notices_its_table_changing_also_when_it_looks_into_an_uncounted_one<E: Harness>(
+    e: &E,
+) {
+    let mut c = e.connect();
+    let sp = space("no-counter-exists");
+    let s: Schema = from_yaml(NO_COUNTER_SCHEMA).unwrap();
+    c.apply_schema(TENANT, &sp, &s, None).unwrap();
+    let page = "statements:\n  - page: {from: members, where: {and: [{eq: [tenant, t]}, {not: {exists: {in: receipts, match: {id: {field: email}}}}}]}, fields: [tenant, email], order_by: [{field: tenant}, {field: email}], limit: 10}\n";
+    run(
+        &mut c,
+        &sp,
+        "request_id: ne-seed\nstatements:\n  - insert: {into: members, rows: [{tenant: t, email: a}]}\n",
+    );
+    let (_, r0) = page_of(&run(&mut c, &sp, page), 0);
+    run(
+        &mut c,
+        &sp,
+        "request_id: ne-receipt\nstatements:\n  - insert: {into: receipts, rows: [{id: a, state: new}]}\n",
+    );
+    let (seen, r1) = page_of(&run(&mut c, &sp, page), 0);
+    assert!(seen.is_empty(), "the receipt hides the member: {seen:?}");
+    assert_eq!(
+        r1, r0,
+        "a write to the table without a counter moves no revision"
+    );
+    run(
+        &mut c,
+        &sp,
+        "request_id: ne-member\nstatements:\n  - insert: {into: members, rows: [{tenant: t, email: b}]}\n",
+    );
+    let (_, r2) = page_of(&run(&mut c, &sp, page), 0);
+    assert!(
+        r2 > r1,
+        "a change of the paged table is noticed: {r1} then {r2}"
+    );
 }
 
 pub fn a_tables_revision_ignores_queue_and_other_table_writes<E: Harness>(e: &E) {

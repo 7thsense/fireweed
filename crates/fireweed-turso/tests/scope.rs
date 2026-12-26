@@ -67,3 +67,11 @@ async fn a_new_process_gets_the_stored_answer() {
     }
     assert_eq!(keys(&second, &sp).await, ["a"]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retirement_after_a_scope_writes_an_uncounted_table() {
+    scope::retirement_after_a_scope_writes_an_uncounted_table(Arc::new(
+        TursoExecutor::open(config(false)).unwrap(),
+    ))
+    .await;
+}

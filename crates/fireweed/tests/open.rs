@@ -511,7 +511,7 @@ mod host_pool {
     use super::{enqueue, now, schema, unique};
 
     struct HostPool {
-        url: String,
+        config: tokio_postgres::Config,
         limit: Arc<tokio::sync::Semaphore>,
         idle: Arc<Mutex<Vec<Client>>>,
         inflight: Arc<AtomicUsize>,
@@ -521,9 +521,9 @@ mod host_pool {
     }
 
     impl HostPool {
-        fn new(url: &str, places: usize, pause: Duration) -> Arc<Self> {
+        fn new(config: tokio_postgres::Config, places: usize, pause: Duration) -> Arc<Self> {
             Arc::new(Self {
-                url: url.to_owned(),
+                config,
                 limit: Arc::new(tokio::sync::Semaphore::new(places)),
                 idle: Arc::new(Mutex::new(Vec::new())),
                 inflight: Arc::new(AtomicUsize::new(0)),
@@ -552,7 +552,7 @@ mod host_pool {
 
     impl fireweed::PgPool for HostPool {
         fn borrow(&self) -> BoxFuture<'static, Result<fireweed::PgLoan, fireweed::BorrowError>> {
-            let url = self.url.clone();
+            let config = self.config.clone();
             let limit = Arc::clone(&self.limit);
             let idle = Arc::clone(&self.idle);
             let inflight = Arc::clone(&self.inflight);
@@ -571,7 +571,7 @@ mod host_pool {
                 }
                 let client = match take_idle(&idle) {
                     Some(client) => client,
-                    None => match connect(&url).await {
+                    None => match connect(&config).await {
                         Ok(client) => client,
                         Err(e) => {
                             inflight.fetch_sub(1, Ordering::SeqCst);
@@ -588,13 +588,14 @@ mod host_pool {
                 Ok(fireweed::PgLoan::new(
                     client,
                     move |client| {
-                        drop(held.lock().unwrap().take());
-                        back_count.fetch_sub(1, Ordering::SeqCst);
                         put_idle(&back, client);
+                        back_count.fetch_sub(1, Ordering::SeqCst);
+                        drop(held.lock().unwrap().take());
                     },
-                    move |_client| {
-                        drop(lost_held.lock().unwrap().take());
+                    move |client| {
+                        drop(client);
                         lost_count.fetch_sub(1, Ordering::SeqCst);
+                        drop(lost_held.lock().unwrap().take());
                     },
                 ))
             })
@@ -617,17 +618,20 @@ mod host_pool {
         }
     }
 
-    async fn connect(url: &str) -> Result<Client, fireweed::BorrowError> {
-        let (client, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls)
+    async fn connect(config: &tokio_postgres::Config) -> Result<Client, fireweed::BorrowError> {
+        let (client, conn) = config
+            .connect(tokio_postgres::NoTls)
             .await
             .map_err(|e| fireweed::BorrowError::new(format!("connect: {e}")))?;
         tokio::spawn(conn);
         Ok(client)
     }
 
-    fn url() -> String {
+    fn config() -> tokio_postgres::Config {
         std::env::var("FIREWEED_PG_TEST_URL")
             .expect("FIREWEED_PG_TEST_URL must be set to run ignored PostgreSQL tests")
+            .parse()
+            .unwrap()
     }
 
     fn one_row() -> Program {
@@ -647,7 +651,7 @@ mod host_pool {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "requires FIREWEED_PG_TEST_URL"]
     async fn a_host_pool_of_two_serves_twenty_calls() {
-        let pool = HostPool::new(&url(), 2, Duration::from_millis(40));
+        let pool = HostPool::new(config(), 2, Duration::from_millis(40));
         let backend = open_postgres_pool(pool.shared(), None, None);
         let exec = backend.executor();
         let (tenant, space) = (unique("pool"), unique("space"));
@@ -668,9 +672,15 @@ mod host_pool {
             finished.unwrap();
         }
         assert_eq!(pool.high(), 2, "twenty calls used the two loans");
-        fireweed::upgrade_postgres_revision_with_pool(&pool.shared(), &[])
-            .await
-            .unwrap();
+        fireweed::upgrade_postgres_revision_with_pool(
+            &pool.shared(),
+            &tenant,
+            &space,
+            &schema(),
+            &[],
+        )
+        .await
+        .unwrap();
         drop(exec);
         backend.close().unwrap();
         let mut loan = pool.borrow().await.unwrap();
@@ -687,7 +697,7 @@ mod host_pool {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "requires FIREWEED_PG_TEST_URL"]
     async fn a_dropped_call_leaves_the_next_one_clean() {
-        let pool = HostPool::new(&url(), 1, Duration::ZERO);
+        let pool = HostPool::new(config(), 1, Duration::ZERO);
         let backend = open_postgres_pool(pool.shared(), None, None);
         let exec = backend.executor();
         let (tenant, space) = (unique("drop"), unique("space"));
@@ -716,7 +726,7 @@ mod host_pool {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "requires FIREWEED_PG_TEST_URL"]
     async fn a_pool_error_is_unavailable_and_the_next_call_works() {
-        let pool = HostPool::new(&url(), 2, Duration::ZERO);
+        let pool = HostPool::new(config(), 2, Duration::ZERO);
         pool.fail_with(
             "connect: postgres://fireweed:secret-pass@127.0.0.1:1/db password=secret-pass host=db.internal",
         );
@@ -750,8 +760,15 @@ mod host_pool {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "requires FIREWEED_PG_TEST_URL"]
     async fn the_lower_space_limit_is_kept() {
-        let pool = HostPool::new(&url(), 2, Duration::ZERO);
-        let backend = open_postgres_pool(pool.shared(), None, Some(1));
+        let mut config = config();
+        let control = connect(&config).await.unwrap();
+        let db = unique("cap").replace('-', "_");
+        control
+            .batch_execute(&format!("CREATE DATABASE {db}"))
+            .await
+            .unwrap();
+        config.dbname(&db);
+        let backend = open_postgres_pool(HostPool::new(config, 2, Duration::ZERO), None, Some(1));
         let exec = backend.executor();
         let tenant = unique("cap");
         exec.apply_schema(&tenant, &unique("one"), &schema(), None)
@@ -767,6 +784,10 @@ mod host_pool {
         );
         drop(exec);
         backend.close().unwrap();
+        control
+            .batch_execute(&format!("DROP DATABASE {db} WITH (FORCE)"))
+            .await
+            .unwrap();
     }
 }
 

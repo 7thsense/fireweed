@@ -26,21 +26,18 @@ pub trait PgPool: Send + Sync {
 
 /// Why a connection could not be borrowed. The text has no address and no password.
 #[derive(Debug)]
-pub struct BorrowError {
-    message: String,
-}
+pub struct BorrowError;
 
 impl BorrowError {
-    pub fn new(message: impl AsRef<str>) -> Self {
-        Self {
-            message: sanitize(message.as_ref()),
-        }
+    /// Creates a borrow failure without retaining the pool's diagnostic text.
+    pub fn new(_: impl AsRef<str>) -> Self {
+        Self
     }
 }
 
 impl std::fmt::Display for BorrowError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
+        f.write_str("connection unavailable")
     }
 }
 
@@ -175,9 +172,7 @@ impl PgPool for AddressPool {
         Box::pin(async move {
             let client = match take_idle(&idle) {
                 Some(c) => c,
-                None => connect()
-                    .await
-                    .map_err(|e| BorrowError::new(format!("connect: {e}")))?,
+                None => connect().await.map_err(|_| BorrowError)?,
             };
             let back_idle = Arc::clone(&idle);
             let back_max = Arc::clone(&max_idle);
@@ -208,44 +203,4 @@ fn put_idle(idle: &Mutex<Vec<Client>>, max_idle: &AtomicUsize, c: Client) {
     if clients.len() < max_idle.load(Ordering::Relaxed) {
         clients.push(c);
     }
-}
-
-fn sanitize(input: &str) -> String {
-    let kept: Vec<&str> = input
-        .split_whitespace()
-        .filter(|token| !secret_token(token))
-        .collect();
-    if kept.is_empty() {
-        "connection unavailable".to_owned()
-    } else {
-        kept.join(" ")
-    }
-}
-
-fn secret_token(token: &str) -> bool {
-    let lower = token.to_ascii_lowercase();
-    lower.contains("postgres://")
-        || lower.contains("postgresql://")
-        || lower.contains('@')
-        || lower.contains("password=")
-        || lower.contains("host=")
-        || lower.contains("hostaddr=")
-        || lower.contains("port=")
-        || lower.contains("::")
-        || has_ipv4(token)
-}
-
-fn has_ipv4(token: &str) -> bool {
-    token
-        .split(|c: char| !c.is_ascii_digit() && c != '.')
-        .any(|part| {
-            let octets: Vec<&str> = part.split('.').collect();
-            octets.len() == 4
-                && octets.iter().all(|o| {
-                    !o.is_empty()
-                        && o.len() <= 3
-                        && o.bytes().all(|b| b.is_ascii_digit())
-                        && o.parse::<u16>().unwrap_or(256) <= 255
-                })
-        })
 }

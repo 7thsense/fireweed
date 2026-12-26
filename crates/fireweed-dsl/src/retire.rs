@@ -95,7 +95,7 @@ impl Progress {
                 self.retired.deleted += n;
                 self.retired.more |= done["more"] == Value::Bool(true);
                 if n > 0
-                    && let Some(table) = d.obj.table_name()
+                    && let Some(table) = d.obj.counted_table_name()
                 {
                     self.written.insert(table.to_owned());
                 }
