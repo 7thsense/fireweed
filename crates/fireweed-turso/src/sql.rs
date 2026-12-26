@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::err::{DataPlaneError, DpResult};
 
@@ -492,7 +492,7 @@ impl Db {
             st.bind_at(NonZero::new(i + 1).expect("1-based"), val)
                 .map_err(unavailable)?;
         }
-        let rows = Self::run_statement(conn, sql, || st.run_collect_rows());
+        let rows = Self::collect_rows(st, sql);
         #[cfg(feature = "probe")]
         if let Some(probe) = probe {
             let m = st.metrics();
@@ -521,26 +521,39 @@ impl Db {
 }
 
 impl Db {
-    fn run_statement<T>(
-        conn: &turso_core::Connection,
-        sql: &str,
-        run: impl FnOnce() -> turso_core::Result<T>,
-    ) -> DpResult<T> {
-        let limit = Duration::from_millis(conn.get_query_timeout_ms());
-        let started = Instant::now();
-        run().map_err(|e| match e {
-            turso_core::LimboError::Busy if !limit.is_zero() && started.elapsed() >= limit => {
-                unavailable("statement exceeded its time limit")
-            }
+    fn classify_statement_error(sql: &str, err: turso_core::LimboError) -> DataPlaneError {
+        match err {
+            turso_core::LimboError::Interrupt => unavailable("statement exceeded its time limit"),
             turso_core::LimboError::Busy => fireweed_dsl::Error::Contention.into(),
             turso_core::LimboError::ParseError(ref message)
-                if message == &format!("bad JSON path: '{INVALID_ARRAY_INDEX_PATH}'") =>
+                if message
+                    .strip_prefix("bad JSON path: '")
+                    .and_then(|rest| rest.strip_suffix('\''))
+                    == Some(INVALID_ARRAY_INDEX_PATH) =>
             {
                 fireweed_dsl::Error::Invalid("a JSON array path requires a canonical index".into())
                     .into()
             }
-            _ => unavailable(format!("{e}: {sql}")),
+            other => unavailable(format!("{other}: {sql}")),
+        }
+    }
+
+    fn collect_rows(
+        st: &mut turso_core::Statement,
+        sql: &str,
+    ) -> DpResult<Vec<Vec<turso_core::Value>>> {
+        let mut rows = Vec::new();
+        st.run_with_row_callback(|row| {
+            rows.push(row.get_values().cloned().collect());
+            Ok(())
         })
+        .map_err(|e| Self::classify_statement_error(sql, e))?;
+        Ok(rows)
+    }
+
+    fn ignore_rows(st: &mut turso_core::Statement, sql: &str) -> DpResult<()> {
+        st.run_with_row_callback(|_| Ok(()))
+            .map_err(|e| Self::classify_statement_error(sql, e))
     }
 
     pub fn set_statement_limit(&self, limit: Duration) {
@@ -553,7 +566,7 @@ impl Db {
             .map_err(|e| unavailable(format!("prepare: {e}: {sql}")))?
         {
             let (current, rest) = sql.split_at(end);
-            Self::run_statement(conn, current, || statement.run_ignore_rows())?;
+            Self::ignore_rows(&mut statement, current)?;
             sql = rest;
         }
         Ok(())
@@ -624,7 +637,7 @@ impl Db {
                 st.bind_at(NonZero::new(i + 1).expect("1-based"), val)
                     .map_err(unavailable)?;
             }
-            let rows = Self::run_statement(conn, e, || st.run_collect_rows())?;
+            let rows = Self::collect_rows(&mut st, e)?;
             Ok(rows
                 .into_iter()
                 .filter_map(|r| r.into_iter().nth(3))
@@ -694,6 +707,12 @@ impl Db {
                 self.0.set_allow_truncate(self.1);
             }
         }
+        struct RestoreTimeout(Arc<turso_core::Connection>, Duration);
+        impl Drop for RestoreTimeout {
+            fn drop(&mut self) {
+                self.0.set_query_timeout(self.1);
+            }
+        }
         if !self.ckpt_gate.wait_idle(STATEMENT_LIMIT) {
             return Err(unavailable("the space is waiting for a checkpoint"));
         }
@@ -704,6 +723,9 @@ impl Db {
         }
         let prev = self.storage.allow_truncate.swap(true, Ordering::AcqRel);
         let _restore = Restore(self.storage.clone(), prev);
+        let prev_timeout = Duration::from_millis(self.conn.get_query_timeout_ms());
+        self.conn.set_query_timeout(Duration::ZERO);
+        let _restore_timeout = RestoreTimeout(self.conn.clone(), prev_timeout);
         self.call(|db| {
             db.conn
                 .checkpoint(turso_core::CheckpointMode::Truncate {
@@ -732,9 +754,129 @@ impl Db {
     }
 }
 
-#[cfg(all(test, any(feature = "telemetry", feature = "probe")))]
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn statement_timeout_defaults_to_5s_and_cancels_slow_queries() {
+        #[cfg(feature = "telemetry")]
+        let events = crate::telemetry_test::Entries::default();
+        #[cfg(feature = "telemetry")]
+        let _subscriber = tracing::subscriber::set_default(events.subscriber(|| true));
+        let dir = std::env::temp_dir().join(format!("fw-sql-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut db = Db::open(
+            &dir.join("space.db"),
+            #[cfg(feature = "probe")]
+            None,
+        )
+        .unwrap();
+        assert_eq!(db.conn.get_query_timeout_ms(), 5_000);
+
+        let sql = "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < ?1) SELECT sum(x) FROM cnt";
+        db.set_statement_limit(Duration::from_millis(10));
+        let err = db.query(sql, &[Val::I(100_000_000)]).unwrap_err();
+        assert!(matches!(err, DataPlaneError::Unavailable(_)), "{err:?}");
+        let dsl_err: fireweed_dsl::Error = err.into();
+        assert!(dsl_err.is_retryable(), "{dsl_err:?}");
+        assert!(
+            !dsl_err.to_string().contains("Database is busy"),
+            "{dsl_err}"
+        );
+
+        db.set_statement_limit(STATEMENT_LIMIT);
+        let rows = db.query("SELECT 42", &[]).unwrap();
+        assert_eq!(rows[0][0].int().unwrap(), 42);
+        let rows = db.query(sql, &[Val::I(10)]).unwrap();
+        assert_eq!(rows[0][0].int().unwrap(), 55);
+        #[cfg(feature = "telemetry")]
+        assert!(events.take().is_empty());
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn busy_and_interrupt_classify_independently_of_wall_time() {
+        assert_eq!(
+            Db::classify_statement_error("SELECT 1", turso_core::LimboError::Busy),
+            DataPlaneError::Dsl(fireweed_dsl::Error::Contention)
+        );
+        assert!(matches!(
+            Db::classify_statement_error("SELECT 1", turso_core::LimboError::Interrupt),
+            DataPlaneError::Unavailable(_)
+        ));
+        assert!(matches!(
+            Db::classify_statement_error(
+                "SELECT 1",
+                turso_core::LimboError::ParseError(format!(
+                    "bad JSON path: '{INVALID_ARRAY_INDEX_PATH}'"
+                ))
+            ),
+            DataPlaneError::Dsl(fireweed_dsl::Error::Invalid(_))
+        ));
+
+        let dir = std::env::temp_dir().join(format!("fw-sql-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut db = Db::open(
+            &dir.join("space.db"),
+            #[cfg(feature = "probe")]
+            None,
+        )
+        .unwrap();
+        db.batch("CREATE TABLE items (id INTEGER PRIMARY KEY, v INTEGER)")
+            .unwrap();
+        db.exec("INSERT INTO items (id, v) VALUES (1, 0)", &[])
+            .unwrap();
+
+        let other = db
+            ._db
+            .connect(turso_core::ConnectOpts::new(
+                turso_core::SessionRole::Superuser,
+            ))
+            .unwrap();
+        other.execute("BEGIN").unwrap();
+        other
+            .execute("UPDATE items SET v = 1 WHERE id = 1")
+            .unwrap();
+
+        let slow_limit = Duration::from_millis(10);
+        db.conn.set_busy_timeout(Duration::from_millis(60));
+        db.set_statement_limit(slow_limit);
+
+        let started = std::time::Instant::now();
+        let err = db
+            .begin_ddl()
+            .and_then(|()| db.exec("UPDATE items SET v = 2 WHERE id = 1", &[]))
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        let _ = db.rollback();
+        let _ = other.execute("ROLLBACK");
+
+        assert!(
+            matches!(err, DataPlaneError::Dsl(fireweed_dsl::Error::Contention)),
+            "elapsed={elapsed:?} err={err:?}"
+        );
+        assert!(
+            elapsed >= slow_limit,
+            "elapsed={elapsed:?} < {slow_limit:?}"
+        );
+
+        let err = db
+            .query(
+                "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt) SELECT sum(x) FROM cnt",
+                &[],
+            )
+            .unwrap_err();
+        assert!(matches!(err, DataPlaneError::Unavailable(_)), "{err:?}");
+
+        db.set_statement_limit(STATEMENT_LIMIT);
+        drop(other);
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[cfg(feature = "telemetry")]
     #[test]

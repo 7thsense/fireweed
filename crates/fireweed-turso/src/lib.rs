@@ -179,14 +179,120 @@ impl OpenSpace {
     }
 }
 
+struct LaneSlot {
+    lane: Arc<lane::Lane>,
+    in_flight: usize,
+    open: bool,
+    release_gen: u64,
+}
+
+struct LaneLease {
+    shared: Arc<Shared>,
+    key: SpaceKey,
+    lane: Arc<lane::Lane>,
+}
+
+impl Drop for LaneLease {
+    fn drop(&mut self) {
+        let mut lanes = lock(&self.shared.lanes);
+        if let Some(slot) = lanes.get_mut(&self.key)
+            && Arc::ptr_eq(&slot.lane, &self.lane)
+        {
+            slot.in_flight = slot.in_flight.saturating_sub(1);
+            if slot.in_flight == 0 && !slot.open {
+                lanes.remove(&self.key);
+            }
+        }
+    }
+}
+
 struct Shared {
     cfg: Config,
     spaces: Mutex<HashMap<SpaceKey, Arc<Mutex<OpenSpace>>>>,
     grants: Mutex<HashMap<SpaceKey, u64>>,
-    lanes: Mutex<HashMap<SpaceKey, Arc<lane::Lane>>>,
+    lanes: Mutex<HashMap<SpaceKey, LaneSlot>>,
     uploader: OnceLock<ship::Uploader>,
     checkpointer: OnceLock<Checkpointer>,
     abandoned: AtomicBool,
+}
+
+impl Shared {
+    fn acquire_lane(self: &Arc<Self>, key: &SpaceKey) -> LaneLease {
+        let lane = {
+            let mut lanes = lock(&self.lanes);
+            let slot = lanes.entry(key.clone()).or_insert_with(|| LaneSlot {
+                lane: Arc::new(lane::Lane::default()),
+                in_flight: 0,
+                open: false,
+                release_gen: 0,
+            });
+            slot.in_flight += 1;
+            slot.lane.clone()
+        };
+        LaneLease {
+            shared: self.clone(),
+            key: key.clone(),
+            lane,
+        }
+    }
+
+    fn acquire_existing_lane(self: &Arc<Self>, key: &SpaceKey) -> Option<LaneLease> {
+        let lane = {
+            let mut lanes = lock(&self.lanes);
+            let slot = lanes.get_mut(key)?;
+            slot.in_flight += 1;
+            slot.lane.clone()
+        };
+        Some(LaneLease {
+            shared: self.clone(),
+            key: key.clone(),
+            lane,
+        })
+    }
+
+    fn lane_release_gen(&self, key: &SpaceKey, lane: &Arc<lane::Lane>) -> Option<u64> {
+        let lanes = lock(&self.lanes);
+        lanes
+            .get(key)
+            .filter(|slot| Arc::ptr_eq(&slot.lane, lane))
+            .map(|slot| slot.release_gen)
+    }
+
+    fn note_space_open(
+        &self,
+        key: &SpaceKey,
+        lane: &Arc<lane::Lane>,
+        release_gen: Option<u64>,
+        open: bool,
+    ) {
+        let mut lanes = lock(&self.lanes);
+        if let Some(slot) = lanes.get_mut(key)
+            && Arc::ptr_eq(&slot.lane, lane)
+            && Some(slot.release_gen) == release_gen
+        {
+            slot.open = open;
+        }
+    }
+
+    fn mark_lane_closed(&self, key: &SpaceKey) {
+        let mut lanes = lock(&self.lanes);
+        if let Some(slot) = lanes.get_mut(key) {
+            slot.release_gen = slot.release_gen.wrapping_add(1);
+            slot.open = false;
+            if slot.in_flight == 0 {
+                lanes.remove(key);
+            }
+        }
+    }
+
+    fn mark_all_lanes_closed(&self) {
+        let mut lanes = lock(&self.lanes);
+        lanes.retain(|_, slot| {
+            slot.release_gen = slot.release_gen.wrapping_add(1);
+            slot.open = false;
+            slot.in_flight > 0
+        });
+    }
 }
 
 /// An engine over a directory of spaces.
@@ -246,6 +352,7 @@ impl TursoExecutor {
     pub fn crash(&self) {
         self.shared.abandoned.store(true, Ordering::Release);
         let spaces: Vec<_> = lock(&self.shared.spaces).drain().map(|(_, v)| v).collect();
+        self.shared.mark_all_lanes_closed();
         for s in &spaces {
             let mut sp = lock(s);
             if let Some(sh) = &sp.shipper {
@@ -281,9 +388,11 @@ impl TursoExecutor {
 
     pub fn release(&self, key: &SpaceKey) -> Result<()> {
         check::space_ids(&key.tenant, &key.space)?;
+        let _lease = self.shared.acquire_existing_lane(key);
         lock(&self.shared.grants).remove(key);
-        lock(&self.shared.lanes).remove(key);
-        let Some(h) = lock(&self.shared.spaces).remove(key) else {
+        let h = lock(&self.shared.spaces).remove(key);
+        self.shared.mark_lane_closed(key);
+        let Some(h) = h else {
             return Ok(());
         };
         let mut sp = lock(&h);
@@ -308,6 +417,7 @@ impl TursoExecutor {
     /// Waits until everything committed has shipped, and closes the spaces.
     pub fn close(&self) -> Result<()> {
         let spaces: Vec<_> = lock(&self.shared.spaces).drain().map(|(_, v)| v).collect();
+        self.shared.mark_all_lanes_closed();
         let mut first_err = None;
         for s in spaces {
             let mut sp = lock(&s);
@@ -749,80 +859,71 @@ impl Session {
         limits: Option<&ScopeLimits>,
         f: impl FnOnce(&Self, &mut OpenSpace) -> Result<(T, bool)> + Send + 'static,
     ) -> Result<lane::Pending<Result<T>>> {
-        let lane = lock(&self.shared.lanes)
-            .entry(key.clone())
-            .or_default()
-            .clone();
+        let lease = self.shared.acquire_lane(key);
+        let lane = lease.lane.clone();
         let this = self.clone();
         let key = key.clone();
-        let queued_on = Arc::downgrade(&lane);
-        let (wait_limit, statement_limit, expired) = match limits {
-            Some(limits) => (limits.lock_wait, limits.statement, Error::Busy),
-            None => (
-                STATEMENT_LIMIT,
-                STATEMENT_LIMIT,
-                Error::Unavailable("the space did not become ready in time".into()),
-            ),
+        let (wait_limit, statement_limit) = match limits {
+            Some(limits) => (Some(limits.lock_wait), limits.statement),
+            None => (None, STATEMENT_LIMIT),
         };
-        lane.start_waiting(wait_limit, expired.clone(), move |reply, turn| {
-            let lane = queued_on.upgrade();
-            let result = (|| {
-                if !turn.claim() {
-                    return Err(expired);
-                }
-                let opened = if !this.has_open_space(&key)
-                    && let Some(lane) = lane.as_ref()
-                {
-                    lane.in_maintenance(|| this.space(&key, create))
-                } else {
-                    this.space(&key, create)
-                };
-                if !matches!(opened, Ok(Some(_))) {
-                    let mut lanes = lock(&this.shared.lanes);
-                    if lanes
-                        .get(&key)
-                        .is_some_and(|current| queued_on.as_ptr() == Arc::as_ptr(current))
-                    {
-                        lanes.remove(&key);
+        let maintenance_expired =
+            Error::Unavailable("the space did not become ready in time".into());
+        lane.start_waiting(
+            wait_limit,
+            Error::Busy,
+            maintenance_expired.clone(),
+            move |reply, turn| {
+                let result = (|| {
+                    if !turn.claim() {
+                        return Err(maintenance_expired);
                     }
-                }
-                let h = opened?.ok_or(Error::SpaceNotFound)?;
-                let mut sp = lock(&h);
-                if (sp.db.is_none() || sp.db.as_ref().is_some_and(Db::interrupted))
-                    && let Some(lane) = lane.as_ref()
-                {
-                    lane.in_maintenance(|| this.ready(&key, &mut sp, write))?;
-                } else {
-                    this.ready(&key, &mut sp, write)?;
-                }
-                let db = sp.db();
-                db.set_statement_limit(STATEMENT_LIMIT);
-                db.rollback()?;
-                db.set_statement_limit(statement_limit);
-                let (out, checkpoint) = f(&this, &mut sp)?;
-                if checkpoint {
-                    reply.send(Ok(out));
-                    let mut run = || {
-                        let _ = catch_unwind(AssertUnwindSafe(|| {
-                            Self::run_truncate_checkpoint(&mut sp)
-                        }));
-                    };
-                    if let Some(lane) = lane.as_ref() {
-                        lane.in_maintenance(run);
+                    let release_gen = this.shared.lane_release_gen(&key, &lease.lane);
+                    let opened = if !this.has_open_space(&key) {
+                        lease.lane.in_maintenance(|| this.space(&key, create))
                     } else {
-                        run();
+                        this.space(&key, create)
+                    };
+                    this.shared.note_space_open(
+                        &key,
+                        &lease.lane,
+                        release_gen,
+                        matches!(opened, Ok(Some(_))),
+                    );
+                    let h = opened?.ok_or(Error::SpaceNotFound)?;
+                    let mut sp = lock(&h);
+                    if sp.db.is_none() || sp.db.as_ref().is_some_and(Db::interrupted) {
+                        lease
+                            .lane
+                            .in_maintenance(|| this.ready(&key, &mut sp, write))?;
+                    } else {
+                        this.ready(&key, &mut sp, write)?;
                     }
-                    return Ok(None);
+                    let db = sp.db();
+                    db.set_statement_limit(STATEMENT_LIMIT);
+                    db.rollback()?;
+                    db.set_statement_limit(statement_limit);
+                    let (out, checkpoint) = f(&this, &mut sp)?;
+                    if checkpoint {
+                        reply.send(Ok(out));
+                        lease.lane.in_maintenance(|| {
+                            let _ = catch_unwind(AssertUnwindSafe(|| {
+                                Self::run_truncate_checkpoint(&mut sp)
+                            }));
+                        });
+                        return Ok(None);
+                    }
+                    Ok(Some(out))
+                })();
+                drop(this);
+                drop(lease);
+                match result {
+                    Ok(Some(out)) => reply.send(Ok(out)),
+                    Ok(None) => {}
+                    Err(e) => reply.send(Err(e)),
                 }
-                Ok(Some(out))
-            })();
-            drop(this);
-            match result {
-                Ok(Some(out)) => reply.send(Ok(out)),
-                Ok(None) => {}
-                Err(e) => reply.send(Err(e)),
-            }
-        })
+            },
+        )
     }
 
     fn read<T: Send + 'static>(
@@ -1512,4 +1613,218 @@ fn program_in(
     }
     let no_write = p.request_id.is_none() && !p.statements.iter().any(|s| s.writes());
     Ok((resp, no_write, after))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::sync_channel;
+    use std::time::{Duration, Instant};
+
+    use fireweed_dsl::{ScopeOptions, from_yaml};
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "fw-turso-lane-{tag}-{}-{}",
+            std::process::id(),
+            system_now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn simple_schema() -> Schema {
+        from_yaml(
+            "version: 1\nrequest_retention: 10m\nqueues:\n  work: {max_attempts: unlimited}\n",
+        )
+        .unwrap()
+    }
+
+    fn scope_opts(id: &str, lock_wait: Duration) -> ScopeOptions {
+        let mut opts = ScopeOptions::new(id, time::format(system_now()), "digest-1");
+        opts.limits.lock_wait = lock_wait;
+        opts.limits.idle = Duration::from_secs(10);
+        opts
+    }
+
+    #[test]
+    fn absent_space_keeps_one_lane_until_queued_work_drains() {
+        let dir = scratch("absent");
+        let engine = TursoExecutor::open(Config::new(&dir)).unwrap();
+        let key = SpaceKey::new("t", "missing");
+        let schema = simple_schema();
+
+        let (entered_tx, entered_rx) = sync_channel(1);
+        let (release_tx, release_rx) = sync_channel(1);
+        let blocker_lease = engine.shared.acquire_lane(&key);
+        let lane_ptr = Arc::as_ptr(&blocker_lease.lane);
+        let blocker = blocker_lease.lane.start(move |reply| {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            reply.send(());
+        });
+        entered_rx.recv().unwrap();
+
+        let s1 = engine.session();
+        let read = std::thread::spawn(move || s1.blocking_get_schema("t", "missing"));
+        let wait_start = Instant::now();
+        while lock(&engine.shared.lanes).get(&key).map(|s| s.in_flight) != Some(2) {
+            assert!(wait_start.elapsed() < Duration::from_secs(2));
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let s2 = engine.session();
+        let schema_clone = schema.clone();
+        let create = std::thread::spawn(move || {
+            s2.blocking_apply_schema("t", "missing", &schema_clone, None)
+        });
+
+        let wait_start = Instant::now();
+        loop {
+            let in_flight = lock(&engine.shared.lanes).get(&key).map(|s| s.in_flight);
+            if in_flight == Some(3) {
+                break;
+            }
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(2),
+                "in_flight={in_flight:?}"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            lock(&engine.shared.lanes)
+                .get(&key)
+                .map(|s| Arc::as_ptr(&s.lane)),
+            Some(lane_ptr)
+        );
+
+        let opts = scope_opts("short-wait", Duration::from_millis(80));
+        assert_eq!(
+            engine
+                .session()
+                .blocking_open_scope("t", "missing", &opts)
+                .err(),
+            Some(Error::Busy)
+        );
+        assert_eq!(
+            lock(&engine.shared.lanes)
+                .get(&key)
+                .map(|s| Arc::as_ptr(&s.lane)),
+            Some(lane_ptr)
+        );
+
+        release_tx.send(()).unwrap();
+        blocker.wait();
+        drop(blocker_lease);
+        assert_eq!(read.join().unwrap().unwrap(), None);
+        assert!(create.join().unwrap().is_ok());
+
+        let (b2_tx, b2_rx) = sync_channel(1);
+        let (r2_tx, r2_rx) = sync_channel(1);
+        let absent2 = SpaceKey::new("t", "still-missing");
+        let b2_lease = engine.shared.acquire_lane(&absent2);
+        let b2_job = b2_lease.lane.start(move |reply| {
+            b2_tx.send(()).unwrap();
+            r2_rx.recv().unwrap();
+            reply.send(());
+        });
+        b2_rx.recv().unwrap();
+        let s3 = engine.session();
+        let read2 = std::thread::spawn(move || s3.blocking_get_schema("t", "still-missing"));
+        let wait_start = Instant::now();
+        while lock(&engine.shared.lanes)
+            .get(&absent2)
+            .map(|s| s.in_flight)
+            != Some(2)
+        {
+            assert!(wait_start.elapsed() < Duration::from_secs(2));
+            std::thread::yield_now();
+        }
+        r2_tx.send(()).unwrap();
+        b2_job.wait();
+        drop(b2_lease);
+        assert_eq!(read2.join().unwrap().unwrap(), None);
+        let wait_start = Instant::now();
+        while lock(&engine.shared.lanes).contains_key(&absent2) {
+            assert!(wait_start.elapsed() < Duration::from_secs(2));
+            std::thread::yield_now();
+        }
+
+        engine.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_retains_live_lane_until_active_and_queued_work_drains() {
+        let dir = scratch("release");
+        let store = Arc::new(ship::DirLogStore::new(dir.join("log")));
+        let mut cfg = Config::new(dir.join("db"));
+        cfg.shipping = Some(ship::Shipping::new(store, "fw", ship::Ownership::Granted));
+        let engine = TursoExecutor::open(cfg).unwrap();
+        let key = SpaceKey::new("t", "s");
+        engine.acquire(&key, 1).unwrap();
+        engine
+            .session()
+            .blocking_apply_schema("t", "s", &simple_schema(), None)
+            .unwrap();
+        let lane_ptr = Arc::as_ptr(&lock(&engine.shared.lanes).get(&key).unwrap().lane);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let scope = match engine
+            .session()
+            .blocking_open_scope("t", "s", &scope_opts("hold", Duration::from_secs(5)))
+            .unwrap()
+        {
+            fireweed_dsl::Opened::Fresh(s) => s,
+            other => panic!("unexpected {other:?}"),
+        };
+
+        let e_rel = engine.clone();
+        let k_rel = key.clone();
+        let (rel_done_tx, rel_done_rx) = sync_channel(1);
+        let rel_thread = std::thread::spawn(move || {
+            let r = e_rel.release(&k_rel);
+            rel_done_tx.send(()).unwrap();
+            r
+        });
+
+        let wait_start = Instant::now();
+        while lock(&engine.shared.lanes).get(&key).map(|s| s.in_flight) < Some(2) {
+            assert!(wait_start.elapsed() < Duration::from_secs(2));
+            std::thread::yield_now();
+        }
+        assert!(rel_done_rx.recv_timeout(Duration::from_millis(80)).is_err());
+        assert_eq!(
+            lock(&engine.shared.lanes)
+                .get(&key)
+                .map(|s| Arc::as_ptr(&s.lane)),
+            Some(lane_ptr)
+        );
+        assert_eq!(
+            engine
+                .session()
+                .blocking_open_scope("t", "s", &scope_opts("during", Duration::from_millis(80)))
+                .err(),
+            Some(Error::Busy)
+        );
+
+        let s_after = engine.session();
+        let after = std::thread::spawn(move || s_after.blocking_get_schema("t", "s"));
+        std::thread::sleep(Duration::from_millis(30));
+
+        rt.block_on(scope.commit(serde_json::json!(1))).unwrap();
+        assert!(rel_thread.join().unwrap().is_ok());
+        assert_eq!(after.join().unwrap().unwrap_err(), Error::NotOwner);
+        let wait_start = Instant::now();
+        while lock(&engine.shared.lanes).contains_key(&key) {
+            assert!(wait_start.elapsed() < Duration::from_secs(2));
+            std::thread::yield_now();
+        }
+
+        engine.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
