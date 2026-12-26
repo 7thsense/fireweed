@@ -118,7 +118,16 @@ async fn begin_programs<'c>(
         " LOCK TABLE \"{}\".fw_revision IN ROW SHARE MODE;",
         ddl::schema_name(id)
     ));
-    tx.batch_execute(&settings).await?;
+    if let Err(e) = tx.batch_execute(&settings).await {
+        let attempt: Attempt = e.into();
+        match attempt {
+            Attempt::Retry { .. } => tx.rollback().await.map_err(db)?,
+            Attempt::Failed(_) | Attempt::LockWait(_) => {
+                let _ = tx.rollback().await;
+            }
+        }
+        return Err(attempt);
+    }
     Ok((tx, String::new()))
 }
 
@@ -666,26 +675,17 @@ async fn execute_inner(
                 if let Err(a) =
                     run::bump_revision(tx.client(), &ran.schema, &ran.after.written).await
                 {
-                    settle_attempt(a, "execute", _attempt + 2)?;
+                    rollback_attempt(tx, a, "execute", _attempt + 2).await?;
                     continue;
                 }
                 let r = ran.resp;
                 if achieved == Some(Durability::Durable) {
                     match tx.batch_execute(FLUSH_RECORD).await {
                         Ok(_) => {}
-                        Err(e) => match e.into() {
-                            Attempt::Retry {
-                                #[cfg(feature = "telemetry")]
-                                detail,
-                            } => {
-                                #[cfg(feature = "telemetry")]
-                                if let Some(detail) = detail {
-                                    detail.emit("execute", _attempt + 2);
-                                }
-                                continue;
-                            }
-                            Attempt::Failed(e) | Attempt::LockWait(e) => return Err(e),
-                        },
+                        Err(e) => {
+                            rollback_attempt(tx, e.into(), "execute", _attempt + 2).await?;
+                            continue;
+                        }
                     }
                 }
                 if matches!(sync, SyncCommit::ForceOn) {
@@ -701,17 +701,10 @@ async fn execute_inner(
                     Err(e) => return Err(db(e)),
                 }
             }
-            Err(Attempt::Retry {
-                #[cfg(feature = "telemetry")]
-                detail,
-            }) => {
-                #[cfg(feature = "telemetry")]
-                if let Some(detail) = detail {
-                    detail.emit("execute", _attempt + 2);
-                }
+            Err(a) => {
+                rollback_attempt(tx, a, "execute", _attempt + 2).await?;
                 continue;
             }
-            Err(Attempt::Failed(e) | Attempt::LockWait(e)) => return Err(e),
         }
     }
     Err(Error::Contention)
@@ -794,18 +787,14 @@ async fn execute_batch_inner(
         };
         let sp = match load_in_tx(&tx, tenant, space, &settings).await {
             Ok(Some(sp)) => sp,
-            Ok(None) => return Err(Error::SpaceNotFound),
-            Err(Attempt::Retry {
-                #[cfg(feature = "telemetry")]
-                detail,
-            }) => {
-                #[cfg(feature = "telemetry")]
-                if let Some(detail) = detail {
-                    detail.emit("execute_batch", _attempt + 2);
-                }
+            Ok(None) => {
+                let _ = tx.rollback().await;
+                return Err(Error::SpaceNotFound);
+            }
+            Err(a) => {
+                rollback_attempt(tx, a, "execute_batch", _attempt + 2).await?;
                 continue;
             }
-            Err(Attempt::Failed(e) | Attempt::LockWait(e)) => return Err(e),
         };
         let mut done = vec![];
         let mut state = TxPages::default();
@@ -858,7 +847,7 @@ async fn execute_batch_inner(
             }
         }
         if let Err(a) = run::bump_revision(tx.client(), &sp.schema_name, &state.written).await {
-            settle_attempt(a, "execute_batch", _attempt + 2)?;
+            rollback_attempt(tx, a, "execute_batch", _attempt + 2).await?;
             continue;
         }
         if matches!(sync, SyncCommit::ForceOn) {
@@ -1235,6 +1224,24 @@ fn settle_attempt(a: Attempt, _operation: &'static str, _next_attempt: usize) ->
     }
 }
 
+async fn rollback_attempt(
+    tx: Transaction<'_>,
+    a: Attempt,
+    operation: &'static str,
+    next_attempt: usize,
+) -> Result<()> {
+    match a {
+        Attempt::Retry { .. } => {
+            tx.rollback().await.map_err(db)?;
+            settle_attempt(a, operation, next_attempt)
+        }
+        Attempt::Failed(e) | Attempt::LockWait(e) => {
+            let _ = tx.rollback().await;
+            Err(e)
+        }
+    }
+}
+
 pub async fn sweep(c: &mut Client, tenant: &str, space: &str, batch: u32) -> Result<Swept> {
     sweep_with_clock(c, tenant, space, batch, None).await
 }
@@ -1303,8 +1310,14 @@ async fn retire_with_clock(
         let tx = begin(c, false).await?;
         let progress = match retire_in(&tx, (tenant, space), &settings, kind, value, batch).await {
             Ok(p) => p,
-            Err(Attempt::Retry { .. } | Attempt::LockWait(_)) => continue,
-            Err(Attempt::Failed(e)) => return Err(e),
+            Err(Attempt::Retry { .. } | Attempt::LockWait(_)) => {
+                tx.rollback().await.map_err(db)?;
+                continue;
+            }
+            Err(Attempt::Failed(e)) => {
+                let _ = tx.rollback().await;
+                return Err(e);
+            }
         };
         match tx.commit().await {
             Ok(()) => return Ok(progress.retired),

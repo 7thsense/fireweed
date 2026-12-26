@@ -181,7 +181,11 @@ impl Executor for PgExecutor {
                 self.clock.as_ref(),
             )
             .await;
-            crate::pool::hand_back(loan, r.is_ok()).await;
+            let clean = matches!(
+                &r,
+                Ok(items) if !items.iter().any(|item| matches!(item, Err(Error::Contention)))
+            );
+            crate::pool::hand_back(loan, clean).await;
             r
         })
     }

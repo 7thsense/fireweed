@@ -789,6 +789,417 @@ mod host_pool {
             .await
             .unwrap();
     }
+
+    struct InspectPool {
+        config: tokio_postgres::Config,
+        limit: Arc<tokio::sync::Semaphore>,
+        idle: Arc<Mutex<Vec<(Client, i32)>>>,
+        active_pid: Arc<std::sync::atomic::AtomicI32>,
+        returns: Arc<AtomicUsize>,
+        losses: Arc<AtomicUsize>,
+        return_states: Arc<Mutex<Vec<(String, bool)>>>,
+        observer: Option<std::sync::mpsc::Sender<(i32, std::sync::mpsc::Sender<(String, bool)>)>>,
+    }
+
+    impl InspectPool {
+        fn new(
+            config: tokio_postgres::Config,
+            places: usize,
+            observer: Option<
+                std::sync::mpsc::Sender<(i32, std::sync::mpsc::Sender<(String, bool)>)>,
+            >,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                config,
+                limit: Arc::new(tokio::sync::Semaphore::new(places)),
+                idle: Arc::new(Mutex::new(Vec::new())),
+                active_pid: Arc::new(std::sync::atomic::AtomicI32::new(0)),
+                returns: Arc::new(AtomicUsize::new(0)),
+                losses: Arc::new(AtomicUsize::new(0)),
+                return_states: Arc::new(Mutex::new(Vec::new())),
+                observer,
+            })
+        }
+
+        fn shared(self: &Arc<Self>) -> Arc<dyn fireweed::PgPool> {
+            self.clone()
+        }
+    }
+
+    impl fireweed::PgPool for InspectPool {
+        fn borrow(&self) -> BoxFuture<'static, Result<fireweed::PgLoan, fireweed::BorrowError>> {
+            let config = self.config.clone();
+            let limit = Arc::clone(&self.limit);
+            let idle = Arc::clone(&self.idle);
+            let active_pid = Arc::clone(&self.active_pid);
+            let returns = Arc::clone(&self.returns);
+            let losses = Arc::clone(&self.losses);
+            let return_states = Arc::clone(&self.return_states);
+            let observer = self.observer.clone();
+            Box::pin(async move {
+                let permit = limit.acquire_owned().await.expect("the pool stays open");
+                let existing = {
+                    let mut clients = idle.lock().unwrap();
+                    let mut found = None;
+                    while let Some((client, pid)) = clients.pop() {
+                        if !client.is_closed() {
+                            found = Some((client, pid));
+                            break;
+                        }
+                    }
+                    found
+                };
+                let (client, pid) = match existing {
+                    Some(pair) => pair,
+                    None => match connect(&config).await {
+                        Ok(client) => {
+                            let pid: i32 =
+                                match client.query_one("SELECT pg_backend_pid()", &[]).await {
+                                    Ok(row) => row.get(0),
+                                    Err(e) => {
+                                        drop(permit);
+                                        return Err(fireweed::BorrowError::new(e.to_string()));
+                                    }
+                                };
+                            (client, pid)
+                        }
+                        Err(e) => {
+                            drop(permit);
+                            return Err(e);
+                        }
+                    },
+                };
+                active_pid.store(pid, Ordering::SeqCst);
+                let held = Arc::new(Mutex::new(Some(permit)));
+                let lost_held = Arc::clone(&held);
+                Ok(fireweed::PgLoan::new(
+                    client,
+                    move |client| {
+                        if let Some(tx) = observer {
+                            let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+                            tx.send((pid, reply_tx)).unwrap();
+                            let state = reply_rx.recv().unwrap();
+                            return_states.lock().unwrap().push(state);
+                        }
+                        returns.fetch_add(1, Ordering::SeqCst);
+                        if !client.is_closed() {
+                            idle.lock().unwrap().push((client, pid));
+                        }
+                        drop(held.lock().unwrap().take());
+                    },
+                    move |client| {
+                        drop(client);
+                        losses.fetch_add(1, Ordering::SeqCst);
+                        drop(lost_held.lock().unwrap().take());
+                    },
+                ))
+            })
+        }
+    }
+
+    async fn wait_until_lock_waiting(observer: &Client, pid: i32) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let row = observer
+                .query_opt(
+                    "SELECT coalesce(state, ''), wait_event_type, xact_start IS NOT NULL \
+                     FROM pg_stat_activity WHERE pid = $1",
+                    &[&pid],
+                )
+                .await
+                .unwrap();
+            if let Some(row) = row {
+                let state: String = row.get(0);
+                let wait_event_type: Option<String> = row.get(1);
+                let in_xact: bool = row.get(2);
+                if state == "active" && wait_event_type.as_deref() == Some("Lock") && in_xact {
+                    return;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for backend {pid} to wait on a lock"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires FIREWEED_PG_TEST_URL"]
+    async fn a_batch_exhausting_retries_returns_a_clean_idle_loan() {
+        let cfg = config();
+        let (obs_tx, obs_rx) =
+            std::sync::mpsc::channel::<(i32, std::sync::mpsc::Sender<(String, bool)>)>();
+        let obs_cfg = cfg.clone();
+        let obs_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let observer = connect(&obs_cfg).await.unwrap();
+                while let Ok((pid, reply)) = obs_rx.recv() {
+                    let row = observer
+                        .query_one(
+                            "SELECT coalesce(state, ''), xact_start IS NOT NULL \
+                             FROM pg_stat_activity WHERE pid = $1",
+                            &[&pid],
+                        )
+                        .await
+                        .unwrap();
+                    let _ = reply.send((row.get(0), row.get(1)));
+                }
+            });
+        });
+
+        let pool = InspectPool::new(cfg.clone(), 1, Some(obs_tx));
+        let backend = open_postgres_pool(pool.shared(), None, None);
+        let exec = backend.executor();
+        let (tenant, space) = (unique("retry"), unique("space"));
+        let counted_schema: fireweed_dsl::Schema = serde_json::from_value(json!({
+            "version": 1,
+            "tables": {
+                "items": {
+                    "key": ["key"],
+                    "fields": {
+                        "key": {"type": "text"}
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        exec.apply_schema(&tenant, &space, &counted_schema, None)
+            .await
+            .unwrap();
+
+        let control = connect(&cfg).await.unwrap();
+        let schema_name: String = control
+            .query_one(
+                "SELECT 'fws_' || id FROM fireweed.spaces WHERE tenant = $1 AND space = $2",
+                &[&tenant, &space],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        control
+            .batch_execute(&format!(
+                "CREATE OR REPLACE FUNCTION \"{schema_name}\".force_contention() \
+                 RETURNS trigger LANGUAGE plpgsql AS $$ \
+                 BEGIN RAISE EXCEPTION 'forced contention' USING ERRCODE = '40001'; END; $$; \
+                 CREATE TRIGGER force_contention BEFORE UPDATE ON \"{schema_name}\".fw_revision \
+                 FOR EACH ROW EXECUTE FUNCTION \"{schema_name}\".force_contention();"
+            ))
+            .await
+            .unwrap();
+
+        let insert_item = |key: &str| -> Program {
+            serde_json::from_value(json!({
+                "request_id": unique("batch-retry"),
+                "issued_at": now(),
+                "statements": [{"insert": {"into": "items", "rows": [{"key": key}]}}]
+            }))
+            .unwrap()
+        };
+
+        let items = exec
+            .execute_batch(&tenant, &space, &[insert_item("a")])
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(matches!(items[0], Err(Error::Contention)), "{items:?}");
+        assert_eq!(pool.losses.load(Ordering::SeqCst), 0);
+        let states = pool.return_states.lock().unwrap().clone();
+        assert!(states.len() >= 2, "{states:?}");
+        for state in &states {
+            assert_eq!(state, &("idle".to_owned(), false), "{states:?}");
+        }
+
+        control
+            .batch_execute(&format!(
+                "DROP TRIGGER force_contention ON \"{schema_name}\".fw_revision; \
+                 DROP FUNCTION \"{schema_name}\".force_contention();"
+            ))
+            .await
+            .unwrap();
+        let after = exec
+            .execute_batch(&tenant, &space, &[insert_item("b")])
+            .await
+            .unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].as_ref().unwrap().status, Status::Committed);
+        let states = pool.return_states.lock().unwrap().clone();
+        assert_eq!(states.last(), Some(&("idle".to_owned(), false)));
+
+        drop(exec);
+        backend.close().unwrap();
+        drop(pool);
+        obs_thread.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires FIREWEED_PG_TEST_URL"]
+    async fn a_cancelled_in_flight_call_discards_its_loan_and_leaves_the_pool_clean() {
+        let cfg = config();
+        let pool = InspectPool::new(cfg.clone(), 1, None);
+        let backend = open_postgres_pool(pool.shared(), None, None);
+        let exec = backend.executor();
+        let (tenant, space) = (unique("cancel"), unique("space"));
+        let step_schema: fireweed_dsl::Schema = serde_json::from_value(json!({
+            "version": 1,
+            "queues": {
+                "work": {
+                    "fields": {
+                        "step": {"type": "int"}
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        exec.apply_schema(&tenant, &space, &step_schema, None)
+            .await
+            .unwrap();
+
+        let seed: Program = serde_json::from_value(json!({
+            "request_id": unique("seed"),
+            "issued_at": now(),
+            "statements": [{"insert": {"into": "work", "rows": [{"key": "k1", "step": 0}]}}]
+        }))
+        .unwrap();
+        exec.execute(&tenant, &space, &seed).await.unwrap();
+
+        let mut blocker = connect(&cfg).await.unwrap();
+        let observer = connect(&cfg).await.unwrap();
+        let schema_name: String = observer
+            .query_one(
+                "SELECT 'fws_' || id FROM fireweed.spaces WHERE tenant = $1 AND space = $2",
+                &[&tenant, &space],
+            )
+            .await
+            .unwrap()
+            .get(0);
+
+        let update_step = |step: i64, with_request: bool| -> Program {
+            let mut body = json!({
+                "statements": [{
+                    "update": {
+                        "target": "work",
+                        "keys": ["k1"],
+                        "set": {"step": step},
+                        "expect": {"min": 1, "max": 1}
+                    }
+                }]
+            });
+            if with_request {
+                body["request_id"] = json!(unique("upd"));
+                body["issued_at"] = json!(now());
+            }
+            serde_json::from_value(body).unwrap()
+        };
+        let select_k1: Program = serde_json::from_value(json!({
+            "statements": [{
+                "select": {
+                    "from": "work",
+                    "where": {"eq": ["key", "k1"]},
+                    "fields": ["key", "step"],
+                    "limit": 1
+                }
+            }]
+        }))
+        .unwrap();
+
+        let lock_tx = blocker.transaction().await.unwrap();
+        lock_tx
+            .query_one(
+                &format!("SELECT id FROM \"{schema_name}\".q_work WHERE key = 'k1' FOR UPDATE"),
+                &[],
+            )
+            .await
+            .unwrap();
+
+        let returns_before = pool.returns.load(Ordering::SeqCst);
+        let losses_before = pool.losses.load(Ordering::SeqCst);
+        pool.active_pid.store(0, Ordering::SeqCst);
+        let active_pid = Arc::clone(&pool.active_pid);
+        let upd = update_step(1, true);
+        let waited = tokio::select! {
+            res = exec.execute(&tenant, &space, &upd) => {
+                panic!("blocked execute finished early: {res:?}");
+            }
+            () = async {
+                let pid = loop {
+                    let pid = active_pid.load(Ordering::SeqCst);
+                    if pid != 0 {
+                        break pid;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                };
+                wait_until_lock_waiting(&observer, pid).await;
+            } => true,
+        };
+        assert!(waited);
+        assert_eq!(pool.losses.load(Ordering::SeqCst), losses_before + 1);
+        assert_eq!(pool.returns.load(Ordering::SeqCst), returns_before);
+        lock_tx.rollback().await.unwrap();
+
+        let read = tokio::time::timeout(
+            Duration::from_secs(15),
+            exec.execute(&tenant, &space, &select_k1),
+        )
+        .await
+        .expect("the next call borrowed a connection")
+        .unwrap();
+        assert_eq!(read.results[0], json!([{"key": "k1", "step": 0}]));
+
+        let options = ScopeOptions::new(unique("scope-cancel"), now(), "digest");
+        let Opened::Fresh(mut scope) = exec.open_scope(&tenant, &space, &options).await.unwrap()
+        else {
+            panic!("a new number opens a fresh scope");
+        };
+        let lock_tx = blocker.transaction().await.unwrap();
+        lock_tx
+            .query_one(
+                &format!("SELECT id FROM \"{schema_name}\".q_work WHERE key = 'k1' FOR UPDATE"),
+                &[],
+            )
+            .await
+            .unwrap();
+
+        let returns_before = pool.returns.load(Ordering::SeqCst);
+        let losses_before = pool.losses.load(Ordering::SeqCst);
+        let scope_pid = pool.active_pid.load(Ordering::SeqCst);
+        assert_ne!(scope_pid, 0);
+        let scope_upd = update_step(2, false);
+        let waited = tokio::select! {
+            res = scope.execute(&scope_upd) => {
+                panic!("blocked scope execute finished early: {res:?}");
+            }
+            () = wait_until_lock_waiting(&observer, scope_pid) => true,
+        };
+        assert!(waited);
+        assert_eq!(pool.losses.load(Ordering::SeqCst), losses_before + 1);
+        assert_eq!(pool.returns.load(Ordering::SeqCst), returns_before);
+        assert!(matches!(
+            scope.execute(&select_k1).await,
+            Err(Error::ScopeEnded)
+        ));
+        assert!(matches!(
+            scope.commit(json!(null)).await,
+            Err(Error::ScopeEnded)
+        ));
+        lock_tx.rollback().await.unwrap();
+
+        let read = tokio::time::timeout(
+            Duration::from_secs(15),
+            exec.execute(&tenant, &space, &select_k1),
+        )
+        .await
+        .expect("the next call borrowed a connection")
+        .unwrap();
+        assert_eq!(read.results[0], json!([{"key": "k1", "step": 0}]));
+
+        drop(exec);
+        backend.close().unwrap();
+    }
 }
 
 #[cfg(feature = "turso")]
