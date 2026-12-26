@@ -83,15 +83,18 @@ pub async fn all(e: Store) {
 
 pub async fn a_statement_timeout_rolls_back_the_scope(e: &dyn Executor) {
     let sp = new_space(e, "scope-statement-timeout").await;
-    let body = "message ".repeat(512);
     let rows: Vec<_> = (0..1_000)
-        .map(|i| json!({"key": format!("message-{i}"), "body": {"text": body}}))
+        .map(|i| {
+            let awaits: Vec<_> = (0..400).map(|n| format!("job-{i}-{n}")).collect();
+            json!({"key": format!("message-{i}"), "awaits": awaits})
+        })
         .collect();
     let write: Program =
         serde_json::from_value(json!({"statements": [{"insert": {"into": "work", "rows": rows}}]}))
             .unwrap();
     let mut o = options("large-insert");
-    o.limits.statement = Duration::from_millis(10);
+    o.limits.statement = Duration::from_millis(100);
+    o.limits.idle = Duration::from_secs(30);
     let mut scope = open(e, &sp, &o).await;
     let err = scope.execute(&write).await.unwrap_err();
     assert_eq!(err.code(), "unavailable");
