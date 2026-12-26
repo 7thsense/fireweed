@@ -7,7 +7,7 @@ pub use fireweed_dsl;
 use fireweed_dsl::Executor;
 pub use fireweed_dsl::time::Clock;
 #[cfg(feature = "postgres")]
-pub use fireweed_postgres::{ScopeSql, scope_sql};
+pub use fireweed_postgres::{BorrowError, PgLoan, PgPool, ScopeSql, scope_sql};
 use serde::Deserialize;
 #[cfg(feature = "postgres")]
 pub use tokio_postgres;
@@ -227,6 +227,48 @@ fn postgres_connector(
 
 #[cfg(feature = "postgres")]
 fn open_postgres(c: &PostgresConfig, clock: Option<Clock>) -> Result<Backend, Error> {
+    Ok(backend_of(postgres_executor(c, clock)?))
+}
+
+/// Opens PostgreSQL on a pool the host lends. Fireweed opens no connection.
+///
+/// `clock` is the clock [`open_with_clock`] takes, or none for the database
+/// clock. `max_spaces` lowers the limit of spaces, as on [`PostgresConfig`];
+/// none keeps 512. [`Backend::release`] and [`Backend::close`] leave the pool
+/// open: it belongs to the host.
+///
+/// The host owes connections with no open transaction and no session setting
+/// that changes how names or values are read.
+#[cfg(feature = "postgres")]
+pub fn open_postgres_pool(
+    pool: std::sync::Arc<dyn PgPool>,
+    clock: Option<Clock>,
+    max_spaces: Option<u32>,
+) -> Backend {
+    let mut pg = fireweed_postgres::PgExecutor::with_pool(pool);
+    if let Some(n) = max_spaces {
+        pg = pg.max_spaces(n);
+    }
+    if let Some(clock) = clock {
+        pg = pg.with_clock(clock);
+    }
+    backend_of(pg)
+}
+
+#[cfg(feature = "postgres")]
+fn backend_of(pg: fireweed_postgres::PgExecutor) -> Backend {
+    Backend {
+        executor: Arc::new(pg),
+        #[cfg(feature = "turso")]
+        turso: None,
+    }
+}
+
+#[cfg(feature = "postgres")]
+fn postgres_executor(
+    c: &PostgresConfig,
+    clock: Option<Clock>,
+) -> Result<fireweed_postgres::PgExecutor, Error> {
     let mut cfg: tokio_postgres::Config = c.url.parse().map_err(err)?;
     let mut pg = match postgres_connector(c, &mut cfg)? {
         None => fireweed_postgres::PgExecutor::new(cfg),
@@ -249,11 +291,7 @@ fn open_postgres(c: &PostgresConfig, clock: Option<Clock>) -> Result<Backend, Er
     if let Some(clock) = clock {
         pg = pg.with_clock(clock);
     }
-    Ok(Backend {
-        executor: Arc::new(pg),
-        #[cfg(feature = "turso")]
-        turso: None,
-    })
+    Ok(pg)
 }
 
 /// What [`upgrade_postgres_revision`] did.
@@ -279,22 +317,28 @@ pub async fn upgrade_postgres_revision(
     config: &PostgresConfig,
     runtime_roles: &[&str],
 ) -> Result<PostgresRevisionUpgrade, Error> {
-    let mut cfg: tokio_postgres::Config = config.url.parse().map_err(err)?;
-    let mut client = match postgres_connector(config, &mut cfg)? {
-        None => {
-            let (client, conn) = cfg.connect(tokio_postgres::NoTls).await.map_err(err)?;
-            tokio::spawn(conn);
-            client
-        }
-        Some(connector) => {
-            let (client, conn) = cfg.connect(connector).await.map_err(err)?;
-            tokio::spawn(conn);
-            client
-        }
-    };
-    let done = fireweed_postgres::upgrade_revision(&mut client, runtime_roles)
-        .await
-        .map_err(err)?;
+    let exec = postgres_executor(config, None)?;
+    upgrade_with_executor(&exec, runtime_roles).await
+}
+
+/// The same upgrade as [`upgrade_postgres_revision`], on a pool the host lends.
+/// Fireweed opens no connection. [`Backend::close`] is not involved: the pool
+/// stays the host's.
+#[cfg(feature = "postgres")]
+pub async fn upgrade_postgres_revision_with_pool(
+    pool: &std::sync::Arc<dyn PgPool>,
+    runtime_roles: &[&str],
+) -> Result<PostgresRevisionUpgrade, Error> {
+    let exec = fireweed_postgres::PgExecutor::with_pool(Arc::clone(pool));
+    upgrade_with_executor(&exec, runtime_roles).await
+}
+
+#[cfg(feature = "postgres")]
+async fn upgrade_with_executor(
+    exec: &fireweed_postgres::PgExecutor,
+    runtime_roles: &[&str],
+) -> Result<PostgresRevisionUpgrade, Error> {
+    let done = exec.upgrade_revision(runtime_roles).await.map_err(err)?;
     Ok(PostgresRevisionUpgrade {
         spaces: done.spaces,
         created: done.created,

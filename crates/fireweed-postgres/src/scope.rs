@@ -12,14 +12,13 @@ use serde_json::Value;
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Client, Row};
 
-use crate::executor::Idle;
+use crate::pool::PgLoan;
 use crate::{
     Attempt, FLUSH_RECORD, FORCE_SYNC_ON, Space, clock_setting, db, ddl, run, share_with_retire,
 };
 
 struct PgScope {
-    client: Option<Client>,
-    idle: Idle,
+    loan: Option<PgLoan>,
     space: Space,
     request_id: String,
     durability: Durability,
@@ -91,9 +90,12 @@ fn reached(asked: Durability) -> Durability {
     }
 }
 
-async fn end(client: Client, idle: &Idle) -> Result<()> {
-    client.batch_execute("ROLLBACK").await.map_err(db)?;
-    idle.give(client);
+async fn end(mut loan: PgLoan) -> Result<()> {
+    loan.client().batch_execute("ROLLBACK").await.map_err(db)?;
+    if loan.is_closed() {
+        return Err(Error::Unavailable("connection closed".into()));
+    }
+    loan.return_to_pool();
     Ok(())
 }
 
@@ -103,8 +105,7 @@ enum Found {
 }
 
 pub(crate) async fn open(
-    client: Client,
-    idle: Idle,
+    mut loan: PgLoan,
     at: (&str, &str),
     options: &ScopeOptions,
     request: ScopeRequest,
@@ -113,28 +114,31 @@ pub(crate) async fn open(
     let durability = reached(options.durability);
     let mut begin = opening(options, clock.as_ref())?;
     begin.push_str(&share_with_retire(at.0, at.1));
-    let space = match find(&client, &begin, at, options, &request).await {
+    let space = match find(loan.client(), &begin, at, options, &request).await {
         Ok(Found::Fresh(space)) => space,
         Ok(Found::Stored(answer)) => {
             if durability == Durability::Durable {
-                client
+                loan.client()
                     .batch_execute(&format!("{FLUSH_RECORD}; COMMIT"))
                     .await
                     .map_err(failed)?;
-                idle.give(client);
+                if loan.is_closed() {
+                    drop(loan);
+                } else {
+                    loan.return_to_pool();
+                }
             } else {
-                end(client, &idle).await?;
+                end(loan).await?;
             }
             return Ok(Opened::Stored { answer, durability });
         }
         Err(e) => {
-            let _ = end(client, &idle).await;
+            let _ = end(loan).await;
             return Err(e);
         }
     };
     Ok(Opened::Fresh(Box::new(PgScope {
-        client: Some(client),
-        idle,
+        loan: Some(loan),
         space,
         request_id: options.request_id.clone(),
         durability,
@@ -203,15 +207,15 @@ async fn find(
 }
 
 impl PgScope {
-    fn take(&mut self) -> Result<Client> {
-        self.client.take().ok_or(Error::ScopeEnded)
+    fn take(&mut self) -> Result<PgLoan> {
+        self.loan.take().ok_or(Error::ScopeEnded)
     }
 
-    async fn give<T>(&mut self, client: Client, r: Result<T>) -> Result<T> {
+    async fn give<T>(&mut self, loan: PgLoan, r: Result<T>) -> Result<T> {
         if r.is_err() {
-            let _ = end(client, &self.idle).await;
+            let _ = end(loan).await;
         } else {
-            self.client = Some(client);
+            self.loan = Some(loan);
         }
         r
     }
@@ -266,26 +270,30 @@ impl PgScope {
 impl Scope for PgScope {
     fn execute<'a>(&'a mut self, program: &'a Program) -> BoxFuture<'a, Result<Response>> {
         Box::pin(async move {
-            let client = self.take()?;
-            let r = self.program(&client, program).await;
+            let mut loan = self.take()?;
+            let r = self.program(loan.client(), program).await;
             if matches!(&r, Ok(r) if r.rejected.is_some()) {
-                let _ = end(client, &self.idle).await;
+                let _ = end(loan).await;
                 return r;
             }
-            self.give(client, r).await
+            self.give(loan, r).await
         })
     }
 
     fn commit(mut self: Box<Self>, answer: Value) -> BoxFuture<'static, Result<Durability>> {
         Box::pin(async move {
-            let client = self.take()?;
-            match self.store(&client, &answer).await {
+            let mut loan = self.take()?;
+            match self.store(loan.client(), &answer).await {
                 Ok(()) => {
-                    self.idle.give(client);
+                    if loan.is_closed() {
+                        drop(loan);
+                    } else {
+                        loan.return_to_pool();
+                    }
                     Ok(self.durability)
                 }
                 Err(e) => {
-                    let _ = end(client, &self.idle).await;
+                    let _ = end(loan).await;
                     Err(e)
                 }
             }
@@ -294,8 +302,8 @@ impl Scope for PgScope {
 
     fn rollback(mut self: Box<Self>) -> BoxFuture<'static, Result<()>> {
         Box::pin(async move {
-            match self.client.take() {
-                Some(client) => end(client, &self.idle).await,
+            match self.loan.take() {
+                Some(loan) => end(loan).await,
                 None => Ok(()),
             }
         })
@@ -325,12 +333,12 @@ pub struct ScopeSql<'a> {
 impl ScopeSql<'_> {
     /// Runs a statement and returns its rows.
     pub async fn query(&mut self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Vec<Row>> {
-        let client = self.scope.take()?;
+        let mut loan = self.scope.take()?;
         let r = match allowed(sql) {
-            Ok(()) => client.query(sql, params).await.map_err(host_failed),
+            Ok(()) => loan.client().query(sql, params).await.map_err(host_failed),
             Err(e) => Err(e),
         };
-        self.scope.give(client, r).await
+        self.scope.give(loan, r).await
     }
 
     /// Like [`query`](ScopeSql::query), in one round trip because the types are given.
@@ -339,22 +347,30 @@ impl ScopeSql<'_> {
         sql: &str,
         params: &[(&(dyn ToSql + Sync), Type)],
     ) -> Result<Vec<Row>> {
-        let client = self.scope.take()?;
+        let mut loan = self.scope.take()?;
         let r = match allowed(sql) {
-            Ok(()) => client.query_typed(sql, params).await.map_err(host_failed),
+            Ok(()) => loan
+                .client()
+                .query_typed(sql, params)
+                .await
+                .map_err(host_failed),
             Err(e) => Err(e),
         };
-        self.scope.give(client, r).await
+        self.scope.give(loan, r).await
     }
 
     /// Runs a statement and returns how many rows it changed.
     pub async fn execute(&mut self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<u64> {
-        let client = self.scope.take()?;
+        let mut loan = self.scope.take()?;
         let r = match allowed(sql) {
-            Ok(()) => client.execute(sql, params).await.map_err(host_failed),
+            Ok(()) => loan
+                .client()
+                .execute(sql, params)
+                .await
+                .map_err(host_failed),
             Err(e) => Err(e),
         };
-        self.scope.give(client, r).await
+        self.scope.give(loan, r).await
     }
 
     /// Like [`execute`](ScopeSql::execute), in one round trip because the types are given.
@@ -363,12 +379,16 @@ impl ScopeSql<'_> {
         sql: &str,
         params: &[(&(dyn ToSql + Sync), Type)],
     ) -> Result<u64> {
-        let client = self.scope.take()?;
+        let mut loan = self.scope.take()?;
         let r = match allowed(sql) {
-            Ok(()) => client.execute_typed(sql, params).await.map_err(host_failed),
+            Ok(()) => loan
+                .client()
+                .execute_typed(sql, params)
+                .await
+                .map_err(host_failed),
             Err(e) => Err(e),
         };
-        self.scope.give(client, r).await
+        self.scope.give(loan, r).await
     }
 }
 

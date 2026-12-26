@@ -5,6 +5,7 @@
 mod ddl;
 mod executor;
 mod lower;
+mod pool;
 mod run;
 mod scope;
 #[cfg(feature = "telemetry")]
@@ -23,6 +24,7 @@ use tokio_postgres::{Client, Row, Transaction};
 use ddl::catalog;
 pub use executor::PgExecutor;
 use lower::Q;
+pub use pool::{BorrowError, PgLoan, PgPool};
 pub use scope::{ScopeSql, scope_sql};
 
 /// The most spaces one database may hold. [`apply_schema`] refuses to create another with
