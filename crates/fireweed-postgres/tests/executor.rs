@@ -3308,72 +3308,86 @@ async fn a_range_page_takes_no_longer_when_the_table_holds_more_outside_the_rang
     c.batch_execute("ANALYZE").await.unwrap();
 
     let bounds = json!({"and": [{"ge": ["tier", 2]}, {"le": ["tier", 2]}]});
-    let id_of = |before: usize, i: usize| (before + i + 1) as i64;
-    let spots = [
-        (false, None, 0usize),
-        (false, Some(INSIDE - 2), INSIDE - 1),
-        (true, None, INSIDE - 1),
-        (true, Some(1), 0),
-    ];
-    for (desc, after_i, next_i) in spots {
-        let mut fastest = [Duration::MAX; 2];
-        for _ in 0..12 {
-            for (n, (sp, before)) in [("small", 0usize), ("large", OUTSIDE)]
+    let small_rows = members_in_range(&mut c, "small", &bounds).await;
+    let large_rows = members_in_range(&mut c, "large", &bounds).await;
+    let tie_rows = members_in_range(&mut c, "ties", &bounds).await;
+    assert_eq!(small_rows.len(), INSIDE);
+    assert_eq!(large_rows.len(), INSIDE);
+    assert_eq!(tie_rows.len(), TIES);
+    let emails = |rows: &[Value]| -> std::collections::BTreeSet<String> {
+        rows.iter()
+            .map(|r| r["email"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let inside_emails: std::collections::BTreeSet<String> = (0..INSIDE).map(email_of).collect();
+    assert_eq!(emails(&small_rows), inside_emails);
+    assert_eq!(emails(&large_rows), inside_emails);
+    let ordered = |rows: &[Value]| {
+        rows.windows(2).all(|w| {
+            let key = |r: &Value| (r["tier"].as_i64().unwrap(), r["id"].as_i64().unwrap());
+            key(&w[0]) < key(&w[1])
+        })
+    };
+    assert!(ordered(&small_rows) && ordered(&large_rows) && ordered(&tie_rows));
+    let reversed = |rows: &[Value]| {
+        let mut desc = rows.to_vec();
+        desc.reverse();
+        desc
+    };
+    let small_desc = reversed(&small_rows);
+    let large_desc = reversed(&large_rows);
+    for desc in [false, true] {
+        for start in [0usize, INSIDE - 100] {
+            let mut fastest = [Duration::MAX; 2];
+            for _ in 0..12 {
+                for (n, (sp, rows)) in [
+                    ("small", if desc { &small_desc } else { &small_rows }),
+                    ("large", if desc { &large_desc } else { &large_rows }),
+                ]
                 .into_iter()
                 .enumerate()
-            {
-                let mut page = json!({"from": "members", "where": bounds, "fields": ["email", "tier", "id"],
-                    "order_by": [{"field": "tier", "desc": desc}, {"field": "id", "desc": desc}], "limit": 100});
-                if let Some(i) = after_i {
-                    page["after"] = json!([2, id_of(before, i)]);
+                {
+                    let mut page = json!({"from": "members", "where": bounds, "fields": ["email", "tier", "id"],
+                        "order_by": [{"field": "tier", "desc": desc}, {"field": "id", "desc": desc}], "limit": 100});
+                    if start > 0 {
+                        let prev = &rows[start - 1];
+                        page["after"] = json!([prev["tier"].clone(), prev["id"].clone()]);
+                    }
+                    let doc = json!({"statements": [{"page": page}]}).to_string();
+                    let begun = std::time::Instant::now();
+                    let r = run_doc(&mut c, sp, doc).await;
+                    fastest[n] = begun.elapsed().min(fastest[n]);
+                    let got = r.results[0]["rows"].as_array().unwrap();
+                    assert_eq!(
+                        got,
+                        &rows[start..start + 100],
+                        "{sp} desc={desc} start={start}"
+                    );
                 }
-                let doc = json!({"statements": [{"page": page}]}).to_string();
-                let start = std::time::Instant::now();
-                let r = run_doc(&mut c, sp, doc).await;
-                fastest[n] = start.elapsed().min(fastest[n]);
-                let rows = r.results[0]["rows"].as_array().unwrap();
-                assert_eq!(
-                    (rows.len(), &rows[0]["email"], rows[0]["id"].as_i64()),
-                    (100, &json!(email_of(next_i)), Some(id_of(before, next_i)))
-                );
             }
+            assert!(
+                fastest[1] < fastest[0] * 4,
+                "desc={desc} start={start}: {fastest:?} without and with rows outside the range"
+            );
         }
-        assert!(
-            fastest[1] < fastest[0] * 4,
-            "desc={desc} after={after_i:?}: {fastest:?} without and with rows outside the range"
-        );
     }
     let mut tie_best = [Duration::MAX; 2];
     for _ in 0..12 {
-        for (n, (sp, after_id, next_email, next_id)) in [
-            (
-                "small",
-                INSIDE as i64 / 2,
-                email_of(INSIDE / 2),
-                id_of(0, INSIDE / 2),
-            ),
-            (
-                "ties",
-                TIES as i64 / 2,
-                format!("t{:06}", TIES / 2),
-                id_of(0, TIES / 2),
-            ),
-        ]
-        .into_iter()
-        .enumerate()
+        for (n, (sp, rows)) in [("small", &small_rows), ("ties", &tie_rows)]
+            .into_iter()
+            .enumerate()
         {
+            let mid = rows.len() / 2;
+            let prev = &rows[mid - 1];
             let page = json!({"from": "members", "where": bounds, "fields": ["email", "tier", "id"],
                 "order_by": [{"field": "tier"}, {"field": "id"}], "limit": 100,
-                "after": [2, after_id]});
+                "after": [prev["tier"].clone(), prev["id"].clone()]});
             let doc = json!({"statements": [{"page": page}]}).to_string();
-            let start = std::time::Instant::now();
+            let begun = std::time::Instant::now();
             let r = run_doc(&mut c, sp, doc).await;
-            tie_best[n] = start.elapsed().min(tie_best[n]);
-            let rows = r.results[0]["rows"].as_array().unwrap();
-            assert_eq!(
-                (rows.len(), &rows[0]["email"], rows[0]["id"].as_i64()),
-                (100, &json!(next_email), Some(next_id))
-            );
+            tie_best[n] = begun.elapsed().min(tie_best[n]);
+            let got = r.results[0]["rows"].as_array().unwrap();
+            assert_eq!(got, &rows[mid..mid + 100], "{sp}");
         }
     }
     assert!(
@@ -3486,4 +3500,36 @@ async fn retire_succeeds_when_a_blocked_deferred_delete_is_released_during_its_a
     drop(setup);
     drop(gate);
     drop_own_db(&pg.url, &db_name).await;
+}
+
+async fn members_in_range(
+    c: &mut Client,
+    sp: &str,
+    bounds: &serde_json::Value,
+) -> Vec<serde_json::Value> {
+    use serde_json::json;
+    let mut all = Vec::new();
+    let mut after = None;
+    loop {
+        let mut page = json!({
+            "from": "members",
+            "where": bounds,
+            "fields": ["email", "tier", "id"],
+            "order_by": [{"field": "tier"}, {"field": "id"}],
+            "limit": 10_000
+        });
+        if let Some(a) = after {
+            page["after"] = a;
+        }
+        let r = run_doc(c, sp, json!({"statements": [{"page": page}]}).to_string()).await;
+        let rows = r.results[0]["rows"].as_array().cloned().unwrap();
+        let short = rows.len() < 10_000;
+        after = rows
+            .last()
+            .map(|last| json!([last["tier"].clone(), last["id"].clone()]));
+        all.extend(rows);
+        if short {
+            return all;
+        }
+    }
 }
