@@ -552,6 +552,8 @@ errors:
   - {code: schema_conflict, retryable: "No", classifier: "—", meaning: "apply_schema expected version did not match stored version."}
   - {code: request_id_conflict, retryable: "No", classifier: "—", meaning: "request_id already exists with a different program fingerprint."}
   - {code: request_expired, retryable: "No", classifier: "—", meaning: "issued_at is older than the space's horizon or request_retention."}
+  - {code: catalog_outdated, retryable: "No", classifier: "—", meaning: "The installed PostgreSQL catalog is older than this build needs; run upgrade_revision as the schema owner."}
+  - {code: permission_denied, retryable: "No", classifier: "—", meaning: "The PostgreSQL role may not install the catalog; the message names the missing right."}
   - {code: contention, retryable: "Yes", classifier: is_retryable, meaning: "Lock or deadlock contention persisted after 5 retries."}
   - {code: not_owner, retryable: "Recheck placement", classifier: "is_busy / is_superseded", meaning: "Local executor does not hold the space or was fenced by a newer epoch. A durable write may have committed locally first, so its outcome is unknown."}
   - {code: retry_later, retryable: "Yes (after_ms)", classifier: "is_retryable / is_rate_limited", meaning: "Backpressure — log shipping is behind max_unshipped_bytes."}

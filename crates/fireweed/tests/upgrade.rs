@@ -187,14 +187,18 @@ async fn upgrade_scenario(config: PostgresConfig) {
         "{refused}"
     );
 
-    let first = upgrade_postgres_revision(&config, &[]).await.unwrap();
+    let first = upgrade_postgres_revision(&config, "t", "s", &schema, &[])
+        .await
+        .unwrap();
     assert!(first.spaces >= 1 && first.created >= 1, "{first:?}");
     let paged = fireweed_postgres::execute(&mut c, "t", "s", &page)
         .await
         .unwrap();
     assert_eq!(paged.results[0]["revision"].as_i64(), Some(0));
 
-    let second = upgrade_postgres_revision(&config, &[]).await.unwrap();
+    let second = upgrade_postgres_revision(&config, "t", "s", &schema, &[])
+        .await
+        .unwrap();
     assert_eq!(second.created, 0, "{second:?}");
     assert!(second.spaces >= 1, "{second:?}");
     drop(c);

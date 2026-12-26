@@ -71,6 +71,7 @@ pub async fn all(e: Arc<dyn Executor>) {
     held_items_are_put_off_and_settled(e).await;
     items_nobody_holds_are_settled_by_key(e).await;
     rows_are_changed_by_key(e).await;
+    lists_patch_array_elements_by_index(e).await;
     a_change_respects_a_lease(e).await;
     a_handle_ends_with_its_scope(e).await;
     a_list_that_makes_no_sense_is_refused(e).await;
@@ -400,6 +401,46 @@ async fn rows_are_changed_by_key(e: &dyn Executor) {
         r.results[0],
         json!([{"contact": "x", "count": 2}, {"contact": "y", "count": 5}])
     );
+}
+
+async fn lists_patch_array_elements_by_index(e: &dyn Executor) {
+    let sp = new_space(e, "change-array").await;
+    let row = |key: &str, items: Value| json!({"key": key, "body": {"items": items}});
+    let rows = json!([
+        row("a", json!(["x", ["y"]])),
+        row("b", json!(["x"])),
+        row("c", json!(["other", "z"])),
+    ]);
+    let mut s = open(e, &sp, &options("m/1")).await;
+    run(&mut *s, json!({"insert": {"into": "work", "rows": rows}})).await;
+    let one = |key: &str| json!({"key": key, "params": {"v": format!("new-{key}")}});
+    let answer = run(
+        &mut *s,
+        json!({"change": {"target": "work",
+            "where": {"eq": [{"path": "/items/0", "type": "text"}, "x"]},
+            "body": [
+                {"append": "/items/1", "value": {"param": "v"}},
+                {"set": "/items/9", "value": {"param": "v"}},
+                {"remove": "/items/0"},
+            ],
+            "items": [one("a"), one("b"), one("c")]}}),
+    )
+    .await;
+    assert_eq!(changed(&answer), [true, true, false]);
+    commit(s).await;
+    for (key, items) in [
+        ("a", json!([["y", "new-a"], "new-a"])),
+        ("b", json!([["new-b"], "new-b"])),
+        ("c", json!(["other", "z"])),
+    ] {
+        assert_eq!(item(e, &sp, key).await["body"], json!({"items": items}));
+    }
+
+    let mut s = open(e, &sp, &options("m/2")).await;
+    let invalid = program(json!({"change": {"target": "work", "items": [{"key": "a"}],
+        "body": [{"set": "/items/01", "value": 1}]}}));
+    let err = s.execute(&invalid).await.unwrap_err();
+    assert!(matches!(err, Error::Invalid(_)), "{err:?}");
 }
 
 async fn a_change_respects_a_lease(e: &dyn Executor) {

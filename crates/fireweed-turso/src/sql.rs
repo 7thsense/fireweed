@@ -62,6 +62,8 @@ fn unavailable(e: impl std::fmt::Display) -> DataPlaneError {
     DataPlaneError::Unavailable(e.to_string())
 }
 
+pub const INVALID_ARRAY_INDEX_PATH: &str = "fireweed-invalid-array-index";
+
 #[cfg(feature = "probe")]
 #[derive(Debug, Default)]
 pub struct ScanProbe {
@@ -531,6 +533,12 @@ impl Db {
                 unavailable("statement exceeded its time limit")
             }
             turso_core::LimboError::Busy => fireweed_dsl::Error::Contention.into(),
+            turso_core::LimboError::ParseError(ref message)
+                if message == &format!("bad JSON path: '{INVALID_ARRAY_INDEX_PATH}'") =>
+            {
+                fireweed_dsl::Error::Invalid("a JSON array path requires a canonical index".into())
+                    .into()
+            }
             _ => unavailable(format!("{e}: {sql}")),
         })
     }

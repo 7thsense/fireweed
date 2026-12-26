@@ -248,6 +248,12 @@ pub fn change(old: &Schema, new: &Schema) -> Result<()> {
                 "table {n}: key, sequencing and expiry can't change"
             ));
         }
+        if t.no_revision != o.no_revision {
+            return invalid(format!(
+                "table {n}: having a revision counter can't change; \
+                 upgrade_revision declares a table without one"
+            ));
+        }
         kept_fields(n, &o.fields, &t.fields)?;
     }
     for r in &old.reads {
@@ -318,6 +324,13 @@ impl Obj {
         match self {
             Obj::Queue(q) => &q.name,
             Obj::Table(t) => &t.name,
+        }
+    }
+
+    pub fn counted_table_name(&self) -> Option<&str> {
+        match self {
+            Obj::Queue(_) => None,
+            Obj::Table(t) => counted(&t.name, &t.decl),
         }
     }
 
@@ -770,10 +783,10 @@ pub enum RStatement {
 impl RStatement {
     pub fn written(&self) -> Option<&str> {
         match self {
-            RStatement::InsertTable(s) => Some(&s.table.name),
-            RStatement::Update(s) => s.obj.table_name(),
-            RStatement::Delete(s) => s.obj.table_name(),
-            RStatement::List(s) => s.obj.table_name(),
+            RStatement::InsertTable(s) => counted(&s.table.name, &s.table.decl),
+            RStatement::Update(s) => s.obj.counted_table_name(),
+            RStatement::Delete(s) => s.obj.counted_table_name(),
+            RStatement::List(s) => s.obj.counted_table_name(),
             RStatement::InsertQueue(_)
             | RStatement::Claim(_)
             | RStatement::Settle(_)
@@ -786,13 +799,18 @@ impl RStatement {
     }
 }
 
+fn counted<'a>(name: &'a str, decl: &TableDecl) -> Option<&'a str> {
+    (!decl.no_revision).then_some(name)
+}
+
+/// The tables a page reads that have a revision counter.
 pub fn read_objects(s: &RSelect) -> BTreeSet<String> {
     fn pred(p: &RPred, out: &mut BTreeSet<String>) {
         match p {
             RPred::And(ps) | RPred::Or(ps) => ps.iter().for_each(|p| pred(p, out)),
             RPred::Not(b) => pred(b, out),
             RPred::Exists { obj, filter, .. } => {
-                if let Some(t) = obj.table_name() {
+                if let Some(t) = obj.counted_table_name() {
                     out.insert(t.to_owned());
                 }
                 if let Some(f) = filter {
@@ -803,7 +821,7 @@ pub fn read_objects(s: &RSelect) -> BTreeSet<String> {
         }
     }
     let mut out = BTreeSet::new();
-    if let Some(t) = s.obj.table_name() {
+    if let Some(t) = s.obj.counted_table_name() {
         out.insert(t.to_owned());
     }
     if let Some(f) = &s.filter {
@@ -2550,6 +2568,14 @@ pub fn resolve_select(s: &Schema, sel: &Select, params: &Params) -> Result<RSele
 }
 
 fn resolve_page(s: &Schema, p: &Page, params: &Params) -> Result<RSelect> {
+    if let Some(t) = s.tables.get(&p.from)
+        && t.no_revision
+    {
+        return Err(Error::NoRevision(format!(
+            "table {} has no revision counter, so a page over it could not tell a change",
+            p.from
+        )));
+    }
     let sel = Select {
         from: p.from.clone(),
         filter: p.filter.clone(),

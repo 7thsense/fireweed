@@ -93,7 +93,24 @@ async fn begin_programs<'c>(
         }
         return Ok((begin(c, paged).await?, settings));
     }
-    let (id, _) = load(c, tenant, space).await?.ok_or(Error::SpaceNotFound)?;
+    let params: [(&(dyn ToSql + Sync), Type); 2] = [(&tenant, Type::TEXT), (&space, Type::TEXT)];
+    let select = format!(
+        "SELECT s.id, c.installed FROM (SELECT {} AS installed) c \
+         LEFT JOIN fireweed.spaces s ON s.tenant = $1 AND s.space = $2",
+        ddl::installed_revision()
+    );
+    let row = match c.query_typed_one(&select, &params).await {
+        Ok(row) => row,
+        Err(e)
+            if e.code()
+                .is_some_and(|code| matches!(code.code(), "42883" | "3F000" | "42P01")) =>
+        {
+            return Err(Error::SpaceNotFound.into());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    check_catalog(row.get(1))?;
+    let id: i64 = row.get::<_, Option<i64>>(0).ok_or(Error::SpaceNotFound)?;
     let tx = begin(c, paged).await?;
     settings.push_str(&format!(
         " LOCK TABLE \"{}\".fw_revision IN ROW SHARE MODE;",
@@ -155,6 +172,84 @@ pub async fn get_schema(c: &Client, tenant: &str, space: &str) -> Result<Option<
     Ok(load(c, tenant, space).await?.map(|(_, s)| s))
 }
 
+fn check_catalog(installed: i64) -> Result<()> {
+    if installed < ddl::CATALOG_REVISION {
+        return Err(Error::CatalogOutdated {
+            installed,
+            needed: ddl::CATALOG_REVISION,
+        });
+    }
+    Ok(())
+}
+
+fn open_statement() -> String {
+    format!(
+        "SELECT o.space_id, o.schema_doc, o.fingerprint, o.response, o.fresh, o.expired, c.installed \
+         FROM (SELECT {} AS installed OFFSET 0) c, \
+         LATERAL fireweed.open_space($1, $2, CASE WHEN c.installed >= {} THEN $3 END, $4, $5::timestamptz) o",
+        ddl::installed_revision(),
+        ddl::CATALOG_REVISION
+    )
+}
+
+fn denied(needs: &str, e: tokio_postgres::Error) -> Error {
+    match e.as_db_error() {
+        Some(d) if d.code().code() == "42501" => {
+            Error::PermissionDenied(format!("{needs}: {}", d.message()))
+        }
+        _ => db(e),
+    }
+}
+
+async fn install_catalog(tx: &Transaction<'_>) -> Result<i64> {
+    let installed: i64 = tx
+        .query_one(&format!("SELECT {}", ddl::installed_revision()), &[])
+        .await
+        .map_err(|e| {
+            denied(
+                "reading the installed catalog revision needs USAGE on the schema fireweed",
+                e,
+            )
+        })?
+        .get(0);
+    if installed >= ddl::CATALOG_REVISION {
+        return Ok(installed);
+    }
+    tx.batch_execute(&catalog()).await.map_err(|e| {
+        denied(
+            &format!(
+                "installing catalog revision {} needs CREATE on the database and ownership of \
+                 the schema fireweed and everything in it",
+                ddl::CATALOG_REVISION
+            ),
+            e,
+        )
+    })?;
+    Ok(ddl::CATALOG_REVISION)
+}
+
+async fn grant_catalog(tx: &Transaction<'_>, grantees: &str) -> Result<()> {
+    let functions: String = tx
+        .query_one(
+            "SELECT string_agg(oid::pg_catalog.regprocedure::text, ', ') FROM pg_catalog.pg_proc \
+             WHERE pronamespace = 'fireweed'::pg_catalog.regnamespace AND proname = ANY($1)",
+            &[&ddl::catalog_functions()],
+        )
+        .await
+        .map_err(db)?
+        .get(0);
+    tx.batch_execute(&format!(
+        "GRANT EXECUTE ON FUNCTION {functions} TO {grantees}"
+    ))
+    .await
+    .map_err(|e| {
+        denied(
+            "granting the runtime roles EXECUTE on the catalog functions needs ownership of them",
+            e,
+        )
+    })
+}
+
 /// Creates a space, or changes its schema (API-008 §Changing a schema).
 pub async fn apply_schema(
     c: &mut Client,
@@ -174,29 +269,7 @@ pub async fn apply_schema(
     tx.batch_execute("SELECT pg_advisory_xact_lock(7342651001)")
         .await
         .map_err(db)?;
-    let catalog_ready: bool = tx
-        .query_one(
-            &format!(
-                "SELECT EXISTS (
-                   SELECT 1 FROM information_schema.columns
-                   WHERE table_schema = 'fireweed' AND table_name = 'spaces' AND column_name = 'horizon'
-                 ) AND to_regprocedure('fireweed.open_space(text,text,text,text,timestamptz)') IS NOT NULL
-                   AND to_regprocedure('fireweed.json_append(jsonb,text[],jsonb,integer)') IS NOT NULL
-                   AND EXISTS (
-                     SELECT 1 FROM pg_catalog.pg_proc
-                      WHERE oid = to_regprocedure('fireweed.json_set(jsonb,text[],jsonb)')
-                        AND strpos(prosrc, '{}:' ) > 0
-                   )",
-                ddl::CATALOG_REVISION
-            ),
-            &[],
-        )
-        .await
-        .map_err(db)?
-        .get(0);
-    if !catalog_ready {
-        tx.batch_execute(&catalog()).await.map_err(db)?;
-    }
+    install_catalog(&tx).await?;
     tx.batch_execute(&format!(
         "SET LOCAL lock_timeout = '{SCHEMA_LOCK_TIMEOUT_MS}ms'; SET LOCAL statement_timeout = '5s';"
     ))
@@ -297,12 +370,27 @@ pub struct RevisionUpgrade {
     pub spaces: u64,
     /// Counters that were missing and got created: at 0, or, for a space-wide counter carried from before, at its old value.
     pub created: u64,
+    /// The catalog revision now installed: this build's, or a newer one that was already there.
+    pub catalog_revision: i64,
     pub removed: u64,
 }
 
-/// Gives every existing space the per-object revision counters a `page` reads, and the runtime roles the access they need.
-/// Idempotent: run it once before the new build takes traffic.
-pub async fn upgrade_revision(c: &mut Client, runtime_roles: &[&str]) -> Result<RevisionUpgrade> {
+/// Installs this build's catalog where missing or older, then gives one existing space the
+/// per-object revision counters a `page` reads, makes its tables declared without a revision counter
+/// lose theirs, stores `schema` as the space's schema, and gives the runtime roles access to the
+/// counters and catalog functions in one transaction.
+/// `schema` may differ from the stored one only in a higher version and in tables that gain `no_revision`.
+/// Fails with [`Error::PermissionDenied`] if the role may not replace the catalog.
+/// Idempotent: run it for each space as the catalog and space owner before the new build takes traffic.
+pub async fn upgrade_revision(
+    c: &mut Client,
+    tenant: &str,
+    space: &str,
+    schema: &Schema,
+    runtime_roles: &[&str],
+) -> Result<RevisionUpgrade> {
+    check::space_ids(tenant, space)?;
+    check::schema(schema)?;
     for r in runtime_roles {
         if r.is_empty() || r.contains('\0') {
             return Err(Error::Invalid(format!("not a role name: {r:?}")));
@@ -325,35 +413,42 @@ pub async fn upgrade_revision(c: &mut Client, runtime_roles: &[&str]) -> Result<
             return Err(Error::Invalid(format!("no role {r:?}")));
         }
     }
-    let spaces = match tx
-        .query(
-            "SELECT id, schema_doc::text FROM fireweed.spaces ORDER BY id",
-            &[],
+    let catalog_revision = install_catalog(&tx).await?;
+    let row = match tx
+        .query_typed_opt(
+            "SELECT id, schema_doc::text FROM fireweed.spaces WHERE tenant = $1 AND space = $2 FOR UPDATE",
+            &[(&tenant, Type::TEXT), (&space, Type::TEXT)],
         )
         .await
     {
-        Ok(rows) => rows
-            .iter()
-            .map(|r| (r.get::<_, i64>(0), r.get::<_, String>(1)))
-            .collect::<Vec<_>>(),
+        Ok(Some(r)) => r,
+        Ok(None) => return Err(Error::SpaceNotFound),
         Err(e)
             if e.code()
                 .is_some_and(|c| c.code() == "42P01" || c.code() == "3F000") =>
         {
-            return Ok(RevisionUpgrade::default());
+            return Err(Error::SpaceNotFound);
         }
         Err(e) => return Err(db(e)),
     };
+    let old: Schema = serde_json::from_str(row.get::<_, &str>(1))
+        .map_err(|e| Error::Unavailable(format!("stored schema of {tenant}/{space}: {e}")))?;
+    only_revision_declarations_differ(&old, schema)?;
+    let spaces = vec![(row.get::<_, i64>(0), schema)];
     let grantees = runtime_roles
         .iter()
         .map(|r| format!("\"{}\"", r.replace('"', "\"\"")))
         .collect::<Vec<_>>()
         .join(", ");
-    let mut out = RevisionUpgrade::default();
-    for (id, doc) in spaces {
+    if !grantees.is_empty() {
+        grant_catalog(&tx, &grantees).await?;
+    }
+    let mut out = RevisionUpgrade {
+        catalog_revision,
+        ..RevisionUpgrade::default()
+    };
+    for (id, stored) in spaces {
         let schema = ddl::schema_name(id);
-        let stored: Schema = serde_json::from_str(&doc)
-            .map_err(|e| Error::Unavailable(format!("stored schema of space {id}: {e}")))?;
         let spacewide = tx
             .query_one(
                 "SELECT EXISTS (SELECT 1 FROM information_schema.columns \
@@ -373,7 +468,7 @@ pub async fn upgrade_revision(c: &mut Client, runtime_roles: &[&str]) -> Result<
             tx.batch_execute(&ddl::revision_table(&schema))
                 .await
                 .map_err(db)?;
-            if let Some(sql) = ddl::revision_rows(&schema, &stored) {
+            if let Some(sql) = ddl::revision_rows(&schema, stored) {
                 let sql = sql.replace(
                     ", 0)",
                     &format!(", (SELECT n FROM \"{schema}\".fw_revision_spacewide))"),
@@ -388,12 +483,23 @@ pub async fn upgrade_revision(c: &mut Client, runtime_roles: &[&str]) -> Result<
             .await
             .map_err(db)?;
         let seeded = carried
-            + match ddl::revision_rows(&schema, &stored) {
+            + match ddl::revision_rows(&schema, stored) {
                 Some(sql) => tx.execute(sql.as_str(), &[]).await.map_err(db)?,
                 None => 0,
             };
-        if !stored.queues.is_empty() {
-            let queues: Vec<&String> = stored.queues.keys().collect();
+        let uncounted: Vec<&String> = stored
+            .queues
+            .keys()
+            .chain(
+                stored
+                    .tables
+                    .iter()
+                    .filter(|(_, t)| t.no_revision)
+                    .map(|(n, _)| n),
+            )
+            .collect();
+        if !uncounted.is_empty() {
+            let queues = uncounted;
             out.removed += tx
                 .execute(
                     format!("DELETE FROM \"{schema}\".fw_revision WHERE obj = ANY($1)").as_str(),
@@ -409,11 +515,51 @@ pub async fn upgrade_revision(c: &mut Client, runtime_roles: &[&str]) -> Result<
             .await
             .map_err(db)?;
         }
+        if &old != stored {
+            let id = id.to_string();
+            let version = stored.version.to_string();
+            let doc = serde_json::to_string(stored).expect("schemas serialize");
+            tx.execute_typed(
+                "UPDATE fireweed.spaces SET version = $2::bigint, schema_doc = $3::jsonb WHERE id = $1::bigint",
+                &[(&id, Type::TEXT), (&version, Type::TEXT), (&doc, Type::TEXT)],
+            )
+            .await
+            .map_err(db)?;
+        }
         out.spaces += 1;
         out.created += seeded;
     }
     tx.commit().await.map_err(db)?;
     Ok(out)
+}
+
+fn only_revision_declarations_differ(old: &Schema, new: &Schema) -> Result<()> {
+    if new.version < old.version {
+        return Err(Error::Invalid(
+            "the schema version can't go down".to_owned(),
+        ));
+    }
+    let mut counted = old.clone();
+    counted.version = new.version;
+    for (n, t) in &mut counted.tables {
+        match new.tables.get(n) {
+            Some(nt) if nt.no_revision && !t.no_revision => t.no_revision = true,
+            Some(nt) if !nt.no_revision && t.no_revision => {
+                return Err(Error::Invalid(format!(
+                    "table {n}: a table without a revision counter can't get one back"
+                )));
+            }
+            _ => {}
+        }
+    }
+    if &counted != new {
+        return Err(Error::Invalid(
+            "the upgrade may only declare tables without a revision counter; \
+             any other change goes through apply_schema"
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Runs a program as one transaction (API-008 §Transactions).
@@ -820,22 +966,23 @@ async fn load_in_tx(
     setup: &str,
 ) -> std::result::Result<Option<Space>, Attempt> {
     let params: [(&(dyn ToSql + Sync), Type); 2] = [(&tenant, Type::TEXT), (&space, Type::TEXT)];
-    let (_, row) = match futures::try_join!(
+    let select = format!(
+        "SELECT s.id, s.schema_doc::text, c.installed FROM (SELECT {} AS installed) c \
+         LEFT JOIN fireweed.spaces s ON s.tenant = $1 AND s.space = $2",
+        ddl::installed_revision()
+    );
+    let (_, r) = match futures::try_join!(
         pg_query!(tx.batch_execute(setup), Load),
-        pg_query!(
-            tx.query_typed_opt(
-                "SELECT id, schema_doc::text FROM fireweed.spaces WHERE tenant = $1 AND space = $2",
-                &params,
-            ),
-            Load
-        ),
+        pg_query!(tx.query_typed_one(&select, &params), Load),
     ) {
         Ok(x) => x,
         Err(e) if missing_catalog(&e) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let Some(r) = row else { return Ok(None) };
-    let id: i64 = r.get(0);
+    check_catalog(r.get(2))?;
+    let Some(id) = r.get::<_, Option<i64>>(0) else {
+        return Ok(None);
+    };
     let schema: Schema = serde_json::from_str(r.get::<_, &str>(1))
         .map_err(|e| Attempt::Failed(Error::Unavailable(format!("stored schema: {e}"))))?;
     Ok(Some(Space {
@@ -927,8 +1074,7 @@ async fn program(
         let rid = p.request_id.clone();
         let fp = request.fingerprint.clone().unwrap_or_default();
         let issued = request.issued_at.map(fireweed_dsl::time::format);
-        let open = "SELECT space_id, schema_doc, fingerprint, response, fresh, expired \
-                    FROM fireweed.open_space($1, $2, $3, $4, $5::timestamptz)";
+        let open = open_statement();
         let open_params: [(&(dyn ToSql + Sync), Type); 5] = [
             (&tenant, Type::TEXT),
             (&space, Type::TEXT),
@@ -939,13 +1085,14 @@ async fn program(
         let first = format!("{setup} SAVEPOINT open;");
         let (_, row, _) = match futures::try_join!(
             pg_query!(tx.batch_execute(&first), Program),
-            pg_query!(tx.query_typed_one(open, &open_params), Load),
+            pg_query!(tx.query_typed_one(&open, &open_params), Load),
             pg_query!(tx.batch_execute("SAVEPOINT program"), Program),
         ) {
             Ok(x) => x,
             Err(e) if missing_catalog(&e) => return Err(Attempt::Failed(Error::SpaceNotFound)),
             Err(e) => return Err(e.into()),
         };
+        check_catalog(row.get(6))?;
         let Some(id) = row.get::<_, Option<i64>>(0) else {
             return Err(Attempt::Failed(Error::SpaceNotFound));
         };
