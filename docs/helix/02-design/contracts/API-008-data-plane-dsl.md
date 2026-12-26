@@ -1226,6 +1226,16 @@ once per transaction attempt. All statements in the transaction observe
 the same `now`, including claim eligibility, insert timestamp defaults,
 and the future and retention limits on `issued_at`. Callers using a shared
 clock should stamp `issued_at` from that clock too.
+A host that already holds a PostgreSQL pool opens that backend with
+`fireweed::open_postgres_pool(pool, clock, max_spaces)` instead of a URL.
+`clock` is the same callback as `open_with_clock`, or none for the database
+clock, and `max_spaces` lowers the limit of spaces the way `PostgresConfig`
+does. Fireweed then opens no connection. The host owes connections with no
+open transaction and no session setting that changes how names or values are
+read. `release` and `close` leave that pool open.
+`upgrade_postgres_revision_with_pool` runs the same revision upgrade on it.
+Opening by address, with `open`, `open_with_clock` and
+`upgrade_postgres_revision`, stays.
 
 Time-driven transitions are lazy predicates over stored timestamps
 (ADR-027 D1):

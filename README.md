@@ -25,7 +25,7 @@ is due. The executor keeps nothing in the process between calls.
 | Crate | What it is |
 |-------|------------|
 | `fireweed-dsl` | Schema and program documents, the checker that resolves a program against a schema, and the `Executor` trait every backend implements. |
-| `fireweed-postgres` | The PostgreSQL 18 executor: `PgExecutor` implements `Executor` over a pool of connections; the same operations are functions over one connection. |
+| `fireweed-postgres` | The PostgreSQL 18 executor: `PgExecutor` implements `Executor` by borrowing a connection for each call from a pool the host lends, or from a small pool Fireweed keeps when opened by address; the same operations are functions over one connection. |
 | `fireweed-umf` | Space schemas as UMF core 0.10 documents with the `fireweed.space` extension (API-009), plus qualified UMF transactional actions lowered to API-008 programs (`fireweed_umf::actions`, ADR-028, API-010). |
 | `fireweed-turso` | The Turso executor: one database per space on local disk, with the log optionally shipped to S3 (feature `s3`); `TursoExecutor` implements `Executor`. |
 | `fireweed` | Opens an executor from a config (`backend: postgres` or `turso`, with its log shipped to a directory or S3) as `Arc<dyn Executor>`, for the binary that starts one. |
@@ -63,6 +63,14 @@ let exec = backend.executor();    // Arc<dyn fireweed_dsl::Executor>
 // … run, then at shutdown:
 backend.close()?;                 // Turso: ship what is left
 ```
+
+A host that already has a PostgreSQL pool lends it instead of a URL. Fireweed then opens no connection. The host owes connections with no open transaction and no session setting that changes how names or values are read. `release` and `close` leave that pool open.
+
+```rust
+let backend = fireweed::open_postgres_pool(pool, None, None);
+```
+
+`None` uses the database clock and the limit of 512 spaces. Opening by address, with `open` and `open_with_clock`, stays for a process that has no pool of its own.
 
 Releases are cut by pushing a tag `vX.Y.Z` from `main`; see
 [CHANGELOG.md](CHANGELOG.md) and `.github/workflows/release.yml`.

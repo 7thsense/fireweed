@@ -8,6 +8,8 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 ## [Unreleased]
 
+- `fireweed`, `fireweed-postgres`: a host can lend its PostgreSQL pool. `PgPool::borrow` returns a `PgLoan` holding one connection. `fireweed::open_postgres_pool` and `upgrade_postgres_revision_with_pool` use that pool and open no connection. The host owes connections with no open transaction and no session setting that changes how names or values are read. `Backend::release` and `Backend::close` leave the pool open. Opening by address (`open`, `open_with_clock`, `upgrade_postgres_revision`, `PgExecutor::new`) stays and keeps its own small pool; `max_idle` still limits how many of those connections are kept.
+
 - `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`, `fireweed`: added scopes (API-008 §Scopes).
   `Executor::open_scope` opens one transaction in a space. The caller runs any number of programs in
   it and commits once, under a request id of its own, and on PostgreSQL `fireweed::scope_sql` runs the

@@ -495,3 +495,337 @@ async fn turso_ships_to_s3() {
     assert_eq!(roundtrip(&c, "t").await, Durability::Durable);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(feature = "postgres")]
+mod host_pool {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use fireweed::PgPool;
+    use fireweed::open_postgres_pool;
+    use fireweed_dsl::{BoxFuture, Error, Opened, Program, ScopeOptions, Status};
+    use serde_json::json;
+    use tokio_postgres::Client;
+
+    use super::{enqueue, now, schema, unique};
+
+    struct HostPool {
+        url: String,
+        limit: Arc<tokio::sync::Semaphore>,
+        idle: Arc<Mutex<Vec<Client>>>,
+        inflight: Arc<AtomicUsize>,
+        high: Arc<AtomicUsize>,
+        pause: Duration,
+        fail: Arc<Mutex<Option<String>>>,
+    }
+
+    impl HostPool {
+        fn new(url: &str, places: usize, pause: Duration) -> Arc<Self> {
+            Arc::new(Self {
+                url: url.to_owned(),
+                limit: Arc::new(tokio::sync::Semaphore::new(places)),
+                idle: Arc::new(Mutex::new(Vec::new())),
+                inflight: Arc::new(AtomicUsize::new(0)),
+                high: Arc::new(AtomicUsize::new(0)),
+                pause,
+                fail: Arc::new(Mutex::new(None)),
+            })
+        }
+
+        fn shared(self: &Arc<Self>) -> Arc<dyn fireweed::PgPool> {
+            self.clone()
+        }
+
+        fn high(&self) -> usize {
+            self.high.load(Ordering::SeqCst)
+        }
+
+        fn fail_with(&self, message: &str) {
+            *self.fail.lock().unwrap() = Some(message.to_owned());
+        }
+
+        fn stop_failing(&self) {
+            *self.fail.lock().unwrap() = None;
+        }
+    }
+
+    impl fireweed::PgPool for HostPool {
+        fn borrow(&self) -> BoxFuture<'static, Result<fireweed::PgLoan, fireweed::BorrowError>> {
+            let url = self.url.clone();
+            let limit = Arc::clone(&self.limit);
+            let idle = Arc::clone(&self.idle);
+            let inflight = Arc::clone(&self.inflight);
+            let high = Arc::clone(&self.high);
+            let pause = self.pause;
+            let fail = Arc::clone(&self.fail);
+            Box::pin(async move {
+                if let Some(message) = fail.lock().unwrap().clone() {
+                    return Err(fireweed::BorrowError::new(message));
+                }
+                let permit = limit.acquire_owned().await.expect("the pool stays open");
+                let n = inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                high.fetch_max(n, Ordering::SeqCst);
+                if !pause.is_zero() {
+                    tokio::time::sleep(pause).await;
+                }
+                let client = match take_idle(&idle) {
+                    Some(client) => client,
+                    None => match connect(&url).await {
+                        Ok(client) => client,
+                        Err(e) => {
+                            inflight.fetch_sub(1, Ordering::SeqCst);
+                            drop(permit);
+                            return Err(e);
+                        }
+                    },
+                };
+                let held = Arc::new(Mutex::new(Some(permit)));
+                let back = Arc::clone(&idle);
+                let back_count = Arc::clone(&inflight);
+                let lost_held = Arc::clone(&held);
+                let lost_count = Arc::clone(&inflight);
+                Ok(fireweed::PgLoan::new(
+                    client,
+                    move |client| {
+                        drop(held.lock().unwrap().take());
+                        back_count.fetch_sub(1, Ordering::SeqCst);
+                        put_idle(&back, client);
+                    },
+                    move |_client| {
+                        drop(lost_held.lock().unwrap().take());
+                        lost_count.fetch_sub(1, Ordering::SeqCst);
+                    },
+                ))
+            })
+        }
+    }
+
+    fn take_idle(idle: &Mutex<Vec<Client>>) -> Option<Client> {
+        let mut clients = idle.lock().unwrap();
+        while let Some(client) = clients.pop() {
+            if !client.is_closed() {
+                return Some(client);
+            }
+        }
+        None
+    }
+
+    fn put_idle(idle: &Mutex<Vec<Client>>, client: Client) {
+        if !client.is_closed() {
+            idle.lock().unwrap().push(client);
+        }
+    }
+
+    async fn connect(url: &str) -> Result<Client, fireweed::BorrowError> {
+        let (client, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls)
+            .await
+            .map_err(|e| fireweed::BorrowError::new(format!("connect: {e}")))?;
+        tokio::spawn(conn);
+        Ok(client)
+    }
+
+    fn url() -> String {
+        std::env::var("FIREWEED_PG_TEST_URL")
+            .expect("FIREWEED_PG_TEST_URL must be set to run ignored PostgreSQL tests")
+    }
+
+    fn one_row() -> Program {
+        serde_json::from_value(json!({
+            "statements": [{"insert": {"into": "work", "rows": [{"key": "kept"}]}}]
+        }))
+        .unwrap()
+    }
+
+    fn listed() -> Program {
+        serde_json::from_value(json!({
+            "statements": [{"select": {"from": "work", "where": {"eq": ["key", "kept"]}, "fields": ["key"], "limit": 10}}]
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires FIREWEED_PG_TEST_URL"]
+    async fn a_host_pool_of_two_serves_twenty_calls() {
+        let pool = HostPool::new(&url(), 2, Duration::from_millis(40));
+        let backend = open_postgres_pool(pool.shared(), None, None);
+        let exec = backend.executor();
+        let (tenant, space) = (unique("pool"), unique("space"));
+        exec.apply_schema(&tenant, &space, &schema(), None)
+            .await
+            .unwrap();
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..20 {
+            let exec = exec.clone();
+            let tenant = tenant.clone();
+            let space = space.clone();
+            tasks.spawn(async move {
+                let response = exec.execute(&tenant, &space, &enqueue(None)).await.unwrap();
+                assert_eq!(response.status, Status::Committed);
+            });
+        }
+        while let Some(finished) = tasks.join_next().await {
+            finished.unwrap();
+        }
+        assert_eq!(pool.high(), 2, "twenty calls used the two loans");
+        fireweed::upgrade_postgres_revision_with_pool(&pool.shared(), &[])
+            .await
+            .unwrap();
+        drop(exec);
+        backend.close().unwrap();
+        let mut loan = pool.borrow().await.unwrap();
+        let one: i32 = loan
+            .client()
+            .query_one("SELECT 1", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(one, 1);
+        loan.return_to_pool();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires FIREWEED_PG_TEST_URL"]
+    async fn a_dropped_call_leaves_the_next_one_clean() {
+        let pool = HostPool::new(&url(), 1, Duration::ZERO);
+        let backend = open_postgres_pool(pool.shared(), None, None);
+        let exec = backend.executor();
+        let (tenant, space) = (unique("drop"), unique("space"));
+        exec.apply_schema(&tenant, &space, &schema(), None)
+            .await
+            .unwrap();
+        let options = ScopeOptions::new(unique("req"), now(), "digest");
+        let Opened::Fresh(mut scope) = exec.open_scope(&tenant, &space, &options).await.unwrap()
+        else {
+            panic!("a new number opens a fresh scope");
+        };
+        scope.execute(&one_row()).await.unwrap();
+        drop(scope);
+        let read = tokio::time::timeout(
+            Duration::from_secs(15),
+            exec.execute(&tenant, &space, &listed()),
+        )
+        .await
+        .expect("the next call borrowed a connection")
+        .unwrap();
+        assert_eq!(read.results[0], json!([]));
+        drop(exec);
+        backend.close().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires FIREWEED_PG_TEST_URL"]
+    async fn a_pool_error_is_unavailable_and_the_next_call_works() {
+        let pool = HostPool::new(&url(), 2, Duration::ZERO);
+        pool.fail_with(
+            "connect: postgres://fireweed:secret-pass@127.0.0.1:1/db password=secret-pass host=db.internal",
+        );
+        let backend = open_postgres_pool(pool.shared(), None, None);
+        let exec = backend.executor();
+        let (tenant, space) = (unique("down"), unique("space"));
+        let err = exec
+            .apply_schema(&tenant, &space, &schema(), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Unavailable(_)), "{err}");
+        let text = err.to_string();
+        for secret in [
+            "secret-pass",
+            "postgres://",
+            "password=",
+            "host=",
+            "127.0.0.1",
+            "@",
+        ] {
+            assert!(!text.contains(secret), "{text}");
+        }
+        pool.stop_failing();
+        exec.apply_schema(&tenant, &space, &schema(), None)
+            .await
+            .unwrap();
+        drop(exec);
+        backend.close().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires FIREWEED_PG_TEST_URL"]
+    async fn the_lower_space_limit_is_kept() {
+        let pool = HostPool::new(&url(), 2, Duration::ZERO);
+        let backend = open_postgres_pool(pool.shared(), None, Some(1));
+        let exec = backend.executor();
+        let tenant = unique("cap");
+        exec.apply_schema(&tenant, &unique("one"), &schema(), None)
+            .await
+            .unwrap();
+        let err = exec
+            .apply_schema(&tenant, &unique("two"), &schema(), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::SpaceLimitReached { limit: 1 }),
+            "{err}"
+        );
+        drop(exec);
+        backend.close().unwrap();
+    }
+}
+
+#[cfg(feature = "turso")]
+#[tokio::test(flavor = "multi_thread")]
+async fn turso_with_its_log_is_there_after_close_and_open() {
+    let root = tmp("reopen");
+    let config = Config::from_yaml(&format!(
+        "backend: turso\ndir: {}\nship:\n  dir: {}\n  epoch: 1\n",
+        root.join("db").display(),
+        root.join("log").display()
+    ))
+    .unwrap();
+    let (tenant, space) = (unique("reopen"), unique("space"));
+    {
+        let backend = open(&config).unwrap();
+        let exec = backend.executor();
+        exec.apply_schema(&tenant, &space, &schema(), None)
+            .await
+            .unwrap();
+        let wrote = exec
+            .execute(
+                &tenant,
+                &space,
+                &serde_json::from_value(json!({
+                    "request_id": unique("reopen-req"),
+                    "issued_at": now(),
+                    "durability": "durable",
+                    "statements": [{"insert": {"into": "work", "rows": [{"key": "a"}, {"key": "b"}]}}]
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrote.status, Status::Committed);
+        drop(exec);
+        backend.close().unwrap();
+    }
+    {
+        let backend = open(&config).unwrap();
+        let exec = backend.executor();
+        let read = exec
+            .execute(
+                &tenant,
+                &space,
+                &serde_json::from_value(json!({
+                    "statements": [
+                        {"select": {"from": "work", "where": {"eq": ["key", "a"]}, "fields": ["key"], "limit": 1}},
+                        {"select": {"from": "work", "where": {"eq": ["key", "b"]}, "fields": ["key"], "limit": 1}}
+                    ]
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read.results[0], json!([{"key": "a"}]));
+        assert_eq!(read.results[1], json!([{"key": "b"}]));
+        drop(exec);
+        backend.close().unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

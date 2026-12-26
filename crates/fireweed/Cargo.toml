@@ -43,4 +43,4 @@ s3 = ["turso", "fireweed-turso/s3"]
 
 [dev-dependencies]
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }

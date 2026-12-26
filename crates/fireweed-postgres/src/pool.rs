@@ -114,12 +114,11 @@ impl Drop for PgLoan {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Gives `loan` back when `committed` is set and the connection is still open.
-/// Otherwise rolls the session back, and drops the loan if that fails, so an
-/// open transaction is not reused.
 pub(crate) async fn hand_back(mut loan: PgLoan, committed: bool) {
     if loan.is_closed() {
         return;
