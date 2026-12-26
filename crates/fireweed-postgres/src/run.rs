@@ -807,6 +807,57 @@ async fn select(tx: &Client, sp: &Space, s: &RSelect) -> R {
     Ok(Outcome::Done(Value::Array(out)))
 }
 
+pub(crate) async fn refuse_unfinished(
+    tx: &Client,
+    sp: &Space,
+    checks: &[RStatement],
+) -> std::result::Result<(), Attempt> {
+    let mut q = Q::default();
+    let mut looks = Vec::with_capacity(checks.len());
+    for st in checks {
+        let RStatement::Select(s) = st else {
+            unreachable!("a retire check is a select")
+        };
+        let ob = obj(sp, &s.obj);
+        let mut cond = vec![ob.live()];
+        if let Some(p) = &s.filter {
+            cond.push(ob.pred(&mut q, p));
+        }
+        looks.push(format!(
+            "SELECT {}::text WHERE EXISTS (SELECT 1 FROM {} o WHERE {})",
+            q.bind(Some(s.obj.name().to_owned())),
+            ob.table,
+            cond.join(" AND ")
+        ));
+    }
+    q.sql = looks.join(" UNION ALL ");
+    match query(tx, &q).await?.first() {
+        Some(row) => Err(Attempt::Failed(fireweed_dsl::Error::Unfinished {
+            queue: row.get(0),
+        })),
+        None => Ok(()),
+    }
+}
+
+pub(crate) async fn hold_off_writers(
+    tx: &Client,
+    sp: &Space,
+    lock_key: i64,
+) -> std::result::Result<(), Attempt> {
+    let lock = format!(
+        "SELECT pg_catalog.pg_advisory_xact_lock({lock_key}); \
+         LOCK TABLE \"{}\".fw_revision IN EXCLUSIVE MODE",
+        sp.schema_name,
+    );
+    tx.batch_execute(&lock).await.map_err(|e| match e.code() {
+        Some(c) if c.code() == "55P03" => Attempt::Retry {
+            #[cfg(feature = "telemetry")]
+            detail: None,
+        },
+        _ => e.into(),
+    })
+}
+
 pub(crate) async fn bump_revision(
     tx: &Client,
     schema_name: &str,

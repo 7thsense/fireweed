@@ -35,7 +35,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use fireweed_dsl::exec::{TxPages, pending_revision, plan_pages};
 use fireweed_dsl::time::Clock;
 use fireweed_dsl::{
-    Applied, Durability, Error, MaxAttempts, Program, QueueAddress, Response, Result, Schema, Swept,
+    Applied, Durability, Error, MaxAttempts, Program, QueueAddress, Response, Result, Retired,
+    Schema, Swept,
 };
 use fireweed_dsl::{check, time};
 
@@ -1114,6 +1115,44 @@ impl Session {
         }
         #[cfg(feature = "telemetry")]
         telemetry::sweep(&out);
+        Ok(out)
+    }
+
+    /// [`Executor::retire`](fireweed_dsl::Executor::retire), on the calling thread.
+    /// With shipping, it returns once the removal is in the shipped log.
+    pub fn blocking_retire(
+        &self,
+        tenant: &str,
+        space: &str,
+        kind: &str,
+        value: &serde_json::Value,
+        batch: u32,
+    ) -> Result<Retired> {
+        check::space_ids(tenant, space)?;
+        let key = SpaceKey::new(tenant, space);
+        let (kind, value) = (kind.to_owned(), value.clone());
+        let (out, wait) =
+            self.transaction(&key, false, true, true, true, move |db, now, counters| {
+                let (schema, _) = cached_schema(db, counters)?;
+                let mut progress = fireweed_dsl::retire::Progress::default();
+                let mut run = Run {
+                    db,
+                    schema: &schema,
+                    now,
+                    counters,
+                };
+                for st in &fireweed_dsl::retire::plan(&schema, &kind, &value, batch)? {
+                    progress.record(st, run.statement(st)?)?;
+                }
+                run.bump_revision(&progress.written)?;
+                let unchanged = progress.retired.deleted == 0;
+                Ok((progress.retired, unchanged))
+            })?;
+        if wait.is_some() && Self::reached(Durability::Durable, &wait)? != Durability::Durable {
+            return Err(Error::Unavailable(
+                "the removal is committed but not yet durable; call retire again".into(),
+            ));
+        }
         Ok(out)
     }
 

@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fireweed_dsl::{
-    Durability, Error, Executor, Opened, Program, RejectReason, Schema, Scope, ScopeLimits,
-    ScopeOptions, ScopeSupport, Status, from_yaml,
+    Durability, Error, Executor, Opened, Program, RejectReason, Response, Retired, Schema, Scope,
+    ScopeLimits, ScopeOptions, ScopeSupport, Status, from_yaml,
 };
 use serde_json::{Value, json};
 
@@ -345,4 +345,193 @@ pub async fn a_second_scope_takes_its_turn(e: Store) {
     again.execute(&insert("c")).await.unwrap();
     again.commit(json!(1)).await.unwrap();
     assert_eq!(keys(&*e, &sp).await, ["a", "b", "c"]);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Retirement {
+    FailsWithContention,
+    WaitsForTheScope,
+}
+
+const FINISHED: [i64; 2] = [1, 1];
+
+pub async fn finished_run(e: &dyn Executor, tag: &str) -> String {
+    let sp = space(tag);
+    let schema: Schema = from_yaml(crate::cases::RETIRE_SCHEMA).unwrap();
+    e.apply_schema(TENANT, &sp, &schema, None).await.unwrap();
+    outside(
+        e,
+        &sp,
+        &numbered(
+            "seed",
+            doc(
+                "statements:\n  - insert: {into: sends, rows: [{key: a0, campaign: a}]}\n  - insert: {into: audience, rows: [{campaign: a, email: x}]}\n",
+            ),
+        ),
+    )
+    .await;
+    finish_sends(e, &sp).await;
+    assert_eq!(run_rows(e, &sp).await, FINISHED);
+    sp
+}
+
+pub async fn retire_run(e: &dyn Executor, sp: &str) -> Result<Retired, Error> {
+    e.retire(TENANT, sp, "campaign", &json!("a"), 100).await
+}
+
+pub fn next_send(key: &str) -> Program {
+    doc(&format!(
+        "statements:\n  - insert: {{into: sends, rows: [{{key: {key}, campaign: a}}]}}\n"
+    ))
+}
+
+pub fn numbered(request_id: &str, mut p: Program) -> Program {
+    p.request_id = Some(request_id.into());
+    p.issued_at = Some(options(request_id).issued_at);
+    p
+}
+
+pub fn count_run() -> Program {
+    doc(
+        "statements:\n  - select: {from: sends, where: {eq: [campaign, a]}, aggregate: {n: count}, limit: 1}\n  - select: {from: audience, where: {eq: [campaign, a]}, aggregate: {n: count}, limit: 1}\n",
+    )
+}
+
+pub fn counted(r: &Response) -> [i64; 2] {
+    [0, 1].map(|i| r.results[i][0]["n"].as_i64().unwrap())
+}
+
+async fn run_rows(e: &dyn Executor, sp: &str) -> [i64; 2] {
+    counted(&outside(e, sp, &count_run()).await)
+}
+
+async fn outside(e: &dyn Executor, sp: &str, p: &Program) -> Response {
+    let r = e.execute(TENANT, sp, p).await.unwrap();
+    assert_eq!(r.status, Status::Committed, "{r:?}");
+    r
+}
+
+async fn finish_sends(e: &dyn Executor, sp: &str) {
+    let claim = doc(
+        "statements:\n  - claim: {from: sends, where: {eq: [campaign, a]}, limit: 10, lease: 30s, worker: w}\n",
+    );
+    let r = outside(e, sp, &claim).await;
+    let items: Vec<Value> = r.results[0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|it| json!({"id": it["id"], "token": it["token"]}))
+        .collect();
+    assert!(!items.is_empty(), "nothing to finish");
+    let settle = json!({"settle": {"queue": "sends", "outcome": "complete", "items": items}});
+    outside(e, sp, &crate::lists::program(settle)).await;
+}
+
+pub async fn a_scope_and_a_retirement_take_turns(e: Store, meanwhile: Retirement) {
+    let retired = |deleted| {
+        Ok(Retired {
+            deleted,
+            more: false,
+        })
+    };
+    let new_row =
+        doc("statements:\n  - insert: {into: audience, rows: [{campaign: a, email: y}]}\n");
+    let gone_row =
+        doc("statements:\n  - delete: {target: audience, keys: [{campaign: a, email: x}]}\n");
+    let new_send = next_send("a1");
+    let unfinished = Err(Error::Unfinished {
+        queue: "sends".into(),
+    });
+    tokio::join!(
+        retire_beside_a_scope(&e, meanwhile, &new_row, true, retired(3)),
+        retire_beside_a_scope(&e, meanwhile, &gone_row, true, retired(1)),
+        retire_beside_a_scope(&e, meanwhile, &new_send, true, unfinished),
+        retire_beside_a_scope(&e, meanwhile, &new_send, false, retired(2)),
+    );
+    a_scope_never_builds_on_rows_a_retirement_removed(&e).await;
+}
+
+async fn retire_beside_a_scope(
+    e: &Store,
+    meanwhile: Retirement,
+    write: &Program,
+    commits: bool,
+    after: Result<Retired, Error>,
+) {
+    let sp = finished_run(&**e, "scope-retire").await;
+    let mut o = options("m/1");
+    o.limits.idle = Duration::from_secs(60);
+    let mut s = open(&**e, &sp, &o).await;
+    let r = s.execute(write).await.unwrap();
+    assert_eq!(r.status, Status::Committed, "{r:?}");
+    let seen = counted(&s.execute(&count_run()).await.unwrap());
+
+    let retirement = tokio::spawn({
+        let (e, sp) = (e.clone(), sp.clone());
+        async move { retire_run(&*e, &sp).await }
+    });
+    let waiting = match meanwhile {
+        Retirement::FailsWithContention => {
+            assert_eq!(retirement.await.unwrap(), Err(Error::Contention));
+            assert_eq!(run_rows(&**e, &sp).await, FINISHED, "nothing is removed");
+            None
+        }
+        Retirement::WaitsForTheScope => Some(retirement),
+    };
+    for _ in 0..20 {
+        let now = counted(&s.execute(&count_run()).await.unwrap());
+        assert_eq!(now, seen, "the scope still has its rows");
+    }
+    if let Some(r) = &waiting {
+        assert!(!r.is_finished(), "it answered before the scope ended");
+    }
+    if commits {
+        s.commit(json!(1)).await.unwrap();
+    } else {
+        s.rollback().await.unwrap();
+    }
+    let answer = match waiting {
+        Some(r) => r.await.unwrap(),
+        None => retire_run(&**e, &sp).await,
+    };
+    assert_eq!(answer, after);
+    if after.is_ok() {
+        assert_eq!(run_rows(&**e, &sp).await, [0, 0]);
+    } else {
+        assert_eq!(run_rows(&**e, &sp).await, seen);
+    }
+}
+
+async fn a_scope_never_builds_on_rows_a_retirement_removed(e: &Store) {
+    let sp = finished_run(&**e, "scope-retire-race").await;
+    for i in 1..=30 {
+        let row = doc(&format!(
+            "statements:\n  - insert: {{into: audience, rows: [{{campaign: a, email: m{i}}}]}}\n"
+        ));
+        outside(&**e, &sp, &numbered(&format!("row{i}"), row)).await;
+        let look = doc(&format!(
+            "statements:\n  - select: {{from: audience, where: {{and: [{{eq: [campaign, a]}}, {{eq: [email, m{i}]}}]}}, fields: [email], limit: 1}}\n"
+        ));
+        let found = |r: &Response| !r.results[0].as_array().unwrap().is_empty();
+        let mut o = options(&format!("m/{i}"));
+        o.limits.lock_wait = Duration::from_secs(20);
+        let scope = async {
+            let mut s = open(&**e, &sp, &o).await;
+            let read = found(&s.execute(&look).await.unwrap());
+            s.execute(&next_send(&format!("s{i}"))).await.unwrap();
+            s.commit(json!(1)).await.unwrap();
+            read
+        };
+        let (retired, read) = tokio::join!(retire_run(&**e, &sp), scope);
+        assert!(
+            matches!(
+                retired,
+                Ok(_) | Err(Error::Unfinished { .. } | Error::Contention)
+            ),
+            "round {i}: {retired:?}"
+        );
+        let there = found(&outside(&**e, &sp, &look).await);
+        assert_eq!(there, read, "round {i}: the send of the scope is pending");
+        finish_sends(&**e, &sp).await;
+    }
 }
