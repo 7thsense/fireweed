@@ -28,6 +28,12 @@ async fn scopes_with_shipping() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_statement_timeout_rolls_back_the_scope() {
+    let e = TursoExecutor::open(config(false)).unwrap();
+    scope::a_statement_timeout_rolls_back_the_scope(&e).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lists_in_a_scope() {
     lists::all(Arc::new(TursoExecutor::open(config(false)).unwrap())).await;
 }

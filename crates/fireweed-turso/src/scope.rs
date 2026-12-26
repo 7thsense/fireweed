@@ -2,7 +2,6 @@
 //! lane and takes its programs from a channel. The lane makes a second scope wait its turn.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,7 +17,9 @@ use tokio::sync::oneshot;
 use crate::executor::blocking;
 use crate::run::{Counters, Run};
 use crate::sql::{Db, Val};
-use crate::{Session, SpaceKey, Wait, admit_request, cached_schema, lane, publish_revision};
+use crate::{
+    Session, SpaceKey, Transaction, Wait, admit_request, cached_schema, lane, publish_revision,
+};
 
 enum Call {
     Program(Program, oneshot::Sender<Result<Response>>),
@@ -31,20 +32,6 @@ enum End {
 }
 
 type Ending = lane::Pending<Result<(End, Wait)>>;
-
-#[derive(Default)]
-struct Turn(AtomicU8);
-
-impl Turn {
-    const TAKEN: u8 = 1;
-    const GIVEN_UP: u8 = 2;
-
-    fn settle(&self, to: u8) -> bool {
-        self.0
-            .compare_exchange(0, to, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    }
-}
 
 struct TursoScope {
     calls: Option<Sender<Call>>,
@@ -189,30 +176,19 @@ impl Session {
             written: BTreeSet::new(),
             handles: Handles::default(),
         };
-        let turn = Arc::new(Turn::default());
         let (opened, wait_open) = sync_channel::<()>(1);
-        let mine = turn.clone();
         let ending = self.start_transaction(
             &SpaceKey::new(tenant, space),
-            false,
-            true,
-            durability != Durability::FireAndForget,
-            durability == Durability::Durable,
-            move |db, now, counters| {
-                if !turn.settle(Turn::TAKEN) {
-                    return Err(Error::Busy);
-                }
-                work.run(db, now, counters, move || opened.send(()).is_ok())
+            Transaction {
+                create: false,
+                write: true,
+                fsync: durability != Durability::FireAndForget,
+                need_wait: durability == Durability::Durable,
             },
+            Some(&options.limits),
+            move |db, now, counters| work.run(db, now, counters, move || opened.send(()).is_ok()),
         )?;
-        let open = match wait_open.recv_timeout(options.limits.lock_wait) {
-            Err(RecvTimeoutError::Timeout) if mine.settle(Turn::GIVEN_UP) => {
-                return Err(Error::Busy);
-            }
-            Err(RecvTimeoutError::Timeout) => wait_open.recv().is_ok(),
-            r => r.is_ok(),
-        };
-        if open {
+        if wait_open.recv().is_ok() {
             return Ok(Opened::Fresh(Box::new(TursoScope {
                 calls: Some(calls),
                 ending: Arc::new(Mutex::new(Some(ending))),

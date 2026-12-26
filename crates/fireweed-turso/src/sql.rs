@@ -5,9 +5,11 @@ use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::err::{DataPlaneError, DpResult};
+
+pub const STATEMENT_LIMIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Val {
@@ -307,11 +309,13 @@ impl CheckpointGate {
         *self.busy.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn wait_idle(&self) {
-        let mut g = self.busy.lock().unwrap_or_else(|p| p.into_inner());
-        while *g {
-            g = self.cv.wait(g).unwrap_or_else(|p| p.into_inner());
-        }
+    fn wait_idle(&self, timeout: Duration) -> bool {
+        let g = self.busy.lock().unwrap_or_else(|p| p.into_inner());
+        let (g, _) = self
+            .cv
+            .wait_timeout_while(g, timeout, |busy| *busy)
+            .unwrap_or_else(|p| p.into_inner());
+        !*g
     }
 
     fn finish(&self) {
@@ -363,7 +367,12 @@ pub struct Db {
 
 impl Drop for Db {
     fn drop(&mut self) {
-        self.ckpt_gate.wait_idle();
+        let g = self
+            .ckpt_gate
+            .busy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        drop(self.ckpt_gate.cv.wait_while(g, |busy| *busy));
     }
 }
 
@@ -422,7 +431,7 @@ impl Db {
         let conn = db
             .connect(ConnectOpts::new(SessionRole::Superuser))
             .map_err(unavailable)?;
-        conn.set_query_timeout(Duration::ZERO);
+        conn.set_query_timeout(STATEMENT_LIMIT);
         let ckpt_conn = db
             .connect(ConnectOpts::new(SessionRole::Superuser))
             .map_err(unavailable)?;
@@ -481,9 +490,7 @@ impl Db {
             st.bind_at(NonZero::new(i + 1).expect("1-based"), val)
                 .map_err(unavailable)?;
         }
-        let rows = st
-            .run_collect_rows()
-            .map_err(|e| unavailable(format!("{e}: {sql}")));
+        let rows = Self::run_statement(conn, sql, || st.run_collect_rows());
         #[cfg(feature = "probe")]
         if let Some(probe) = probe {
             let m = st.metrics();
@@ -512,6 +519,38 @@ impl Db {
 }
 
 impl Db {
+    fn run_statement<T>(
+        conn: &turso_core::Connection,
+        sql: &str,
+        run: impl FnOnce() -> turso_core::Result<T>,
+    ) -> DpResult<T> {
+        let limit = Duration::from_millis(conn.get_query_timeout_ms());
+        let started = Instant::now();
+        run().map_err(|e| match e {
+            turso_core::LimboError::Busy if !limit.is_zero() && started.elapsed() >= limit => {
+                unavailable("statement exceeded its time limit")
+            }
+            turso_core::LimboError::Busy => fireweed_dsl::Error::Contention.into(),
+            _ => unavailable(format!("{e}: {sql}")),
+        })
+    }
+
+    pub fn set_statement_limit(&self, limit: Duration) {
+        self.conn.set_query_timeout(limit);
+    }
+
+    fn run_batch(conn: &Arc<turso_core::Connection>, mut sql: &str) -> DpResult<()> {
+        while let Some((mut statement, end)) = conn
+            .consume_stmt(sql)
+            .map_err(|e| unavailable(format!("prepare: {e}: {sql}")))?
+        {
+            let (current, rest) = sql.split_at(end);
+            Self::run_statement(conn, current, || statement.run_ignore_rows())?;
+            sql = rest;
+        }
+        Ok(())
+    }
+
     fn call<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         self.in_call = true;
         let r = f(self);
@@ -577,7 +616,7 @@ impl Db {
                 st.bind_at(NonZero::new(i + 1).expect("1-based"), val)
                     .map_err(unavailable)?;
             }
-            let rows = st.run_collect_rows().map_err(unavailable)?;
+            let rows = Self::run_statement(conn, e, || st.run_collect_rows())?;
             Ok(rows
                 .into_iter()
                 .filter_map(|r| r.into_iter().nth(3))
@@ -600,10 +639,7 @@ impl Db {
                 }
                 _ => {}
             }
-            db.conn
-                .execute(sql)
-                .map_err(|e| unavailable(format!("{e}: {sql}")))?;
-            Ok(())
+            Self::run_batch(&db.conn, sql)
         })
     }
 
@@ -627,10 +663,6 @@ impl Db {
         self.ckpt_gate.is_busy()
     }
 
-    pub fn wait_checkpoint_idle(&self) {
-        self.ckpt_gate.wait_idle();
-    }
-
     pub fn try_start_passive_checkpoint(&self) -> Option<PassiveCheckpoint> {
         let mut g = self
             .ckpt_gate
@@ -647,15 +679,16 @@ impl Db {
         })
     }
 
+    pub fn wait_checkpoint_idle(&self, timeout: Duration) -> bool {
+        self.ckpt_gate.wait_idle(timeout)
+    }
+
     pub fn wait_turn(&mut self) -> DpResult<()> {
-        self.wait_checkpoint_idle();
         if !self.conn.get_auto_commit() {
             self.rollback()?;
         }
         if !self.ckpt_conn.get_auto_commit() {
-            self.ckpt_conn
-                .execute("ROLLBACK")
-                .map_err(|e| unavailable(format!("{e}: ROLLBACK")))?;
+            Self::run_batch(&self.ckpt_conn, "ROLLBACK")?;
         }
         Ok(())
     }
@@ -666,6 +699,9 @@ impl Db {
             fn drop(&mut self) {
                 self.0.set_allow_truncate(self.1);
             }
+        }
+        if !self.wait_checkpoint_idle(STATEMENT_LIMIT) {
+            return Err(unavailable("the space is waiting for a checkpoint"));
         }
         self.wait_turn()?;
         let prev = self.storage.allow_truncate.swap(true, Ordering::AcqRel);

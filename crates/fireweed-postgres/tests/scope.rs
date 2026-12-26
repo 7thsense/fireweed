@@ -168,6 +168,12 @@ async fn scopes_through_the_executor_trait() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn a_statement_timeout_rolls_back_the_scope() {
+    scope::a_statement_timeout_rolls_back_the_scope(&executor()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn a_scope_and_a_retirement_take_turns() {
     scope::a_scope_and_a_retirement_take_turns(
         Arc::new(executor()),

@@ -1,8 +1,11 @@
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use fireweed_dsl::{Error, Result as DslResult};
 
 const IDLE: Duration = Duration::from_secs(30);
 
@@ -24,6 +27,24 @@ pub(crate) struct Pending<T> {
     done: Receiver<Result<T, Box<dyn Any + Send>>>,
 }
 
+pub(crate) struct Turn {
+    deadline: Instant,
+    decided: Arc<AtomicBool>,
+    ready: SyncSender<()>,
+}
+
+impl Turn {
+    pub(crate) fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    pub(crate) fn claim(self) -> bool {
+        !self.remaining().is_zero()
+            && !self.decided.swap(true, Ordering::AcqRel)
+            && self.ready.send(()).is_ok()
+    }
+}
+
 impl<T> Pending<T> {
     pub(crate) fn wait(self) -> T {
         match self.done.recv() {
@@ -42,6 +63,30 @@ pub(crate) struct Lane {
 }
 
 impl Lane {
+    pub(crate) fn start_waiting<T: Send + 'static>(
+        &self,
+        limit: Duration,
+        expired: Error,
+        f: impl FnOnce(&mut Reply<DslResult<T>>, Turn) + Send + 'static,
+    ) -> DslResult<Pending<DslResult<T>>> {
+        let (ready, admitted) = sync_channel(1);
+        let decided = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + limit;
+        let turn = Turn {
+            deadline,
+            decided: decided.clone(),
+            ready,
+        };
+        let pending = self.start(move |reply| f(reply, turn));
+        if admitted.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            == Err(RecvTimeoutError::Timeout)
+            && !decided.swap(true, Ordering::AcqRel)
+        {
+            return Err(expired);
+        }
+        Ok(pending)
+    }
+
     #[cfg(test)]
     pub(crate) fn run<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> T {
         self.run_reply(move |reply| {

@@ -36,7 +36,7 @@ use fireweed_dsl::exec::{TxPages, pending_revision, plan_pages};
 use fireweed_dsl::time::Clock;
 use fireweed_dsl::{
     Applied, Durability, Error, MaxAttempts, Program, QueueAddress, Response, Result, Retired,
-    Schema, Swept,
+    Schema, ScopeLimits, Swept,
 };
 use fireweed_dsl::{check, time};
 
@@ -46,7 +46,7 @@ pub use sql::ScanProbe;
 
 use err::DataPlaneError;
 use run::{Counters, Run};
-use sql::{Db, Val};
+use sql::{Db, STATEMENT_LIMIT, Val};
 
 #[derive(Clone)]
 pub struct Config {
@@ -171,6 +171,7 @@ impl OpenSpace {
     }
 
     fn roll_back(&mut self) {
+        self.db().set_statement_limit(STATEMENT_LIMIT);
         let r = catch_unwind(AssertUnwindSafe(|| self.db().rollback()));
         if !matches!(r, Ok(Ok(()))) {
             self.close_db();
@@ -330,6 +331,13 @@ impl TursoExecutor {
 }
 
 type Wait = Option<(Arc<ship::SpaceShipper>, u64)>;
+
+struct Transaction {
+    create: bool,
+    write: bool,
+    fsync: bool,
+    need_wait: bool,
+}
 
 macro_rules! with_completion {
     ($start:ident, $finish:ident $(, $field:expr)*; $body:block) => {{
@@ -645,46 +653,43 @@ impl Session {
         need_wait: bool,
         f: impl FnOnce(&mut Db, i64, &mut Counters) -> Result<(T, bool)> + Send + 'static,
     ) -> Result<(T, Wait)> {
-        self.start_transaction(key, create, write, fsync, need_wait, f)?
-            .wait()
+        self.start_transaction(
+            key,
+            Transaction {
+                create,
+                write,
+                fsync,
+                need_wait,
+            },
+            None,
+            f,
+        )?
+        .wait()
     }
 
     fn start_transaction<T: Send + 'static>(
         &self,
         key: &SpaceKey,
-        create: bool,
-        write: bool,
-        fsync: bool,
-        need_wait: bool,
+        tx: Transaction,
+        limits: Option<&ScopeLimits>,
         f: impl FnOnce(&mut Db, i64, &mut Counters) -> Result<(T, bool)> + Send + 'static,
     ) -> Result<lane::Pending<Result<(T, Wait)>>> {
-        let h = self.space(key, create)?.ok_or(Error::SpaceNotFound)?;
-        let lane = lock(&self.shared.lanes)
-            .entry(key.clone())
-            .or_default()
-            .clone();
-        let this = self.clone();
-        let key = key.clone();
-        Ok(lane.start(move |reply| {
-            let mut g = lock(&h);
-            let sp = &mut *g;
+        self.start_call(key, tx.create, tx.write, limits, move |this, sp| {
             let uncommitted = Cell::new(false);
             let r = catch_unwind(AssertUnwindSafe(|| {
-                this.ready(&key, sp, write)?;
-                sp.db().wait_turn()?;
                 let now = this.now(sp)?;
-                sp.db().set_sync(fsync)?;
+                sp.db().set_sync(tx.fsync)?;
                 #[cfg(feature = "probe")]
                 {
-                    sp.last_sync = Some(fsync);
+                    sp.last_sync = Some(tx.fsync);
                 }
-                if create {
+                if tx.create {
                     sp.db().begin_ddl()?;
                 } else {
                     sp.db().begin()?;
                 }
                 uncommitted.set(true);
-                if create {
+                if tx.create {
                     sp.schema = None;
                 }
                 let mut counters = Counters::default();
@@ -702,9 +707,9 @@ impl Session {
                         return Err(e);
                     }
                 };
-                let wait = if write {
+                let wait = if tx.write {
                     Self::settle(sp, replay)?
-                } else if need_wait {
+                } else if tx.need_wait {
                     sp.shipper.clone().map(|sh| {
                         let earlier = sh.watermarks().0;
                         (sh, earlier)
@@ -715,37 +720,87 @@ impl Session {
                 Ok((out, wait, replay))
             }));
             match r {
-                Ok(Ok((out, wait, replay))) => {
-                    if write && !replay && this.prepare_checkpoint(sp) {
-                        reply.send(Ok((out, wait)));
-                        let _ =
-                            catch_unwind(AssertUnwindSafe(|| Self::run_truncate_checkpoint(sp)));
-                    } else {
-                        drop(g);
-                        drop(h);
-                        drop(this);
-                        reply.send(Ok((out, wait)));
-                    }
-                }
-                Ok(Err(e)) => {
-                    drop(g);
-                    drop(h);
-                    drop(this);
-                    reply.send(Err(e));
-                }
+                Ok(Ok((out, wait, replay))) => Ok((
+                    (out, wait),
+                    tx.write && !replay && this.prepare_checkpoint(sp),
+                )),
+                Ok(Err(e)) => Err(e),
                 Err(panic) => {
                     if uncommitted.get() && !sp.db().interrupted() {
                         sp.roll_back();
                     } else {
                         sp.close_db();
                     }
-                    drop(g);
-                    drop(h);
-                    drop(this);
                     resume_unwind(panic);
                 }
             }
-        }))
+        })
+    }
+
+    fn start_call<T: Send + 'static>(
+        &self,
+        key: &SpaceKey,
+        create: bool,
+        write: bool,
+        limits: Option<&ScopeLimits>,
+        f: impl FnOnce(&Self, &mut OpenSpace) -> Result<(T, bool)> + Send + 'static,
+    ) -> Result<lane::Pending<Result<T>>> {
+        let lane = lock(&self.shared.lanes)
+            .entry(key.clone())
+            .or_default()
+            .clone();
+        let this = self.clone();
+        let key = key.clone();
+        let (wait_limit, statement_limit, expired) = match limits {
+            Some(limits) => (limits.lock_wait, limits.statement, Error::Busy),
+            None => (
+                STATEMENT_LIMIT,
+                STATEMENT_LIMIT,
+                Error::Unavailable("the space did not become ready in time".into()),
+            ),
+        };
+        lane.start_waiting(wait_limit, expired.clone(), move |reply, turn| {
+            let result = (|| {
+                if turn.remaining().is_zero() {
+                    return Err(expired.clone());
+                }
+                let h = this.space(&key, create)?.ok_or(Error::SpaceNotFound)?;
+                let mut sp = lock(&h);
+                this.ready(&key, &mut sp, write)?;
+                let db = sp.db();
+                if !db.wait_checkpoint_idle(turn.remaining()) || !turn.claim() {
+                    return Err(expired);
+                }
+                db.set_statement_limit(STATEMENT_LIMIT);
+                db.wait_turn()?;
+                db.set_statement_limit(statement_limit);
+                let (out, checkpoint) = f(&this, &mut sp)?;
+                if checkpoint {
+                    reply.send(Ok(out));
+                    let _ =
+                        catch_unwind(AssertUnwindSafe(|| Self::run_truncate_checkpoint(&mut sp)));
+                    return Ok(None);
+                }
+                Ok(Some(out))
+            })();
+            drop(this);
+            match result {
+                Ok(Some(out)) => reply.send(Ok(out)),
+                Ok(None) => {}
+                Err(e) => reply.send(Err(e)),
+            }
+        })
+    }
+
+    fn read<T: Send + 'static>(
+        &self,
+        key: &SpaceKey,
+        f: impl FnOnce(&mut Db) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.start_call(key, false, false, None, move |_, sp| {
+            Ok((f(sp.db())?, false))
+        })?
+        .wait()
     }
 
     fn reached(asked: Durability, wait: &Wait) -> Result<Durability> {
@@ -839,20 +894,19 @@ impl Session {
     pub fn blocking_get_schema(&self, tenant: &str, space: &str) -> Result<Option<Schema>> {
         check::space_ids(tenant, space)?;
         let key = SpaceKey::new(tenant, space);
-        let Some(h) = self.space(&key, false)? else {
+        match self.read(&key, Self::read_schema) {
+            Err(Error::SpaceNotFound) => Ok(None),
+            result => result,
+        }
+    }
+
+    fn read_schema(db: &mut Db) -> Result<Option<Schema>> {
+        let Some(row) = db.query_opt("SELECT schema_doc FROM fw_space", &[])? else {
             return Ok(None);
         };
-        let mut g = lock(&h);
-        self.ready(&key, &mut g, false)?;
-        g.db().wait_turn()?;
-        match g.db().query_opt("SELECT schema_doc FROM fw_space", &[])? {
-            None => Ok(None),
-            Some(r) => {
-                Ok(Some(serde_json::from_str(r[0].text()?).map_err(|e| {
-                    Error::Unavailable(format!("stored schema: {e}"))
-                })?))
-            }
-        }
+        serde_json::from_str(row[0].text()?)
+            .map(Some)
+            .map_err(|e| Error::Unavailable(format!("stored schema: {e}")))
     }
 
     /// [`Executor::next_due`](fireweed_dsl::Executor::next_due), on the calling
@@ -876,37 +930,33 @@ impl Session {
     ) -> Result<Option<String>> {
         check::space_ids(&q.tenant, &q.space)?;
         let key = SpaceKey::new(&q.tenant, &q.space);
-        let Some(h) = self.space(&key, false)? else {
-            return Err(Error::SpaceNotFound);
-        };
-        let mut g = lock(&h);
-        self.ready(&key, &mut g, false)?;
-        g.db().wait_turn()?;
         let cache_key = (q.tenant.clone(), q.space.clone());
-        let schema = match schemas.get(&cache_key) {
-            Some(s) => s.clone(),
-            None => {
-                let loaded = match g.db().query_opt("SELECT schema_doc FROM fw_space", &[])? {
-                    None => None,
-                    Some(r) => Some(Arc::new(
-                        serde_json::from_str::<Schema>(r[0].text()?)
-                            .map_err(|e| Error::Unavailable(format!("stored schema: {e}")))?,
-                    )),
-                };
-                schemas.insert(cache_key, loaded.clone());
-                loaded
-            }
-        };
-        let schema = schema.ok_or(Error::SpaceNotFound)?;
+        let cached = schemas.get(&cache_key).cloned();
+        let queue = q.queue.clone();
+        let (schema, due) = self.read(&key, move |db| {
+            let schema = match cached {
+                Some(schema) => schema,
+                None => Self::read_schema(db)?.map(Arc::new),
+            };
+            let due = match &schema {
+                Some(schema) => Self::next_due_in(db, schema, &queue),
+                None => Err(Error::SpaceNotFound),
+            };
+            Ok((schema, due))
+        })?;
+        schemas.entry(cache_key).or_insert(schema);
+        due
+    }
+
+    fn next_due_in(db: &mut Db, schema: &Schema, queue: &str) -> Result<Option<String>> {
         let decl = schema
             .queues
-            .get(&q.queue)
-            .ok_or_else(|| Error::Invalid(format!("unknown queue {:?}", q.queue)))?;
-        let paused = g
-            .db()
+            .get(queue)
+            .ok_or_else(|| Error::Invalid(format!("unknown queue {queue:?}")))?;
+        let paused = db
             .query_opt(
                 "SELECT paused FROM fw_queue_state WHERE queue = ?1",
-                &[Val::T(q.queue.clone())],
+                &[Val::T(queue.into())],
             )?
             .map(|r| r[0].int())
             .transpose()?
@@ -918,15 +968,15 @@ impl Session {
             MaxAttempts::Unlimited => "0".to_string(),
             MaxAttempts::Count(n) => format!("o.attempts >= {n}"),
         };
-        let table = ddl::queue_table(&q.queue);
+        let table = ddl::queue_table(queue);
         let sql = format!(
             "SELECT o.due_at FROM \"{table}\" AS o INDEXED BY \"{}\" \
              WHERE o.state IN {} AND (o.state = 'pending' OR NOT ({exhausted})) \
              ORDER BY o.due_at LIMIT 1",
-            ddl::claim_index(&q.queue),
+            ddl::claim_index(queue),
             lower::ACTIVE
         );
-        match g.db().query_opt(&sql, &[])? {
+        match db.query_opt(&sql, &[])? {
             None => Ok(None),
             Some(r) => Ok(Some(time::format(r[0].int()?))),
         }
@@ -1165,17 +1215,17 @@ impl Session {
     ) -> Result<Option<String>> {
         check::space_ids(tenant, space)?;
         let key = SpaceKey::new(tenant, space);
-        let Some(h) = self.space(&key, false)? else {
-            return Ok(None);
-        };
-        let mut g = lock(&h);
-        self.ready(&key, &mut g, false)?;
-        g.db().wait_turn()?;
-        let r = g.db().query_opt(
-            "SELECT response FROM fw_requests WHERE request_id = ?1",
-            &[Val::T(request_id.into())],
-        )?;
-        Ok(r.and_then(|r| r[0].opt_text().ok().flatten().map(str::to_owned)))
+        let request_id = request_id.to_owned();
+        match self.read(&key, move |db| {
+            let r = db.query_opt(
+                "SELECT response FROM fw_requests WHERE request_id = ?1",
+                &[Val::T(request_id)],
+            )?;
+            Ok(r.and_then(|r| r[0].opt_text().ok().flatten().map(str::to_owned)))
+        }) {
+            Err(Error::SpaceNotFound) => Ok(None),
+            result => result,
+        }
     }
 
     #[cfg(feature = "probe")]

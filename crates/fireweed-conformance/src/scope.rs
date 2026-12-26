@@ -81,6 +81,32 @@ pub async fn all(e: Store) {
     a_commit_dropped_part_way_is_settled_by_opening_again(&e).await;
 }
 
+pub async fn a_statement_timeout_rolls_back_the_scope(e: &dyn Executor) {
+    let sp = new_space(e, "scope-statement-timeout").await;
+    let body = "message ".repeat(512);
+    let rows: Vec<_> = (0..1_000)
+        .map(|i| json!({"key": format!("message-{i}"), "body": {"text": body}}))
+        .collect();
+    let write: Program =
+        serde_json::from_value(json!({"statements": [{"insert": {"into": "work", "rows": rows}}]}))
+            .unwrap();
+    let mut o = options("large-insert");
+    o.limits.statement = Duration::from_millis(10);
+    let mut scope = open(e, &sp, &o).await;
+    let err = scope.execute(&write).await.unwrap_err();
+    assert_eq!(err.code(), "unavailable");
+    assert!(
+        err.is_retryable() && !err.to_string().contains("Database is busy"),
+        "{err}"
+    );
+    assert!(keys(e, &sp).await.is_empty());
+
+    let mut next = open(e, &sp, &options("next")).await;
+    next.execute(&insert("next")).await.unwrap();
+    next.commit(json!(1)).await.unwrap();
+    assert_eq!(keys(e, &sp).await, ["next"]);
+}
+
 async fn a_commit_dropped_part_way_is_settled_by_opening_again(e: &Store) {
     let sp = new_space(e, "scope-drop").await;
     add(&**e, &sp, &["tally"]).await;
