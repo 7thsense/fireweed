@@ -679,20 +679,6 @@ impl Db {
         })
     }
 
-    pub fn wait_checkpoint_idle(&self, timeout: Duration) -> bool {
-        self.ckpt_gate.wait_idle(timeout)
-    }
-
-    pub fn wait_turn(&mut self) -> DpResult<()> {
-        if !self.conn.get_auto_commit() {
-            self.rollback()?;
-        }
-        if !self.ckpt_conn.get_auto_commit() {
-            Self::run_batch(&self.ckpt_conn, "ROLLBACK")?;
-        }
-        Ok(())
-    }
-
     pub fn checkpoint(&mut self) -> DpResult<()> {
         struct Restore(Arc<FireweedStorage>, bool);
         impl Drop for Restore {
@@ -700,10 +686,14 @@ impl Db {
                 self.0.set_allow_truncate(self.1);
             }
         }
-        if !self.wait_checkpoint_idle(STATEMENT_LIMIT) {
+        if !self.ckpt_gate.wait_idle(STATEMENT_LIMIT) {
             return Err(unavailable("the space is waiting for a checkpoint"));
         }
-        self.wait_turn()?;
+        self.set_statement_limit(STATEMENT_LIMIT);
+        self.rollback()?;
+        if !self.ckpt_conn.get_auto_commit() {
+            Self::run_batch(&self.ckpt_conn, "ROLLBACK")?;
+        }
         let prev = self.storage.allow_truncate.swap(true, Ordering::AcqRel);
         let _restore = Restore(self.storage.clone(), prev);
         self.call(|db| {

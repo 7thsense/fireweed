@@ -396,6 +396,10 @@ impl Session {
         }
     }
 
+    fn has_open_space(&self, key: &SpaceKey) -> bool {
+        lock(&self.shared.spaces).contains_key(key)
+    }
+
     fn space(&self, key: &SpaceKey, create: bool) -> Result<Option<Arc<Mutex<OpenSpace>>>> {
         if self.shared.abandoned.load(Ordering::Acquire) {
             return Err(Error::Unavailable("the engine was abandoned".into()));
@@ -761,11 +765,18 @@ impl Session {
             ),
         };
         lane.start_waiting(wait_limit, expired.clone(), move |reply, turn| {
+            let lane = queued_on.upgrade();
             let result = (|| {
-                if turn.remaining().is_zero() {
-                    return Err(expired.clone());
+                if !turn.claim() {
+                    return Err(expired);
                 }
-                let opened = this.space(&key, create);
+                let opened = if !this.has_open_space(&key)
+                    && let Some(lane) = lane.as_ref()
+                {
+                    lane.in_maintenance(|| this.space(&key, create))
+                } else {
+                    this.space(&key, create)
+                };
                 if !matches!(opened, Ok(Some(_))) {
                     let mut lanes = lock(&this.shared.lanes);
                     if lanes
@@ -777,19 +788,30 @@ impl Session {
                 }
                 let h = opened?.ok_or(Error::SpaceNotFound)?;
                 let mut sp = lock(&h);
-                this.ready(&key, &mut sp, write)?;
-                let db = sp.db();
-                if !db.wait_checkpoint_idle(turn.remaining()) || !turn.claim() {
-                    return Err(expired);
+                if (sp.db.is_none() || sp.db.as_ref().is_some_and(Db::interrupted))
+                    && let Some(lane) = lane.as_ref()
+                {
+                    lane.in_maintenance(|| this.ready(&key, &mut sp, write))?;
+                } else {
+                    this.ready(&key, &mut sp, write)?;
                 }
+                let db = sp.db();
                 db.set_statement_limit(STATEMENT_LIMIT);
-                db.wait_turn()?;
+                db.rollback()?;
                 db.set_statement_limit(statement_limit);
                 let (out, checkpoint) = f(&this, &mut sp)?;
                 if checkpoint {
                     reply.send(Ok(out));
-                    let _ =
-                        catch_unwind(AssertUnwindSafe(|| Self::run_truncate_checkpoint(&mut sp)));
+                    let mut run = || {
+                        let _ = catch_unwind(AssertUnwindSafe(|| {
+                            Self::run_truncate_checkpoint(&mut sp)
+                        }));
+                    };
+                    if let Some(lane) = lane.as_ref() {
+                        lane.in_maintenance(run);
+                    } else {
+                        run();
+                    }
                     return Ok(None);
                 }
                 Ok(Some(out))

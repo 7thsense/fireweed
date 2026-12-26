@@ -1,12 +1,14 @@
 use std::any::Any;
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use fireweed_dsl::{Error, Result as DslResult};
 
 const IDLE: Duration = Duration::from_secs(30);
+const MAINTENANCE_WAIT: Duration = Duration::from_secs(60);
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
@@ -26,18 +28,59 @@ pub(crate) struct Pending<T> {
     done: Receiver<Result<T, Box<dyn Any + Send>>>,
 }
 
+#[derive(Default)]
+struct Gate {
+    maintenance: bool,
+    next_ticket: u64,
+    tickets: HashMap<u64, bool>,
+}
+
+struct MaintenanceGuard<'a>(&'a (Mutex<Gate>, Condvar));
+
+impl<'a> MaintenanceGuard<'a> {
+    fn enter(gate: &'a (Mutex<Gate>, Condvar)) -> Self {
+        let mut g = gate.0.lock().unwrap_or_else(|p| p.into_inner());
+        g.maintenance = true;
+        gate.1.notify_all();
+        Self(gate)
+    }
+}
+
+impl Drop for MaintenanceGuard<'_> {
+    fn drop(&mut self) {
+        let mut g = self.0.0.lock().unwrap_or_else(|p| p.into_inner());
+        g.maintenance = false;
+        self.0.1.notify_all();
+    }
+}
+
 pub(crate) struct Turn {
-    deadline: Instant,
-    ready: SyncSender<()>,
+    gate: Arc<(Mutex<Gate>, Condvar)>,
+    id: u64,
+    settled: bool,
 }
 
 impl Turn {
-    pub(crate) fn remaining(&self) -> Duration {
-        self.deadline.saturating_duration_since(Instant::now())
+    pub(crate) fn claim(mut self) -> bool {
+        let mut g = self.gate.0.lock().unwrap_or_else(|p| p.into_inner());
+        self.settled = true;
+        let Some(admitted) = g.tickets.get_mut(&self.id) else {
+            return false;
+        };
+        *admitted = true;
+        self.gate.1.notify_all();
+        true
     }
+}
 
-    pub(crate) fn claim(self) -> bool {
-        !self.remaining().is_zero() && self.ready.send(()).is_ok()
+impl Drop for Turn {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let mut g = self.gate.0.lock().unwrap_or_else(|p| p.into_inner());
+        g.tickets.remove(&self.id);
+        self.gate.1.notify_all();
     }
 }
 
@@ -56,25 +99,70 @@ type Queue = Arc<Mutex<Option<Sender<Job>>>>;
 #[derive(Default)]
 pub(crate) struct Lane {
     tx: Queue,
+    gate: Arc<(Mutex<Gate>, Condvar)>,
 }
 
 impl Lane {
+    pub(crate) fn in_maintenance<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _guard = MaintenanceGuard::enter(&self.gate);
+        f()
+    }
+
     pub(crate) fn start_waiting<T: Send + 'static>(
         &self,
         limit: Duration,
         expired: Error,
         f: impl FnOnce(&mut Reply<DslResult<T>>, Turn) + Send + 'static,
     ) -> DslResult<Pending<DslResult<T>>> {
-        let (ready, admitted) = sync_channel(0);
-        let deadline = Instant::now() + limit;
-        let turn = Turn { deadline, ready };
+        let id = {
+            let mut g = self.gate.0.lock().unwrap_or_else(|p| p.into_inner());
+            let id = g.next_ticket;
+            g.next_ticket = g.next_ticket.wrapping_add(1);
+            g.tickets.insert(id, false);
+            id
+        };
+        let turn = Turn {
+            gate: self.gate.clone(),
+            id,
+            settled: false,
+        };
         let pending = self.start(move |reply| f(reply, turn));
-        if admitted.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            == Err(RecvTimeoutError::Timeout)
-        {
-            return Err(expired);
+        let mut remaining_wait = limit;
+        let mut remaining_maintenance = MAINTENANCE_WAIT;
+        let mut g = self.gate.0.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            match g.tickets.get(&id).copied() {
+                Some(true) => {
+                    g.tickets.remove(&id);
+                    return Ok(pending);
+                }
+                None => return Err(expired),
+                Some(false) => {}
+            }
+            let in_maintenance = g.maintenance;
+            let budget = if in_maintenance {
+                remaining_maintenance
+            } else {
+                remaining_wait
+            };
+            if budget.is_zero() {
+                g.tickets.remove(&id);
+                return Err(expired);
+            }
+            let started = Instant::now();
+            g = self
+                .gate
+                .1
+                .wait_timeout(g, budget)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+            let elapsed = started.elapsed();
+            if in_maintenance {
+                remaining_maintenance = remaining_maintenance.saturating_sub(elapsed);
+            } else {
+                remaining_wait = remaining_wait.saturating_sub(elapsed);
+            }
         }
-        Ok(pending)
     }
 
     #[cfg(test)]
