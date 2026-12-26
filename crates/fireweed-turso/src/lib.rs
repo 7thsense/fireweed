@@ -29,7 +29,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use fireweed_dsl::exec::{TxPages, pending_revision, plan_pages};
@@ -918,16 +918,13 @@ impl Session {
     }
 
     /// [`Executor::list_spaces`](fireweed_dsl::Executor::list_spaces), on the calling
-    /// thread. The list names the spaces this store holds on this machine. A
-    /// directory that a failed creation left is skipped, and a space that exists
-    /// only in the shipped log is named once it has been opened here. The lock
-    /// file of a directory says whether it holds a space; where it does not, the
-    /// files are read without a change to them. If another engine holds that lock,
-    /// or asks for it, the list does not wait and does not take it: it answers
-    /// from the mark, or fails with [`Error::Unavailable`] and the path. No space
-    /// is acquired or opened again. The list is never short and names no space
-    /// that was not created.
+    /// thread. Reads the marks written when a local space is opened or created.
+    /// The list changes no files and opens no spaces. An unmarked directory
+    /// returns [`Error::Unavailable`] with its path.
     pub fn blocking_list_spaces(&self) -> Result<Vec<SpaceAddress>> {
+        if self.shared.abandoned.load(Ordering::Acquire) {
+            return Err(Error::Unavailable("the engine was abandoned".into()));
+        }
         let mut found = Vec::new();
         let tenants = match std::fs::read_dir(&self.shared.cfg.dir) {
             Ok(rd) => rd,
@@ -949,59 +946,27 @@ impl Session {
                 let Some(space_id) = space.file_name().to_str().and_then(ship::unhex) else {
                     continue;
                 };
-                let missing = !present(&space.path(), "space.db")?
-                    && !present(&space.path(), "space.db.restoring")?;
-                if missing
-                    && !present(&space.path(), "space.db")?
-                    && !present(&space.path(), "space.db.restoring")?
-                {
-                    continue;
+                let dir = space.path();
+                match std::fs::metadata(&dir) {
+                    Ok(meta) if meta.is_dir() => {}
+                    Ok(_) => continue,
+                    Err(e) if is_no_directory(&e) => continue,
+                    Err(e) => return Err(io_at(&dir, e)),
                 }
-                let key = SpaceKey::new(&tenant_id, &space_id);
-                if self.holds_schema(&key)? {
-                    found.push(SpaceAddress::new(tenant_id.clone(), space_id));
+                match marked(&dir)? {
+                    Some(true) => found.push(SpaceAddress::new(tenant_id.clone(), space_id)),
+                    Some(false) => {}
+                    None => {
+                        return Err(Error::Unavailable(format!(
+                            "{}: the directory has no space mark; opening the space once writes it",
+                            dir.join("space.db").display()
+                        )));
+                    }
                 }
             }
         }
         found.sort();
         Ok(found)
-    }
-
-    fn holds_schema(&self, key: &SpaceKey) -> Result<bool> {
-        match self.look_for_schema(key)? {
-            Some(found) => Ok(found),
-            None => Err(Error::Unavailable(format!(
-                "{}: another engine holds this directory and does not say whether it holds a space",
-                self.path(key).display()
-            ))),
-        }
-    }
-
-    fn look_for_schema(&self, key: &SpaceKey) -> Result<Option<bool>> {
-        if self.shared.abandoned.load(Ordering::Acquire) {
-            return Err(Error::Unavailable("the engine was abandoned".into()));
-        }
-        let dir = self.path(key);
-        let spaces = lock(&self.shared.spaces);
-        if let Some(h) = spaces.get(key).cloned() {
-            drop(spaces);
-            let mut sp = lock(&h);
-            if sp.db.as_ref().is_some_and(Db::interrupted) {
-                sp.close_db();
-            }
-            if let Some(db) = sp.db.as_mut() {
-                return stores_schema(db).map(Some);
-            }
-            return match marked(&dir)? {
-                None if sp.lock.is_some() => read_schema(&dir).map(Some),
-                known => Ok(known),
-            };
-        }
-        drop(spaces);
-        match marked(&dir)? {
-            Some(found) => Ok(Some(found)),
-            None => read_schema(&dir).map(Some),
-        }
     }
 
     /// [`Executor::next_due`](fireweed_dsl::Executor::next_due), on the calling
@@ -1363,278 +1328,8 @@ fn is_no_directory(e: &std::io::Error) -> bool {
     )
 }
 
-fn present(dir: &Path, file: &str) -> Result<bool> {
-    match std::fs::metadata(dir.join(file)) {
-        Ok(_) => Ok(true),
-        Err(e) if is_no_directory(&e) => Ok(false),
-        Err(e) => Err(io_at(dir, e)),
-    }
-}
-
-fn read_schema(dir: &Path) -> Result<bool> {
-    let db = dir.join("space.db");
-    let unknown = |why: String| {
-        Error::Unavailable(format!(
-            "{}: the read does not show whether this directory holds a space: {why}",
-            db.display()
-        ))
-    };
-    if present(dir, "space.db.restoring")? {
-        return Err(unknown("a restore of it was interrupted".into()));
-    }
-    let size = |file: &str| match std::fs::metadata(dir.join(file)) {
-        Ok(m) => Ok(m.len()),
-        Err(e) if is_no_directory(&e) => Ok(0),
-        Err(e) => Err(io_at(dir, e)),
-    };
-    if size("space.db")? == 0 && size("space.db-log")? == 0 {
-        return Ok(false);
-    }
-    schema_in_private_copy(dir).map_err(unknown)
-}
-
-fn schema_in_private_copy(dir: &Path) -> std::result::Result<bool, String> {
-    static COPIES: AtomicU64 = AtomicU64::new(0);
-    let n = COPIES.fetch_add(1, Ordering::Relaxed);
-    let scratch = std::env::temp_dir().join(format!("fw-read-schema-{}-{n}", std::process::id()));
-    let _cleanup = RemoveDir(scratch.clone());
-    std::fs::create_dir(&scratch).map_err(|e| e.to_string())?;
-    let names = database_files(dir)?;
-    let before: Vec<_> = names
-        .iter()
-        .map(|name| file_stamp(&dir.join(name)))
-        .collect::<std::result::Result<_, _>>()?;
-    for name in &names {
-        std::fs::copy(dir.join(name), scratch.join(name)).map_err(|e| e.to_string())?;
-    }
-    let after = database_files(dir)?;
-    if after != names {
-        return Err("the database files changed while they were read".into());
-    }
-    for (name, stamp) in names.iter().zip(before) {
-        if file_stamp(&dir.join(name))? != stamp {
-            return Err("the database files changed while they were read".into());
-        }
-    }
-    if !snapshot_readable(&scratch)? {
-        return Err("the database file could not be read".into());
-    }
-    if let Some(prefix) = log_prefix(&scratch.join("space.db-log"))? {
-        let short = scratch.join("short");
-        std::fs::create_dir(&short).map_err(|e| e.to_string())?;
-        for name in &names {
-            if name == "space.db-log" {
-                std::fs::write(short.join(name), &prefix).map_err(|e| e.to_string())?;
-            } else {
-                std::fs::copy(scratch.join(name), short.join(name)).map_err(|e| e.to_string())?;
-            }
-        }
-        if read_schema_at(&short)? {
-            return Ok(true);
-        }
-    }
-    read_schema_at(&scratch)
-}
-
-fn read_schema_at(dir: &Path) -> std::result::Result<bool, String> {
-    let read = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        sql::read_only(&dir.join("space.db"), STORED_SCHEMA)
-    }));
-    match read {
-        Ok(result) => result,
-        Err(_) => Err("the database file could not be read".into()),
-    }
-}
-
-fn database_files(dir: &Path) -> std::result::Result<Vec<String>, String> {
-    let mut names = Vec::new();
-    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if name != "space.db.restoring" && name.starts_with("space.db") {
-            names.push(name);
-        }
-    }
-    names.sort();
-    Ok(names)
-}
-
-fn file_stamp(path: &Path) -> std::result::Result<(u64, Option<std::time::SystemTime>), String> {
-    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
-    Ok((meta.len(), meta.modified().ok()))
-}
-
-fn snapshot_readable(dir: &Path) -> std::result::Result<bool, String> {
-    if !sqlite_file_matches_header(&dir.join("space.db"))? {
-        return Ok(false);
-    }
-    Ok(log_header_ok(&dir.join("space.db-log"))? && wal_header_ok(&dir.join("space.db-wal"))?)
-}
-
-// https://www.sqlite.org/fileformat.html
-fn sqlite_file_matches_header(path: &Path) -> std::result::Result<bool, String> {
-    let len = match std::fs::metadata(path) {
-        Ok(m) => m.len(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e.to_string()),
-    };
-    if len < 100 {
-        return Ok(false);
-    }
-    let mut header = [0u8; 100];
-    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    std::io::Read::read_exact(&mut file, &mut header).map_err(|e| e.to_string())?;
-    if &header[0..16] != b"SQLite format 3\0" {
-        return Ok(false);
-    }
-    let page_size = u16::from_be_bytes([header[16], header[17]]);
-    let page_size = if page_size == 1 {
-        65536u64
-    } else {
-        u64::from(page_size)
-    };
-    if page_size < 512 || !page_size.is_power_of_two() {
-        return Ok(false);
-    }
-    let pages = u64::from(u32::from_be_bytes([
-        header[28], header[29], header[30], header[31],
-    ]));
-    Ok(pages == 0 || len == pages * page_size)
-}
-
-fn log_prefix(path: &Path) -> std::result::Result<Option<Vec<u8>>, String> {
-    let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
-    let budget = 64 * 1024;
-    if len <= budget {
-        return Ok(None);
-    }
-    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let take = usize::try_from((budget + 128 * 1024).min(len)).map_err(|e| e.to_string())?;
-    let mut buf = vec![0u8; take];
-    std::io::Read::read_exact(&mut file, &mut buf).map_err(|e| e.to_string())?;
-    if buf.len() < 56 {
-        return Ok(None);
-    }
-    let mut end = 56usize;
-    let mut pos = 56usize;
-    while pos + 32 <= buf.len() {
-        let magic = u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
-        let header = if magic == 0x5854_564D {
-            24
-        } else if magic == 0x5845_564D {
-            40
-        } else {
-            break;
-        };
-        if pos + header + 8 > buf.len() {
-            break;
-        }
-        let payload = u64::from_le_bytes(buf[pos + 4..pos + 12].try_into().unwrap_or([0; 8]));
-        let extra = if header == 40 {
-            u64::from_le_bytes(buf[pos + 24..pos + 32].try_into().unwrap_or([0; 8]))
-        } else {
-            0
-        };
-        let Some(total) = (header as u64)
-            .checked_add(payload)
-            .and_then(|n| n.checked_add(extra))
-            .and_then(|n| n.checked_add(8))
-        else {
-            break;
-        };
-        let Some(total) = usize::try_from(total).ok() else {
-            break;
-        };
-        if total < header + 8 || pos + total > buf.len() {
-            break;
-        }
-        let mark = pos + total - 4;
-        let end_magic =
-            u32::from_le_bytes([buf[mark], buf[mark + 1], buf[mark + 2], buf[mark + 3]]);
-        if end_magic != 0x4554_564D {
-            break;
-        }
-        if (pos + total) as u64 > budget && end > 56 {
-            break;
-        }
-        pos += total;
-        end = pos;
-        if end as u64 >= budget {
-            break;
-        }
-    }
-    if end <= 56 || end as u64 == len {
-        Ok(None)
-    } else {
-        buf.truncate(end);
-        Ok(Some(buf))
-    }
-}
-
-fn log_header_ok(path: &Path) -> std::result::Result<bool, String> {
-    let mut file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e.to_string()),
-    };
-    let len = file.metadata().map_err(|e| e.to_string())?.len();
-    if len < 56 {
-        return Ok(false);
-    }
-    let mut header = [0u8; 8];
-    std::io::Read::read_exact(&mut file, &mut header).map_err(|e| e.to_string())?;
-    let magic = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
-    let version = header[4];
-    let hdr_len = u16::from_le_bytes([header[6], header[7]]);
-    Ok(magic == 0x4C4D_4C32 && (version == 2 || version == 3) && hdr_len == 56 && header[5] == 0)
-}
-
-// https://www.sqlite.org/walformat.html
-fn wal_header_ok(path: &Path) -> std::result::Result<bool, String> {
-    let mut file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e.to_string()),
-    };
-    let len = file.metadata().map_err(|e| e.to_string())?.len();
-    if len == 0 {
-        return Ok(true);
-    }
-    if len < 32 {
-        return Ok(false);
-    }
-    let mut header = [0u8; 12];
-    std::io::Read::read_exact(&mut file, &mut header).map_err(|e| e.to_string())?;
-    let magic = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
-    if magic != 0x377f_0682 && magic != 0x377f_0683 {
-        return Ok(false);
-    }
-    let page_size = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
-    Ok((512..=65536).contains(&page_size) && page_size.is_power_of_two())
-}
-
-struct RemoveDir(PathBuf);
-
-impl Drop for RemoveDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-const STORED_SCHEMA: [&str; 2] = [
-    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'fw_space'",
-    "SELECT 1 FROM fw_space",
-];
-
 fn stores_schema(db: &mut Db) -> Result<bool> {
-    for sql in STORED_SCHEMA {
-        if db.query_opt(sql, &[])?.is_none() {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    Ok(db.query_opt("SELECT 1 FROM fw_space", &[])?.is_some())
 }
 
 fn upgrade_layout(db: &mut Db) -> Result<()> {
