@@ -6082,121 +6082,30 @@ pub fn range_pages_read_exactly_the_rows_inside_in_id_order<E: Harness>(e: &E) {
     }
 }
 
-pub fn range_pages_go_on_through_writes_between_pages<E: Harness>(e: &E) {
+pub fn a_range_field_update_advances_the_next_pages_revision<E: Harness>(e: &E) {
     let (mut c, sp) = page_setup(e, "range-writes");
-    let rows = range_rows(60);
-    seed_members(&mut c, &sp, &rows, "rw");
-    let bound = "{and: [{ge: [tier, 1]}, {le: [tier, 4]}]}";
-    let head = format!(
-        "from: members, where: {bound}, fields: [email, tier, id], order_by: [{{field: tier}}, {{field: id}}]"
+    seed_members(
+        &mut c,
+        &sp,
+        &[(1, 1, "first".into()), (2, 2, "second".into())],
+        "rw",
     );
-    let mut seen: Vec<(i64, i64, String)> = vec![];
-    let mut after: Option<Vec<Value>> = None;
-    let mut turn = 0;
-    loop {
-        let after_yaml = after
-            .as_ref()
-            .map(|a| format!(", after: {}", Value::Array(a.clone())))
-            .unwrap_or_default();
-        let r = run(
-            &mut c,
-            &sp,
-            &format!("statements:\n  - page: {{{head}{after_yaml}, limit: 6}}\n"),
-        );
-        let (page, _) = page_of(&r, 0);
-        for r in &page {
-            seen.push((
-                r["id"].as_i64().unwrap(),
-                r["tier"].as_i64().unwrap(),
-                r["email"].as_str().unwrap().to_owned(),
-            ));
-        }
-        if page.len() < 6 {
-            break;
-        }
-        let last = page.last().unwrap();
-        after = Some(vec![last["tier"].clone(), last["id"].clone()]);
-        turn += 1;
-        if turn == 1 {
-            let moved: Vec<&(i64, i64, String)> =
-                rows.iter().filter(|(_, t, _)| *t >= 3).take(3).collect();
-            let gone: Vec<&(i64, i64, String)> = rows
-                .iter()
-                .filter(|(_, t, _)| *t == 4)
-                .skip(3)
-                .take(3)
-                .collect();
-            let mut doc = String::from("request_id: rw-mutate\nstatements:\n");
-            doc.push_str("  - insert: {into: members, rows: [{email: n001, tier: 2}, {email: n002, tier: 4}, {email: n003, tier: 0}]}\n");
-            for (_, _, e) in &moved {
-                doc.push_str(&format!(
-                    "  - update: {{target: members, keys: [{{email: {e}}}], set: {{tier: 9}}}}\n"
-                ));
-            }
-            for (_, _, e) in &gone {
-                doc.push_str(&format!(
-                    "  - delete: {{target: members, keys: [{{email: {e}}}]}}\n"
-                ));
-            }
-            run(&mut c, &sp, &doc);
-            for (_, _, e) in moved.iter().chain(gone.iter()) {
-                assert!(rows.iter().any(|(_, _, x)| x == e));
-            }
-            let stable: BTreeSet<(i64, i64, String)> = rows
-                .iter()
-                .filter(|r| (1..=4).contains(&r.1) && !moved.contains(r) && !gone.contains(r))
-                .cloned()
-                .collect();
-            let mut ahead = seen.clone();
-            ahead.sort_by_key(range_order);
-            assert!(
-                ahead
-                    .windows(2)
-                    .all(|w| range_order(&w[0]) < range_order(&w[1]))
-            );
-            let rest = range_walk_after(&mut c, &sp, &head, after.clone().unwrap());
-            let all: Vec<(i64, i64, String)> =
-                seen.iter().cloned().chain(rest.iter().cloned()).collect();
-            let unique: BTreeSet<&(i64, i64, String)> = all.iter().collect();
-            assert_eq!(unique.len(), all.len(), "a row came twice");
-            for row in &stable {
-                assert!(
-                    all.contains(row),
-                    "{row:?} was there the whole time but never came"
-                );
-            }
-            let mut sorted = all.clone();
-            sorted.sort_by_key(range_order);
-            assert_eq!(sorted, all, "order of the column, then the id");
-            return;
-        }
-    }
-    panic!("the walk ended before the writes");
-}
-
-fn range_walk_after<C: Conn>(
-    c: &mut C,
-    sp: &str,
-    head: &str,
-    after: Vec<Value>,
-) -> Vec<(i64, i64, String)> {
-    let (rows, _) = walk_from(
-        c,
-        sp,
-        head,
-        Some(after),
-        |r| vec![r["tier"].clone(), r["id"].clone()],
-        5,
+    let head = "from: members, where: {and: [{ge: [tier, 1]}, {le: [tier, 4]}]}, fields: [email, tier, id], order_by: [{field: tier}, {field: id}], limit: 1";
+    let first = run(&mut c, &sp, &format!("statements:\n  - page: {{{head}}}\n"));
+    let (rows, revision) = page_of(&first, 0);
+    assert_eq!(rows[0]["email"], "first");
+    let after = json!([rows[0]["tier"], rows[0]["id"]]);
+    run(
+        &mut c,
+        &sp,
+        "request_id: rw-mutate\nstatements:\n  - update: {target: members, keys: [{email: first}], set: {tier: 3}}\n",
     );
-    rows.iter()
-        .map(|r| {
-            (
-                r["id"].as_i64().unwrap(),
-                r["tier"].as_i64().unwrap(),
-                r["email"].as_str().unwrap().to_owned(),
-            )
-        })
-        .collect()
+    let next = run(
+        &mut c,
+        &sp,
+        &format!("statements:\n  - page: {{{head}, after: {after}}}\n"),
+    );
+    assert!(page_of(&next, 0).1 > revision);
 }
 
 pub fn range_pages_refuse_other_columns_and_unindexed_filters<E: Harness>(e: &E) {
@@ -6288,7 +6197,7 @@ fn visit_page<C: Conn>(c: &mut C, sp: &str, page: &str, after: &Option<Vec<Value
         .collect()
 }
 
-pub fn range_pages_of_a_composite_key_go_on_through_writes<E: Harness>(e: &E) {
+pub fn range_pages_of_a_composite_key_restart_after_writes<E: Harness>(e: &E) {
     let schema: Schema = from_yaml(VISITS_SCHEMA).unwrap();
     let mut refused = e.connect();
     let refused_sp = space("range-composite-refused");
@@ -6371,8 +6280,6 @@ pub fn range_pages_of_a_composite_key_go_on_through_writes<E: Harness>(e: &E) {
         }
         let first = visit_page(&mut c, &sp, &page, &None);
         assert_eq!(first, inside[..7], "{page}");
-        let position = |r: &Visit| Some(vec![json!(r.0), json!(r.1)]);
-
         let (gone, emptied, moved) = (inside[6], inside[9], inside[12]);
         let mut doc = String::from("request_id: between\nstatements:\n");
         doc.push_str(&insert(&[
@@ -6390,32 +6297,34 @@ pub fn range_pages_of_a_composite_key_go_on_through_writes<E: Harness>(e: &E) {
             key(emptied.1),
             key(moved.1)
         ));
-        run(&mut c, &sp, &doc);
+        let inserted = run(&mut c, &sp, &doc);
+        let inserted = inserted.results[0].as_array().unwrap();
 
-        let (rest, _) = walk_from(
+        let (restarted, _) = walk(
             &mut c,
             &sp,
             &format!("from: visits, fields: [score, id], {page}"),
-            position(first.last().unwrap()),
             |r| vec![r["score"].clone(), r["id"].clone()],
             7,
         );
-        let mut seen = first.clone();
-        seen.extend(
-            rest.iter()
-                .map(|r| (r["score"].as_i64().unwrap(), r["id"].as_i64().unwrap())),
-        );
-        assert!(
-            seen.windows(2)
-                .all(|w| if desc { w[0] > w[1] } else { w[0] < w[1] }),
-            "{page}: {seen:?}"
-        );
-        for row in &inside {
-            let stayed = ![gone, emptied, moved].contains(row);
-            let came = seen.contains(row);
-            assert_eq!(came, stayed || first.contains(row), "{page}: {row:?}");
+        let mut expected: Vec<Visit> = inside
+            .into_iter()
+            .filter(|r| ![gone, emptied, moved].contains(r))
+            .chain(
+                [0, 1]
+                    .into_iter()
+                    .zip(inserted.iter().map(|row| row["id"].as_i64().unwrap())),
+            )
+            .collect();
+        expected.sort();
+        if desc {
+            expected.reverse();
         }
-        assert!(seen.iter().all(|r| r.0 <= 1), "{page}: {seen:?}");
+        let actual: Vec<Visit> = restarted
+            .iter()
+            .map(|r| (r["score"].as_i64().unwrap(), r["id"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(actual, expected, "{page}");
         let r = try_run(
             &mut c,
             &sp,

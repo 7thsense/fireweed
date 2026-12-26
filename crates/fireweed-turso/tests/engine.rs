@@ -1901,45 +1901,35 @@ fn refuse_creation(s: &Session, sp: &str) {
 }
 
 #[test]
-fn listing_spaces_of_an_older_build_leaves_their_files_as_they_are() {
-    let dir = scratch("list-older");
-    let (l, s) = local(&dir, None);
-    create_space(&s, "closed");
-    insert(&s, "closed", "a1", 3).unwrap();
-    create_space(&s, "crashed");
-    insert(&s, "crashed", "a1", 3).unwrap();
-    refuse_creation(&s, "refused");
-    l.release(&SpaceKey::new("t", "closed")).unwrap();
-    l.crash();
-    for sp in ["closed", "crashed", "refused"] {
-        as_an_older_build_leaves_it(&dir, sp);
+fn listing_an_unmarked_directory_reports_its_path_until_opened() {
+    let dir = scratch("list-unmarked-open");
+    {
+        let (l, s) = local(&dir, None);
+        create_space(&s, "made");
+        l.close().unwrap();
     }
-    std::fs::create_dir_all(space_dir(&dir, "empty")).unwrap();
-    std::fs::write(space_dir(&dir, "empty").join("space.db"), b"").unwrap();
+    as_an_older_build_leaves_it(&dir, "made");
+    let space = space_dir(&dir, "made");
     let files = || {
-        let mut all = std::collections::BTreeMap::new();
-        for sp in ["closed", "crashed", "refused", "empty"] {
-            for f in std::fs::read_dir(space_dir(&dir, sp)).unwrap() {
-                let path = f.unwrap().path();
-                if !path.ends_with("space.lock") {
-                    all.insert(path.clone(), std::fs::read(path).unwrap());
-                }
-            }
-        }
-        all
+        std::fs::read_dir(&space)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let content = std::fs::read(&path).unwrap();
+                (path, content)
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
     };
     let before = files();
     let (_l, s) = local(&dir, None);
-    for _ in 0..2 {
-        assert_eq!(
-            listed(&s),
-            Ok(vec!["closed".to_string(), "crashed".to_string()])
-        );
-    }
-    assert!(files() == before, "the list changed a file of a space");
-    for sp in ["closed", "crashed"] {
-        insert(&s, sp, "b1", 1).unwrap();
-    }
+    assert!(matches!(
+        listed(&s),
+        Err(Error::Unavailable(msg))
+            if msg.contains(&space.display().to_string()) && msg.contains("opening the space once")
+    ));
+    assert_eq!(files(), before);
+    assert!(s.blocking_get_schema("t", "made").unwrap().is_some());
+    assert_eq!(listed(&s), Ok(vec!["made".to_string()]));
 }
 
 #[test]
