@@ -1,9 +1,10 @@
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use fireweed_dsl::check::{
-    Agg, Column, Expr, Keys, Kind, ListAction, Obj as DslObj, Operand, Output, QueueObj, RClaim,
-    RDue, RInsertQueue, RInsertTable, RLeaseItem, RList, RListItem, RPatch, RPred, RSeek, RSelect,
-    RStatement, RUpdate, Resolved, SeekIndex, Selection, TableObj,
+    Agg, CmpOp, Column, Expr, Keys, Kind, ListAction, Obj as DslObj, Operand, Output, QueueObj,
+    RClaim, RDue, RInsertQueue, RInsertTable, RLeaseItem, RList, RListItem, RPatch, RPred, RSeek,
+    RSelect, RStatement, RUpdate, Resolved, SeekIndex, Selection, TableObj,
 };
 use fireweed_dsl::exec::{StatementOutcome as Outcome, unmet, with_met};
 use fireweed_dsl::{
@@ -1245,6 +1246,88 @@ impl Run<'_> {
         };
         let (dir, cmp) = if k.desc { ("DESC", "<") } else { ("ASC", ">") };
         let mut out = vec![];
+        let ty = k.cols[0].ty;
+        let edges = s
+            .filter
+            .as_ref()
+            .filter(|_| k.segments().iter().all(|seg| seg.nulls.is_none()))
+            .and_then(|p| range_edges(p, &k.cols[0], self.now));
+        if let Some(edges) = edges {
+            let decision = match k.after.as_ref() {
+                None => Some(false),
+                Some(after) => cursor_is_tighter(k.desc, &edges, &after[0], ty),
+            };
+            if let Some(use_cursor) = decision {
+                let past = use_cursor
+                    && k.after
+                        .as_ref()
+                        .is_some_and(|after| cursor_past_stop(k.desc, &edges, &after[0], ty));
+                if range_is_empty(&edges, ty) || past {
+                    return Ok(Outcome::Done(json!({"rows": out, "revision": revision})));
+                }
+                let after = k.after.as_ref().filter(|_| use_cursor);
+                let steps: Vec<Option<usize>> = match after {
+                    Some(after) => (0..after.len()).rev().map(Some).collect(),
+                    None => vec![None],
+                };
+                for step in steps {
+                    let want = s.limit as usize - out.len();
+                    if want == 0 {
+                        break;
+                    }
+                    let mut q = Q::new(self.now);
+                    let mut cond = vec![ob.live(&mut q)];
+                    let key: Vec<String> = k.cols.iter().map(|c| ob.col(&mut q, c)).collect();
+                    if let Some(j) = step {
+                        let after = after.expect("a cursor step has its tuple");
+                        let skip = k.cols.len() - after.len();
+                        for (i, (c, v)) in k.cols[skip..].iter().zip(after).take(j + 1).enumerate()
+                        {
+                            let lit = q.literal(v, c.ty)?;
+                            let op = if i == j { cmp } else { "=" };
+                            cond.push(format!("{} {op} {lit}", key[skip + i]));
+                        }
+                    }
+                    if use_cursor {
+                        if k.desc {
+                            if let Some(edge) = &edges.low {
+                                push_edge(&mut cond, &mut q, &key[0], edge, true, ty)?;
+                            }
+                        } else if let Some(edge) = &edges.high {
+                            push_edge(&mut cond, &mut q, &key[0], edge, false, ty)?;
+                        }
+                    } else {
+                        if let Some(edge) = &edges.low {
+                            push_edge(&mut cond, &mut q, &key[0], edge, true, ty)?;
+                        }
+                        if let Some(edge) = &edges.high {
+                            push_edge(&mut cond, &mut q, &key[0], edge, false, ty)?;
+                        }
+                    }
+                    let cols: Vec<(String, String, FieldType)> = fields
+                        .iter()
+                        .map(|c| (c.name.clone(), ob.col(&mut q, c), c.ty))
+                        .collect();
+                    let order = key
+                        .iter()
+                        .map(|c| format!("{c} {dir}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let n = q.int(want as i64);
+                    let exprs: Vec<&str> = cols.iter().map(|(_, e, _)| e.as_str()).collect();
+                    q.sql = format!(
+                        "SELECT {} FROM \"{}\" AS o{hint} WHERE {} ORDER BY {order} LIMIT {n}",
+                        exprs.join(", "),
+                        ob.table,
+                        cond.join(" AND ")
+                    );
+                    for r in self.query(&q)? {
+                        out.push(row_json(&cols, &r)?);
+                    }
+                }
+                return Ok(Outcome::Done(json!({"rows": out, "revision": revision})));
+            }
+        }
         type Range<'a> = (Option<bool>, Option<(usize, usize)>, Option<&'a Vec<Value>>);
         let mut ranges: Vec<Range<'_>> = vec![];
         let segments = k.segments();
@@ -1836,6 +1919,227 @@ impl Run<'_> {
         self.flush_rows(&ob, &insert, &consts, &mut doomed, &mut pending)?;
         self.reindex_sets(&wob, &sets, &touched)?;
         Ok(Outcome::Done(Value::Array(out)))
+    }
+}
+
+struct Edge {
+    inclusive: bool,
+    value: Value,
+}
+
+struct Edges {
+    low: Option<Edge>,
+    high: Option<Edge>,
+}
+
+enum BoundKey {
+    Int(i64),
+    Float(f64),
+    Text(String),
+    Bool(bool),
+}
+
+fn range_edges(p: &RPred, column: &Column, now: i64) -> Option<Edges> {
+    let mut edges = Edges {
+        low: None,
+        high: None,
+    };
+    if !absorb_edge(&mut edges, p, column, now) {
+        return None;
+    }
+    if edges.low.is_none() && edges.high.is_none() {
+        return None;
+    }
+    Some(edges)
+}
+
+fn absorb_edge(edges: &mut Edges, p: &RPred, column: &Column, now: i64) -> bool {
+    match p {
+        RPred::And(ps) => !ps.is_empty() && ps.iter().all(|p| absorb_edge(edges, p, column, now)),
+        RPred::Cmp(op, a, b) => {
+            let Some((low, inclusive, value)) = orient(*op, a, b, column, now) else {
+                return false;
+            };
+            let edge = Edge { inclusive, value };
+            if low {
+                tighten(&mut edges.low, edge, column.ty, true)
+            } else {
+                tighten(&mut edges.high, edge, column.ty, false)
+            }
+        }
+        _ => false,
+    }
+}
+
+fn orient(
+    op: CmpOp,
+    a: &Operand,
+    b: &Operand,
+    column: &Column,
+    now: i64,
+) -> Option<(bool, bool, Value)> {
+    let on = |o: &Operand| matches!(o, Operand::Column(c) if c == column);
+    let (op, lit) = if on(a) {
+        (op, concrete(b, now)?)
+    } else if on(b) {
+        (
+            match op {
+                CmpOp::Lt => CmpOp::Gt,
+                CmpOp::Gt => CmpOp::Lt,
+                CmpOp::Le => CmpOp::Ge,
+                CmpOp::Ge => CmpOp::Le,
+                other => other,
+            },
+            concrete(a, now)?,
+        )
+    } else {
+        return None;
+    };
+    match op {
+        CmpOp::Gt => Some((true, false, lit)),
+        CmpOp::Ge => Some((true, true, lit)),
+        CmpOp::Lt => Some((false, false, lit)),
+        CmpOp::Le => Some((false, true, lit)),
+        _ => None,
+    }
+}
+
+fn concrete(o: &Operand, now: i64) -> Option<Value> {
+    match o {
+        Operand::Literal(v, _) => Some(v.clone()),
+        Operand::Now(off) => {
+            let us = now.saturating_add(off.saturating_mul(1000));
+            Some(Value::String(fireweed_dsl::time::format(us)))
+        }
+        _ => None,
+    }
+}
+
+fn tighten(slot: &mut Option<Edge>, next: Edge, ty: FieldType, prefer_greater: bool) -> bool {
+    let Some(key) = bound_key(&next.value, ty) else {
+        return false;
+    };
+    match slot {
+        None => {
+            *slot = Some(next);
+            true
+        }
+        Some(cur) => {
+            let Some(have) = bound_key(&cur.value, ty) else {
+                return false;
+            };
+            let replace = match bound_cmp(&key, &have) {
+                Some(Ordering::Equal) => {
+                    cur.inclusive = cur.inclusive && next.inclusive;
+                    false
+                }
+                Some(Ordering::Greater) if prefer_greater => true,
+                Some(Ordering::Less) if !prefer_greater => true,
+                Some(_) => false,
+                None => return false,
+            };
+            if replace {
+                *slot = Some(next);
+            }
+            true
+        }
+    }
+}
+
+fn bound_key(v: &Value, ty: FieldType) -> Option<BoundKey> {
+    Some(match ty {
+        FieldType::Int => BoundKey::Int(v.as_i64()?),
+        FieldType::Timestamp => BoundKey::Int(fireweed_dsl::time::parse(v.as_str()?)?),
+        FieldType::Float => {
+            let n = v.as_f64()?;
+            if n.is_nan() {
+                return None;
+            }
+            BoundKey::Float(n)
+        }
+        FieldType::Text => BoundKey::Text(v.as_str()?.to_owned()),
+        FieldType::Bool => BoundKey::Bool(v.as_bool()?),
+        FieldType::Json | FieldType::TextSet => return None,
+    })
+}
+
+fn bound_cmp(a: &BoundKey, b: &BoundKey) -> Option<Ordering> {
+    Some(match (a, b) {
+        (BoundKey::Int(a), BoundKey::Int(b)) => a.cmp(b),
+        (BoundKey::Float(a), BoundKey::Float(b)) => {
+            if a == b {
+                Ordering::Equal
+            } else {
+                a.total_cmp(b)
+            }
+        }
+        (BoundKey::Text(a), BoundKey::Text(b)) => a.cmp(b),
+        (BoundKey::Bool(a), BoundKey::Bool(b)) => a.cmp(b),
+        _ => return None,
+    })
+}
+
+fn push_edge(
+    cond: &mut Vec<String>,
+    q: &mut Q,
+    col: &str,
+    edge: &Edge,
+    low: bool,
+    ty: FieldType,
+) -> Result<()> {
+    let lit = q.literal(&edge.value, ty)?;
+    let op = match (low, edge.inclusive) {
+        (true, true) => ">=",
+        (true, false) => ">",
+        (false, true) => "<=",
+        (false, false) => "<",
+    };
+    cond.push(format!("{col} {op} {lit}"));
+    Ok(())
+}
+
+fn cursor_is_tighter(desc: bool, edges: &Edges, cursor: &Value, ty: FieldType) -> Option<bool> {
+    let start = if desc { &edges.high } else { &edges.low };
+    let Some(edge) = start else {
+        return Some(true);
+    };
+    let cursor = bound_key(cursor, ty)?;
+    let edge_key = bound_key(&edge.value, ty)?;
+    Some(match bound_cmp(&cursor, &edge_key)? {
+        Ordering::Less => desc,
+        Ordering::Greater => !desc,
+        Ordering::Equal => edge.inclusive,
+    })
+}
+
+fn range_is_empty(edges: &Edges, ty: FieldType) -> bool {
+    let (Some(low), Some(high)) = (&edges.low, &edges.high) else {
+        return false;
+    };
+    let (Some(l), Some(h)) = (bound_key(&low.value, ty), bound_key(&high.value, ty)) else {
+        return false;
+    };
+    match bound_cmp(&l, &h) {
+        Some(Ordering::Greater) => true,
+        Some(Ordering::Less) => false,
+        Some(Ordering::Equal) => !(low.inclusive && high.inclusive),
+        None => false,
+    }
+}
+
+fn cursor_past_stop(desc: bool, edges: &Edges, cursor: &Value, ty: FieldType) -> bool {
+    let stop = if desc { &edges.low } else { &edges.high };
+    let Some(edge) = stop else {
+        return false;
+    };
+    let (Some(cursor), Some(edge_key)) = (bound_key(cursor, ty), bound_key(&edge.value, ty)) else {
+        return false;
+    };
+    match bound_cmp(&cursor, &edge_key) {
+        Some(Ordering::Less) => desc,
+        Some(Ordering::Greater) => !desc,
+        Some(Ordering::Equal) => !edge.inclusive,
+        None => false,
     }
 }
 
