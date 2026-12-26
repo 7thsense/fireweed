@@ -31,6 +31,21 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
   `space_not_found`. Discard cursors of pages that looked into a table that loses its
   counter. A Turso space made before the declaration is not upgraded and runs as it is.
 
+- `fireweed-postgres`: body paths address JSON array elements by canonical index, as `fireweed-turso` does. `set`, `append`, `remove` and body path reads step into an array with a segment such as `0` or `12` and treat `01`, `-1` or `x` on an array as invalid for writes and absent for reads; objects keep every segment as a literal key. A write at an index at or past the end of an array appends, and a path through an index past the end is skipped. The catalog moves to revision 4.
+  **Upgrading PostgreSQL is a stop-the-world step, in this order:** stop every writer of the
+  old build, run `fireweed_postgres::upgrade_revision(client, tenant, space, schema, runtime_roles)` or
+  `fireweed::upgrade_postgres_revision(config, tenant, space, schema, runtime_roles)` as the role that owns the
+  `fireweed` schema, then start the new build. Until then the new build refuses every program
+  and every scope with `Error::CatalogOutdated`, which names both revisions, and stores nothing.
+- `fireweed-postgres`, `fireweed`: `upgrade_revision` and `upgrade_postgres_revision` install
+  the catalog of the build where it is missing or older, then restore the named space’s counters, in one
+  transaction. The result has a new field, `catalog_revision`. A role that may not replace the
+  catalog gets `Error::PermissionDenied` with the missing right, and nothing changes. Neither
+  call, nor `apply_schema`, puts an older catalog over a newer one. The call also grants the
+  runtime roles `EXECUTE` on the catalog's functions, for databases that give `PUBLIC` none.
+  When an older build puts its own catalog back after the upgrade, programs are refused again.
+- `fireweed-dsl`: added `Error::CatalogOutdated { installed, needed }` and
+  `Error::PermissionDenied`. Neither is retryable.
 - `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`, `fireweed`: added scopes (API-008 §Scopes).
   `Executor::open_scope` opens one transaction in a space. The caller runs any number of programs in
   it and commits once, under a request id of its own, and on PostgreSQL `fireweed::scope_sql` runs the
@@ -51,6 +66,7 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 - The `fireweed` command now refuses an input line longer than 16 MiB instead
   of reading it whole; earlier requests are answered before the run fails.
 - `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`: added `Executor::next_due` (API-008 §Next due), which takes a list of queues, each named by tenant, space and queue (`QueueAddress`), and answers for each the earliest time a claim would get an item, or none. PostgreSQL answers 1 to 50 queues with two read statements and one more per further 100 queues, and writes nothing. Breaking for code that implements `Executor`.
+- `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`, `fireweed-umf`, `fireweed-cli`: added typed retirement of finished run and campaign data (API-008 §Retiring finished data). A schema declares its types under `retire`, each an indexed field and the queues and tables it covers (an object belongs to one type at most), and `Executor::retire` removes the rows of one value in bounded, repeatable steps. It refuses work with pending or leased items (`Error::Unfinished`) and undeclared types (`Error::UnknownRetireType`). An open scope that has written holds a retirement off until it ends. Breaking for code that implements `Executor` or builds a `Schema` literal. A build older than this one cannot read the stored schema of a space that declares `retire`. On PostgreSQL a program or batch that both writes and has a `page` now takes two more round trips to start, and programs without a `page` always run at READ COMMITTED, also where the server or role sets another default.
 
 - `fireweed-dsl`, `fireweed-postgres`: a PostgreSQL database holds at most 512 spaces (`fireweed_postgres::MAX_SPACES`). `apply_schema` for a further new space fails with the new `Error::SpaceLimitReached { limit }` (`space_limit_reached`) and creates nothing. Existing spaces, also in a database that already holds more, keep working and can still change their schemas. The limit is not configurable.
 

@@ -151,6 +151,24 @@ fn export_then_load_returns_the_schema() {
 }
 
 #[test]
+fn a_document_carries_its_retire_types() {
+    let mut s = as_loaded(from_yaml(EVERYTHING).unwrap());
+    s.retire = from_yaml("subject: {field: count, objects: [work]}").unwrap();
+    let doc = export(&s, &Names::default());
+    assert_eq!(load_value(umf(), doc.clone()).unwrap().schema, s);
+    for (at, bad) in [
+        ("field", json!("nosuch")),
+        ("objects", json!(["counters"])),
+        ("objects", json!("work")),
+    ] {
+        let mut broken = doc.clone();
+        let ext = &mut broken["modules"][0]["extensions"]["fireweed.space"];
+        ext["retire"]["subject"][at] = bad.clone();
+        assert!(load_value(umf(), broken).is_err(), "{at}: {bad}");
+    }
+}
+
+#[test]
 fn names_are_kept_and_descriptive_members_are_allowed() {
     let names = Names {
         document: "acme-campaign-7".into(),

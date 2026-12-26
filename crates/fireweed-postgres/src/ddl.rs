@@ -1,12 +1,8 @@
 use fireweed_dsl::{FieldDecl, FieldType, QueueDecl, Schema, TableDecl};
 
-pub(crate) const CATALOG_REVISION: &str = "fireweed-catalog-revision-2";
+pub(crate) const CATALOG_REVISION: i64 = 4;
 
-#[cfg(test)]
-pub(crate) const CATALOG_SQL_SHA256: &str =
-    "086ba3406fa817e73eef42be2fe7bcb217415e2fcfadb5ae4fbc2989dffb9cbb";
-
-const CATALOG_HEAD: &str = r#"
+const CATALOG: &str = r#"
 CREATE SCHEMA IF NOT EXISTS fireweed;
 CREATE TABLE IF NOT EXISTS fireweed.spaces (
   id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -73,61 +69,127 @@ $$ SELECT coalesce(nullif(current_setting('fireweed.now', true), '')::timestampt
 CREATE OR REPLACE FUNCTION fireweed.text_set(j jsonb) RETURNS text[] LANGUAGE sql IMMUTABLE AS
 $$ SELECT CASE WHEN j IS NULL OR jsonb_typeof(j) = 'null' THEN NULL
   ELSE coalesce((SELECT array_agg(DISTINCT x COLLATE "C" ORDER BY x COLLATE "C") FROM jsonb_array_elements_text(j) x), '{}') END $$;
-CREATE OR REPLACE FUNCTION fireweed.json_check_index(seg text, alen int) RETURNS void LANGUAGE plpgsql IMMUTABLE AS $$
--- Refuses a path segment that cannot address a slot of an array parent:
--- jsonb_set would otherwise append placeholders or drop the value below.
+CREATE OR REPLACE FUNCTION fireweed.json_index(seg text) RETURNS int LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE WHEN seg IS NULL OR seg !~ '^(0|[1-9][0-9]*)$' THEN NULL
+    WHEN length(seg) > 9 THEN 2147483647 ELSE seg::int END $$;
+CREATE OR REPLACE FUNCTION fireweed.json_get(j jsonb, p text[]) RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE i int; cur jsonb := j; idx int;
 BEGIN
-  IF seg IS NULL OR seg !~ '^(0|[1-9][0-9]*)$' THEN
-    RAISE EXCEPTION 'fireweed.json_set: % is not an array index', coalesce(seg, '(null)') USING ERRCODE = '22023';
-  END IF;
-  IF seg::numeric > alen THEN
-    RAISE EXCEPTION 'fireweed.json_set: array index % is past the end of an array with % elements', seg, alen USING ERRCODE = '22023';
-  END IF;
+  FOR i IN 1 .. coalesce(array_length(p, 1), 0) LOOP
+    IF jsonb_typeof(cur) = 'array' THEN
+      idx := fireweed.json_index(p[i]);
+      IF idx IS NULL THEN
+        RETURN NULL;
+      END IF;
+      cur := cur -> idx;
+    ELSIF jsonb_typeof(cur) = 'object' THEN
+      cur := cur -> p[i];
+    ELSE
+      RETURN NULL;
+    END IF;
+  END LOOP;
+  RETURN cur;
+END $$;
+CREATE OR REPLACE FUNCTION fireweed.json_remove(j jsonb, p text[]) RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE i int; cur jsonb;
+BEGIN
+  j := coalesce(j, '{}'::jsonb);
+  cur := j;
+  FOR i IN 1 .. coalesce(array_length(p, 1), 0) LOOP
+    IF jsonb_typeof(cur) = 'array' THEN
+      IF fireweed.json_index(p[i]) IS NULL THEN
+        RAISE EXCEPTION 'fireweed.json_remove: % is not an array index', coalesce(p[i], '(null)') USING ERRCODE = '22023';
+      END IF;
+      cur := cur -> fireweed.json_index(p[i]);
+    ELSIF jsonb_typeof(cur) = 'object' THEN
+      cur := cur -> p[i];
+    ELSE
+      RETURN j;
+    END IF;
+    IF cur IS NULL THEN
+      RETURN j;
+    END IF;
+  END LOOP;
+  RETURN j #- p;
 END $$;
 CREATE OR REPLACE FUNCTION fireweed.json_set(j jsonb, p text[], v jsonb) RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $$
-"#;
-
-const CATALOG_TAIL: &str = r#"DECLARE i int; n int; cont jsonb; seg text;
+DECLARE i int; n int; cur jsonb; seg text; idx int; alen int; np text[] := '{}';
 BEGIN
   j := coalesce(j, '{}'::jsonb);
   n := coalesce(array_length(p, 1), 0);
   IF n = 0 THEN
     RETURN v;
   END IF;
-  FOR i IN 1 .. n - 1 LOOP
-    -- An array parent holds exactly the elements a path may address: a
-    -- segment past its end would push jsonb_set into appending placeholders
-    -- and losing the value below, so refuse the path instead.
-    cont := j #> p[1:i-1];
-    IF jsonb_typeof(cont) = 'array' THEN
-      PERFORM fireweed.json_check_index(p[i], jsonb_array_length(cont));
+  IF jsonb_typeof(j) NOT IN ('object', 'array') THEN
+    j := '{}'::jsonb;
+  END IF;
+  cur := j;
+  FOR i IN 1 .. n LOOP
+    seg := p[i];
+    IF jsonb_typeof(cur) = 'array' THEN
+      idx := fireweed.json_index(seg);
+      IF idx IS NULL THEN
+        RAISE EXCEPTION 'fireweed.json_set: % is not an array index', coalesce(seg, '(null)') USING ERRCODE = '22023';
+      END IF;
+      alen := jsonb_array_length(cur);
+      IF i < n AND idx > alen THEN
+        RETURN j;
+      END IF;
+      seg := least(idx, alen)::text;
     END IF;
-    -- A parent that is already an object or an array is kept as it is, so a
-    -- path can reach through an array element without destroying the array.
-    IF coalesce(jsonb_typeof(j #> p[1:i]), '') NOT IN ('object', 'array') THEN
-      j := jsonb_set(j, p[1:i], '{}'::jsonb, true);
+    np := np || seg;
+    IF i = n THEN
+      RETURN jsonb_set(j, np, v, true);
+    END IF;
+    cur := j #> np;
+    IF coalesce(jsonb_typeof(cur), '') NOT IN ('object', 'array') THEN
+      j := jsonb_set(j, np, '{}'::jsonb, true);
+      cur := '{}'::jsonb;
     END IF;
   END LOOP;
-  -- Indices run from 0: the index equal to the length appends at the next
-  -- slot, like jsonb_set(create_missing); further out the value cannot be
-  -- stored, so the path raises rather than landing somewhere surprising.
-  cont := j #> p[1:n-1];
-  IF jsonb_typeof(cont) = 'array' THEN
-    PERFORM fireweed.json_check_index(p[n], jsonb_array_length(cont));
-  END IF;
-  RETURN jsonb_set(j, p, v, true);
+  RETURN j;
 END $$;
 CREATE OR REPLACE FUNCTION fireweed.json_append(j jsonb, p text[], v jsonb, keep int) RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$
   SELECT fireweed.json_set(j, p, CASE WHEN keep IS NULL THEN a
     ELSE jsonb_path_query_array(a, '$[$from to last]', jsonb_build_object('from', greatest(jsonb_array_length(a) - keep, 0))) END)
-  FROM (SELECT CASE WHEN jsonb_typeof(j #> p) = 'array' THEN j #> p ELSE '[]'::jsonb END || jsonb_build_array(v) AS a) x
+  FROM (SELECT CASE WHEN jsonb_typeof(fireweed.json_get(j, p)) = 'array' THEN fireweed.json_get(j, p) ELSE '[]'::jsonb END || jsonb_build_array(v) AS a) x
 $$;
 "#;
 
+const JSON_SET_DIGEST: &str =
+    "pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(s.prosrc, 'UTF8')), 'hex')";
+
+pub(crate) fn installed_revision() -> String {
+    format!(
+        "coalesce((SELECT coalesce(
+    pg_catalog.substring(s.prosrc, 'fireweed-catalog-revision-([0-9]+)')::bigint,
+    CASE WHEN pg_catalog.strpos(r.prosrc, {JSON_SET_DIGEST}) > 0
+      THEN pg_catalog.substring(r.prosrc, '[0-9]+')::bigint END)
+  FROM pg_catalog.pg_proc s LEFT JOIN pg_catalog.pg_proc r
+    ON r.oid = pg_catalog.to_regprocedure('fireweed.catalog_revision()')
+  WHERE s.oid = pg_catalog.to_regprocedure('fireweed.json_set(jsonb,text[],jsonb)')), 0)"
+    )
+}
+
 pub fn catalog() -> String {
     format!(
-        "{CATALOG_HEAD}-- {CATALOG_REVISION}: catalog revision; apply_schema reinstalls the catalog whenever the\n-- installed json_set body lacks this tag.\n{CATALOG_TAIL}"
+        "{CATALOG}DO $do$ BEGIN
+  EXECUTE (SELECT pg_catalog.format('CREATE OR REPLACE FUNCTION fireweed.catalog_revision() RETURNS bigint LANGUAGE sql IMMUTABLE AS %L',
+      'SELECT revision FROM (VALUES ({CATALOG_REVISION}::bigint, ''' || {JSON_SET_DIGEST} || ''')) c (revision, json_set)')
+    FROM pg_catalog.pg_proc s
+    WHERE s.oid = 'fireweed.json_set(jsonb,text[],jsonb)'::pg_catalog.regprocedure);
+END $do$;
+"
     )
+}
+
+pub fn catalog_functions() -> Vec<&'static str> {
+    CATALOG
+        .split("CREATE OR REPLACE FUNCTION fireweed.")
+        .skip(1)
+        .filter_map(|f| f.split('(').next())
+        .chain(["catalog_revision"])
+        .collect()
 }
 
 pub fn schema_name(space_id: i64) -> String {
@@ -324,25 +386,4 @@ fn fields(
             )
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn catalog_sql_hash_pins_the_revision() {
-        use sha2::Digest;
-        let sql = catalog();
-        let digest: String = sha2::Sha256::digest(sql.as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        assert_eq!(
-            digest, CATALOG_SQL_SHA256,
-            "the catalog SQL changed but CATALOG_REVISION did not: \
-             bump CATALOG_REVISION in ddl.rs and set CATALOG_SQL_SHA256 to \
-             the new digest ({digest})"
-        );
-    }
 }

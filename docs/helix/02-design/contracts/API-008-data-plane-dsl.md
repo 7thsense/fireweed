@@ -189,6 +189,28 @@ A declared read is a named, versioned `select` with typed `params`
 (ADR-027 D10). A `(name, version)` pair is immutable once declared; a new
 version is a new entry.
 
+### Retire types
+
+`retire` declares, by name, the kinds of finished data the space may remove
+with [`Executor::retire`](#retiring-finished-data):
+
+```yaml
+retire:
+  campaign: {field: campaign, objects: [sends, audience]}
+  run:      {field: run, objects: [instances, chunks]}
+```
+
+- `field` names the run or campaign. Every listed object declares it with the
+  same type, `text` or `int`, and indexes it: `index: true`, or the first
+  field of the table's key.
+- `objects` lists 1 to 32 queues and tables. A call removes rows from these
+  only, so leave out an object whose rows must outlive the run.
+- An object belongs to at most one type; a schema that lists it in two is
+  invalid. Each type judges only its own queues, so a shared object could lose
+  rows that unfinished work of the other type still needs. Work that shares an
+  audience is one type, with all of its queues in `objects`.
+- At least one object is a queue: its items say whether the work is finished.
+
 ### Changing a schema
 
 `apply_schema(tenant, space, schema, expected)` creates a space
@@ -197,7 +219,8 @@ Changes may only add (ADR-027 D22):
 - new queues and tables (with any indexes);
 - new unindexed fields on existing queues and tables;
 - new reads and new read versions;
-- higher `request_retention` or queue `retention`.
+- higher `request_retention` or queue `retention`;
+- new retire types, and more objects in an existing one.
 
 Existing fields never change, and fields added to a live object cannot be
 indexed (avoiding blocking index builds). Anything else is refused.
@@ -333,6 +356,16 @@ Applied in list order:
 | `{remove: /a/b}` | Removes the key at the path. |
 | `{append: /a, value: v, keep_last: n}` | Appends to the array at the path (creating one if absent), optionally retaining only the last `n` elements. |
 | `{replace: v}` | Replaces the entire JSON document. |
+
+**Array paths.** On an object, every segment is a literal key. On an array,
+a segment must be a zero-based index written as `0` or ASCII decimal digits
+without a leading zero. A read through any other segment finds no value.
+A patch that uses any such segment to address an array fails with `invalid`,
+including at an intermediate step. For `set` and `append`, a final index at
+or beyond the array length writes a single new element at the end. An
+intermediate index equal to the length adds an object parent at the end.
+If an intermediate index exceeds the length, the patch leaves the document
+unchanged.
 
 **Order.** A statement's `set` applies first, with every value read from the
 row or item as it was. Then each patch applies in turn. For `body`, its value
@@ -736,7 +769,8 @@ offset; a `page` with an `offset` is refused by the parser.
   audience's pages stale.
   The new value becomes visible only when the transaction commits, and
   writers of one counted table take its counter's lock in commit order. On
-  PostgreSQL a transaction with a `page` runs at REPEATABLE READ, so the
+  PostgreSQL a transaction with a `page` runs at REPEATABLE READ (every other
+  one at READ COMMITTED, whatever default the server or role sets), so the
   revision and every row range of the page come from one snapshot: of the
   counted tables it reads, a page that reports revision N holds exactly what
   was committed up to N. On Turso
@@ -816,10 +850,30 @@ offset; a `page` with an `offset` is refused by the parser.
   every writer of the old build; (2) call
   `fireweed_postgres::upgrade_revision(client, tenant, space, schema, runtime_roles)`
   (`fireweed::upgrade_postgres_revision` takes the configuration instead of
-  the client) as the role that owns the space schemas, once for each space,
-  with the schema the space is to have; (3) start the new build. Call it again
-  after an `apply_schema` that adds a space or changes a pre-counter one. For
-  the named space it creates the
+  the client) as the role that owns the fireweed catalog and space schemas, once for each space,
+  with the schema the space is to have; (3) start the new build.
+  The call first installs the catalog (the `fireweed` schema: `fireweed.spaces`
+  and the functions every program calls) where it is missing or older than the
+  build's, then restores the counters, all in one transaction. An unknown space rolls back the upgrade with `space_not_found`. It leaves a newer
+  catalog as it is, and so does `apply_schema`, which installs a missing or
+  older catalog under the same rights. The result's `catalog_revision` is the
+  revision now installed. A role without `CREATE` on the database or
+  ownership of the catalog gets `Error::PermissionDenied`, which names the
+  missing right, and nothing changes. The call grants each runtime role
+  `EXECUTE` on the catalog's functions, so programs also run in a database
+  that gives `PUBLIC` no default `EXECUTE`. `apply_schema` knows no runtime
+  roles and grants nothing: in such a database, call `upgrade_revision` after
+  an `apply_schema` that installed the catalog.
+  A program that meets a catalog older than its build needs is refused with
+  `Error::CatalogOutdated { installed, needed }`, reads and writes alike, and
+  nothing is stored. A scope (§Scopes) is refused the same way when it is
+  opened, and a retire (§Retiring finished data) is refused the same way
+  before it removes anything. The same calls work after the upgrade.
+  `installed` is 0 for a catalog from before revisions were
+  recorded. A build of 0.46.0 or earlier that runs `apply_schema` after the
+  upgrade puts its own catalog back, and the new build refuses programs again
+  until the call is repeated or the new build runs `apply_schema`. Call it again after an
+  `apply_schema` that adds a space or changes a pre-counter one. For the named space it creates the
   `fw_revision` table if it is missing and seeds one counter at 0 for each
   table of `schema` that has none and is not declared `no_revision`, removes
   the counter rows of queues (a space made by 0.46.0 has them) and of tables
@@ -1090,6 +1144,10 @@ committed (§Transactions and request ids):
 | `schema_conflict` | No | `expected` version did not match current schema version. |
 | `request_id_conflict` | No | Same `request_id` reused with a different program/fingerprint. |
 | `request_expired` | No | `issued_at` is older than the space's horizon or `request_retention`. |
+| `unknown_retire_type` | No | `retire` named a type the schema does not declare. |
+| `unfinished` | No | `retire` of work with a pending or leased item; carries the queue. |
+| `catalog_outdated` | No | PostgreSQL: the installed catalog is older than this build needs. Names both revisions; run `upgrade_revision` (§`page`, Upgrading a PostgreSQL deployment). |
+| `permission_denied` | No | PostgreSQL: the role may not install the catalog. Names the missing right. |
 | `contention` | Yes | Lock/deadlock contention persisted after retries. |
 | `not_owner` | Recheck placement | This executor does not hold the space or was fenced by a newer owner (local/sharded executors, ADR-027 §10). A `durable` write can fail this way after committing locally, so its outcome is unknown. |
 | `retry_later` | Yes (after `after_ms`) | Backpressure: log shipping is behind. |
@@ -1204,9 +1262,9 @@ match executor.open_scope(tenant, space, &options).await? {
   constraint, is `invalid` with the SQLSTATE in front.
 - **One at a time on Turso.** A space has one writer, so a second scope waits
   for the first one, up to its `lock_wait`, and then gets `busy`. Programs,
-  sweeps, `next_due`, `get_schema`, `release` and `close` wait for an open
-  scope without that limit. A scope that nobody uses frees the space after its
-  `idle` limit.
+  sweeps, retirements, `next_due`, `get_schema`, `release` and `close` wait for
+  an open scope without that limit. A scope that nobody uses frees the space
+  after its `idle` limit.
 
 ## Time
 
@@ -1214,7 +1272,7 @@ Each space uses the executor's storage clock by default (ADR-027 D2).
 Hosts can supply a clock at startup through
 `fireweed::open_with_clock(&config, clock)` on PostgreSQL or Turso.
 `fireweed::Clock` is an `Arc` wrapping a thread-safe callback that returns
-an RFC 3339 timestamp. A program, batch, or sweep samples the callback
+an RFC 3339 timestamp. A program, batch, sweep, or retire samples the callback
 once per transaction attempt. All statements in the transaction observe
 the same `now`, including claim eligibility, insert timestamp defaults,
 and the future and retention limits on `issued_at`. Callers using a shared
@@ -1331,6 +1389,8 @@ pub trait Executor: Send + Sync {
         programs: &'a [Program]) -> BoxFuture<'a, Result<Vec<Result<Response>>>>;
     fn sweep<'a>(&'a self, tenant: &'a str, space: &'a str, batch: u32)
         -> BoxFuture<'a, Result<Swept>>;
+    fn retire<'a>(&'a self, tenant: &'a str, space: &'a str, kind: &'a str,
+        value: &'a Value, batch: u32) -> BoxFuture<'a, Result<Retired>>;
     fn next_due<'a>(&'a self, queues: &'a [QueueAddress])
         -> BoxFuture<'a, Result<Vec<Result<Option<String>>>>>;
     fn scope_support(&self) -> ScopeSupport;                 // default: None
@@ -1347,6 +1407,73 @@ pub trait Scope: Any + Send {
 
 Calls may run concurrently across Tokio tasks. Dropping a future mid-call
 must never leave a leaked transaction or poisoned connection.
+
+### Retiring finished data
+
+`retire(tenant, space, kind, value, batch)` removes a finished run's or
+campaign's rows. `kind` is one of the schema's
+[retire types](#retire-types) and `value` is the run or campaign, matched
+against the type's `field`. It serves data that no `retention` or
+`expire_after_write` removes, and removes the type's queue items ahead of their
+retention. The caller invokes it when it closes the run.
+
+- **Finished.** Work is finished when no queue of the type holds a `pending` or
+  `leased` item for the value, by effective state (§Time). Otherwise the call
+  removes nothing and fails with `Error::Unfinished { queue }`. A type the
+  schema does not declare fails with `Error::UnknownRetireType`.
+- **Atomic with the work.** The check reads all queues of the type at one
+  moment, and the call removes rows only if the work is still finished after
+  its deletes. A worker that settles an item and inserts its successor in one
+  program, in the same or another queue of the type, therefore keeps the run
+  unfinished throughout. A program that commits an item while a call runs
+  either makes the call fail with `Unfinished` and remove nothing, or takes
+  effect after it: its item and the rows it inserted are kept. A writing
+  program that takes effect after it also reads after it, with a `select` or a
+  `page`, so nothing is committed on the strength of a row the call removed.
+  An `apply_schema` that adds an object to the type takes effect before the
+  call, which then judges and removes by the new declaration, or after it.
+  On PostgreSQL a call that has rows to remove therefore holds off the writing
+  programs and schema changes of the space during its last check and its
+  commit. It waits at most half a second for each lock that one already
+  running holds, then starts over, and fails with `Error::Contention` after
+  five tries. An open [scope](#scopes) that has written holds a retirement off
+  until it ends; opening a scope records its request, which is a write. A
+  program that reads with `select`, `page` or declared reads and writes nothing
+  takes no row lock and never waits for a retirement. An [`assert`](#assert)
+  locks the rows it matches, so a program with one, read-only or not, can wait
+  until the transaction of that one call ends (a retirement of much data is many
+  calls); the `assert` then sees its result. On Turso a space runs one
+  transaction at a time, so every program of the space, reads included, waits
+  while a call's transaction runs, and a call waits while a scope is open.
+- **Bounded steps.** One call is one transaction. It checks every queue again
+  and deletes at most `batch` rows (1 to 10,000) from each object of the type.
+  It returns `Retired { deleted, more }`; the caller repeats the same call
+  while `more` is true.
+- **Idempotent.** It takes no `request_id`. A repeat after a crash or an
+  `unavailable` continues where the last commit stopped, and a repeat after
+  everything is gone returns `deleted: 0, more: false`. So does a value that
+  never existed.
+- **Scope.** Rows of other values, of objects the type does not list, and of
+  other spaces are untouched.
+- **After it.** Reads no longer see the rows, and their keys are free: an
+  insert with the key of a retired item is a new item. Request records stay
+  until `request_retention`.
+- **Close the run first.** Once its work is finished, a run can be retired at
+  any moment. A worker that settles the last item in one program and inserts
+  the successor in a later one leaves the run finished in between, and an item
+  inserted into a finished run does not bring back rows retired before it.
+- **Page revision.** A call that removes rows from a counted table moves that table's
+  revision by one, as any committed write does; a table that lost nothing keeps
+  its revision. A queue or a table declared `no_revision` has none, so retiring its rows leaves every counted table's
+  revision unchanged. Retiring audience rows advances the audience table's revision,
+  and a cursor taken before it is stale.
+- **Durability.** The call returns once the removal is `durable`, or `tracked`
+  on Turso without shipping. If shipping does not confirm it in time, the call
+  fails with `unavailable`, and a repeat waits again.
+
+The `fireweed` command takes it as
+`{"op": "retire", "space": "s", "type": "campaign", "value": "c16", "batch": 1000}`
+and answers `{"deleted": 1000, "more": true}`.
 
 ### Next due
 

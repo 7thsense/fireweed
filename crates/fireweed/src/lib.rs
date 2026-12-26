@@ -258,10 +258,12 @@ pub struct PostgresRevisionUpgrade {
     pub spaces: u64,
     /// Per-object revision counters that were missing and got created.
     pub created: u64,
+    /// The catalog revision now installed: this build's, or a newer one that was already there.
+    pub catalog_revision: i64,
     pub removed: u64,
 }
 
-/// Gives one existing PostgreSQL space, named by `tenant` and `space`, the per-object revision
+/// Installs this build's catalog where missing or older, then gives one existing PostgreSQL space, named by `tenant` and `space`, the per-object revision
 /// counters a `page` reads, takes them from the tables `schema` declares `no_revision`, stores
 /// `schema` as the space's schema, and gives `runtime_roles` the access they need, once, as the
 /// schema owner the config connects as. `schema` may differ from the stored one only in a higher
@@ -269,8 +271,8 @@ pub struct PostgresRevisionUpgrade {
 /// Connects with the same `url`, `sslmode` and `tls` rules as [`open`], and closes the
 /// connection when done. Idempotent: a second call creates nothing. Run it before the new
 /// build takes traffic, with every writer of the old build drained.
-/// Fails with [`Error`] on a bad `url` or `tls`, an unreachable server, an unknown role, or a
-/// database fault.
+/// Fails with [`Error`] on a bad `url` or `tls`, an unreachable server, an unknown role, a role
+/// that may not replace the catalog, or a database fault, and then changes nothing.
 #[cfg(feature = "postgres")]
 pub async fn upgrade_postgres_revision(
     config: &PostgresConfig,
@@ -299,6 +301,7 @@ pub async fn upgrade_postgres_revision(
     Ok(PostgresRevisionUpgrade {
         spaces: done.spaces,
         created: done.created,
+        catalog_revision: done.catalog_revision,
         removed: done.removed,
     })
 }

@@ -1,5 +1,8 @@
 use fireweed_conformance::{Conn, Harness, SCHEMA, runtime, space, suite};
-use fireweed_dsl::{Applied, BoxFuture, Program, Response, Result, Schema, Status, from_yaml};
+use fireweed_dsl::{
+    Applied, BoxFuture, Program, Response, Result, Retired, Schema, Status, from_yaml,
+};
+use serde_json::json;
 use tokio::sync::Mutex;
 use tokio_postgres::{Client, NoTls};
 
@@ -102,6 +105,19 @@ impl fireweed_dsl::Executor for OneConn {
         Box::pin(async move {
             let mut c = self.0.lock().await;
             fireweed_postgres::sweep(&mut c, tenant, space, batch).await
+        })
+    }
+    fn retire<'a>(
+        &'a self,
+        tenant: &'a str,
+        space: &'a str,
+        kind: &'a str,
+        value: &'a serde_json::Value,
+        batch: u32,
+    ) -> BoxFuture<'a, Result<fireweed_dsl::Retired>> {
+        Box::pin(async move {
+            let mut c = self.0.lock().await;
+            fireweed_postgres::retire(&mut c, tenant, space, kind, value, batch).await
         })
     }
     fn next_due<'a>(
@@ -246,6 +262,15 @@ suite!(
 
 #[test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
+fn retire_keeps_its_promise_where_the_default_isolation_is_repeatable_read() {
+    let mut pg = Pg::require();
+    pg.session = vec!["SET default_transaction_isolation = 'repeatable read'".into()];
+    fireweed_conformance::cases::retire_never_takes_the_audience_of_work_still_open(&pg);
+    fireweed_conformance::cases::retire_never_takes_the_audience_a_new_item_was_based_on(&pg);
+}
+
+#[test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
 fn timestamp_grammar_holds_with_standard_conforming_strings_off() {
     let pg = Pg {
         url: std::env::var("FIREWEED_PG_TEST_URL")
@@ -292,79 +317,6 @@ fn schema_creates_tables_and_indexes() {
 
 #[tokio::test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
-async fn catalog_upgrade_fixes_json_set() {
-    let pg = Pg::require();
-    let url = pg.url;
-    let admin = {
-        let (c, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
-        tokio::spawn(conn);
-        c
-    };
-    let db = space("catalog-upgrade");
-    admin
-        .batch_execute(&format!("CREATE DATABASE \"{db}\""))
-        .await
-        .unwrap();
-    let mut config: tokio_postgres::Config = url.parse().unwrap();
-    let (mut c, conn) = config.dbname(&db).connect(NoTls).await.unwrap();
-    let conn = tokio::spawn(conn);
-    let sp = space("upgrade");
-    let s: Schema = from_yaml(SCHEMA).unwrap();
-    fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
-        .await
-        .unwrap();
-
-    c.batch_execute(
-        r#"CREATE OR REPLACE FUNCTION fireweed.json_set(j jsonb, p text[], v jsonb) RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $$
-DECLARE i int;
-BEGIN
-  j := coalesce(j, '{}'::jsonb);
-  FOR i IN 1 .. coalesce(array_length(p, 1), 0) - 1 LOOP
-    IF jsonb_typeof(j #> p[1:i]) IS DISTINCT FROM 'object' THEN
-      j := jsonb_set(j, p[1:i], '{}'::jsonb, true);
-    END IF;
-  END LOOP;
-  RETURN jsonb_set(j, p, v, true);
-END $$;
-"#,
-    )
-    .await
-    .unwrap();
-
-    let applied = fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
-        .await
-        .unwrap();
-    assert!(!applied.changed, "{applied:?}");
-
-    let fixed: bool = c
-        .query_one(
-            "SELECT fireweed.json_set('{\"items\":[\"a\",\"b\"]}'::jsonb, ARRAY['items','0'], '\"g\"'::jsonb) = '{\"items\":[\"g\",\"b\"]}'::jsonb",
-            &[],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    assert!(fixed, "json_set must set through an array element");
-    let appended: bool = c
-        .query_one(
-            "SELECT fireweed.json_append('{\"items\":[[\"a\"],[\"b\"]]}'::jsonb, ARRAY['items','0'], '\"z\"'::jsonb, NULL) = '{\"items\":[[\"a\",\"z\"],[\"b\"]]}'::jsonb",
-            &[],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    assert!(appended, "json_append must append inside an array element");
-
-    drop(c);
-    conn.await.unwrap().unwrap();
-    admin
-        .batch_execute(&format!("DROP DATABASE \"{db}\""))
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-#[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn second_apply_on_an_up_to_date_database_reinstalls_nothing() {
     let pg = Pg::require();
     let (mut c, conn) = tokio_postgres::connect(&pg.url, NoTls).await.unwrap();
@@ -399,114 +351,6 @@ async fn second_apply_on_an_up_to_date_database_reinstalls_nothing() {
         before, after,
         "an up-to-date catalog was reinstalled by apply_schema"
     );
-
-    drop(c);
-    conn.await.unwrap().unwrap();
-}
-
-#[tokio::test]
-#[ignore = "requires FIREWEED_PG_TEST_URL"]
-async fn json_set_array_indices_beyond_the_end_are_refused_or_appended() {
-    let pg = Pg::require();
-    let (mut c, conn) = tokio_postgres::connect(&pg.url, NoTls).await.unwrap();
-    let conn = tokio::spawn(conn);
-    let s: Schema = from_yaml(SCHEMA).unwrap();
-    fireweed_postgres::apply_schema(&mut c, "t", &space("json-indices"), &s, None)
-        .await
-        .unwrap();
-
-    async fn set(c: &tokio_postgres::Client, j: &str, p: Vec<&str>, v: &str) -> String {
-        c.query_one(
-            r#"SELECT regexp_replace(fireweed.json_set($1::text::jsonb, $2::text[], $3::text::jsonb)::text, '\s', '', 'g')"#,
-            &[&j, &p, &v],
-        )
-        .await
-        .unwrap()
-        .get(0)
-    }
-    async fn append(c: &tokio_postgres::Client, j: &str, p: Vec<&str>, v: &str) -> String {
-        c.query_one(
-            r#"SELECT regexp_replace(fireweed.json_append($1::text::jsonb, $2::text[], $3::text::jsonb, NULL)::text, '\s', '', 'g')"#,
-            &[&j, &p, &v],
-        )
-        .await
-        .unwrap()
-        .get(0)
-    }
-    async fn expect_set_err(c: &tokio_postgres::Client, j: &str, p: Vec<&str>, v: &str, msg: &str) {
-        let e = c
-            .query_one(
-                "SELECT fireweed.json_set($1::text::jsonb, $2::text[], $3::text::jsonb)",
-                &[&j, &p, &v],
-            )
-            .await
-            .expect_err("an unstoreable index must raise");
-        let d = e.as_db_error().expect("a server error");
-        assert_eq!(d.code().code(), "22023", "{}", d.message());
-        assert!(d.message().contains(msg), "{}", d.message());
-    }
-    async fn expect_append_err(
-        c: &tokio_postgres::Client,
-        j: &str,
-        p: Vec<&str>,
-        v: &str,
-        msg: &str,
-    ) {
-        let e = c
-            .query_one(
-                "SELECT fireweed.json_append($1::text::jsonb, $2::text[], $3::text::jsonb, NULL)",
-                &[&j, &p, &v],
-            )
-            .await
-            .expect_err("an unstoreable index must raise");
-        let d = e.as_db_error().expect("a server error");
-        assert_eq!(d.code().code(), "22023", "{}", d.message());
-        assert!(d.message().contains(msg), "{}", d.message());
-    }
-
-    let items = r#"{"items":["a","b"]}"#;
-    assert_eq!(
-        set(&c, items, vec!["items", "0"], r#""g""#).await,
-        r#"{"items":["g","b"]}"#
-    );
-    assert_eq!(
-        set(&c, items, vec!["items", "1"], r#""g""#).await,
-        r#"{"items":["a","g"]}"#
-    );
-    assert_eq!(
-        set(&c, items, vec!["items", "2"], r#""g""#).await,
-        r#"{"items":["a","b","g"]}"#
-    );
-    assert_eq!(
-        set(&c, r#"{"items":[]}"#, vec!["items", "0"], r#""g""#).await,
-        r#"{"items":["g"]}"#
-    );
-    expect_set_err(&c, items, vec!["items", "3"], r#""g""#, "past the end").await;
-    expect_set_err(&c, items, vec!["items", "9"], r#""g""#, "past the end").await;
-    for seg in ["-1", "x", "01", ""] {
-        expect_set_err(
-            &c,
-            items,
-            vec!["items", seg],
-            r#""g""#,
-            "not an array index",
-        )
-        .await;
-    }
-    assert_eq!(
-        set(&c, items, vec!["items", "2", "x"], r#""g""#).await,
-        r#"{"items":["a","b",{"x":"g"}]}"#
-    );
-    expect_set_err(&c, items, vec!["items", "3", "x"], r#""g""#, "past the end").await;
-    assert_eq!(
-        set(&c, r#"{"v":5}"#, vec!["v", "w"], "1").await,
-        r#"{"v":{"w":1}}"#
-    );
-    assert_eq!(
-        append(&c, r#"{"tags":["x"]}"#, vec!["tags"], r#""y""#).await,
-        r#"{"tags":["x","y"]}"#
-    );
-    expect_append_err(&c, items, vec!["items", "3"], r#""g""#, "past the end").await;
 
     drop(c);
     conn.await.unwrap().unwrap();
@@ -3361,5 +3205,109 @@ async fn an_existing_space_goes_through_the_upgrade_to_a_table_without_a_counter
         "{missing:?}"
     );
     drop(c);
+    drop_own_db(&pg.url, &db_name).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn retire_succeeds_when_a_blocked_deferred_delete_is_released_during_its_attempts() {
+    let pg = Pg::require();
+    let (db_name, cfg) = own_db(&pg.url, "retire_commit_lock").await;
+    let mut setup = client_of(&cfg).await;
+    let sp = space("retire-commit-lock");
+    let s: Schema = from_yaml(
+        "version: 1\nqueues:\n  sends:\n    fields:\n      campaign: {type: text, index: true}\ntables:\n  audience:\n    key: [campaign, email]\n    fields:\n      campaign: {type: text}\n      email: {type: text}\nretire:\n  campaign: {field: campaign, objects: [sends, audience]}\n",
+    )
+    .unwrap();
+    fireweed_postgres::apply_schema(&mut setup, "t", &sp, &s, None)
+        .await
+        .unwrap();
+    let schema = schema_of(&setup, &sp).await;
+    let at: String = setup
+        .query_one("SELECT to_json(now()) #>> '{}'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    run_doc(
+        &mut setup,
+        &sp,
+        format!(
+            "request_id: seed\nissued_at: \"{at}\"\nstatements:\n  - insert: {{into: sends, rows: [{{key: a0, campaign: a}}]}}\n  - insert: {{into: audience, rows: [{{campaign: a, email: x}}]}}\n"
+        ),
+    )
+    .await;
+    let claimed = run_doc(
+        &mut setup,
+        &sp,
+        "statements:\n  - claim: {from: sends, where: {eq: [campaign, a]}, limit: 1, lease: 30s, worker: w}\n"
+            .to_string(),
+    )
+    .await;
+    let item = &claimed.results[0].as_array().unwrap()[0];
+    let (id, token) = (
+        item["id"].as_i64().unwrap(),
+        item["token"].as_str().unwrap(),
+    );
+    run_doc(
+        &mut setup,
+        &sp,
+        format!(
+            "request_id: done\nissued_at: \"{at}\"\nstatements:\n  - settle: {{queue: sends, outcome: complete, items: [{{id: {id}, token: \"{token}\"}}]}}\n"
+        ),
+    )
+    .await;
+    setup
+        .batch_execute(&format!(
+            "CREATE FUNCTION {schema}.hold_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN PERFORM pg_advisory_xact_lock(4242002); RETURN NULL; END $$;
+             CREATE CONSTRAINT TRIGGER hold_delete AFTER DELETE ON {schema}.q_sends
+               DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION {schema}.hold_delete();"
+        ))
+        .await
+        .unwrap();
+
+    let mut gate = client_of(&cfg).await;
+    let gate_tx = gate.transaction().await.unwrap();
+    gate_tx
+        .batch_execute("SELECT pg_advisory_xact_lock(4242002)")
+        .await
+        .unwrap();
+
+    let mut retire_c = client_of(&cfg).await;
+    let rsp = sp.clone();
+    let retirement = tokio::spawn(async move {
+        fireweed_postgres::retire(&mut retire_c, "t", &rsp, "campaign", &json!("a"), 100).await
+    });
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_millis(800) {
+        assert!(
+            !retirement.is_finished(),
+            "retire returned while the deferred delete was still blocked: {:?}",
+            retirement.await.unwrap()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    gate_tx.rollback().await.unwrap();
+    let retired = retirement.await.unwrap().unwrap();
+    assert_eq!(
+        retired,
+        Retired {
+            deleted: 2,
+            more: false
+        }
+    );
+    let left = run_doc(
+        &mut setup,
+        &sp,
+        "statements:\n  - select: {from: sends, where: {eq: [campaign, a]}, aggregate: {n: count}, limit: 1}\n  - select: {from: audience, where: {eq: [campaign, a]}, aggregate: {n: count}, limit: 1}\n"
+            .to_string(),
+    )
+    .await;
+    assert_eq!(left.results[0][0]["n"], 0);
+    assert_eq!(left.results[1][0]["n"], 0);
+
+    drop(setup);
+    drop(gate);
     drop_own_db(&pg.url, &db_name).await;
 }

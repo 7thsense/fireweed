@@ -3,13 +3,17 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use fireweed_conformance::lists::{add, changed, commit, item, lock, run};
-use fireweed_conformance::scope::{insert, keys, new_space, open, options};
+use fireweed_conformance::scope::{
+    count_run, counted, finished_run, insert, keys, new_space, next_send, numbered, open, options,
+    retire_run,
+};
 use fireweed_conformance::{TENANT, lists, scope, space};
-use fireweed_dsl::{Error, Executor, Opened, Scope, ScopeOptions, ScopeSupport};
+use fireweed_dsl::{Error, Executor, Opened, Retired, Scope, ScopeOptions, ScopeSupport};
 use fireweed_postgres::{PgExecutor, scope_sql};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 use tokio_postgres::types::Type;
 use tokio_postgres::{Client, NoTls};
 
@@ -65,8 +69,16 @@ const SPLITS_EVERY_COMMIT: usize = COMMIT.len() - 2;
 const PASS: u8 = 0;
 const LOSE_THE_COMMIT: u8 = 1;
 const LOSE_THE_ANSWER: u8 = 2;
+const HOLD_THE_COMMIT: u8 = 3;
 
-struct Wire(Arc<AtomicU8>);
+#[derive(Default)]
+struct Line {
+    mode: AtomicU8,
+    held: Notify,
+    released: Notify,
+}
+
+struct Wire(Arc<Line>);
 
 impl Wire {
     async fn new() -> (Wire, PgExecutor) {
@@ -89,8 +101,8 @@ impl Wire {
             through.dbname(name);
         }
         config = through;
-        let mode = Arc::new(AtomicU8::new(PASS));
-        let shared = mode.clone();
+        let line = Arc::new(Line::default());
+        let shared = line.clone();
         tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
                 let server = TcpStream::connect((server.0.as_str(), server.1))
@@ -99,15 +111,15 @@ impl Wire {
                 tokio::spawn(relay(client, server, shared.clone()));
             }
         });
-        (Wire(mode), PgExecutor::new(config))
+        (Wire(line), PgExecutor::new(config))
     }
 
     fn cut(&self, mode: u8) {
-        self.0.store(mode, Ordering::SeqCst);
+        self.0.mode.store(mode, Ordering::SeqCst);
     }
 }
 
-async fn relay(client: TcpStream, server: TcpStream, mode: Arc<AtomicU8>) {
+async fn relay(client: TcpStream, server: TcpStream, line: Arc<Line>) {
     server.set_nodelay(true).unwrap();
     let (mut from_client, mut to_client) = client.into_split();
     let (mut from_server, mut to_server) = server.into_split();
@@ -124,9 +136,13 @@ async fn relay(client: TcpStream, server: TcpStream, mode: Arc<AtomicU8>) {
         let found = recent.windows(COMMIT.len()).any(|w| w == COMMIT);
         recent.drain(..recent.len().saturating_sub(COMMIT.len() - 1));
         if found {
-            let cut = mode.swap(PASS, Ordering::SeqCst);
-            if cut != PASS {
-                break (cut, &buf[..n]);
+            match line.mode.swap(PASS, Ordering::SeqCst) {
+                PASS => {}
+                HOLD_THE_COMMIT => {
+                    line.held.notify_one();
+                    line.released.notified().await;
+                }
+                cut => break (cut, &buf[..n]),
             }
         }
         if to_server.write_all(&buf[..n]).await.is_err() {
@@ -148,6 +164,69 @@ async fn scopes_through_the_executor_trait() {
     let e = executor();
     assert_eq!(e.scope_support(), ScopeSupport::HostSql);
     scope::all(Arc::new(e)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn a_scope_and_a_retirement_take_turns() {
+    scope::a_scope_and_a_retirement_take_turns(
+        Arc::new(executor()),
+        scope::Retirement::FailsWithContention,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn a_scope_that_starts_during_a_retirement_waits_as_a_program_does() {
+    let e = Arc::new(executor());
+    let sp = finished_run(&*e, "scope-during-retire").await;
+    let (wire, through) = Wire::new().await;
+    wire.cut(HOLD_THE_COMMIT);
+    let retirement = tokio::spawn({
+        let sp = sp.clone();
+        async move { retire_run(&through, &sp).await }
+    });
+    wire.0.held.notified().await;
+
+    let program = tokio::spawn({
+        let (e, sp) = (e.clone(), sp.clone());
+        async move {
+            let p = numbered("p", next_send("a1"));
+            e.execute(TENANT, &sp, &p).await
+        }
+    });
+    let patient = tokio::spawn({
+        let (e, sp) = (e.clone(), sp.clone());
+        async move {
+            let mut o = options("m/patient");
+            o.limits.lock_wait = Duration::from_secs(20);
+            let mut s = open(&*e, &sp, &o).await;
+            let [_, audience] = counted(&s.execute(&count_run()).await.unwrap());
+            s.execute(&next_send("a2")).await.unwrap();
+            s.commit(json!(1)).await.unwrap();
+            audience
+        }
+    });
+    let mut hasty = options("m/hasty");
+    hasty.limits.lock_wait = Duration::from_millis(200);
+    let turned_away = match e.open_scope(TENANT, &sp, &hasty).await {
+        Ok(Opened::Fresh(mut s)) => s.execute(&next_send("a3")).await.unwrap_err(),
+        r => r.unwrap_err(),
+    };
+    assert_eq!(turned_away, Error::Busy);
+    assert!(!program.is_finished() && !patient.is_finished());
+
+    wire.0.released.notify_one();
+    let gone = Retired {
+        deleted: 2,
+        more: false,
+    };
+    assert_eq!(retirement.await.unwrap(), Ok(gone));
+    program.await.unwrap().unwrap();
+    assert_eq!(patient.await.unwrap(), 0, "the scope reads after it");
+    let r = e.execute(TENANT, &sp, &count_run()).await.unwrap();
+    assert_eq!(counted(&r), [2, 0], "both writes are kept");
 }
 
 #[tokio::test]
@@ -542,4 +621,10 @@ async fn a_list_waits_for_a_held_item_whether_or_not_it_fits_yet() {
             assert_eq!(item(&e, &sp, key).await["state"], state, "{key}");
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn retirement_after_a_scope_writes_an_uncounted_table() {
+    scope::retirement_after_a_scope_writes_an_uncounted_table(Arc::new(executor())).await;
 }

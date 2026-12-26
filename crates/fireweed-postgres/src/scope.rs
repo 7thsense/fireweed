@@ -13,7 +13,10 @@ use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Client, Row};
 
 use crate::executor::Idle;
-use crate::{Attempt, FLUSH_RECORD, FORCE_SYNC_ON, Space, clock_setting, db, ddl, run};
+use crate::{
+    Attempt, FLUSH_RECORD, FORCE_SYNC_ON, Space, check_catalog, clock_setting, db, ddl,
+    open_statement, run, share_with_retire,
+};
 
 struct PgScope {
     client: Option<Client>,
@@ -109,7 +112,8 @@ pub(crate) async fn open(
     clock: Option<Clock>,
 ) -> Result<Opened> {
     let durability = reached(options.durability);
-    let begin = opening(options, clock.as_ref())?;
+    let mut begin = opening(options, clock.as_ref())?;
+    begin.push_str(&share_with_retire(at.0, at.1));
     let space = match find(&client, &begin, at, options, &request).await {
         Ok(Found::Fresh(space)) => space,
         Ok(Found::Stored(answer)) => {
@@ -156,13 +160,10 @@ async fn find(
         (&request.fingerprint, Type::TEXT),
         (&issued, Type::TEXT),
     ];
+    let statement = open_statement();
     let (begun, row) = futures::join!(
         client.batch_execute(begin),
-        client.query_typed_one(
-            "SELECT space_id, schema_doc, fingerprint, response, fresh, expired \
-             FROM fireweed.open_space($1, $2, $3, $4, $5::timestamptz)",
-            &params,
-        ),
+        client.query_typed_one(&statement, &params),
     );
     begun.map_err(failed)?;
     let row = row.map_err(|e| {
@@ -175,6 +176,7 @@ async fn find(
             failed(e)
         }
     })?;
+    check_catalog(row.get("installed"))?;
     let id = row
         .get::<_, Option<i64>>("space_id")
         .ok_or(Error::SpaceNotFound)?;

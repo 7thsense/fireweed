@@ -14,6 +14,7 @@ pub const MAX_SELECT: u32 = 10_000;
 pub const DEFAULT_UPDATE_LIMIT: u32 = 1_000;
 pub const MAX_PROGRAM_BYTES: usize = 8 << 20;
 pub const MAX_BATCH: usize = 64;
+pub const MAX_RETIRE_OBJECTS: usize = 32;
 pub const MAX_SWEEP_BATCH: u32 = 10_000;
 pub const MAX_DIGEST_BYTES: usize = 1_024;
 
@@ -123,6 +124,59 @@ pub fn schema(s: &Schema) -> Result<()> {
         resolve_select(s, &r.select, &params)
             .map_err(|e| Error::Invalid(format!("read {}: {e}", r.name)))?;
     }
+    let mut owner = BTreeMap::new();
+    for (n, r) in &s.retire {
+        retire(s, n, r)?;
+        for o in &r.objects {
+            if let Some(other) = owner.insert(o, n) {
+                return invalid(format!(
+                    "retire {n}: {o} already belongs to {other}; an object has one retire type"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn retire(s: &Schema, name: &str, r: &RetireDecl) -> Result<()> {
+    if !valid_name(name) {
+        return invalid(format!("retire type name {name:?}"));
+    }
+    if r.objects.is_empty() || r.objects.len() > MAX_RETIRE_OBJECTS {
+        return invalid(format!("retire {name}: 1 to {MAX_RETIRE_OBJECTS} objects"));
+    }
+    let mut seen = BTreeSet::new();
+    let mut ty = None;
+    for o in &r.objects {
+        let Some(f) = s.fields_of(o).map(|fs| fs.get(&r.field)) else {
+            return invalid(format!("retire {name}: no queue or table {o:?}"));
+        };
+        if !seen.insert(o) {
+            return invalid(format!("retire {name}: {o} is listed twice"));
+        }
+        let Some(f) = f else {
+            return invalid(format!("retire {name}: {o} has no field {:?}", r.field));
+        };
+        if !matches!(f.ty, FieldType::Text | FieldType::Int) || ty.is_some_and(|t| t != f.ty) {
+            return invalid(format!(
+                "retire {name}: {o}.{} must be text or int, the same in every object",
+                r.field
+            ));
+        }
+        ty = Some(f.ty);
+        let leads_key = s
+            .tables
+            .get(o)
+            .is_some_and(|t| t.key.first() == Some(&r.field));
+        if !f.index && !leads_key {
+            return invalid(format!("retire {name}: {o}.{} is not indexed", r.field));
+        }
+    }
+    if !r.objects.iter().any(|o| s.queues.contains_key(o)) {
+        return invalid(format!(
+            "retire {name}: a queue is needed to tell whether the work is finished"
+        ));
+    }
     Ok(())
 }
 
@@ -208,6 +262,15 @@ pub fn change(old: &Schema, new: &Schema) -> Result<()> {
                 "read {} version {} changed or removed",
                 r.name, r.version
             ));
+        }
+    }
+    for (n, o) in &old.retire {
+        let kept = new
+            .retire
+            .get(n)
+            .is_some_and(|r| r.field == o.field && o.objects.iter().all(|x| r.objects.contains(x)));
+        if !kept {
+            return invalid(format!("retire {n}: only objects may be added"));
         }
     }
     Ok(())
@@ -932,7 +995,7 @@ fn resolve_statements(s: &Schema, p: &Program, handles: Option<&Handles>) -> Res
     Ok(Resolved { statements, writes })
 }
 
-type Params = BTreeMap<String, Value>;
+pub(crate) type Params = BTreeMap<String, Value>;
 
 struct Ctx<'a> {
     schema: &'a Schema,
@@ -1871,7 +1934,7 @@ fn path(v: &Value) -> Result<Vec<String>> {
     Ok(parts)
 }
 
-fn literal(v: Value, ty: FieldType) -> Result<Value> {
+pub(crate) fn literal(v: Value, ty: FieldType) -> Result<Value> {
     let ok = match (ty, &v) {
         (_, Value::Null) | (FieldType::Json, _) => true,
         (FieldType::Text, Value::String(s)) => !s.contains('\0'),
@@ -2131,7 +2194,7 @@ fn positive_lease(d: Duration) -> Result<i64> {
     Ok(d.0)
 }
 
-fn statement(
+pub(crate) fn statement(
     s: &Schema,
     st: &Statement,
     params: &Params,

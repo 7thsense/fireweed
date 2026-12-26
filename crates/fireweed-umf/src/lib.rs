@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use fireweed_dsl::check::TABLE_COLUMNS;
 use fireweed_dsl::{
     Duration, FieldDecl, FieldType, MaxAttempts, MergeRule, PriorityOrder, QueueDecl, ReadDecl,
-    Schema, TableDecl,
+    RetireDecl, Schema, TableDecl,
 };
 use serde_json::{Map, Value as Json, json};
 use umf_codegen::{CodegenEngine, CodegenResources};
@@ -552,6 +552,17 @@ pub fn export(s: &Schema, names: &Names) -> Json {
             })
         })
         .collect();
+    let mut space = json!({
+        "kind": "space",
+        "version": s.version,
+        "requestRetention": s.request_retention.0,
+        "queues": queues,
+        "tables": table_semantics,
+        "reads": reads
+    });
+    if !s.retire.is_empty() {
+        space["retire"] = json!(s.retire);
+    }
     json!({
         "umf": "0.10.0",
         "id": names.document,
@@ -570,14 +581,7 @@ pub fn export(s: &Schema, names: &Names) -> Json {
                     "seedSets": [],
                     "commands": []
                 },
-                EXTENSION_ID: {
-                    "kind": "space",
-                    "version": s.version,
-                    "requestRetention": s.request_retention.0,
-                    "queues": queues,
-                    "tables": table_semantics,
-                    "reads": reads
-                }
+                EXTENSION_ID: space
             }
         }]
     })
@@ -835,6 +839,17 @@ pub fn derive(doc: &Json) -> Result<(Schema, Names)> {
             .map_err(|e| problem("FIREWEED_READ", format!("{base}/reads/{i}"), e.to_string()))?;
         reads.push(read);
     }
+    let mut retire = BTreeMap::new();
+    if let Some(types) = s.get("retire") {
+        let p = format!("{base}/retire");
+        for (n, r) in object(Some(types), &p)? {
+            let decl: RetireDecl = serde_json::from_value(r.clone()).map_err(|e| {
+                let at = format!("{p}/{}", pointer_escape(n));
+                problem("FIREWEED_SHAPE", at, e.to_string())
+            })?;
+            retire.insert(n.clone(), decl);
+        }
+    }
     let schema = Schema {
         version,
         request_retention: ms(
@@ -844,6 +859,7 @@ pub fn derive(doc: &Json) -> Result<(Schema, Names)> {
         queues,
         tables,
         reads,
+        retire,
     };
     let text = |v: Option<&Json>| v.and_then(Json::as_str).unwrap_or_default().to_string();
     let names = Names {

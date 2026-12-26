@@ -14,7 +14,8 @@ use fireweed_dsl::check;
 use fireweed_dsl::exec::{TxPages, pending_revision, plan_pages};
 use fireweed_dsl::time::{self, Clock};
 use fireweed_dsl::{
-    Applied, Durability, Error, MaxAttempts, Program, QueueAddress, Response, Result, Schema, Swept,
+    Applied, Durability, Error, MaxAttempts, Program, QueueAddress, Response, Result, Retired,
+    Schema, Swept,
 };
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Client, Row, Transaction};
@@ -31,6 +32,8 @@ pub const MAX_SPACES: u32 = 512;
 const RETRIES: usize = 5;
 
 const SCHEMA_LOCK_TIMEOUT_MS: u64 = 4_000;
+
+const RETIRE_LOCK_TIMEOUT_MS: u64 = 500;
 
 fn db(e: tokio_postgres::Error) -> Error {
     db_with_scope(
@@ -68,11 +71,53 @@ fn reads_a_page(p: &Program) -> bool {
 }
 
 async fn begin(c: &mut Client, page: bool) -> Result<tokio_postgres::Transaction<'_>> {
-    let mut b = c.build_transaction();
-    if page {
-        b = b.isolation_level(tokio_postgres::IsolationLevel::RepeatableRead);
-    }
+    let level = if page {
+        tokio_postgres::IsolationLevel::RepeatableRead
+    } else {
+        tokio_postgres::IsolationLevel::ReadCommitted
+    };
+    let b = c.build_transaction().isolation_level(level);
     b.start().await.map_err(db)
+}
+
+async fn begin_programs<'c>(
+    c: &'c mut Client,
+    (tenant, space): (&str, &str),
+    mut settings: String,
+    paged: bool,
+    writing: bool,
+) -> std::result::Result<(Transaction<'c>, String), Attempt> {
+    if !(paged && writing) {
+        if writing {
+            settings.push_str(&share_with_retire(tenant, space));
+        }
+        return Ok((begin(c, paged).await?, settings));
+    }
+    let params: [(&(dyn ToSql + Sync), Type); 2] = [(&tenant, Type::TEXT), (&space, Type::TEXT)];
+    let select = format!(
+        "SELECT s.id, c.installed FROM (SELECT {} AS installed) c \
+         LEFT JOIN fireweed.spaces s ON s.tenant = $1 AND s.space = $2",
+        ddl::installed_revision()
+    );
+    let row = match c.query_typed_one(&select, &params).await {
+        Ok(row) => row,
+        Err(e)
+            if e.code()
+                .is_some_and(|code| matches!(code.code(), "42883" | "3F000" | "42P01")) =>
+        {
+            return Err(Error::SpaceNotFound.into());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    check_catalog(row.get(1))?;
+    let id: i64 = row.get::<_, Option<i64>>(0).ok_or(Error::SpaceNotFound)?;
+    let tx = begin(c, paged).await?;
+    settings.push_str(&format!(
+        " LOCK TABLE \"{}\".fw_revision IN ROW SHARE MODE;",
+        ddl::schema_name(id)
+    ));
+    tx.batch_execute(&settings).await?;
+    Ok((tx, String::new()))
 }
 
 pub(crate) async fn rows(
@@ -127,6 +172,84 @@ pub async fn get_schema(c: &Client, tenant: &str, space: &str) -> Result<Option<
     Ok(load(c, tenant, space).await?.map(|(_, s)| s))
 }
 
+fn check_catalog(installed: i64) -> Result<()> {
+    if installed < ddl::CATALOG_REVISION {
+        return Err(Error::CatalogOutdated {
+            installed,
+            needed: ddl::CATALOG_REVISION,
+        });
+    }
+    Ok(())
+}
+
+fn open_statement() -> String {
+    format!(
+        "SELECT o.space_id, o.schema_doc, o.fingerprint, o.response, o.fresh, o.expired, c.installed \
+         FROM (SELECT {} AS installed OFFSET 0) c, \
+         LATERAL fireweed.open_space($1, $2, CASE WHEN c.installed >= {} THEN $3 END, $4, $5::timestamptz) o",
+        ddl::installed_revision(),
+        ddl::CATALOG_REVISION
+    )
+}
+
+fn denied(needs: &str, e: tokio_postgres::Error) -> Error {
+    match e.as_db_error() {
+        Some(d) if d.code().code() == "42501" => {
+            Error::PermissionDenied(format!("{needs}: {}", d.message()))
+        }
+        _ => db(e),
+    }
+}
+
+async fn install_catalog(tx: &Transaction<'_>) -> Result<i64> {
+    let installed: i64 = tx
+        .query_one(&format!("SELECT {}", ddl::installed_revision()), &[])
+        .await
+        .map_err(|e| {
+            denied(
+                "reading the installed catalog revision needs USAGE on the schema fireweed",
+                e,
+            )
+        })?
+        .get(0);
+    if installed >= ddl::CATALOG_REVISION {
+        return Ok(installed);
+    }
+    tx.batch_execute(&catalog()).await.map_err(|e| {
+        denied(
+            &format!(
+                "installing catalog revision {} needs CREATE on the database and ownership of \
+                 the schema fireweed and everything in it",
+                ddl::CATALOG_REVISION
+            ),
+            e,
+        )
+    })?;
+    Ok(ddl::CATALOG_REVISION)
+}
+
+async fn grant_catalog(tx: &Transaction<'_>, grantees: &str) -> Result<()> {
+    let functions: String = tx
+        .query_one(
+            "SELECT string_agg(oid::pg_catalog.regprocedure::text, ', ') FROM pg_catalog.pg_proc \
+             WHERE pronamespace = 'fireweed'::pg_catalog.regnamespace AND proname = ANY($1)",
+            &[&ddl::catalog_functions()],
+        )
+        .await
+        .map_err(db)?
+        .get(0);
+    tx.batch_execute(&format!(
+        "GRANT EXECUTE ON FUNCTION {functions} TO {grantees}"
+    ))
+    .await
+    .map_err(|e| {
+        denied(
+            "granting the runtime roles EXECUTE on the catalog functions needs ownership of them",
+            e,
+        )
+    })
+}
+
 /// Creates a space, or changes its schema (API-008 §Changing a schema).
 pub async fn apply_schema(
     c: &mut Client,
@@ -146,29 +269,7 @@ pub async fn apply_schema(
     tx.batch_execute("SELECT pg_advisory_xact_lock(7342651001)")
         .await
         .map_err(db)?;
-    let catalog_ready: bool = tx
-        .query_one(
-            &format!(
-                "SELECT EXISTS (
-                   SELECT 1 FROM information_schema.columns
-                   WHERE table_schema = 'fireweed' AND table_name = 'spaces' AND column_name = 'horizon'
-                 ) AND to_regprocedure('fireweed.open_space(text,text,text,text,timestamptz)') IS NOT NULL
-                   AND to_regprocedure('fireweed.json_append(jsonb,text[],jsonb,integer)') IS NOT NULL
-                   AND EXISTS (
-                     SELECT 1 FROM pg_catalog.pg_proc
-                      WHERE oid = to_regprocedure('fireweed.json_set(jsonb,text[],jsonb)')
-                        AND strpos(prosrc, '{}:' ) > 0
-                   )",
-                ddl::CATALOG_REVISION
-            ),
-            &[],
-        )
-        .await
-        .map_err(db)?
-        .get(0);
-    if !catalog_ready {
-        tx.batch_execute(&catalog()).await.map_err(db)?;
-    }
+    install_catalog(&tx).await?;
     tx.batch_execute(&format!(
         "SET LOCAL lock_timeout = '{SCHEMA_LOCK_TIMEOUT_MS}ms'; SET LOCAL statement_timeout = '5s';"
     ))
@@ -239,6 +340,9 @@ pub async fn apply_schema(
                 });
             }
             check::change(&old, schema)?;
+            tx.batch_execute(&share_with_retire(tenant, space))
+                .await
+                .map_err(db)?;
             tx.batch_execute(&ddl::change(&ddl::schema_name(id), &old, schema))
                 .await
                 .map_err(db)?;
@@ -266,13 +370,16 @@ pub struct RevisionUpgrade {
     pub spaces: u64,
     /// Counters that were missing and got created: at 0, or, for a space-wide counter carried from before, at its old value.
     pub created: u64,
+    /// The catalog revision now installed: this build's, or a newer one that was already there.
+    pub catalog_revision: i64,
     pub removed: u64,
 }
 
-/// Gives one existing space the per-object revision counters a `page` reads, makes its tables
+/// Installs this build's catalog where missing or older, then gives one existing space the per-object revision counters a `page` reads, makes its tables
 /// declared without a revision counter lose theirs, stores `schema` as the space's schema, and gives
 /// the runtime roles the access they need.
 /// `schema` may differ from the stored one only in a higher version and in tables that gain `no_revision`.
+/// Fails with [`Error::PermissionDenied`] if the role may not replace the catalog.
 /// Idempotent: run it once before the new build takes traffic.
 pub async fn upgrade_revision(
     c: &mut Client,
@@ -305,6 +412,7 @@ pub async fn upgrade_revision(
             return Err(Error::Invalid(format!("no role {r:?}")));
         }
     }
+    let catalog_revision = install_catalog(&tx).await?;
     let row = match tx
         .query_typed_opt(
             "SELECT id, schema_doc::text FROM fireweed.spaces WHERE tenant = $1 AND space = $2 FOR UPDATE",
@@ -331,7 +439,13 @@ pub async fn upgrade_revision(
         .map(|r| format!("\"{}\"", r.replace('"', "\"\"")))
         .collect::<Vec<_>>()
         .join(", ");
-    let mut out = RevisionUpgrade::default();
+    if !grantees.is_empty() {
+        grant_catalog(&tx, &grantees).await?;
+    }
+    let mut out = RevisionUpgrade {
+        catalog_revision,
+        ..RevisionUpgrade::default()
+    };
     for (id, stored) in spaces {
         let schema = ddl::schema_name(id);
         let spacewide = tx
@@ -486,7 +600,14 @@ async fn execute_inner(
     };
     for _attempt in 0..RETRIES {
         let settings = setup(sync, clock)?;
-        let tx = begin(c, reads_a_page(p)).await?;
+        let begun = begin_programs(c, (tenant, space), settings, reads_a_page(p), writes(p)).await;
+        let (tx, settings) = match begun {
+            Ok(x) => x,
+            Err(a) => {
+                settle_attempt(a, "execute", _attempt + 2)?;
+                continue;
+            }
+        };
         match program(
             &tx,
             (tenant, space),
@@ -620,7 +741,15 @@ async fn execute_batch_inner(
         };
         let settings = setup(sync, clock)?;
         let paged = pending.iter().any(|&i| reads_a_page(&programs[i]));
-        let tx = begin(c, paged).await?;
+        let writing = pending.iter().any(|&i| writes(&programs[i]));
+        let begun = begin_programs(c, (tenant, space), settings, paged, writing).await;
+        let (tx, settings) = match begun {
+            Ok(x) => x,
+            Err(a) => {
+                settle_attempt(a, "execute_batch", _attempt + 2)?;
+                continue;
+            }
+        };
         let sp = match load_in_tx(&tx, tenant, space, &settings).await {
             Ok(Some(sp)) => sp,
             Ok(None) => return Err(Error::SpaceNotFound),
@@ -723,7 +852,7 @@ const FORCE_SYNC_ON: &str = concat!(
 );
 
 fn achieved_durability(p: &Program) -> Option<Durability> {
-    if p.request_id.is_none() && !p.statements.iter().any(fireweed_dsl::Statement::writes) {
+    if p.request_id.is_none() && !writes(p) {
         return match p.durability {
             Some(Durability::Durable) => Some(Durability::Durable),
             _ => None,
@@ -752,6 +881,24 @@ fn setup(sync: SyncCommit, clock: Option<&Clock>) -> Result<String> {
         SyncCommit::ForceOn | SyncCommit::Leave => {}
     }
     clock_setting(s, clock)
+}
+
+fn writes(p: &Program) -> bool {
+    p.statements.iter().any(fireweed_dsl::Statement::writes)
+}
+
+fn share_with_retire(tenant: &str, space: &str) -> String {
+    format!(
+        " SELECT pg_catalog.pg_advisory_xact_lock_shared({});",
+        retire_lock_key(tenant, space)
+    )
+}
+
+fn retire_lock_key(tenant: &str, space: &str) -> i64 {
+    let bytes = ["fireweed retire", tenant, space].join("\0");
+    bytes.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    }) as i64
 }
 
 fn clock_setting(mut settings: String, clock: Option<&Clock>) -> Result<String> {
@@ -818,22 +965,23 @@ async fn load_in_tx(
     setup: &str,
 ) -> std::result::Result<Option<Space>, Attempt> {
     let params: [(&(dyn ToSql + Sync), Type); 2] = [(&tenant, Type::TEXT), (&space, Type::TEXT)];
-    let (_, row) = match futures::try_join!(
+    let select = format!(
+        "SELECT s.id, s.schema_doc::text, c.installed FROM (SELECT {} AS installed) c \
+         LEFT JOIN fireweed.spaces s ON s.tenant = $1 AND s.space = $2",
+        ddl::installed_revision()
+    );
+    let (_, r) = match futures::try_join!(
         pg_query!(tx.batch_execute(setup), Load),
-        pg_query!(
-            tx.query_typed_opt(
-                "SELECT id, schema_doc::text FROM fireweed.spaces WHERE tenant = $1 AND space = $2",
-                &params,
-            ),
-            Load
-        ),
+        pg_query!(tx.query_typed_one(&select, &params), Load),
     ) {
         Ok(x) => x,
         Err(e) if missing_catalog(&e) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let Some(r) = row else { return Ok(None) };
-    let id: i64 = r.get(0);
+    check_catalog(r.get(2))?;
+    let Some(id) = r.get::<_, Option<i64>>(0) else {
+        return Ok(None);
+    };
     let schema: Schema = serde_json::from_str(r.get::<_, &str>(1))
         .map_err(|e| Attempt::Failed(Error::Unavailable(format!("stored schema: {e}"))))?;
     Ok(Some(Space {
@@ -925,8 +1073,7 @@ async fn program(
         let rid = p.request_id.clone();
         let fp = request.fingerprint.clone().unwrap_or_default();
         let issued = request.issued_at.map(fireweed_dsl::time::format);
-        let open = "SELECT space_id, schema_doc, fingerprint, response, fresh, expired \
-                    FROM fireweed.open_space($1, $2, $3, $4, $5::timestamptz)";
+        let open = open_statement();
         let open_params: [(&(dyn ToSql + Sync), Type); 5] = [
             (&tenant, Type::TEXT),
             (&space, Type::TEXT),
@@ -937,13 +1084,14 @@ async fn program(
         let first = format!("{setup} SAVEPOINT open;");
         let (_, row, _) = match futures::try_join!(
             pg_query!(tx.batch_execute(&first), Program),
-            pg_query!(tx.query_typed_one(open, &open_params), Load),
+            pg_query!(tx.query_typed_one(&open, &open_params), Load),
             pg_query!(tx.batch_execute("SAVEPOINT program"), Program),
         ) {
             Ok(x) => x,
             Err(e) if missing_catalog(&e) => return Err(Attempt::Failed(Error::SpaceNotFound)),
             Err(e) => return Err(e.into()),
         };
+        check_catalog(row.get(6))?;
         let Some(id) = row.get::<_, Option<i64>>(0) else {
             return Err(Attempt::Failed(Error::SpaceNotFound));
         };
@@ -1080,6 +1228,88 @@ async fn sweep_with_clock(
     #[cfg(feature = "telemetry")]
     telemetry::sweep(&out);
     Ok(out)
+}
+
+/// Removes a finished run's or campaign's rows by its declared type, at most `batch`
+/// rows per object, in one durable transaction (API-008 §Retiring finished data).
+pub async fn retire(
+    c: &mut Client,
+    tenant: &str,
+    space: &str,
+    kind: &str,
+    value: &serde_json::Value,
+    batch: u32,
+) -> Result<Retired> {
+    retire_with_clock(c, tenant, space, kind, value, batch, None).await
+}
+
+async fn retire_with_clock(
+    c: &mut Client,
+    tenant: &str,
+    space: &str,
+    kind: &str,
+    value: &serde_json::Value,
+    batch: u32,
+    clock: Option<&Clock>,
+) -> Result<Retired> {
+    check::space_ids(tenant, space)?;
+    for _ in 0..RETRIES {
+        let mut settings = setup(SyncCommit::ForceOn, clock)?;
+        settings.push_str(&format!(
+            " SET LOCAL lock_timeout = '{RETIRE_LOCK_TIMEOUT_MS}ms';"
+        ));
+        let tx = begin(c, false).await?;
+        let progress = match retire_in(&tx, (tenant, space), &settings, kind, value, batch).await {
+            Ok(p) => p,
+            Err(Attempt::Retry { .. } | Attempt::LockWait(_)) => continue,
+            Err(Attempt::Failed(e)) => return Err(e),
+        };
+        match tx.commit().await {
+            Ok(()) => return Ok(progress.retired),
+            Err(e) if retryable(&e) || lock_timeout(&e) => continue,
+            Err(e) => return Err(db(e)),
+        }
+    }
+    Err(Error::Contention)
+}
+
+async fn retire_in(
+    tx: &Transaction<'_>,
+    (tenant, space): (&str, &str),
+    settings: &str,
+    kind: &str,
+    value: &serde_json::Value,
+    batch: u32,
+) -> std::result::Result<fireweed_dsl::retire::Progress, Attempt> {
+    let sp = load_in_tx(tx, tenant, space, settings)
+        .await?
+        .ok_or(Error::SpaceNotFound)?;
+    let mut progress = fireweed_dsl::retire::Progress::default();
+    let (checks, deletes): (Vec<_>, Vec<_>) =
+        fireweed_dsl::retire::plan(&sp.schema, kind, value, batch)?
+            .into_iter()
+            .partition(|st| matches!(st, check::RStatement::Select(_)));
+    run::refuse_unfinished(tx.client(), &sp, &checks).await?;
+    for st in &deletes {
+        progress.record(st, run::statement(tx.client(), &sp, st).await?)?;
+    }
+    if progress.retired.deleted == 0 {
+        return Ok(progress);
+    }
+    run::hold_off_writers(tx.client(), &sp, retire_lock_key(tenant, space)).await?;
+    let now = load_in_tx(tx, tenant, space, "")
+        .await?
+        .ok_or(Error::SpaceNotFound)?;
+    if now.schema.retire.get(kind) != sp.schema.retire.get(kind) {
+        return Err(Attempt::Retry {
+            #[cfg(feature = "telemetry")]
+            detail: None,
+        });
+    }
+    run::refuse_unfinished(tx.client(), &sp, &checks).await?;
+    run::bump_revision(tx.client(), &sp.schema_name, &progress.written).await?;
+    tx.batch_execute(FORCE_SYNC_ON).await?;
+    Ok(progress)
 }
 
 const NEXT_DUE_CHUNK: usize = 100;

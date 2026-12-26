@@ -153,14 +153,13 @@ and ADR-027 question 31.
 
 ### Q42: long-lived run garbage collection
 
-Queue retention removes finished items and table `expire_after_write` removes
-expiring rows. Non-expiring rows keyed by a run, including admission chunks or
-per-run re-entry state, remain until a caller deletes them. Today's cleanup runs inside `sweep` and
-deletes only by those two bounds: finished queue items once past their queue's
-`retention`, and table rows once past their `expire_after_write` expiry; no
-code path deletes rows keyed by `run`. ADR-027 question 42 keeps one unadopted
-draft — declare a run key, add a single `retire(tenant, space, run, batch)`
-operation beside `sweep`, and let the embedder call it when a run closes — and
-question 42 remains open. Evidence:
-`crates/fireweed-postgres/src/run.rs`, `crates/fireweed-turso/src/run.rs`,
-and ADR-027 question 42.
+Three mechanisms remove finished data. `sweep` deletes finished queue items once
+past their queue's `retention`, and table rows once past their
+`expire_after_write` expiry. Rows without expiry that are keyed by a run or
+campaign, such as admission chunks or audience rows, stay until
+`Executor::retire` removes them: the schema declares the retire types, and the
+embedder calls `retire` when it closes the run (API-008 §Retiring finished
+data). Following SPIKE-002 Finding 9 it deletes in bounded steps and leaves the
+dead rows to autovacuum. Evidence: `crates/fireweed-dsl/src/retire.rs`,
+`crates/fireweed-postgres/src/run.rs`, `crates/fireweed-turso/src/run.rs` and
+ADR-027 question 42.

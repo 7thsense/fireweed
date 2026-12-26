@@ -6,11 +6,12 @@ pub mod check;
 mod doc;
 pub mod exec;
 mod executor;
+pub mod retire;
 mod scope;
 pub mod time;
 
 pub use doc::*;
-pub use executor::{BoxFuture, Executor, QueueAddress, Swept};
+pub use executor::{BoxFuture, Executor, QueueAddress, Retired, Swept};
 pub use scope::{Opened, Scope, ScopeLimits, ScopeOptions, ScopeSupport};
 
 /// Errors that change nothing and are not recorded (API-008 §Transactions).
@@ -33,6 +34,10 @@ pub enum Error {
     RequestIdConflict,
     /// Refused rather than run twice: its record may be gone (ADR-027 D61).
     RequestExpired,
+    UnknownRetireType(String),
+    Unfinished {
+        queue: String,
+    },
     /// A guarded program kept failing to serialize.
     Contention,
     /// Recheck placement: another owner holds the space (ADR-027 §10).
@@ -40,6 +45,11 @@ pub enum Error {
     RetryLater {
         after_ms: u64,
     },
+    CatalogOutdated {
+        installed: i64,
+        needed: i64,
+    },
+    PermissionDenied(String),
     Unavailable(String),
     Busy,
     NotInScope(String),
@@ -64,9 +74,20 @@ impl std::fmt::Display for Error {
             }
             Error::RequestIdConflict => write!(f, "request id reused with a different program"),
             Error::RequestExpired => write!(f, "request expired"),
+            Error::UnknownRetireType(t) => write!(f, "unknown retire type {t:?}"),
+            Error::Unfinished { queue } => {
+                write!(f, "unfinished: queue {queue} has pending or leased items")
+            }
             Error::Contention => write!(f, "contention"),
             Error::NotOwner => write!(f, "not owner: this process does not hold the space"),
             Error::RetryLater { after_ms } => write!(f, "retry later: after {after_ms} ms"),
+            Error::CatalogOutdated { installed, needed } => write!(
+                f,
+                "catalog outdated: the database has catalog revision {installed} and this build \
+                 needs {needed}; run upgrade_revision (fireweed::upgrade_postgres_revision) as \
+                 the role that owns the fireweed schema"
+            ),
+            Error::PermissionDenied(m) => write!(f, "permission denied: {m}"),
             Error::Unavailable(m) => write!(f, "unavailable: {m}"),
             Error::Busy => write!(
                 f,
@@ -92,9 +113,13 @@ impl Error {
             Error::SchemaConflict { .. } => "schema_conflict",
             Error::RequestIdConflict => "request_id_conflict",
             Error::RequestExpired => "request_expired",
+            Error::UnknownRetireType(_) => "unknown_retire_type",
+            Error::Unfinished { .. } => "unfinished",
             Error::Contention => "contention",
             Error::NotOwner => "not_owner",
             Error::RetryLater { .. } => "retry_later",
+            Error::CatalogOutdated { .. } => "catalog_outdated",
+            Error::PermissionDenied(_) => "permission_denied",
             Error::Unavailable(_) => "unavailable",
             Error::Busy => "busy",
             Error::NotInScope(_) => "not_in_scope",
@@ -159,6 +184,14 @@ mod tests {
             (Error::Contention, "contention"),
             (Error::NotOwner, "not_owner"),
             (Error::RetryLater { after_ms: 50 }, "retry_later"),
+            (
+                Error::CatalogOutdated {
+                    installed: 2,
+                    needed: 4,
+                },
+                "catalog_outdated",
+            ),
+            (Error::PermissionDenied("x".into()), "permission_denied"),
             (Error::Unavailable("x".into()), "unavailable"),
         ] {
             assert_eq!(e.code(), code);
