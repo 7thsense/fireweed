@@ -790,6 +790,9 @@ mod host_pool {
             .unwrap();
     }
 
+    type BackendState = (String, bool);
+    type ObserverTx = std::sync::mpsc::Sender<(i32, std::sync::mpsc::Sender<BackendState>)>;
+
     struct InspectPool {
         config: tokio_postgres::Config,
         limit: Arc<tokio::sync::Semaphore>,
@@ -797,17 +800,15 @@ mod host_pool {
         active_pid: Arc<std::sync::atomic::AtomicI32>,
         returns: Arc<AtomicUsize>,
         losses: Arc<AtomicUsize>,
-        return_states: Arc<Mutex<Vec<(String, bool)>>>,
-        observer: Option<std::sync::mpsc::Sender<(i32, std::sync::mpsc::Sender<(String, bool)>)>>,
+        return_states: Arc<Mutex<Vec<BackendState>>>,
+        observer: Option<ObserverTx>,
     }
 
     impl InspectPool {
         fn new(
             config: tokio_postgres::Config,
             places: usize,
-            observer: Option<
-                std::sync::mpsc::Sender<(i32, std::sync::mpsc::Sender<(String, bool)>)>,
-            >,
+            observer: Option<ObserverTx>,
         ) -> Arc<Self> {
             Arc::new(Self {
                 config,
