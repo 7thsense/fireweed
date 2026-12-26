@@ -533,7 +533,7 @@ async fn an_older_catalog_and_a_table_without_a_counter_upgrade_together() {
     assert_eq!(items(&mut c).await, json!(["alpha", "beta", "gamma"]));
     let read = run(
         &mut c,
-        "statements:\n  - select: {from: supp, fields: [address], limit: 10}\n",
+        "statements:\n  - select: {from: supp, where: {eq: [address, a]}, fields: [address], limit: 10}\n",
     )
     .await
     .unwrap();
