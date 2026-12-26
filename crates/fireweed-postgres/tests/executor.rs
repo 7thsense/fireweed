@@ -317,79 +317,6 @@ fn schema_creates_tables_and_indexes() {
 
 #[tokio::test]
 #[ignore = "requires FIREWEED_PG_TEST_URL"]
-async fn catalog_upgrade_fixes_json_set() {
-    let pg = Pg::require();
-    let url = pg.url;
-    let admin = {
-        let (c, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
-        tokio::spawn(conn);
-        c
-    };
-    let db = space("catalog-upgrade");
-    admin
-        .batch_execute(&format!("CREATE DATABASE \"{db}\""))
-        .await
-        .unwrap();
-    let mut config: tokio_postgres::Config = url.parse().unwrap();
-    let (mut c, conn) = config.dbname(&db).connect(NoTls).await.unwrap();
-    let conn = tokio::spawn(conn);
-    let sp = space("upgrade");
-    let s: Schema = from_yaml(SCHEMA).unwrap();
-    fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
-        .await
-        .unwrap();
-
-    c.batch_execute(
-        r#"CREATE OR REPLACE FUNCTION fireweed.json_set(j jsonb, p text[], v jsonb) RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $$
-DECLARE i int;
-BEGIN
-  j := coalesce(j, '{}'::jsonb);
-  FOR i IN 1 .. coalesce(array_length(p, 1), 0) - 1 LOOP
-    IF jsonb_typeof(j #> p[1:i]) IS DISTINCT FROM 'object' THEN
-      j := jsonb_set(j, p[1:i], '{}'::jsonb, true);
-    END IF;
-  END LOOP;
-  RETURN jsonb_set(j, p, v, true);
-END $$;
-"#,
-    )
-    .await
-    .unwrap();
-
-    let applied = fireweed_postgres::apply_schema(&mut c, "t", &sp, &s, None)
-        .await
-        .unwrap();
-    assert!(!applied.changed, "{applied:?}");
-
-    let fixed: bool = c
-        .query_one(
-            "SELECT fireweed.json_set('{\"items\":[\"a\",\"b\"]}'::jsonb, ARRAY['items','0'], '\"g\"'::jsonb) = '{\"items\":[\"g\",\"b\"]}'::jsonb",
-            &[],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    assert!(fixed, "json_set must set through an array element");
-    let appended: bool = c
-        .query_one(
-            "SELECT fireweed.json_append('{\"items\":[[\"a\"],[\"b\"]]}'::jsonb, ARRAY['items','0'], '\"z\"'::jsonb, NULL) = '{\"items\":[[\"a\",\"z\"],[\"b\"]]}'::jsonb",
-            &[],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    assert!(appended, "json_append must append inside an array element");
-
-    drop(c);
-    conn.await.unwrap().unwrap();
-    admin
-        .batch_execute(&format!("DROP DATABASE \"{db}\""))
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-#[ignore = "requires FIREWEED_PG_TEST_URL"]
 async fn second_apply_on_an_up_to_date_database_reinstalls_nothing() {
     let pg = Pg::require();
     let (mut c, conn) = tokio_postgres::connect(&pg.url, NoTls).await.unwrap();
@@ -424,114 +351,6 @@ async fn second_apply_on_an_up_to_date_database_reinstalls_nothing() {
         before, after,
         "an up-to-date catalog was reinstalled by apply_schema"
     );
-
-    drop(c);
-    conn.await.unwrap().unwrap();
-}
-
-#[tokio::test]
-#[ignore = "requires FIREWEED_PG_TEST_URL"]
-async fn json_set_array_indices_beyond_the_end_are_refused_or_appended() {
-    let pg = Pg::require();
-    let (mut c, conn) = tokio_postgres::connect(&pg.url, NoTls).await.unwrap();
-    let conn = tokio::spawn(conn);
-    let s: Schema = from_yaml(SCHEMA).unwrap();
-    fireweed_postgres::apply_schema(&mut c, "t", &space("json-indices"), &s, None)
-        .await
-        .unwrap();
-
-    async fn set(c: &tokio_postgres::Client, j: &str, p: Vec<&str>, v: &str) -> String {
-        c.query_one(
-            r#"SELECT regexp_replace(fireweed.json_set($1::text::jsonb, $2::text[], $3::text::jsonb)::text, '\s', '', 'g')"#,
-            &[&j, &p, &v],
-        )
-        .await
-        .unwrap()
-        .get(0)
-    }
-    async fn append(c: &tokio_postgres::Client, j: &str, p: Vec<&str>, v: &str) -> String {
-        c.query_one(
-            r#"SELECT regexp_replace(fireweed.json_append($1::text::jsonb, $2::text[], $3::text::jsonb, NULL)::text, '\s', '', 'g')"#,
-            &[&j, &p, &v],
-        )
-        .await
-        .unwrap()
-        .get(0)
-    }
-    async fn expect_set_err(c: &tokio_postgres::Client, j: &str, p: Vec<&str>, v: &str, msg: &str) {
-        let e = c
-            .query_one(
-                "SELECT fireweed.json_set($1::text::jsonb, $2::text[], $3::text::jsonb)",
-                &[&j, &p, &v],
-            )
-            .await
-            .expect_err("an unstoreable index must raise");
-        let d = e.as_db_error().expect("a server error");
-        assert_eq!(d.code().code(), "22023", "{}", d.message());
-        assert!(d.message().contains(msg), "{}", d.message());
-    }
-    async fn expect_append_err(
-        c: &tokio_postgres::Client,
-        j: &str,
-        p: Vec<&str>,
-        v: &str,
-        msg: &str,
-    ) {
-        let e = c
-            .query_one(
-                "SELECT fireweed.json_append($1::text::jsonb, $2::text[], $3::text::jsonb, NULL)",
-                &[&j, &p, &v],
-            )
-            .await
-            .expect_err("an unstoreable index must raise");
-        let d = e.as_db_error().expect("a server error");
-        assert_eq!(d.code().code(), "22023", "{}", d.message());
-        assert!(d.message().contains(msg), "{}", d.message());
-    }
-
-    let items = r#"{"items":["a","b"]}"#;
-    assert_eq!(
-        set(&c, items, vec!["items", "0"], r#""g""#).await,
-        r#"{"items":["g","b"]}"#
-    );
-    assert_eq!(
-        set(&c, items, vec!["items", "1"], r#""g""#).await,
-        r#"{"items":["a","g"]}"#
-    );
-    assert_eq!(
-        set(&c, items, vec!["items", "2"], r#""g""#).await,
-        r#"{"items":["a","b","g"]}"#
-    );
-    assert_eq!(
-        set(&c, r#"{"items":[]}"#, vec!["items", "0"], r#""g""#).await,
-        r#"{"items":["g"]}"#
-    );
-    expect_set_err(&c, items, vec!["items", "3"], r#""g""#, "past the end").await;
-    expect_set_err(&c, items, vec!["items", "9"], r#""g""#, "past the end").await;
-    for seg in ["-1", "x", "01", ""] {
-        expect_set_err(
-            &c,
-            items,
-            vec!["items", seg],
-            r#""g""#,
-            "not an array index",
-        )
-        .await;
-    }
-    assert_eq!(
-        set(&c, items, vec!["items", "2", "x"], r#""g""#).await,
-        r#"{"items":["a","b",{"x":"g"}]}"#
-    );
-    expect_set_err(&c, items, vec!["items", "3", "x"], r#""g""#, "past the end").await;
-    assert_eq!(
-        set(&c, r#"{"v":5}"#, vec!["v", "w"], "1").await,
-        r#"{"v":{"w":1}}"#
-    );
-    assert_eq!(
-        append(&c, r#"{"tags":["x"]}"#, vec!["tags"], r#""y""#).await,
-        r#"{"tags":["x","y"]}"#
-    );
-    expect_append_err(&c, items, vec!["items", "3"], r#""g""#, "past the end").await;
 
     drop(c);
     conn.await.unwrap().unwrap();
@@ -2450,10 +2269,6 @@ async fn an_unseeded_counter_refuses_pages_and_rolls_back_writes() {
         matches!(nobody, Err(fireweed_dsl::Error::Invalid(_))),
         "{nobody:?}"
     );
-    let none = fireweed_postgres::upgrade_revision(&mut fresh, &[])
-        .await
-        .unwrap();
-    assert_eq!(none, Default::default());
     drop(fresh);
     c.batch_execute(&format!("DROP DATABASE {db}"))
         .await

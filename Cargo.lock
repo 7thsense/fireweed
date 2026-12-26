@@ -1076,7 +1076,6 @@ dependencies = [
  "fireweed-dsl",
  "futures",
  "serde_json",
- "sha2 0.11.1",
  "tokio",
  "tokio-postgres",
  "tracing",

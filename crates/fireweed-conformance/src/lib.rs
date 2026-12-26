@@ -255,6 +255,8 @@ macro_rules! suite {
             invalid_body_timestamps_cannot_match_claims,
             null_patches_keep_the_body,
             patches_apply_in_order,
+            patches_index_arrays,
+            pointer_keys_are_literal,
             sweep_deletes_what_retention_expired,
             retire_removes_a_finished_run_and_nothing_else,
             retire_refuses_unfinished_work_and_unknown_types,

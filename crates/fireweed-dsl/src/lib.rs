@@ -44,6 +44,11 @@ pub enum Error {
     RetryLater {
         after_ms: u64,
     },
+    CatalogOutdated {
+        installed: i64,
+        needed: i64,
+    },
+    PermissionDenied(String),
     Unavailable(String),
     Busy,
     NotInScope(String),
@@ -74,6 +79,13 @@ impl std::fmt::Display for Error {
             Error::Contention => write!(f, "contention"),
             Error::NotOwner => write!(f, "not owner: this process does not hold the space"),
             Error::RetryLater { after_ms } => write!(f, "retry later: after {after_ms} ms"),
+            Error::CatalogOutdated { installed, needed } => write!(
+                f,
+                "catalog outdated: the database has catalog revision {installed} and this build \
+                 needs {needed}; run upgrade_revision (fireweed::upgrade_postgres_revision) as \
+                 the role that owns the fireweed schema"
+            ),
+            Error::PermissionDenied(m) => write!(f, "permission denied: {m}"),
             Error::Unavailable(m) => write!(f, "unavailable: {m}"),
             Error::Busy => write!(
                 f,
@@ -103,6 +115,8 @@ impl Error {
             Error::Contention => "contention",
             Error::NotOwner => "not_owner",
             Error::RetryLater { .. } => "retry_later",
+            Error::CatalogOutdated { .. } => "catalog_outdated",
+            Error::PermissionDenied(_) => "permission_denied",
             Error::Unavailable(_) => "unavailable",
             Error::Busy => "busy",
             Error::NotInScope(_) => "not_in_scope",
@@ -166,6 +180,14 @@ mod tests {
             (Error::Contention, "contention"),
             (Error::NotOwner, "not_owner"),
             (Error::RetryLater { after_ms: 50 }, "retry_later"),
+            (
+                Error::CatalogOutdated {
+                    installed: 2,
+                    needed: 4,
+                },
+                "catalog_outdated",
+            ),
+            (Error::PermissionDenied("x".into()), "permission_denied"),
             (Error::Unavailable("x".into()), "unavailable"),
         ] {
             assert_eq!(e.code(), code);
