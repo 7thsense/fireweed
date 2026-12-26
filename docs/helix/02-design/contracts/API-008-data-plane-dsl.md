@@ -774,12 +774,12 @@ offset; a `page` with an `offset` is refused by the parser.
   that reports revision N holds exactly what was committed up to N. On Turso
   the space has one writer, and the counters are written with the
   transaction's commit.
-  A caller keeps the revision of the first page. Following the cursors at
-  one table revision returns each matching row exactly once. A committed
-  write to a table the page reads advances the next page's revision,
-  including an update that moves a row within the range. If a later page
-  reports a different revision, discard that walk and start again with
-  the first page.
+  A caller keeps the revision of the first page. For a range page on a table,
+  following the cursors at one revision returns each matching row exactly
+  once. A committed write to a table the page reads advances the next
+  page's revision, including an update that moves a row within the range.
+  If a later page reports a different revision, discard that walk and
+  start again with the first page.
   **A page inside a writing transaction** reads the transaction's own rows,
   and the transaction has not moved the revision yet. It is defined to report
   the *pending revision*: the committed revision plus one for each table it
