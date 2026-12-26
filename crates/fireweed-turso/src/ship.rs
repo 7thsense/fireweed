@@ -652,6 +652,17 @@ pub(crate) fn hex(s: &str) -> String {
     s.bytes().map(|b| format!("{b:02x}")).collect()
 }
 
+fn unhex(s: &str) -> Option<String> {
+    if !s.len().is_multiple_of(2) || !s.is_ascii() {
+        return None;
+    }
+    let bytes = (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    String::from_utf8(bytes).ok()
+}
+
 fn seq_of(key: &str) -> DpResult<u64> {
     key.rsplit('/')
         .next()
@@ -678,6 +689,7 @@ fn image_key(img_prefix: &str, epoch: u64, generation: u64, nonce: u64) -> Strin
 
 fn nonce() -> u64 {
     use std::hash::{BuildHasher, Hasher};
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u128(
         std::time::SystemTime::now()
@@ -685,15 +697,313 @@ fn nonce() -> u64 {
             .map_or(0, |d| d.as_nanos()),
     );
     h.write_u32(std::process::id());
+    h.write_u64(COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     h.finish()
 }
 
-pub(crate) fn log_exists(cfg: &Shipping, key: &SpaceKey) -> DpResult<bool> {
-    Ok(!cfg
-        .store
-        .list(&log_prefix(cfg, key))
-        .map_err(store_err)?
-        .is_empty())
+const RECORD_FILE: &str = "space.record";
+const SPACE_FILES: [&str; 5] = [
+    "space.db",
+    "space.db-log",
+    "space.db-wal",
+    "space.db-shm",
+    RECORD_FILE,
+];
+const DIGEST_HEAD: usize = HEADER + 64;
+
+fn digest_parts(len: u64, head: &[u8]) -> u64 {
+    let mut buf = Vec::with_capacity(8 + head.len());
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(head);
+    page_hash(&buf)
+}
+
+fn obj_digest(b: &[u8]) -> u64 {
+    digest_parts(b.len() as u64, &b[..b.len().min(DIGEST_HEAD)])
+}
+
+fn body_digest(body: &Body) -> Option<u64> {
+    Some(digest_parts(body.len(), &body.head(DIGEST_HEAD).ok()?))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LocalRecord {
+    log_prefix: String,
+    seq: u64,
+    epoch: u64,
+    digest: u64,
+}
+
+impl LocalRecord {
+    fn encode(&self) -> Vec<u8> {
+        format!(
+            "FWLR1 {} {} {:016x} {}\n",
+            self.seq,
+            self.epoch,
+            self.digest,
+            hex(&self.log_prefix)
+        )
+        .into_bytes()
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut parts = std::str::from_utf8(bytes).ok()?.split_ascii_whitespace();
+        if parts.next()? != "FWLR1" {
+            return None;
+        }
+        let rec = Self {
+            seq: parts.next()?.parse().ok()?,
+            epoch: parts.next()?.parse().ok()?,
+            digest: u64::from_str_radix(parts.next()?, 16).ok()?,
+            log_prefix: unhex(parts.next()?)?,
+        };
+        parts.next().is_none().then_some(rec)
+    }
+
+    fn read(dir: &Path) -> DpResult<Option<Self>> {
+        match std::fs::read(dir.join(RECORD_FILE)) {
+            Ok(b) => Ok(Self::decode(&b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io_err(e)),
+        }
+    }
+
+    fn write(&self, dir: &Path) -> DpResult<()> {
+        let path = dir.join(RECORD_FILE);
+        let tmp = dir.join(format!("{RECORD_FILE}.new-{:016x}", nonce()));
+        let res = write_synced(&tmp, &self.encode())
+            .and_then(|()| std::fs::rename(&tmp, &path).map_err(io_err))
+            .and_then(|()| sync_dir(dir).map_err(io_err));
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        res
+    }
+
+    fn fits_log(&self, remote: &RemoteLog, cfg: &Shipping) -> DpResult<bool> {
+        let Some((end_seq, end_obj, end_digest)) = (self.log_prefix == remote.log_prefix)
+            .then(|| remote.tail.last())
+            .flatten()
+        else {
+            return Ok(false);
+        };
+        if self.seq == *end_seq {
+            return Ok(end_obj.epoch == self.epoch && *end_digest == self.digest);
+        }
+        if self.seq.checked_add(1) != Some(*end_seq)
+            || end_obj.kind == Kind::Takeover
+            || end_obj.epoch != self.epoch
+        {
+            return Ok(false);
+        }
+        if let Some((_, o, d)) = remote.tail.iter().find(|(s, _, _)| *s == self.seq) {
+            return Ok(o.epoch == self.epoch && *d == self.digest);
+        }
+        let Some(prev_key) = remote.keys.len().checked_sub(2).map(|i| &remote.keys[i]) else {
+            return Ok(false);
+        };
+        if seq_of(prev_key)? != self.seq {
+            return Ok(false);
+        }
+        let Some(b) = cfg.store.get(prev_key).map_err(store_err)? else {
+            return Ok(false);
+        };
+        Ok(Obj::decode(&b)?.epoch == self.epoch && obj_digest(&b) == self.digest)
+    }
+}
+
+pub(crate) struct RemoteLog {
+    log_prefix: String,
+    img_prefix: String,
+    keys: Vec<String>,
+    tail: Vec<(u64, Obj, u64)>,
+    next_seq: u64,
+    newest_epoch: u64,
+}
+
+impl RemoteLog {
+    pub(crate) fn has_data(&self) -> bool {
+        self.tail
+            .iter()
+            .any(|(_, o, _)| matches!(o.kind, Kind::Base | Kind::BaseRef))
+    }
+}
+
+pub(crate) fn read_remote_log(cfg: &Shipping, key: &SpaceKey, epoch: u64) -> DpResult<RemoteLog> {
+    let log_prefix = log_prefix(cfg, key);
+    let img_prefix = format!("{}img/", space_prefix(cfg, key));
+    let keys = cfg.store.list(&log_prefix).map_err(store_err)?;
+    let next_seq = match keys.last() {
+        Some(k) => seq_of(k)? + 1,
+        None => 0,
+    };
+    let mut tail = vec![];
+    let mut newest_epoch = 0;
+    for k in keys.iter().rev() {
+        let b = cfg
+            .store
+            .get(k)
+            .map_err(store_err)?
+            .ok_or_else(|| DataPlaneError::Unavailable(format!("{k} vanished")))?;
+        let digest = obj_digest(&b);
+        let o = Obj::decode(&b)?;
+        newest_epoch = newest_epoch.max(o.epoch);
+        let is_base = matches!(o.kind, Kind::Base | Kind::BaseRef);
+        tail.push((seq_of(k)?, o, digest));
+        if is_base {
+            break;
+        }
+    }
+    tail.reverse();
+    if newest_epoch > epoch {
+        return Err(DataPlaneError::InstanceSuperseded);
+    }
+    Ok(RemoteLog {
+        log_prefix,
+        img_prefix,
+        keys,
+        tail,
+        next_seq,
+        newest_epoch,
+    })
+}
+
+pub(crate) fn has_space_files(dir: &Path) -> DpResult<bool> {
+    for name in SPACE_FILES {
+        if dir.join(name).try_exists().map_err(io_err)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn staging_dir(space_dir: &Path) -> DpResult<PathBuf> {
+    let parent = space_dir.parent().expect("the space path has a parent");
+    let name = space_dir.file_name().expect("the space path has a name");
+    let staging = parent.join(format!(
+        "{}.restoring-{:016x}",
+        name.to_string_lossy(),
+        nonce()
+    ));
+    std::fs::create_dir(&staging).map_err(io_err)?;
+    Ok(staging)
+}
+
+fn clean_staging(space_dir: &Path) {
+    let (Some(parent), Some(name)) = (space_dir.parent(), space_dir.file_name()) else {
+        return;
+    };
+    let stem = format!("{}.restoring-", name.to_string_lossy());
+    if let Ok(rd) = std::fs::read_dir(parent) {
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().starts_with(&stem) {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+}
+
+fn set_aside_dir(root: &Path, key: &SpaceKey, space_dir: &Path) -> DpResult<PathBuf> {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let container = root.join("set-aside");
+    std::fs::create_dir_all(&container).map_err(io_err)?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let aside_root = loop {
+        let p = container.join(format!(
+            "{ts}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        match std::fs::create_dir(&p) {
+            Ok(()) => break p,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(io_err(e)),
+        }
+    };
+    let aside_tenant = aside_root.join(hex(&key.tenant));
+    let aside_space = aside_tenant.join(hex(&key.space));
+    let move_res = (|| -> DpResult<()> {
+        std::fs::create_dir(&aside_tenant).map_err(io_err)?;
+        #[cfg(test)]
+        if take_open_fault(OpenFault::SetAsideFail) {
+            return Err(io_err(std::io::Error::other(
+                "injected set-aside rename failure",
+            )));
+        }
+        std::fs::rename(space_dir, &aside_space).map_err(io_err)?;
+        sync_dir(&aside_tenant).map_err(io_err)?;
+        sync_dir(&aside_root).map_err(io_err)?;
+        sync_dir(space_dir.parent().expect("the space path has a parent")).map_err(io_err)
+    })();
+    if let Err(e) = move_res {
+        let _ = std::fs::remove_dir_all(&aside_root);
+        return Err(e);
+    }
+    #[cfg(feature = "telemetry")]
+    let logged = crate::telemetry::set_aside(&aside_root);
+    #[cfg(not(feature = "telemetry"))]
+    let logged = false;
+    if !logged {
+        eprintln!(
+            "warning: local space files set aside at {}",
+            aside_root.display()
+        );
+    }
+    Ok(aside_root)
+}
+
+fn assemble(
+    tail: &[(u64, Obj, u64)],
+    fetch_image: impl Fn(&Obj) -> DpResult<Vec<u8>>,
+) -> DpResult<(Vec<u8>, Vec<u8>, u64, u64)> {
+    let base = tail
+        .iter()
+        .find_map(|(_, o, _)| matches!(o.kind, Kind::Base | Kind::BaseRef).then_some(o))
+        .ok_or_else(|| DataPlaneError::Internal("the space's log has no base".into()))?;
+    let (mut image, mut log) = if base.kind == Kind::BaseRef {
+        (fetch_image(base)?, base.payload.clone())
+    } else {
+        (base.payload.clone(), vec![])
+    };
+    let mut generation = base.generation;
+    let mut since_base = 0u64;
+    let base_pos = tail
+        .iter()
+        .position(|(_, o, _)| matches!(o.kind, Kind::Base | Kind::BaseRef))
+        .expect("base exists");
+    for (_, o, _) in &tail[base_pos + 1..] {
+        match o.kind {
+            Kind::Delta | Kind::DeltaRef => {
+                if o.kind == Kind::DeltaRef {
+                    let d = fetch_image(o)?;
+                    apply_delta(&mut image, &d)?;
+                    since_base += d.len() as u64;
+                    log = o.payload.clone();
+                } else {
+                    apply_delta(&mut image, &o.payload)?;
+                    since_base += o.payload.len() as u64;
+                    log.clear();
+                }
+                generation = o.generation;
+            }
+            Kind::Frames => {
+                if o.generation != generation || o.start != log.len() as u64 {
+                    return Err(DataPlaneError::Internal(format!(
+                        "the space's log is not contiguous: generation {} offset {} after {} bytes of generation {}",
+                        o.generation,
+                        o.start,
+                        log.len(),
+                        generation
+                    )));
+                }
+                log.extend_from_slice(&o.payload);
+            }
+            _ => {}
+        }
+    }
+    Ok((image, log, generation, since_base))
 }
 
 fn write_synced(path: &Path, bytes: &[u8]) -> DpResult<()> {
@@ -711,22 +1021,27 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RestoreFault {
-    MarkerSync,
-    DirSyncAfterWrite,
-    MarkerUnlink,
-    FinalSync,
+pub(crate) enum OpenFault {
+    AfterStage,
+    SetAsideFail,
+    AfterSetAside,
+    AfterTakeoverBeforePublish,
 }
 
 #[cfg(test)]
 std::thread_local! {
-    static RESTORE_FAULT: std::cell::Cell<Option<RestoreFault>> =
+    static OPEN_FAULT: std::cell::Cell<Option<OpenFault>> =
         const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
-fn take_restore_fault(point: RestoreFault) -> bool {
-    RESTORE_FAULT.with(|fault| {
+pub(crate) fn inject_open_fault(fault: Option<OpenFault>) {
+    OPEN_FAULT.with(|f| f.set(fault));
+}
+
+#[cfg(test)]
+fn take_open_fault(point: OpenFault) -> bool {
+    OPEN_FAULT.with(|fault| {
         if fault.get() == Some(point) {
             fault.set(None);
             return true;
@@ -735,17 +1050,258 @@ fn take_restore_fault(point: RestoreFault) -> bool {
     })
 }
 
-#[cfg(test)]
-fn fail_restore_sync(point: RestoreFault) -> std::io::Result<()> {
-    if take_restore_fault(point) {
-        return Err(std::io::Error::other(format!(
-            "injected restore directory sync failure at {point:?}"
-        )));
+enum Plan {
+    Keep,
+    Restore { staging: PathBuf },
+    Fresh,
+}
+
+impl Plan {
+    fn cleanup(&self) {
+        if let Plan::Restore { staging } = self {
+            let _ = std::fs::remove_dir_all(staging);
+        }
     }
-    Ok(())
+}
+
+pub(crate) enum TakeoverOutcome {
+    Opened(Opened),
+    Retry,
+}
+
+pub(crate) struct PreparedShipper {
+    cfg: Shipping,
+    epoch: u64,
+    log_prefix: String,
+    img_prefix: String,
+    space_dir: PathBuf,
+    db_path: PathBuf,
+    log_path: PathBuf,
+    st: ShipState,
+    pool: Arc<Pool>,
+    needs_base: bool,
+    plan: Plan,
+}
+
+impl PreparedShipper {
+    pub(crate) fn take_over(self) -> DpResult<TakeoverOutcome> {
+        let mut st = self.st;
+        let takeover = Obj {
+            kind: Kind::Takeover,
+            epoch: self.epoch,
+            generation: st.generation,
+            start: nonce(),
+            payload: vec![],
+        };
+        let bytes = takeover.encode();
+        let digest = obj_digest(&bytes);
+        let takeover_seq = st.next_seq;
+        let key = format!("{}{takeover_seq:020}", self.log_prefix);
+        match self.cfg.store.put_if_absent(&key, &bytes) {
+            Ok(true) => {}
+            Ok(false) => match self.cfg.store.get(&key) {
+                Ok(Some(b)) if b == bytes => {}
+                Ok(Some(b)) => {
+                    self.plan.cleanup();
+                    let o = Obj::decode(&b)?;
+                    if o.epoch > self.epoch {
+                        return Err(DataPlaneError::InstanceSuperseded);
+                    }
+                    if o.kind == Kind::Takeover && o.epoch == self.epoch {
+                        return Err(DataPlaneError::SpaceBusy);
+                    }
+                    return Ok(TakeoverOutcome::Retry);
+                }
+                Ok(None) | Err(_) => {
+                    self.plan.cleanup();
+                    return Err(DataPlaneError::Unavailable(format!(
+                        "{key} taken but unreadable"
+                    )));
+                }
+            },
+            Err(e) => {
+                self.plan.cleanup();
+                return Err(store_err(e));
+            }
+        }
+        #[cfg(test)]
+        if take_open_fault(OpenFault::AfterTakeoverBeforePublish) {
+            self.plan.cleanup();
+            return Err(io_err(std::io::Error::other(
+                "injected stop after takeover before publish",
+            )));
+        }
+        let record = LocalRecord {
+            log_prefix: self.log_prefix.clone(),
+            seq: takeover_seq,
+            epoch: self.epoch,
+            digest,
+        };
+        let parent = self
+            .space_dir
+            .parent()
+            .expect("the space path has a parent");
+        match self.plan {
+            Plan::Restore { staging } => {
+                record.write(&staging)?;
+                std::fs::rename(&staging, &self.space_dir).map_err(io_err)?;
+                sync_dir(parent).map_err(io_err)?;
+            }
+            Plan::Keep | Plan::Fresh => {
+                std::fs::create_dir_all(&self.space_dir).map_err(io_err)?;
+                record.write(&self.space_dir)?;
+            }
+        }
+        st.next_seq += 1;
+        let shipper = Arc::new(SpaceShipper {
+            cfg: self.cfg,
+            epoch: self.epoch,
+            log_prefix: self.log_prefix,
+            img_prefix: self.img_prefix,
+            db_path: self.db_path,
+            log_path: self.log_path,
+            log_file: Mutex::new(None),
+            st: Mutex::new(st),
+            cv: Condvar::new(),
+            pool: self.pool,
+        });
+        Ok(TakeoverOutcome::Opened(Opened {
+            shipper,
+            needs_base: self.needs_base,
+        }))
+    }
 }
 
 impl SpaceShipper {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "prepare takes store config, space target, create flag, prefetched log, and grant check"
+    )]
+    pub(crate) fn prepare(
+        cfg: &Shipping,
+        epoch: u64,
+        key: &SpaceKey,
+        root: &Path,
+        space_dir: &Path,
+        create: bool,
+        uploader: &Uploader,
+        remote: RemoteLog,
+        grant_check: impl Fn() -> DpResult<()>,
+    ) -> DpResult<Option<PreparedShipper>> {
+        let db_path = space_dir.join("space.db");
+        let log_path = space_dir.join("space.db-log");
+        clean_staging(space_dir);
+        let has_files = has_space_files(space_dir)?;
+        let fits = if has_files {
+            LocalRecord::read(space_dir)?
+                .map(|r| r.fits_log(&remote, cfg))
+                .transpose()?
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        let mut st = ShipState {
+            next_seq: remote.next_seq,
+            ..Default::default()
+        };
+        let (plan, needs_base) = if has_files && fits {
+            remove_staged(&db_path);
+            st.generation = remote
+                .tail
+                .iter()
+                .map(|(_, o, _)| o.generation)
+                .max()
+                .map_or(0, |g| g + 1);
+            (Plan::Keep, true)
+        } else if remote.has_data() {
+            let fetch_image = |o: &Obj| -> DpResult<Vec<u8>> {
+                let k = image_key(&remote.img_prefix, o.epoch, o.generation, o.start);
+                cfg.store
+                    .get(&k)
+                    .map_err(store_err)?
+                    .ok_or_else(|| DataPlaneError::Internal(format!("the image {k} is missing")))
+            };
+            let (image, log, generation, since_base) = assemble(&remote.tail, fetch_image)?;
+            let staging = staging_dir(space_dir)?;
+            let write_res = (|| -> DpResult<()> {
+                write_synced(&staging.join("space.db"), &image)?;
+                if !log.is_empty() {
+                    write_synced(&staging.join("space.db-log"), &log)?;
+                }
+                sync_dir(&staging).map_err(io_err)
+            })();
+            if let Err(e) = write_res {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(e);
+            }
+            #[cfg(test)]
+            if take_open_fault(OpenFault::AfterStage) {
+                return Err(io_err(std::io::Error::other("injected stop after stage")));
+            }
+            if has_files {
+                if let Err(e) = grant_check() {
+                    let _ = std::fs::remove_dir_all(&staging);
+                    return Err(e);
+                }
+                if let Err(e) = set_aside_dir(root, key, space_dir) {
+                    let _ = std::fs::remove_dir_all(&staging);
+                    return Err(e);
+                }
+            } else if space_dir.exists() {
+                let _ = std::fs::remove_dir(space_dir);
+            }
+            #[cfg(test)]
+            if take_open_fault(OpenFault::AfterSetAside) {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(io_err(std::io::Error::other(
+                    "injected stop after set-aside",
+                )));
+            }
+            st.generation = generation;
+            st.read_off = log.len() as u64;
+            st.page_size = page_size(&image);
+            st.pages = page_hashes(&image, st.page_size);
+            st.delta_since_base = since_base;
+            (Plan::Restore { staging }, false)
+        } else {
+            if has_files {
+                grant_check()?;
+                set_aside_dir(root, key, space_dir)?;
+                #[cfg(test)]
+                if take_open_fault(OpenFault::AfterSetAside) {
+                    return Err(io_err(std::io::Error::other(
+                        "injected stop after set-aside",
+                    )));
+                }
+            }
+            if !create {
+                return Ok(None);
+            }
+            st.generation = remote
+                .tail
+                .iter()
+                .map(|(_, o, _)| o.generation)
+                .max()
+                .map_or(0, |g| g + 1);
+            (Plan::Fresh, true)
+        };
+        let _ = remote.newest_epoch;
+        Ok(Some(PreparedShipper {
+            cfg: cfg.clone(),
+            epoch,
+            log_prefix: remote.log_prefix,
+            img_prefix: remote.img_prefix,
+            space_dir: space_dir.to_owned(),
+            db_path,
+            log_path,
+            st,
+            pool: uploader.pool.clone(),
+            needs_base,
+            plan,
+        }))
+    }
+
+    #[cfg(all(test, feature = "telemetry"))]
     pub(crate) fn open(
         cfg: &Shipping,
         epoch: u64,
@@ -753,170 +1309,25 @@ impl SpaceShipper {
         db_path: &Path,
         uploader: &Uploader,
     ) -> DpResult<Opened> {
-        let log_prefix = log_prefix(cfg, key);
-        let img_prefix = format!("{}img/", space_prefix(cfg, key));
-        let log_path = PathBuf::from(format!("{}-log", db_path.display()));
-        let marker = PathBuf::from(format!("{}.restoring", db_path.display()));
-        let fetch_image = |o: &Obj| -> DpResult<Vec<u8>> {
-            let k = image_key(&img_prefix, o.epoch, o.generation, o.start);
-            cfg.store
-                .get(&k)
-                .map_err(store_err)?
-                .ok_or_else(|| DataPlaneError::Internal(format!("the image {k} is missing")))
-        };
+        let space_dir = db_path.parent().expect("the database path has a parent");
+        let root = space_dir.parent().unwrap_or(space_dir);
         for _ in 0..16 {
-            let keys = cfg.store.list(&log_prefix).map_err(store_err)?;
-            let next_seq = match keys.last() {
-                Some(k) => seq_of(k)? + 1,
-                None => 0,
-            };
-            let mut tail = vec![];
-            let mut base = None;
-            let mut newest_epoch = 0;
-            for k in keys.iter().rev() {
-                let b = cfg
-                    .store
-                    .get(k)
-                    .map_err(store_err)?
-                    .ok_or_else(|| DataPlaneError::Unavailable(format!("{k} vanished")))?;
-                let o = Obj::decode(&b)?;
-                newest_epoch = newest_epoch.max(o.epoch);
-                if matches!(o.kind, Kind::Base | Kind::BaseRef) {
-                    base = Some(o);
-                    break;
-                }
-                tail.push(o);
-            }
-            tail.reverse();
-            if newest_epoch > epoch {
-                return Err(DataPlaneError::InstanceSuperseded);
-            }
-            let restore =
-                !keys.is_empty() && (!db_path.exists() || marker.exists() || newest_epoch < epoch);
-            let parent = db_path.parent().expect("the database path has a parent");
-            let mut st = ShipState {
-                next_seq,
-                ..Default::default()
-            };
-            let needs_base = if restore {
-                let base = base.ok_or_else(|| {
-                    DataPlaneError::Internal("the space's log has no base".into())
-                })?;
-                let (mut image, mut log) = if base.kind == Kind::BaseRef {
-                    (fetch_image(&base)?, base.payload.clone())
-                } else {
-                    (base.payload.clone(), vec![])
-                };
-                let mut generation = base.generation;
-                let mut since_base = 0u64;
-                for o in &tail {
-                    match o.kind {
-                        Kind::Delta | Kind::DeltaRef => {
-                            if o.kind == Kind::DeltaRef {
-                                let d = fetch_image(o)?;
-                                apply_delta(&mut image, &d)?;
-                                since_base += d.len() as u64;
-                                log = o.payload.clone();
-                            } else {
-                                apply_delta(&mut image, &o.payload)?;
-                                since_base += o.payload.len() as u64;
-                                log.clear();
-                            }
-                            generation = o.generation;
-                        }
-                        Kind::Frames => {
-                            if o.generation != generation || o.start != log.len() as u64 {
-                                return Err(DataPlaneError::Internal(format!(
-                                    "the space's log is not contiguous: generation {} offset {} after {} bytes of generation {}",
-                                    o.generation,
-                                    o.start,
-                                    log.len(),
-                                    generation
-                                )));
-                            }
-                            log.extend_from_slice(&o.payload);
-                        }
-                        _ => {}
-                    }
-                }
-                std::fs::File::create(&marker)
-                    .and_then(|f| f.sync_all())
-                    .map_err(io_err)?;
-                #[cfg(test)]
-                fail_restore_sync(RestoreFault::MarkerSync).map_err(io_err)?;
-                sync_dir(parent).map_err(io_err)?;
-                for ext in ["", "-log", "-wal", "-shm"] {
-                    match std::fs::remove_file(format!("{}{ext}", db_path.display())) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(io_err(e)),
-                    }
-                }
-                remove_staged(db_path);
-                write_synced(db_path, &image)?;
-                if !log.is_empty() {
-                    write_synced(&log_path, &log)?;
-                }
-                #[cfg(test)]
-                fail_restore_sync(RestoreFault::DirSyncAfterWrite).map_err(io_err)?;
-                sync_dir(parent).map_err(io_err)?;
-                #[cfg(test)]
-                if take_restore_fault(RestoreFault::MarkerUnlink) {
-                    std::fs::remove_file(&marker).unwrap();
-                    std::fs::create_dir(&marker).unwrap();
-                }
-                std::fs::remove_file(&marker).map_err(io_err)?;
-                st.generation = generation;
-                st.read_off = log.len() as u64;
-                st.page_size = page_size(&image);
-                st.pages = page_hashes(&image, st.page_size);
-                st.delta_since_base = since_base;
-                false
-            } else {
-                remove_staged(db_path);
-                st.generation = tail
-                    .iter()
-                    .map(|o| o.generation)
-                    .chain(base.map(|b| b.generation))
-                    .max()
-                    .map_or(0, |g| g + 1);
-                true
-            };
-            if !keys.is_empty() {
-                #[cfg(test)]
-                fail_restore_sync(RestoreFault::FinalSync).map_err(io_err)?;
-                sync_dir(parent).map_err(io_err)?;
-            }
-            let takeover = Obj {
-                kind: Kind::Takeover,
+            let remote = read_remote_log(cfg, key, epoch)?;
+            let prepared = Self::prepare(
+                cfg,
                 epoch,
-                generation: st.generation,
-                start: 0,
-                payload: vec![],
-            };
-            let k = format!("{log_prefix}{next_seq:020}");
-            if cfg
-                .store
-                .put_if_absent(&k, &takeover.encode())
-                .map_err(store_err)?
-            {
-                st.next_seq += 1;
-                let shipper = Arc::new(Self {
-                    cfg: cfg.clone(),
-                    epoch,
-                    log_prefix,
-                    img_prefix,
-                    db_path: db_path.to_owned(),
-                    log_path,
-                    log_file: Mutex::new(None),
-                    st: Mutex::new(st),
-                    cv: Condvar::new(),
-                    pool: uploader.pool.clone(),
-                });
-                return Ok(Opened {
-                    shipper,
-                    needs_base,
-                });
+                key,
+                root,
+                space_dir,
+                true,
+                uploader,
+                remote,
+                || Ok(()),
+            )?
+            .expect("create=true prepares a shipper");
+            match prepared.take_over()? {
+                TakeoverOutcome::Opened(opened) => return Ok(opened),
+                TakeoverOutcome::Retry => continue,
             }
         }
         Err(DataPlaneError::SpaceBusy)
@@ -1275,6 +1686,25 @@ impl SpaceShipper {
                 },
                 Err(e) => Err(Some(e)),
             };
+            let active = {
+                let st = self.lock();
+                !st.abandoned && !st.released
+            };
+            if stored.is_ok()
+                && active
+                && let Some(dir) = self.db_path.parent()
+                && let Some(digest) = body_digest(&body)
+            {
+                let record = LocalRecord {
+                    log_prefix: self.log_prefix.clone(),
+                    seq,
+                    epoch: self.epoch,
+                    digest,
+                };
+                if let Err(e) = record.write(dir) {
+                    self.lock().last_error = Some(format!("local record: {e:?}"));
+                }
+            }
             let mut st = self.lock();
             st.inflight.clear();
             match stored {
@@ -1584,190 +2014,5 @@ mod telemetry_tests {
         assert_eq!(events[3].fields["reason"], Value::Str("newer_owner".into()));
 
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-}
-
-#[cfg(test)]
-mod restore_tests {
-    use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    fn scratch(tag: &str) -> PathBuf {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "fw-ship-{tag}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn uploader() -> Uploader {
-        Uploader {
-            pool: Arc::new(Pool {
-                q: Mutex::default(),
-                cv: Condvar::new(),
-            }),
-        }
-    }
-
-    fn image() -> Vec<u8> {
-        vec![0xab; 8192]
-    }
-
-    const KEY: (&str, &str) = ("tenant-private", "space-private");
-
-    fn seed(store: &Arc<dyn LogStore>, frames: &[u8]) -> (Shipping, String) {
-        let cfg = Shipping::new(store.clone(), "fleet", Ownership::All(2));
-        let lp = log_prefix(&cfg, &SpaceKey::new(KEY.0, KEY.1));
-        store
-            .put_if_absent(
-                &format!("{lp}{:020}", 0),
-                &Obj {
-                    kind: Kind::Base,
-                    epoch: 1,
-                    generation: 0,
-                    start: 0,
-                    payload: image(),
-                }
-                .encode(),
-            )
-            .unwrap();
-        if !frames.is_empty() {
-            store
-                .put_if_absent(
-                    &format!("{lp}{:020}", 1),
-                    &Obj {
-                        kind: Kind::Frames,
-                        epoch: 1,
-                        generation: 0,
-                        start: 0,
-                        payload: frames.to_vec(),
-                    }
-                    .encode(),
-                )
-                .unwrap();
-        }
-        (cfg, lp)
-    }
-
-    #[test]
-    fn failed_unlink_of_old_sidecars_fails_open() {
-        for ext in ["-log", "-wal", "-shm"] {
-            let dir = scratch(&format!("sidecar{ext}"));
-            let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(dir.join("store")));
-            let (cfg, lp) = seed(&store, b"");
-            let db = dir.join("space.db");
-            std::fs::create_dir(dir.join(format!("space.db{ext}"))).unwrap();
-            let err =
-                match SpaceShipper::open(&cfg, 2, &SpaceKey::new(KEY.0, KEY.1), &db, &uploader()) {
-                    Ok(_) => panic!("{ext}: open succeeded over a blocked sidecar"),
-                    Err(e) => e,
-                };
-            assert!(
-                matches!(err, DataPlaneError::Unavailable(_)),
-                "{ext}: {err:?}"
-            );
-            assert_eq!(store.list(&lp).unwrap().len(), 1, "{ext}");
-        }
-    }
-
-    #[test]
-    fn failed_dir_sync_aborts_before_removal() {
-        let dir = scratch("dirsync");
-        let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(dir.join("store")));
-        let (cfg, _lp) = seed(&store, b"frames-bytes");
-        let key = SpaceKey::new(KEY.0, KEY.1);
-        let db = dir.join("space.db");
-        let log = dir.join("space.db-log");
-        std::fs::write(&db, b"old database").unwrap();
-        std::fs::write(&log, b"old log").unwrap();
-        RESTORE_FAULT.with(|f| f.set(Some(RestoreFault::MarkerSync)));
-        let err = match SpaceShipper::open(&cfg, 2, &key, &db, &uploader()) {
-            Ok(_) => panic!("open succeeded with an unsyncable directory"),
-            Err(e) => e,
-        };
-        assert!(matches!(err, DataPlaneError::Unavailable(_)), "{err:?}");
-        assert_eq!(std::fs::read(&db).unwrap(), b"old database");
-        assert_eq!(std::fs::read(&log).unwrap(), b"old log");
-        assert!(dir.join("space.db.restoring").exists());
-        let opened = SpaceShipper::open(&cfg, 2, &key, &db, &uploader()).unwrap();
-        assert!(!opened.needs_base);
-        assert_eq!(std::fs::read(&db).unwrap(), image());
-        assert_eq!(std::fs::read(&log).unwrap(), b"frames-bytes");
-        assert!(!dir.join("space.db.restoring").exists());
-    }
-
-    #[test]
-    fn failed_restore_tail_fails_open_and_redoes() {
-        for fault in [
-            RestoreFault::DirSyncAfterWrite,
-            RestoreFault::MarkerUnlink,
-            RestoreFault::FinalSync,
-        ] {
-            let dir = scratch(&format!("tail-{fault:?}"));
-            let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(dir.join("store")));
-            let (cfg, lp) = seed(&store, b"frames-bytes");
-            let key = SpaceKey::new(KEY.0, KEY.1);
-            let db = dir.join("space.db");
-            let marker = dir.join("space.db.restoring");
-            RESTORE_FAULT.with(|f| f.set(Some(fault)));
-            let err = match SpaceShipper::open(&cfg, 2, &key, &db, &uploader()) {
-                Ok(_) => panic!("open succeeded with a sabotaged restore tail"),
-                Err(e) => e,
-            };
-            assert!(
-                matches!(err, DataPlaneError::Unavailable(_)),
-                "{fault:?}: {err:?}"
-            );
-            assert_eq!(store.list(&lp).unwrap().len(), 2, "{fault:?}");
-            match fault {
-                RestoreFault::FinalSync => assert!(!marker.exists(), "{fault:?}"),
-                _ => assert!(marker.exists(), "{fault:?}"),
-            }
-            if marker.is_dir() {
-                std::fs::remove_dir(&marker).unwrap();
-            }
-            let opened = SpaceShipper::open(&cfg, 2, &key, &db, &uploader()).unwrap();
-            assert!(!opened.needs_base, "{fault:?}");
-            assert_eq!(std::fs::read(&db).unwrap(), image(), "{fault:?}");
-            assert_eq!(
-                std::fs::read(dir.join("space.db-log")).unwrap(),
-                b"frames-bytes",
-                "{fault:?}"
-            );
-            assert!(!marker.exists(), "{fault:?}");
-        }
-    }
-
-    #[test]
-    fn same_epoch_retry_requires_durable_restore() {
-        let dir = scratch("same-epoch-sync");
-        let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(dir.join("store")));
-        let (cfg, lp) = seed(&store, b"frames-bytes");
-        let key = SpaceKey::new(KEY.0, KEY.1);
-        let db = dir.join("space.db");
-        let marker = dir.join("space.db.restoring");
-
-        for attempt in ["restore", "retry"] {
-            RESTORE_FAULT.with(|f| f.set(Some(RestoreFault::FinalSync)));
-            let err = match SpaceShipper::open(&cfg, 1, &key, &db, &uploader()) {
-                Ok(_) => panic!("{attempt} published without a directory sync"),
-                Err(e) => e,
-            };
-            assert!(matches!(err, DataPlaneError::Unavailable(_)), "{err:?}");
-            assert_eq!(store.list(&lp).unwrap().len(), 2);
-            assert!(!marker.exists());
-        }
-
-        SpaceShipper::open(&cfg, 1, &key, &db, &uploader()).unwrap();
-        assert_eq!(store.list(&lp).unwrap().len(), 3);
-        assert_eq!(std::fs::read(&db).unwrap(), image());
-        assert_eq!(
-            std::fs::read(dir.join("space.db-log")).unwrap(),
-            b"frames-bytes"
-        );
     }
 }

@@ -425,6 +425,12 @@ A writing program that names no level asks for `durable` on every backend
 then it waits until every commit it could have read is durable (D73). A
 replay that asks for `durable` waits for the log as it stood when the replay
 ran, which includes the original commit.
+
+Ruling of the design owner, 25 December 2026: stored work wins at every epoch,
+and local files that were never stored are set aside rather than deleted.
+Tracked work survives a crash and a reopen only while the host remains the last
+owner of the log; after another host takes over at the same or a higher epoch,
+unstored local work is not part of the space's history.
 [API-008](../contracts/API-008-data-plane-dsl.md#durability) defines
 `committed_at_least` and separates a commit's durability from each item's
 success.
@@ -554,9 +560,15 @@ decides which node writes a space and fences old writers (D15, D28):
   deltas outgrow the database) under `img/` before publishing its
   `BaseRef`/`DeltaRef` log object. Without a shipper, the same `Truncate`
   checkpoint instead fires at 32 MiB of local log
-  (`LOCAL_TRUNCATE_BYTES`). Opening at a higher epoch replaces local
-  files from the latest base plus deltas and contiguous frames; reopening at
-  the same epoch keeps local files and ships a fresh base.
+  (`LOCAL_TRUNCATE_BYTES`). On open, a small `space.record` beside the local
+  files names the log prefix, sequence number, epoch, and digest of the last
+  object confirmed in the store (written only after confirmation, never before
+  a takeover or upload). At every epoch, local files are kept—along with any
+  unstored tail—only when that record fits the end of the log. Otherwise, or
+  when the record is missing, the space folder is atomically renamed aside to
+  a fresh directory under `set-aside/` with a warning (the set-aside directory
+  opens on its own) and restored from the log through a staging folder; if the
+  rename fails, the open fails with nothing changed.
 - **Backpressure.** When unshipped bytes exceed `max_unshipped_bytes`
   (default 64 MiB, `crates/fireweed-turso/src/ship.rs`), new writes fail with
   `retry_later { after_ms }` until the uploader catches up.

@@ -679,8 +679,10 @@ DUR-4 (SIGKILL) is not covered yet.
   fail with `NotOwner`, and the engine's other spaces keep serving. `Ownership::All(epoch)` keeps the
   single-engine mode with no control plane: every space at one epoch, taken over at its first
   request.
-- **A reopen at the same epoch keeps the local files** and ships a fresh base, because the local log
-  may hold commits the S3 log never got.
+- **An open keeps local files only when their confirmed record fits the end of the log** (same or
+  higher epoch), preserving any unstored tail while this host is still the last owner. Otherwise, or
+  without a record, the space folder is atomically renamed under a fresh `set-aside/` path with a
+  warning and restored from object storage via a staging folder (ADR-027 §10).
 - **`Durable` waits outside the space lock**, so transitions keep committing while a claim waits.
 - **MinIO honours `If-None-Match: *`** (tested). Real S3 is not tested.
 
