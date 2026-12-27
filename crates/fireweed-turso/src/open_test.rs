@@ -635,6 +635,42 @@ fn partial_local_loss_with_matching_record_restores_from_store() {
 }
 
 #[test]
+fn crash_after_truncate_before_reference_retains_local_commits() {
+    let k = SpaceKey::new(KEY.0, KEY.1);
+    let root = Scratch::new("truncate-crash");
+    let store = TestStore::new(root.0.join("store"));
+    let h1d = root.0.join("h1");
+    let h1 = eng(&h1d, store.clone(), "fleet");
+    assert!(!h1.acquire(&k, 1).unwrap());
+    exec(&h1, "seed", "durable", true);
+    store.hold.store(true, Ordering::SeqCst);
+    exec(&h1, "tail", "tracked", false);
+    let sp = crate::lock(&h1.shared.spaces).get(&k).unwrap().clone();
+    let sh = crate::lock(&sp)
+        .shipper
+        .clone()
+        .expect("the shipper is open");
+    crate::shipped_truncate_checkpoint(
+        || sh.before_checkpoint(),
+        || crate::lock(&sp).db().checkpoint(),
+        || sh.after_checkpoint(),
+    )
+    .unwrap();
+    h1.crash();
+    store.hold.store(false, Ordering::SeqCst);
+    let h1b = eng(&h1d, store.clone(), "fleet");
+    check_host(
+        &h1b,
+        &k,
+        1,
+        &[("seed", "durable"), ("tail", "tracked")],
+        &[],
+    );
+    h1b.release(&k).unwrap();
+    assert!(aside_roots(&h1d).is_empty());
+}
+
+#[test]
 fn grant_race_during_publish_set_aside_and_reopen() {
     let _hooks = HookGuard::lock();
     let k = SpaceKey::new(KEY.0, KEY.1);

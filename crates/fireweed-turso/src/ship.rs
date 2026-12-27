@@ -916,13 +916,19 @@ pub(crate) fn has_valid_db_file(db_path: &Path) -> DpResult<bool> {
     Ok(&head == b"SQLite format 3\0")
 }
 
-fn has_valid_local_db(db_path: &Path, log_path: &Path, expected_log_len: u64) -> DpResult<bool> {
+fn has_valid_local_db(
+    db_path: &Path,
+    log_path: &Path,
+    expected_log_len: u64,
+    record_matches_tail: bool,
+) -> DpResult<bool> {
     if !has_valid_db_file(db_path)? {
         return Ok(false);
     }
     if expected_log_len > 0 {
         match std::fs::metadata(log_path) {
-            Ok(m) if m.is_file() && m.len() >= expected_log_len => {}
+            // ADR-027
+            Ok(m) if m.is_file() && (m.len() >= expected_log_len || record_matches_tail) => {}
             Ok(_) => return Ok(false),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(io_err(e)),
@@ -1358,15 +1364,13 @@ impl SpaceShipper {
         let log_path = space_dir.join("space.db-log");
         clean_staging(space_dir);
         let has_files = has_space_files(space_dir)?;
-        let fits =
-            if has_files && has_valid_local_db(&db_path, &log_path, remote.expected_log_len())? {
-                LocalRecord::read(space_dir)?
-                    .map(|r| r.fits_log(&remote, cfg))
-                    .transpose()?
-                    .unwrap_or(false)
-            } else {
-                false
-            };
+        let record_fits = has_files
+            && LocalRecord::read(space_dir)?
+                .map(|r| r.fits_log(&remote, cfg))
+                .transpose()?
+                .unwrap_or(false);
+        let fits = record_fits
+            && has_valid_local_db(&db_path, &log_path, remote.expected_log_len(), record_fits)?;
         let mut st = ShipState {
             next_seq: remote.next_seq,
             ..Default::default()
