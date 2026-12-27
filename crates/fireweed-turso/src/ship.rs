@@ -1126,6 +1126,8 @@ static BEFORE_SET_ASIDE_LOCK: Mutex<Option<PathHook>> = Mutex::new(None);
 static BEFORE_RECORD_LOCK: Mutex<Option<PathHook>> = Mutex::new(None);
 #[cfg(test)]
 static RECORD_WRITE_HOOK: Mutex<Option<PathResultHook>> = Mutex::new(None);
+#[cfg(test)]
+static RECORD_ATTEMPT_DONE: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
 
 #[cfg(test)]
 fn run_path_hook(slot: &Mutex<Option<PathHook>>, path: &Path) {
@@ -1156,6 +1158,37 @@ pub(crate) fn set_before_record_lock(hook: Option<PathHook>) {
 #[cfg(test)]
 pub(crate) fn set_record_write_hook(hook: Option<PathResultHook>) {
     *RECORD_WRITE_HOOK.lock().unwrap_or_else(|p| p.into_inner()) = hook;
+}
+
+#[cfg(test)]
+pub(crate) fn set_record_attempt_done_hook(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+    *RECORD_ATTEMPT_DONE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = hook;
+}
+
+#[cfg(test)]
+struct RecordAttemptGuard(Option<Arc<dyn Fn() + Send + Sync>>);
+
+#[cfg(test)]
+impl RecordAttemptGuard {
+    fn new() -> Self {
+        Self(
+            RECORD_ATTEMPT_DONE
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+        )
+    }
+}
+
+#[cfg(test)]
+impl Drop for RecordAttemptGuard {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.as_ref() {
+            f();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1754,6 +1787,8 @@ impl SpaceShipper {
         }
         #[cfg(not(test))]
         let _ = run_hook;
+        #[cfg(test)]
+        let _attempt_done = RecordAttemptGuard::new();
         let _record = self.record_lock.lock().unwrap_or_else(|p| p.into_inner());
         let active = {
             let st = self.lock();

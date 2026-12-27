@@ -8,7 +8,8 @@ use serde_json::json;
 
 use crate::ship::{
     Body, DirLogStore, LogStore, OpenFault, Ownership, Shipping, inject_open_fault,
-    set_before_record_lock, set_before_set_aside_lock, set_record_write_hook,
+    set_before_record_lock, set_before_set_aside_lock, set_record_attempt_done_hook,
+    set_record_write_hook,
 };
 use crate::{
     Config, SpaceKey, TursoExecutor, set_after_prefetch_hook, set_before_space_publish_hook,
@@ -222,6 +223,7 @@ impl Drop for HookGuard {
     fn drop(&mut self) {
         set_before_set_aside_lock(None);
         set_before_record_lock(None);
+        set_record_attempt_done_hook(None);
         set_record_write_hook(None);
         set_after_prefetch_hook(None);
         set_before_space_publish_hook(None);
@@ -795,14 +797,53 @@ fn ready_retains_shipper_on_flush_failure() {
     let store = TestStore::new(root.0.join("store"));
     let h1 = eng(&root.0.join("h1"), store.clone(), "fleet");
     let h2 = eng(&root.0.join("h2"), store.clone(), "fleet");
+    let (hit_tx, hit_rx) = mpsc::channel::<()>();
+    let (tok_tx, tok_rx) = mpsc::channel::<()>();
+    let tok_rx = Arc::new(Mutex::new(tok_rx));
+    let armed = Arc::new(AtomicBool::new(false));
+    let bypass = Arc::new(AtomicBool::new(false));
+    let announced = Arc::new(AtomicBool::new(false));
+    let armed_c = armed.clone();
+    let bypass_c = bypass.clone();
+    let announced_c = announced.clone();
+    *store.put_hook.lock().unwrap() = Some(Arc::new(move |key: &str| {
+        if key.starts_with("fleet/74/73/log/")
+            && armed_c.load(Ordering::SeqCst)
+            && !bypass_c.load(Ordering::SeqCst)
+        {
+            if !announced_c.swap(true, Ordering::SeqCst) {
+                hit_tx.send(()).unwrap();
+            }
+            let _ = tok_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            return None;
+        }
+        None
+    }));
     assert!(!h1.acquire(&k, 1).unwrap());
     exec(&h1, "d1", "durable", true);
+    armed.store(true, Ordering::SeqCst);
     store.hold.store(true, Ordering::SeqCst);
     exec(&h1, "t1", "tracked", false);
+    hit_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the held shipper never attempted its put");
     let sp = crate::lock(&h1.shared.spaces).get(&k).unwrap().clone();
     crate::lock(&sp).close_db();
+    bypass.store(true, Ordering::SeqCst);
     store.hold.store(false, Ordering::SeqCst);
     assert!(h2.acquire(&k, 2).unwrap());
+    bypass.store(false, Ordering::SeqCst);
+    tok_tx.send(()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !h1.is_fenced(&k) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the retained shipper was not fenced by the takeover"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    armed.store(false, Ordering::SeqCst);
+    *store.put_hook.lock().unwrap() = None;
     exec(&h2, "d2", "durable", false);
     let logs_before = store.inner.list("fleet/74/73/log/").unwrap();
     let mut s = h1.session();
@@ -886,9 +927,14 @@ fn retiring_uploader_record_race_and_record_write_failure() {
     assert!(h2.acquire(&k, 2).unwrap());
     let ep_before = read_record_epoch(&h1d.join("74").join("73"));
     assert_eq!(ep_before, 2);
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    set_record_attempt_done_hook(Some(Arc::new(move || {
+        let _ = done_tx.send(());
+    })));
     go_tx.send(()).unwrap();
-    std::thread::sleep(Duration::from_millis(50));
+    done_rx.recv().unwrap();
     set_before_record_lock(None);
+    set_record_attempt_done_hook(None);
     assert_eq!(read_record_epoch(&h1d.join("74").join("73")), 2);
     h2.release(&k).unwrap();
     let h2b = eng(&h1d, store.clone(), "fleet");
