@@ -1092,6 +1092,9 @@ fn assemble(
                 }
                 log.extend_from_slice(&o.payload);
             }
+            Kind::Takeover => {
+                generation = generation.max(o.generation);
+            }
             _ => {}
         }
     }
@@ -1383,7 +1386,16 @@ impl SpaceShipper {
                 .map(|(_, o, _)| o.generation)
                 .max()
                 .map_or(0, |g| g + 1);
-            (Plan::Keep, true)
+            let log_len = match std::fs::metadata(&log_path) {
+                Ok(m) => m.len(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(e) => return Err(io_err(e)),
+            };
+            let covered = log_len == remote.expected_log_len();
+            if covered {
+                st.read_off = log_len;
+            }
+            (Plan::Keep, !covered)
         } else if remote.has_data() {
             let fetch_image = |o: &Obj| -> DpResult<Vec<u8>> {
                 let k = image_key(&remote.img_prefix, o.epoch, o.generation, o.start);
