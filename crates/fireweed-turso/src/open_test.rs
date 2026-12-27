@@ -6,8 +6,13 @@ use std::time::Duration;
 use fireweed_dsl::{Durability, Error, Program, Schema, from_yaml};
 use serde_json::json;
 
-use crate::ship::{Body, DirLogStore, LogStore, OpenFault, Ownership, Shipping, inject_open_fault};
-use crate::{Config, SpaceKey, TursoExecutor};
+use crate::ship::{
+    Body, DirLogStore, LogStore, OpenFault, Ownership, Shipping, inject_open_fault,
+    set_before_record_lock, set_before_set_aside_lock, set_record_write_hook,
+};
+use crate::{
+    Config, SpaceKey, TursoExecutor, set_after_prefetch_hook, set_before_space_publish_hook,
+};
 
 const T0: &str = "2030-01-01T00:00:00Z";
 const KEY: (&str, &str) = ("t", "s");
@@ -172,11 +177,63 @@ fn assert_aside(host: &Path, want: &[(&str, &str)]) {
     }));
 }
 
-fn check_host(e: &TursoExecutor, k: &SpaceKey, epoch: u64, want: &[(&str, &str)]) {
+fn has_row(e: &TursoExecutor, id: &str) -> bool {
+    let mut s = e.session();
+    s.set_now(Some(T0)).unwrap();
+    let p: Program = serde_json::from_value(json!({
+        "statements": [{"select": {"from": "work", "where": {"eq": ["key", id]}, "fields": ["key"], "limit": 5}}]
+    }))
+    .unwrap();
+    let r = s.blocking_execute(KEY.0, KEY.1, &p).unwrap();
+    r.results[0].as_array().is_some_and(|rows| !rows.is_empty())
+}
+
+fn check_host(
+    e: &TursoExecutor,
+    k: &SpaceKey,
+    epoch: u64,
+    want: &[(&str, &str)],
+    absent: &[(&str, &str)],
+) {
     assert!(e.acquire(k, epoch).unwrap());
     for (id, d) in want {
         assert!(exec(e, id, d, false), "missing {id}");
+        assert!(has_row(e, id), "missing row {id}");
     }
+    for (id, _) in absent {
+        assert!(!has_row(e, id), "unexpected stale row {id}");
+    }
+}
+
+struct HookGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl HookGuard {
+    fn lock() -> Self {
+        static M: Mutex<()> = Mutex::new(());
+        Self {
+            _lock: M.lock().unwrap_or_else(|p| p.into_inner()),
+        }
+    }
+}
+
+impl Drop for HookGuard {
+    fn drop(&mut self) {
+        set_before_set_aside_lock(None);
+        set_before_record_lock(None);
+        set_record_write_hook(None);
+        set_after_prefetch_hook(None);
+        set_before_space_publish_hook(None);
+        inject_open_fault(None);
+    }
+}
+
+fn read_record_epoch(dir: &Path) -> u64 {
+    let text = std::fs::read_to_string(dir.join("space.record")).unwrap();
+    let parts: Vec<_> = text.split_ascii_whitespace().collect();
+    assert_eq!(parts[0], "FWLR1");
+    parts[2].parse().unwrap()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -303,10 +360,11 @@ fn two_host_takeover_set_aside_and_restore_table() {
                         }
                     }
                 }
-                check_host(&h1, &k, epoch, &stored);
+                let absent: &[(&str, &str)] = if keep { &[] } else { &local_only };
+                check_host(&h1, &k, epoch, &stored, absent);
                 h1.release(&k).unwrap();
                 let h3 = eng(&h3d, store.clone(), "fleet");
-                check_host(&h3, &k, epoch + 1, &stored);
+                check_host(&h3, &k, epoch + 1, &stored, absent);
                 h3.release(&k).unwrap();
                 if !keep && !local_only.is_empty() {
                     assert_aside(&h1d, &local_only);
@@ -331,13 +389,13 @@ fn two_host_takeover_set_aside_and_restore_table() {
         exec(&e, id, "tracked", true);
         e.close().unwrap();
         let h1 = eng(&h1d, sa.clone(), "fleet");
-        check_host(&h1, &k, 1, &[("stored", "durable")]);
+        check_host(&h1, &k, 1, &[("stored", "durable")], &[(id, "tracked")]);
         h1.release(&k).unwrap();
         let _ = std::fs::remove_dir_all(h1d.join("74").join("73"));
     }
     assert_eq!(aside_roots(&h1d).len(), 2);
     let h1 = eng(&h1d, sa, "fleet");
-    check_host(&h1, &k, 1, &[("stored", "durable")]);
+    check_host(&h1, &k, 1, &[("stored", "durable")], &[]);
     h1.release(&k).unwrap();
     let other_prefix = eng(&h1d, sb, "other");
     assert!(!other_prefix.acquire(&k, 1).unwrap());
@@ -398,7 +456,7 @@ fn concurrent_open_two_hosts_one_wins_one_refused() {
         } else {
             vec![(winner, "durable")]
         };
-        check_host(&h3, &k, e1.max(e2) + 1, &want);
+        check_host(&h3, &k, e1.max(e2) + 1, &want, &[]);
         h3.release(&k).unwrap();
     }
 }
@@ -416,7 +474,13 @@ fn reopen_after_connection_error_uses_single_open_path() {
     exec(&h1, "after", "durable", false);
     h1.release(&k).unwrap();
     let h3 = eng(&root.0.join("h3"), store, "fleet");
-    check_host(&h3, &k, 2, &[("before", "durable"), ("after", "durable")]);
+    check_host(
+        &h3,
+        &k,
+        2,
+        &[("before", "durable"), ("after", "durable")],
+        &[],
+    );
     h3.release(&k).unwrap();
 }
 
@@ -477,7 +541,7 @@ fn set_aside_telemetry_warning() {
     let events = Entries::default();
     let _sub = tracing::subscriber::set_default(events.subscriber(|| true));
     let h1 = eng(&h1d, store, "fleet");
-    check_host(&h1, &k, 1, &[("stored", "durable")]);
+    check_host(&h1, &k, 1, &[("stored", "durable")], &[("own", "tracked")]);
     let warn = events
         .take()
         .into_iter()
@@ -489,4 +553,396 @@ fn set_aside_telemetry_warning() {
     let aside = TursoExecutor::open(Config::new(path)).unwrap();
     assert!(exec(&aside, "own", "tracked", false));
     aside.close().unwrap();
+}
+
+#[test]
+fn post_rename_set_aside_sync_failure_preserves_files() {
+    let _hooks = HookGuard::lock();
+    let root = Scratch::new("sync-fail");
+    let store = TestStore::new(root.0.join("store"));
+    let k = SpaceKey::new(KEY.0, KEY.1);
+    let (h1d, h2d, h3d) = (root.0.join("h1"), root.0.join("h2"), root.0.join("h3"));
+    let local = TursoExecutor::open(Config::new(&h1d)).unwrap();
+    exec(&local, "local-only", "tracked", true);
+    local.close().unwrap();
+    let h2 = eng(&h2d, store.clone(), "fleet");
+    assert!(!h2.acquire(&k, 1).unwrap());
+    exec(&h2, "stored", "durable", true);
+    h2.release(&k).unwrap();
+    let h1 = eng(&h1d, store.clone(), "fleet");
+    inject_open_fault(Some(OpenFault::SetAsideSyncFail));
+    let err = h1.acquire(&k, 2).unwrap_err();
+    inject_open_fault(None);
+    let msg = err.to_string();
+    assert!(matches!(err, Error::Unavailable(_)), "got {err:?}");
+    let roots = aside_roots(&h1d);
+    assert_eq!(roots.len(), 1);
+    assert!(
+        msg.contains(&roots[0].display().to_string()),
+        "error {msg:?} missing aside path {}",
+        roots[0].display()
+    );
+    assert_aside(&h1d, &[("local-only", "tracked")]);
+    check_host(
+        &h1,
+        &k,
+        2,
+        &[("stored", "durable")],
+        &[("local-only", "tracked")],
+    );
+    h1.release(&k).unwrap();
+    let h3 = eng(&h3d, store, "fleet");
+    check_host(
+        &h3,
+        &k,
+        3,
+        &[("stored", "durable")],
+        &[("local-only", "tracked")],
+    );
+    h3.release(&k).unwrap();
+    assert_aside(&h1d, &[("local-only", "tracked")]);
+}
+
+#[test]
+fn partial_local_loss_with_matching_record_restores_from_store() {
+    let k = SpaceKey::new(KEY.0, KEY.1);
+    for missing in ["space.db", "space.db-log"] {
+        let root = Scratch::new("partial-loss");
+        let store = TestStore::new(root.0.join("store"));
+        let (h1d, h3d) = (root.0.join("h1"), root.0.join("h3"));
+        let h1 = eng(&h1d, store.clone(), "fleet");
+        assert!(!h1.acquire(&k, 1).unwrap());
+        exec(&h1, "d1", "durable", true);
+        exec(&h1, "d2", "durable", false);
+        h1.release(&k).unwrap();
+        let space_dir = h1d.join("74").join("73");
+        assert!(space_dir.join("space.record").exists());
+        assert!(
+            space_dir.join(missing).exists(),
+            "expected {missing} to exist"
+        );
+        std::fs::remove_file(space_dir.join(missing)).unwrap();
+        let h1 = eng(&h1d, store.clone(), "fleet");
+        check_host(&h1, &k, 1, &[("d1", "durable"), ("d2", "durable")], &[]);
+        h1.release(&k).unwrap();
+        let h3 = eng(&h3d, store, "fleet");
+        check_host(&h3, &k, 2, &[("d1", "durable"), ("d2", "durable")], &[]);
+        h3.release(&k).unwrap();
+        assert_eq!(aside_roots(&h1d).len(), 1);
+    }
+}
+
+#[test]
+fn grant_race_during_publish_set_aside_and_reopen() {
+    let _hooks = HookGuard::lock();
+    let k = SpaceKey::new(KEY.0, KEY.1);
+
+    let root = Scratch::new("grant-publish");
+    let store = TestStore::new(root.0.join("store"));
+    let h1d = root.0.join("h1");
+    let seed = eng(&root.0.join("seed"), store.clone(), "fleet");
+    assert!(!seed.acquire(&k, 1).unwrap());
+    exec(&seed, "d1", "durable", true);
+    seed.release(&k).unwrap();
+    let h1 = eng(&h1d, store.clone(), "fleet");
+    let target = h1d.join("74").join("73");
+    let (in_tx, in_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    let go_rx = Arc::new(Mutex::new(go_rx));
+    let fired = Arc::new(AtomicBool::new(false));
+    set_before_space_publish_hook(Some(Arc::new(move |dir| {
+        if dir == target && !fired.swap(true, Ordering::SeqCst) {
+            in_tx.send(()).unwrap();
+            go_rx.lock().unwrap().recv().unwrap();
+        }
+    })));
+    let res = std::thread::scope(|sc| {
+        let th = sc.spawn(|| h1.acquire(&k, 2));
+        in_rx.recv().unwrap();
+        h1.release(&k).unwrap();
+        go_tx.send(()).unwrap();
+        th.join().unwrap()
+    });
+    set_before_space_publish_hook(None);
+    assert_eq!(res, Err(Error::NotOwner));
+    assert!(h1.open_spaces().is_empty());
+    let h1b = eng(&h1d, store.clone(), "fleet");
+    check_host(&h1b, &k, 3, &[("d1", "durable")], &[]);
+    h1b.release(&k).unwrap();
+
+    let root = Scratch::new("grant-aside");
+    let store = TestStore::new(root.0.join("store"));
+    let h1d = root.0.join("h1");
+    let local = TursoExecutor::open(Config::new(&h1d)).unwrap();
+    exec(&local, "local-row", "tracked", true);
+    local.close().unwrap();
+    let h2 = eng(&root.0.join("h2"), store.clone(), "fleet");
+    assert!(!h2.acquire(&k, 1).unwrap());
+    exec(&h2, "d1", "durable", true);
+    h2.release(&k).unwrap();
+    let h1 = eng(&h1d, store.clone(), "fleet");
+    let target = h1d.join("74").join("73");
+    let (in_tx, in_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    let go_rx = Arc::new(Mutex::new(go_rx));
+    let fired = Arc::new(AtomicBool::new(false));
+    set_before_set_aside_lock(Some(Arc::new(move |dir| {
+        if dir == target && !fired.swap(true, Ordering::SeqCst) {
+            in_tx.send(()).unwrap();
+            go_rx.lock().unwrap().recv().unwrap();
+        }
+    })));
+    let res = std::thread::scope(|sc| {
+        let th = sc.spawn(|| h1.acquire(&k, 2));
+        in_rx.recv().unwrap();
+        h1.release(&k).unwrap();
+        go_tx.send(()).unwrap();
+        th.join().unwrap()
+    });
+    set_before_set_aside_lock(None);
+    assert_eq!(res, Err(Error::NotOwner));
+    assert!(aside_roots(&h1d).is_empty());
+    let local = TursoExecutor::open(Config::new(&h1d)).unwrap();
+    assert!(exec(&local, "local-row", "tracked", false));
+    local.close().unwrap();
+
+    let root = Scratch::new("grant-reopen");
+    let store = TestStore::new(root.0.join("store"));
+    let h1 = eng(&root.0.join("h1"), store.clone(), "fleet");
+    assert!(!h1.acquire(&k, 1).unwrap());
+    exec(&h1, "d1", "durable", true);
+    let sp = crate::lock(&h1.shared.spaces).get(&k).unwrap().clone();
+    crate::lock(&sp).close_db();
+    let (in_tx, in_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    let go_rx = Arc::new(Mutex::new(go_rx));
+    let fired = Arc::new(AtomicBool::new(false));
+    *store.get_hook.lock().unwrap() = Some(Arc::new(move |_| {
+        if !fired.swap(true, Ordering::SeqCst) {
+            in_tx.send(()).unwrap();
+            go_rx.lock().unwrap().recv().unwrap();
+        }
+    }));
+    let res = std::thread::scope(|sc| {
+        let th = sc.spawn(|| {
+            let mut s = h1.session();
+            s.set_now(Some(T0)).unwrap();
+            s.blocking_execute(KEY.0, KEY.1, &prog("d2", "durable"))
+        });
+        in_rx.recv().unwrap();
+        let rel = sc.spawn(|| h1.release(&k));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !h1.open_spaces().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "release did not revoke space grant"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        go_tx.send(()).unwrap();
+        let out = th.join().unwrap();
+        rel.join().unwrap().unwrap();
+        out
+    });
+    *store.get_hook.lock().unwrap() = None;
+    assert_eq!(res, Err(Error::NotOwner));
+}
+
+#[test]
+fn prefetch_revalidated_when_local_files_appear_before_lock() {
+    let _hooks = HookGuard::lock();
+    let k = SpaceKey::new(KEY.0, KEY.1);
+    let root = Scratch::new("prefetch");
+    let store = TestStore::new(root.0.join("store"));
+    let seed = eng(&root.0.join("seed"), store.clone(), "fleet");
+    assert!(!seed.acquire(&k, 1).unwrap());
+    exec(&seed, "d1", "durable", true);
+    seed.release(&k).unwrap();
+    let shared_dir = root.0.join("shared");
+    let e1 = eng(&shared_dir, store.clone(), "fleet");
+    let e2 = eng(&shared_dir, store.clone(), "fleet");
+    let target = shared_dir.join("74").join("73");
+    let (in_tx, in_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    let go_rx = Arc::new(Mutex::new(go_rx));
+    let fired = Arc::new(AtomicBool::new(false));
+    set_after_prefetch_hook(Some(Arc::new(move |dir| {
+        if dir == target && !fired.swap(true, Ordering::SeqCst) {
+            in_tx.send(()).unwrap();
+            go_rx.lock().unwrap().recv().unwrap();
+        }
+    })));
+    let res = std::thread::scope(|sc| {
+        let th = sc.spawn(|| e1.acquire(&k, 2));
+        in_rx.recv().unwrap();
+        assert!(e2.acquire(&k, 1).unwrap());
+        exec(&e2, "d2", "durable", false);
+        e2.release(&k).unwrap();
+        go_tx.send(()).unwrap();
+        th.join().unwrap()
+    });
+    set_after_prefetch_hook(None);
+    assert_eq!(res, Ok(true));
+    assert!(aside_roots(&shared_dir).is_empty());
+    check_host(&e1, &k, 2, &[("d1", "durable"), ("d2", "durable")], &[]);
+    e1.release(&k).unwrap();
+}
+
+#[test]
+fn ready_retains_shipper_on_flush_failure() {
+    let k = SpaceKey::new(KEY.0, KEY.1);
+    let root = Scratch::new("ready-fence");
+    let store = TestStore::new(root.0.join("store"));
+    let h1 = eng(&root.0.join("h1"), store.clone(), "fleet");
+    let h2 = eng(&root.0.join("h2"), store.clone(), "fleet");
+    assert!(!h1.acquire(&k, 1).unwrap());
+    exec(&h1, "d1", "durable", true);
+    store.hold.store(true, Ordering::SeqCst);
+    exec(&h1, "t1", "tracked", false);
+    let sp = crate::lock(&h1.shared.spaces).get(&k).unwrap().clone();
+    crate::lock(&sp).close_db();
+    store.hold.store(false, Ordering::SeqCst);
+    assert!(h2.acquire(&k, 2).unwrap());
+    exec(&h2, "d2", "durable", false);
+    let logs_before = store.inner.list("fleet/74/73/log/").unwrap();
+    let mut s = h1.session();
+    s.set_now(Some(T0)).unwrap();
+    assert_eq!(
+        s.blocking_execute(KEY.0, KEY.1, &prog("late1", "durable")),
+        Err(Error::NotOwner)
+    );
+    assert!(h1.is_fenced(&k));
+    assert_eq!(
+        s.blocking_execute(KEY.0, KEY.1, &prog("late2", "durable")),
+        Err(Error::NotOwner)
+    );
+    assert_eq!(store.inner.list("fleet/74/73/log/").unwrap(), logs_before);
+    h2.release(&k).unwrap();
+    let _ = h1.release(&k);
+}
+
+#[test]
+fn retiring_uploader_record_race_and_record_write_failure() {
+    let _hooks = HookGuard::lock();
+    let k = SpaceKey::new(KEY.0, KEY.1);
+
+    let root = Scratch::new("rec-block-rel");
+    let store = TestStore::new(root.0.join("store"));
+    let h1d = root.0.join("h1");
+    let h1 = eng(&h1d, store.clone(), "fleet");
+    assert!(!h1.acquire(&k, 1).unwrap());
+    exec(&h1, "seed", "durable", true);
+    let target = h1d.join("74").join("73");
+    let (in_tx, in_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    let go_rx = Arc::new(Mutex::new(go_rx));
+    let fired = Arc::new(AtomicBool::new(false));
+    set_record_write_hook(Some(Arc::new(move |dir| {
+        if dir == target && !fired.swap(true, Ordering::SeqCst) {
+            in_tx.send(()).unwrap();
+            go_rx.lock().unwrap().recv().unwrap();
+        }
+        Ok(())
+    })));
+    exec(&h1, "w1", "tracked", false);
+    in_rx.recv().unwrap();
+    let (rel_tx, rel_rx) = mpsc::channel();
+    std::thread::scope(|sc| {
+        let rel = sc.spawn(|| {
+            let r = h1.release(&k);
+            rel_tx.send(()).unwrap();
+            r
+        });
+        assert!(rel_rx.recv_timeout(Duration::from_millis(50)).is_err());
+        go_tx.send(()).unwrap();
+        rel.join().unwrap().unwrap();
+    });
+    set_record_write_hook(None);
+    check_host(&h1, &k, 1, &[("seed", "durable"), ("w1", "tracked")], &[]);
+    assert!(aside_roots(&h1d).is_empty());
+    h1.release(&k).unwrap();
+
+    let root = Scratch::new("rec-retire");
+    let store = TestStore::new(root.0.join("store"));
+    let h1d = root.0.join("h1");
+    let h1 = eng(&h1d, store.clone(), "fleet");
+    assert!(!h1.acquire(&k, 1).unwrap());
+    exec(&h1, "seed", "durable", true);
+    let target = h1d.join("74").join("73");
+    let (in_tx, in_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    let go_rx = Arc::new(Mutex::new(go_rx));
+    let fired = Arc::new(AtomicBool::new(false));
+    set_before_record_lock(Some(Arc::new(move |dir| {
+        if dir == target && !fired.swap(true, Ordering::SeqCst) {
+            in_tx.send(()).unwrap();
+            go_rx.lock().unwrap().recv().unwrap();
+        }
+    })));
+    exec(&h1, "w1", "tracked", false);
+    in_rx.recv().unwrap();
+    h1.crash();
+    let h2 = eng(&h1d, store.clone(), "fleet");
+    assert!(h2.acquire(&k, 2).unwrap());
+    let ep_before = read_record_epoch(&h1d.join("74").join("73"));
+    assert_eq!(ep_before, 2);
+    go_tx.send(()).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    set_before_record_lock(None);
+    assert_eq!(read_record_epoch(&h1d.join("74").join("73")), 2);
+    h2.release(&k).unwrap();
+    let h2b = eng(&h1d, store.clone(), "fleet");
+    check_host(&h2b, &k, 2, &[("seed", "durable"), ("w1", "tracked")], &[]);
+    assert!(aside_roots(&h1d).is_empty());
+    h2b.release(&k).unwrap();
+
+    let root = Scratch::new("rec-fail");
+    let store = TestStore::new(root.0.join("store"));
+    let h1d = root.0.join("h1");
+    let h1 = eng(&h1d, store.clone(), "fleet");
+    assert!(!h1.acquire(&k, 1).unwrap());
+    exec(&h1, "seed", "durable", true);
+    let sh = h1.shipper(&k).unwrap();
+    let seq_before = sh.next_seq();
+    let shipped_before = sh.watermarks().1;
+    let fail = Arc::new(AtomicBool::new(true));
+    let fail_c = fail.clone();
+    let target = h1d.join("74").join("73");
+    set_record_write_hook(Some(Arc::new(move |dir| {
+        if dir == target && fail_c.load(Ordering::SeqCst) {
+            return Err(crate::err::DataPlaneError::Unavailable(
+                "injected record write failure".into(),
+            ));
+        }
+        Ok(())
+    })));
+    exec(&h1, "c1", "tracked", false);
+    exec(&h1, "c2", "tracked", false);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while sh.last_error().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected record write error"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(sh.next_seq(), seq_before);
+    assert_eq!(sh.watermarks().1, shipped_before);
+    fail.store(false, Ordering::SeqCst);
+    sh.flush().unwrap();
+    assert!(sh.last_error().is_none());
+    assert!(sh.next_seq() > seq_before);
+    assert!(sh.watermarks().1 > shipped_before);
+    set_record_write_hook(None);
+    h1.release(&k).unwrap();
+    let h1b = eng(&h1d, store, "fleet");
+    check_host(
+        &h1b,
+        &k,
+        1,
+        &[("seed", "durable"), ("c1", "tracked"), ("c2", "tracked")],
+        &[],
+    );
+    assert!(aside_roots(&h1d).is_empty());
+    h1b.release(&k).unwrap();
 }

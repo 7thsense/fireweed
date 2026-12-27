@@ -604,6 +604,13 @@ impl Job {
     }
 }
 
+#[derive(Clone)]
+struct PendingRecord {
+    record: LocalRecord,
+    upto: u64,
+    nbytes: u64,
+}
+
 #[derive(Default)]
 struct ShipState {
     next_seq: u64,
@@ -611,6 +618,7 @@ struct ShipState {
     read_off: u64,
     pending: VecDeque<Job>,
     inflight: Vec<Arc<FrameRange>>,
+    pending_record: Option<PendingRecord>,
     unshipped_bytes: u64,
     captured: u64,
     shipped: u64,
@@ -638,6 +646,7 @@ pub struct SpaceShipper {
     db_path: PathBuf,
     log_path: PathBuf,
     log_file: Mutex<Option<(Arc<std::fs::File>, u64)>>,
+    record_lock: Mutex<()>,
     st: Mutex<ShipState>,
     cv: Condvar,
     pool: Arc<Pool>,
@@ -646,6 +655,7 @@ pub struct SpaceShipper {
 pub(crate) struct Opened {
     pub shipper: Arc<SpaceShipper>,
     pub needs_base: bool,
+    pub expects_existing_db: bool,
 }
 
 pub(crate) fn hex(s: &str) -> String {
@@ -827,6 +837,19 @@ impl RemoteLog {
             .iter()
             .any(|(_, o, _)| matches!(o.kind, Kind::Base | Kind::BaseRef))
     }
+
+    fn expected_log_len(&self) -> u64 {
+        let mut len = 0u64;
+        for (_, o, _) in &self.tail {
+            match o.kind {
+                Kind::Base | Kind::Delta => len = 0,
+                Kind::BaseRef | Kind::DeltaRef => len = o.payload.len() as u64,
+                Kind::Frames => len = o.start.saturating_add(o.payload.len() as u64),
+                Kind::Takeover => {}
+            }
+        }
+        len
+    }
 }
 
 pub(crate) fn read_remote_log(cfg: &Shipping, key: &SpaceKey, epoch: u64) -> DpResult<RemoteLog> {
@@ -877,6 +900,37 @@ pub(crate) fn has_space_files(dir: &Path) -> DpResult<bool> {
     Ok(false)
 }
 
+pub(crate) fn has_valid_db_file(db_path: &Path) -> DpResult<bool> {
+    use std::io::Read;
+    let mut f = match std::fs::File::open(db_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(io_err(e)),
+    };
+    let meta = f.metadata().map_err(io_err)?;
+    if !meta.is_file() || meta.len() < 100 {
+        return Ok(false);
+    }
+    let mut head = [0u8; 16];
+    f.read_exact(&mut head).map_err(io_err)?;
+    Ok(&head == b"SQLite format 3\0")
+}
+
+fn has_valid_local_db(db_path: &Path, log_path: &Path, expected_log_len: u64) -> DpResult<bool> {
+    if !has_valid_db_file(db_path)? {
+        return Ok(false);
+    }
+    if expected_log_len > 0 {
+        match std::fs::metadata(log_path) {
+            Ok(m) if m.is_file() && m.len() >= expected_log_len => {}
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(io_err(e)),
+        }
+    }
+    Ok(true)
+}
+
 fn staging_dir(space_dir: &Path) -> DpResult<PathBuf> {
     let parent = space_dir.parent().expect("the space path has a parent");
     let name = space_dir.file_name().expect("the space path has a name");
@@ -903,7 +957,28 @@ fn clean_staging(space_dir: &Path) {
     }
 }
 
-fn set_aside_dir(root: &Path, key: &SpaceKey, space_dir: &Path) -> DpResult<PathBuf> {
+fn report_set_aside(aside_root: &Path) {
+    #[cfg(feature = "telemetry")]
+    let logged = crate::telemetry::set_aside(aside_root);
+    #[cfg(not(feature = "telemetry"))]
+    let logged = false;
+    if !logged {
+        eprintln!(
+            "warning: local space files set aside at {}",
+            aside_root.display()
+        );
+    }
+}
+
+type GrantOp<'a> = &'a mut dyn FnMut() -> DpResult<()>;
+type GrantGuard<'a> = &'a mut dyn FnMut(GrantOp<'_>) -> DpResult<()>;
+
+fn set_aside_dir(
+    root: &Path,
+    key: &SpaceKey,
+    space_dir: &Path,
+    with_grant: GrantGuard<'_>,
+) -> DpResult<PathBuf> {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let container = root.join("set-aside");
     std::fs::create_dir_all(&container).map_err(io_err)?;
@@ -924,32 +999,43 @@ fn set_aside_dir(root: &Path, key: &SpaceKey, space_dir: &Path) -> DpResult<Path
     };
     let aside_tenant = aside_root.join(hex(&key.tenant));
     let aside_space = aside_tenant.join(hex(&key.space));
-    let move_res = (|| -> DpResult<()> {
+    let pre_rename = (|| -> DpResult<()> {
         std::fs::create_dir(&aside_tenant).map_err(io_err)?;
         #[cfg(test)]
-        if take_open_fault(OpenFault::SetAsideFail) {
-            return Err(io_err(std::io::Error::other(
-                "injected set-aside rename failure",
-            )));
-        }
-        std::fs::rename(space_dir, &aside_space).map_err(io_err)?;
-        sync_dir(&aside_tenant).map_err(io_err)?;
-        sync_dir(&aside_root).map_err(io_err)?;
-        sync_dir(space_dir.parent().expect("the space path has a parent")).map_err(io_err)
+        run_path_hook(&BEFORE_SET_ASIDE_LOCK, space_dir);
+        with_grant(&mut || {
+            #[cfg(test)]
+            if take_open_fault(OpenFault::SetAsideFail) {
+                return Err(io_err(std::io::Error::other(
+                    "injected set-aside rename failure",
+                )));
+            }
+            std::fs::rename(space_dir, &aside_space).map_err(io_err)
+        })
     })();
-    if let Err(e) = move_res {
+    if let Err(e) = pre_rename {
         let _ = std::fs::remove_dir_all(&aside_root);
         return Err(e);
     }
-    #[cfg(feature = "telemetry")]
-    let logged = crate::telemetry::set_aside(&aside_root);
-    #[cfg(not(feature = "telemetry"))]
-    let logged = false;
-    if !logged {
-        eprintln!(
-            "warning: local space files set aside at {}",
+    report_set_aside(&aside_root);
+    let sync_res = (|| -> std::io::Result<()> {
+        #[cfg(test)]
+        if take_open_fault(OpenFault::SetAsideSyncFail) {
+            return Err(std::io::Error::other(
+                "injected set-aside post-rename sync failure",
+            ));
+        }
+        sync_dir(&aside_tenant)?;
+        sync_dir(&aside_root)?;
+        sync_dir(&container)?;
+        sync_dir(root)?;
+        sync_dir(space_dir.parent().expect("the space path has a parent"))
+    })();
+    if let Err(e) = sync_res {
+        return Err(DataPlaneError::Unavailable(format!(
+            "local space files set aside at {} but directory sync failed: {e}",
             aside_root.display()
-        );
+        )));
     }
     Ok(aside_root)
 }
@@ -1024,8 +1110,52 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
 pub(crate) enum OpenFault {
     AfterStage,
     SetAsideFail,
+    SetAsideSyncFail,
     AfterSetAside,
     AfterTakeoverBeforePublish,
+}
+
+#[cfg(test)]
+pub(crate) type PathHook = Arc<dyn Fn(&Path) + Send + Sync>;
+#[cfg(test)]
+pub(crate) type PathResultHook = Arc<dyn Fn(&Path) -> DpResult<()> + Send + Sync>;
+
+#[cfg(test)]
+static BEFORE_SET_ASIDE_LOCK: Mutex<Option<PathHook>> = Mutex::new(None);
+#[cfg(test)]
+static BEFORE_RECORD_LOCK: Mutex<Option<PathHook>> = Mutex::new(None);
+#[cfg(test)]
+static RECORD_WRITE_HOOK: Mutex<Option<PathResultHook>> = Mutex::new(None);
+
+#[cfg(test)]
+fn run_path_hook(slot: &Mutex<Option<PathHook>>, path: &Path) {
+    let hook = slot.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    if let Some(h) = hook {
+        h(path);
+    }
+}
+
+#[cfg(test)]
+fn run_path_result_hook(slot: &Mutex<Option<PathResultHook>>, path: &Path) -> DpResult<()> {
+    let hook = slot.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    if let Some(h) = hook { h(path) } else { Ok(()) }
+}
+
+#[cfg(test)]
+pub(crate) fn set_before_set_aside_lock(hook: Option<PathHook>) {
+    *BEFORE_SET_ASIDE_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = hook;
+}
+
+#[cfg(test)]
+pub(crate) fn set_before_record_lock(hook: Option<PathHook>) {
+    *BEFORE_RECORD_LOCK.lock().unwrap_or_else(|p| p.into_inner()) = hook;
+}
+
+#[cfg(test)]
+pub(crate) fn set_record_write_hook(hook: Option<PathResultHook>) {
+    *RECORD_WRITE_HOOK.lock().unwrap_or_else(|p| p.into_inner()) = hook;
 }
 
 #[cfg(test)]
@@ -1141,6 +1271,7 @@ impl PreparedShipper {
             .space_dir
             .parent()
             .expect("the space path has a parent");
+        let expects_existing_db = matches!(self.plan, Plan::Keep | Plan::Restore { .. });
         match self.plan {
             Plan::Restore { staging } => {
                 record.write(&staging)?;
@@ -1161,6 +1292,7 @@ impl PreparedShipper {
             db_path: self.db_path,
             log_path: self.log_path,
             log_file: Mutex::new(None),
+            record_lock: Mutex::new(()),
             st: Mutex::new(st),
             cv: Condvar::new(),
             pool: self.pool,
@@ -1168,6 +1300,7 @@ impl PreparedShipper {
         Ok(TakeoverOutcome::Opened(Opened {
             shipper,
             needs_base: self.needs_base,
+            expects_existing_db,
         }))
     }
 }
@@ -1175,7 +1308,7 @@ impl PreparedShipper {
 impl SpaceShipper {
     #[expect(
         clippy::too_many_arguments,
-        reason = "prepare takes store config, space target, create flag, prefetched log, and grant check"
+        reason = "prepare takes store config, space target, create flag, prefetched log, and grant guard"
     )]
     pub(crate) fn prepare(
         cfg: &Shipping,
@@ -1186,20 +1319,21 @@ impl SpaceShipper {
         create: bool,
         uploader: &Uploader,
         remote: RemoteLog,
-        grant_check: impl Fn() -> DpResult<()>,
+        mut with_grant: impl FnMut(&mut dyn FnMut() -> DpResult<()>) -> DpResult<()>,
     ) -> DpResult<Option<PreparedShipper>> {
         let db_path = space_dir.join("space.db");
         let log_path = space_dir.join("space.db-log");
         clean_staging(space_dir);
         let has_files = has_space_files(space_dir)?;
-        let fits = if has_files {
-            LocalRecord::read(space_dir)?
-                .map(|r| r.fits_log(&remote, cfg))
-                .transpose()?
-                .unwrap_or(false)
-        } else {
-            false
-        };
+        let fits =
+            if has_files && has_valid_local_db(&db_path, &log_path, remote.expected_log_len())? {
+                LocalRecord::read(space_dir)?
+                    .map(|r| r.fits_log(&remote, cfg))
+                    .transpose()?
+                    .unwrap_or(false)
+            } else {
+                false
+            };
         let mut st = ShipState {
             next_seq: remote.next_seq,
             ..Default::default()
@@ -1239,11 +1373,7 @@ impl SpaceShipper {
                 return Err(io_err(std::io::Error::other("injected stop after stage")));
             }
             if has_files {
-                if let Err(e) = grant_check() {
-                    let _ = std::fs::remove_dir_all(&staging);
-                    return Err(e);
-                }
-                if let Err(e) = set_aside_dir(root, key, space_dir) {
+                if let Err(e) = set_aside_dir(root, key, space_dir, &mut with_grant) {
                     let _ = std::fs::remove_dir_all(&staging);
                     return Err(e);
                 }
@@ -1265,8 +1395,7 @@ impl SpaceShipper {
             (Plan::Restore { staging }, false)
         } else {
             if has_files {
-                grant_check()?;
-                set_aside_dir(root, key, space_dir)?;
+                set_aside_dir(root, key, space_dir, &mut with_grant)?;
                 #[cfg(test)]
                 if take_open_fault(OpenFault::AfterSetAside) {
                     return Err(io_err(std::io::Error::other(
@@ -1322,7 +1451,7 @@ impl SpaceShipper {
                 true,
                 uploader,
                 remote,
-                || Ok(()),
+                |op| op(),
             )?
             .expect("create=true prepares a shipper");
             match prepared.take_over()? {
@@ -1387,17 +1516,31 @@ impl SpaceShipper {
     }
 
     pub(crate) fn release(&self) {
+        let _record = self.record_lock.lock().unwrap_or_else(|p| p.into_inner());
         let mut st = self.lock();
         st.released = true;
         st.pending.clear();
+        st.pending_record = None;
         self.cv.notify_all();
     }
 
     pub(crate) fn abandon(&self) {
+        let _record = self.record_lock.lock().unwrap_or_else(|p| p.into_inner());
         let mut st = self.lock();
         st.abandoned = true;
         st.pending.clear();
+        st.pending_record = None;
         self.cv.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_error(&self) -> Option<String> {
+        self.lock().last_error.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn next_seq(&self) -> u64 {
+        self.lock().next_seq
     }
 
     /// Whether commit `n` and every commit before it are stored.
@@ -1600,6 +1743,77 @@ impl SpaceShipper {
         self.lock().retry_pauses.clone()
     }
 
+    fn persist_record(self: &Arc<Self>, pending: PendingRecord, run_hook: bool) -> bool {
+        let dir = self
+            .db_path
+            .parent()
+            .expect("the database path has a parent");
+        #[cfg(test)]
+        if run_hook {
+            run_path_hook(&BEFORE_RECORD_LOCK, dir);
+        }
+        #[cfg(not(test))]
+        let _ = run_hook;
+        let _record = self.record_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let active = {
+            let st = self.lock();
+            !st.abandoned && !st.released
+        };
+        if !active {
+            drop(_record);
+            let mut st = self.lock();
+            st.inflight.clear();
+            st.running = false;
+            self.cv.notify_all();
+            return false;
+        }
+        #[cfg(test)]
+        let write_res =
+            run_path_result_hook(&RECORD_WRITE_HOOK, dir).and_then(|()| pending.record.write(dir));
+        #[cfg(not(test))]
+        let write_res = pending.record.write(dir);
+        drop(_record);
+        let mut st = self.lock();
+        st.inflight.clear();
+        if st.abandoned || st.released {
+            st.running = false;
+            self.cv.notify_all();
+            return false;
+        }
+        match write_res {
+            Ok(()) => {
+                let nbytes = pending.nbytes;
+                st.pending_record = None;
+                st.next_seq += 1;
+                st.shipped = st.shipped.max(pending.upto);
+                st.unshipped_bytes -= nbytes;
+                st.last_error = None;
+                self.cv.notify_all();
+                #[cfg(feature = "telemetry")]
+                if nbytes > 0 {
+                    let bytes = st.unshipped_bytes;
+                    let limit = self.cfg.max_unshipped_bytes;
+                    drop(st);
+                    crate::telemetry::backlog(bytes, limit, "stored");
+                }
+                true
+            }
+            Err(e) => {
+                st.pending_record = Some(pending);
+                st.last_error = Some(format!("local record: {e:?}"));
+                let pause = Duration::from_millis(if st.waiters > 0 { 10 } else { 100 });
+                #[cfg(feature = "probe")]
+                st.retry_pauses.push(pause);
+                let due = Instant::now() + pause;
+                st.running = false;
+                st.queued = Some(due);
+                drop(st);
+                self.pool.schedule(Task::Round(self.clone()), due);
+                false
+            }
+        }
+    }
+
     fn run_round(self: &Arc<Self>) {
         {
             let mut st = self.lock();
@@ -1610,53 +1824,63 @@ impl SpaceShipper {
             st.queued = None;
         }
         loop {
-            let (seq, jobs) = {
+            let (seq, jobs, pending_rec) = {
                 let mut st = self.lock();
-                if st.fenced
-                    || st.abandoned
-                    || st.released
-                    || !st.pending.front().is_some_and(Job::ready)
-                {
+                if st.fenced || st.abandoned || st.released {
                     st.running = false;
                     return;
                 }
-                let now = Instant::now();
-                if st.waiters == 0
-                    && let Some(due) = st.last_put.map(|t| t + self.cfg.interval)
-                    && due > now
-                {
-                    st.running = false;
-                    st.queued = Some(due);
-                    drop(st);
-                    self.pool.schedule(Task::Round(self.clone()), due);
-                    return;
-                }
-                st.last_put = Some(now);
-                let first = st.pending.pop_front().expect("non-empty");
-                let (generation, mut end) = (first.generation, 0);
-                if matches!(first.work, Work::Frames(_)) {
-                    end = first.start + first.bytes();
-                }
-                let mut jobs = vec![first];
-                while let Some(j) = st.pending.front() {
-                    if !matches!(j.work, Work::Frames(_))
-                        || j.generation != generation
-                        || j.start != end
-                    {
-                        break;
+                if let Some(pending_rec) = st.pending_record.clone() {
+                    (0, vec![], Some(pending_rec))
+                } else {
+                    if !st.pending.front().is_some_and(Job::ready) {
+                        st.running = false;
+                        return;
                     }
-                    end += j.bytes();
-                    jobs.push(st.pending.pop_front().expect("front"));
+                    let now = Instant::now();
+                    if st.waiters == 0
+                        && let Some(due) = st.last_put.map(|t| t + self.cfg.interval)
+                        && due > now
+                    {
+                        st.running = false;
+                        st.queued = Some(due);
+                        drop(st);
+                        self.pool.schedule(Task::Round(self.clone()), due);
+                        return;
+                    }
+                    st.last_put = Some(now);
+                    let first = st.pending.pop_front().expect("non-empty");
+                    let (generation, mut end) = (first.generation, 0);
+                    if matches!(first.work, Work::Frames(_)) {
+                        end = first.start + first.bytes();
+                    }
+                    let mut jobs = vec![first];
+                    while let Some(j) = st.pending.front() {
+                        if !matches!(j.work, Work::Frames(_))
+                            || j.generation != generation
+                            || j.start != end
+                        {
+                            break;
+                        }
+                        end += j.bytes();
+                        jobs.push(st.pending.pop_front().expect("front"));
+                    }
+                    st.inflight = jobs
+                        .iter()
+                        .filter_map(|j| match &j.work {
+                            Work::Frames(r) => Some(r.clone()),
+                            Work::Image { .. } => None,
+                        })
+                        .collect();
+                    (st.next_seq, jobs, None)
                 }
-                st.inflight = jobs
-                    .iter()
-                    .filter_map(|j| match &j.work {
-                        Work::Frames(r) => Some(r.clone()),
-                        Work::Image { .. } => None,
-                    })
-                    .collect();
-                (st.next_seq, jobs)
             };
+            if let Some(pending_rec) = pending_rec {
+                if self.persist_record(pending_rec, false) {
+                    continue;
+                }
+                return;
+            }
             let upto = jobs.last().expect("non-empty").upto;
             let nbytes: u64 = jobs.iter().map(Job::bytes).sum();
             let first = &jobs[0];
@@ -1673,56 +1897,40 @@ impl SpaceShipper {
             }
             let key = format!("{}{seq:020}", self.log_prefix);
             let stored = match self.cfg.store.put_if_absent_body(&key, &body) {
-                Ok(true) => Ok(()),
+                Ok(true) => {
+                    body_digest(&body).ok_or_else(|| Some("local frames unreadable".to_string()))
+                }
                 Ok(false) => match self.cfg.store.get(&key) {
                     Ok(Some(b))
                         if b.len() as u64 == body.len()
                             && body.head(HEADER).is_ok_and(|h| b[..HEADER] == h[..]) =>
                     {
-                        Ok(())
+                        Ok(obj_digest(&b))
                     }
                     Ok(Some(_)) => Err(None),
                     Ok(None) | Err(_) => Err(Some(format!("{key} taken but unreadable"))),
                 },
                 Err(e) => Err(Some(e)),
             };
-            let active = {
-                let st = self.lock();
-                !st.abandoned && !st.released
-            };
-            if stored.is_ok()
-                && active
-                && let Some(dir) = self.db_path.parent()
-                && let Some(digest) = body_digest(&body)
-            {
-                let record = LocalRecord {
-                    log_prefix: self.log_prefix.clone(),
-                    seq,
-                    epoch: self.epoch,
-                    digest,
-                };
-                if let Err(e) = record.write(dir) {
-                    self.lock().last_error = Some(format!("local record: {e:?}"));
-                }
-            }
-            let mut st = self.lock();
-            st.inflight.clear();
             match stored {
-                Ok(()) => {
-                    st.next_seq += 1;
-                    st.shipped = st.shipped.max(upto);
-                    st.unshipped_bytes -= nbytes;
-                    st.last_error = None;
-                    self.cv.notify_all();
-                    #[cfg(feature = "telemetry")]
-                    if nbytes > 0 {
-                        let bytes = st.unshipped_bytes;
-                        let limit = self.cfg.max_unshipped_bytes;
-                        drop(st);
-                        crate::telemetry::backlog(bytes, limit, "stored");
+                Ok(digest) => {
+                    let pending = PendingRecord {
+                        record: LocalRecord {
+                            log_prefix: self.log_prefix.clone(),
+                            seq,
+                            epoch: self.epoch,
+                            digest,
+                        },
+                        upto,
+                        nbytes,
+                    };
+                    if !self.persist_record(pending, true) {
+                        return;
                     }
                 }
                 Err(None) => {
+                    let mut st = self.lock();
+                    st.inflight.clear();
                     #[cfg(feature = "telemetry")]
                     let transitioned = !st.fenced;
                     st.fenced = true;
@@ -1738,6 +1946,8 @@ impl SpaceShipper {
                     return;
                 }
                 Err(Some(e)) => {
+                    let mut st = self.lock();
+                    st.inflight.clear();
                     st.last_error = Some(e);
                     for j in jobs.into_iter().rev() {
                         st.pending.push_front(j);

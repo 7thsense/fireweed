@@ -150,7 +150,8 @@ impl Drop for Checkpointer {
 
 struct OpenSpace {
     db: Option<Db>,
-    epoch: Option<u64>,
+    grant: Arc<Mutex<GrantSlot>>,
+    token: GrantToken,
     floor: i64,
     shipper: Option<Arc<ship::SpaceShipper>>,
     released: bool,
@@ -252,17 +253,25 @@ impl Shared {
     }
 
     fn check_slot(&self, slot: Option<&Mutex<GrantSlot>>, token: GrantToken) -> err::DpResult<()> {
+        self.with_slot(slot, token, || Ok(()))
+    }
+
+    fn with_slot<T>(
+        &self,
+        slot: Option<&Mutex<GrantSlot>>,
+        token: GrantToken,
+        f: impl FnOnce() -> err::DpResult<T>,
+    ) -> err::DpResult<T> {
+        let _held = slot.map(lock);
         self.check_running()
             .map_err(|e| DataPlaneError::Unavailable(e.to_string()))?;
-        if let Some(slot) = slot {
-            let g = lock(slot);
-            if g.generation != token.generation
-                || !self.effective_epoch(&g).is_ok_and(|e| e == token.epoch)
-            {
-                return Err(DataPlaneError::NotGranted);
-            }
+        if let Some(g) = _held.as_deref()
+            && (g.generation != token.generation
+                || !self.effective_epoch(g).is_ok_and(|e| e == token.epoch))
+        {
+            return Err(DataPlaneError::NotGranted);
         }
-        Ok(())
+        f()
     }
 
     fn grant_slot(&self, key: &SpaceKey) -> Arc<Mutex<GrantSlot>> {
@@ -573,6 +582,21 @@ macro_rules! with_completion {
     }};
 }
 
+#[cfg(test)]
+static AFTER_PREFETCH_HOOK: Mutex<Option<ship::PathHook>> = Mutex::new(None);
+#[cfg(test)]
+static BEFORE_SPACE_PUBLISH_HOOK: Mutex<Option<ship::PathHook>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_after_prefetch_hook(hook: Option<ship::PathHook>) {
+    *lock(&AFTER_PREFETCH_HOOK) = hook;
+}
+
+#[cfg(test)]
+pub(crate) fn set_before_space_publish_hook(hook: Option<ship::PathHook>) {
+    *lock(&BEFORE_SPACE_PUBLISH_HOOK) = hook;
+}
+
 impl Session {
     /// Fixes the request time, as PostgreSQL's `SET fireweed.now` does.
     /// Pass `None` to return to the executor's clock.
@@ -649,12 +673,19 @@ impl Session {
         };
         let dir = self.path(key);
         let has_files = ship::has_space_files(&dir)?;
-        let prefetched = if !create && !has_files {
+        let mut prefetched = if !create && !has_files {
             match &self.shared.cfg.shipping {
                 None => return Ok(None),
                 Some(ship_cfg) => {
                     let epoch = token.epoch.expect("an epoch whenever the engine ships");
                     let remote = ship::read_remote_log(ship_cfg, key, epoch)?;
+                    #[cfg(test)]
+                    {
+                        let hook = lock(&AFTER_PREFETCH_HOOK).clone();
+                        if let Some(h) = hook {
+                            h(&dir);
+                        }
+                    }
                     if !remote.has_data() {
                         return Ok(None);
                     }
@@ -678,15 +709,47 @@ impl Session {
             Err(std::fs::TryLockError::WouldBlock) => return Err(DataPlaneError::SpaceBusy.into()),
             Err(std::fs::TryLockError::Error(e)) => return Err(io(e)),
         }
+        if prefetched.is_some() && ship::has_space_files(&dir)? {
+            prefetched = None;
+        }
         let Some((db, shipper)) =
             self.open_db(key, &dir, create, token, Some(&grant), prefetched)?
         else {
             return Ok(None);
         };
-        self.shared.check_slot(Some(&grant), token)?;
+        #[cfg(test)]
+        {
+            let hook = lock(&BEFORE_SPACE_PUBLISH_HOOK).clone();
+            if let Some(h) = hook {
+                h(&dir);
+            }
+        }
+        let g = lock(&grant);
+        let valid = self.shared.check_running().and_then(|()| {
+            if g.generation != token.generation
+                || !self
+                    .shared
+                    .effective_epoch(&g)
+                    .is_ok_and(|e| e == token.epoch)
+            {
+                Err(DataPlaneError::NotGranted.into())
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(e) = valid {
+            drop(g);
+            if let Some(sh) = &shipper {
+                sh.abandon();
+            }
+            drop(db);
+            drop(lock_file);
+            return Err(e);
+        }
         let s = Arc::new(Mutex::new(OpenSpace {
             db: Some(db),
-            epoch: token.epoch,
+            grant: grant.clone(),
+            token,
             floor: i64::MIN,
             shipper,
             released: false,
@@ -698,6 +761,7 @@ impl Session {
             lock: Some(lock_file),
         }));
         lock(&self.shared.spaces).insert(key.clone(), s.clone());
+        drop(g);
         Ok(Some(s))
     }
 
@@ -749,28 +813,25 @@ impl Session {
                 create,
                 uploader,
                 remote,
-                || self.shared.check_slot(grant, token),
+                |op| self.shared.with_slot(grant, token, op),
             )?
             else {
                 return Ok(None);
             };
-            let _held = grant.map(lock);
-            self.shared.check_running()?;
-            if let Some(g) = _held.as_deref()
-                && (g.generation != token.generation
-                    || !self
-                        .shared
-                        .effective_epoch(g)
-                        .is_ok_and(|e| e == token.epoch))
+            let opened = match self
+                .shared
+                .with_slot(grant, token, || prepared.take_over())?
             {
-                return Err(DataPlaneError::NotGranted.into());
-            }
-            let opened = match prepared.take_over()? {
                 ship::TakeoverOutcome::Opened(o) => o,
                 ship::TakeoverOutcome::Retry => continue,
             };
-            drop(_held);
             let run = (|| -> Result<Db> {
+                if opened.expects_existing_db && !ship::has_valid_db_file(&dir.join("space.db"))? {
+                    return Err(DataPlaneError::Unavailable(
+                        "expected existing local database is missing".into(),
+                    )
+                    .into());
+                }
                 let mut db = self.open_local_db(&dir.join("space.db"), false)?;
                 self.shared.check_slot(grant, token)?;
                 if opened.needs_base || !opened.shipper.matches_local_log()? {
@@ -804,18 +865,21 @@ impl Session {
             return Ok(());
         }
         self.shared.check_running()?;
-        if let Some(sh) = sp.shipper.take() {
-            let shipped = sh.flush();
+        if let Some(sh) = sp.shipper.clone() {
+            sh.flush()?;
             sh.release();
-            shipped?;
+            sp.shipper = None;
         }
-        let token = GrantToken {
-            epoch: sp.epoch,
-            generation: 0,
-        };
         let (db, shipper) = self
-            .open_db(key, &self.path(key), true, token, None, None)?
+            .open_db(key, &self.path(key), true, sp.token, Some(&sp.grant), None)?
             .expect("create=true opens the space");
+        if let Err(e) = self.shared.check_slot(Some(&sp.grant), sp.token) {
+            if let Some(sh) = &shipper {
+                sh.abandon();
+            }
+            drop(db);
+            return Err(e.into());
+        }
         sp.db = Some(db);
         sp.shipper = shipper;
         sp.last_passive_off = 0;
