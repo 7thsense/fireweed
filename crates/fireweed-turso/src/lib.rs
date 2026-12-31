@@ -531,6 +531,10 @@ impl TursoExecutor {
     }
 
     /// Waits until everything committed has shipped, and closes the spaces.
+    ///
+    /// Closing is terminal: the engine is abandoned, and any later request on
+    /// it fails with `Unavailable` (as after [`TursoExecutor::crash`], which
+    /// unlike this does not flush).
     pub fn close(&self) -> Result<()> {
         let _shutdown = lock(&self.shared.shutdown);
         self.shared.stop_opening();
@@ -586,6 +590,8 @@ macro_rules! with_completion {
 static AFTER_PREFETCH_HOOK: Mutex<Option<ship::PathHook>> = Mutex::new(None);
 #[cfg(test)]
 static BEFORE_SPACE_PUBLISH_HOOK: Mutex<Option<ship::PathHook>> = Mutex::new(None);
+#[cfg(test)]
+static BEFORE_TAKEOVER_HOOK: Mutex<Option<ship::PathHook>> = Mutex::new(None);
 
 #[cfg(test)]
 pub(crate) fn set_after_prefetch_hook(hook: Option<ship::PathHook>) {
@@ -595,6 +601,11 @@ pub(crate) fn set_after_prefetch_hook(hook: Option<ship::PathHook>) {
 #[cfg(test)]
 pub(crate) fn set_before_space_publish_hook(hook: Option<ship::PathHook>) {
     *lock(&BEFORE_SPACE_PUBLISH_HOOK) = hook;
+}
+
+#[cfg(test)]
+pub(crate) fn set_before_takeover_hook(hook: Option<ship::PathHook>) {
+    *lock(&BEFORE_TAKEOVER_HOOK) = hook;
 }
 
 impl Session {
@@ -818,12 +829,32 @@ impl Session {
             else {
                 return Ok(None);
             };
-            let opened = match self
-                .shared
-                .with_slot(grant, token, || prepared.take_over())?
+            #[cfg(test)]
             {
-                ship::TakeoverOutcome::Opened(o) => o,
-                ship::TakeoverOutcome::Retry => continue,
+                let hook = lock(&BEFORE_TAKEOVER_HOOK).clone();
+                if let Some(h) = hook {
+                    h(dir);
+                }
+            }
+            let set_aside = prepared.set_aside.clone();
+            let opened = match self.shared.with_slot(grant, token, || prepared.take_over()) {
+                Ok(ship::TakeoverOutcome::Opened(o)) => o,
+                Ok(ship::TakeoverOutcome::Retry) => continue,
+                Err(e) => {
+                    // The grant may end after prepare set the local files
+                    // aside and before the takeover runs; name the location so
+                    // the caller of a failed open learns where they went.
+                    return Err(match set_aside {
+                        Some(p) if matches!(e, DataPlaneError::NotGranted) => {
+                            DataPlaneError::Unavailable(format!(
+                                "the grant ended after local space files were set aside at {}",
+                                p.display()
+                            ))
+                            .into()
+                        }
+                        _ => e.into(),
+                    });
+                }
             };
             let run = (|| -> Result<Db> {
                 if opened.expects_existing_db && !ship::has_valid_db_file(&dir.join("space.db"))? {

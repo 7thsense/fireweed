@@ -1253,6 +1253,7 @@ pub(crate) struct PreparedShipper {
     pool: Arc<Pool>,
     needs_base: bool,
     plan: Plan,
+    pub(crate) set_aside: Option<PathBuf>,
 }
 
 impl PreparedShipper {
@@ -1378,6 +1379,7 @@ impl SpaceShipper {
             next_seq: remote.next_seq,
             ..Default::default()
         };
+        let mut set_aside: Option<PathBuf> = None;
         let (plan, needs_base) = if has_files && fits {
             remove_staged(&db_path);
             st.generation = remote
@@ -1395,7 +1397,17 @@ impl SpaceShipper {
             if covered {
                 st.read_off = log_len;
             }
-            (Plan::Keep, !covered)
+            // ADR-027: a Keep may skip the base upload only when the remote
+            // tail provably carries the current state. An empty expected log
+            // length is ambiguous: a tail of bare takeover objects (a crash
+            // before the first base landed) would otherwise "cover" an empty
+            // local log and leave the space baseless, and a checkpointed local
+            // database can be ahead of an older empty-log base. Treat both
+            // conservatively and ship a fresh base.
+            (
+                Plan::Keep,
+                !covered || !remote.has_data() || remote.expected_log_len() == 0,
+            )
         } else if remote.has_data() {
             let fetch_image = |o: &Obj| -> DpResult<Vec<u8>> {
                 let k = image_key(&remote.img_prefix, o.epoch, o.generation, o.start);
@@ -1422,12 +1434,31 @@ impl SpaceShipper {
                 return Err(io_err(std::io::Error::other("injected stop after stage")));
             }
             if has_files {
-                if let Err(e) = set_aside_dir(root, key, space_dir, &mut with_grant) {
-                    let _ = std::fs::remove_dir_all(&staging);
-                    return Err(e);
+                match set_aside_dir(root, key, space_dir, &mut with_grant) {
+                    Ok(p) => set_aside = Some(p),
+                    Err(e) => {
+                        let _ = std::fs::remove_dir_all(&staging);
+                        return Err(e);
+                    }
                 }
             } else if space_dir.exists() {
-                let _ = std::fs::remove_dir(space_dir);
+                // The directory holds no space files, but it may hold untracked
+                // residue (a legacy lock, an old restoring marker, a record
+                // temp file). remove_dir only clears an empty directory;
+                // ignoring its failure would let the staged rename fail after
+                // the takeover object was appended, wedging every retry. Set
+                // the folder aside instead of deleting or ignoring the residue.
+                match std::fs::remove_dir(space_dir) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => match set_aside_dir(root, key, space_dir, &mut with_grant) {
+                        Ok(p) => set_aside = Some(p),
+                        Err(e) => {
+                            let _ = std::fs::remove_dir_all(&staging);
+                            return Err(e);
+                        }
+                    },
+                }
             }
             #[cfg(test)]
             if take_open_fault(OpenFault::AfterSetAside) {
@@ -1444,7 +1475,7 @@ impl SpaceShipper {
             (Plan::Restore { staging }, false)
         } else {
             if has_files {
-                set_aside_dir(root, key, space_dir, &mut with_grant)?;
+                set_aside = Some(set_aside_dir(root, key, space_dir, &mut with_grant)?);
                 #[cfg(test)]
                 if take_open_fault(OpenFault::AfterSetAside) {
                     return Err(io_err(std::io::Error::other(
@@ -1476,6 +1507,7 @@ impl SpaceShipper {
             pool: uploader.pool.clone(),
             needs_base,
             plan,
+            set_aside,
         }))
     }
 

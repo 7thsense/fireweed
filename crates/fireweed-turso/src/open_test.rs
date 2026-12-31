@@ -13,6 +13,7 @@ use crate::ship::{
 };
 use crate::{
     Config, SpaceKey, TursoExecutor, set_after_prefetch_hook, set_before_space_publish_hook,
+    set_before_takeover_hook,
 };
 
 const T0: &str = "2030-01-01T00:00:00Z";
@@ -227,6 +228,7 @@ impl Drop for HookGuard {
         set_record_write_hook(None);
         set_after_prefetch_hook(None);
         set_before_space_publish_hook(None);
+        set_before_takeover_hook(None);
         inject_open_fault(None);
     }
 }
@@ -1027,4 +1029,185 @@ fn retiring_uploader_record_race_and_record_write_failure() {
     );
     assert!(aside_roots(&h1d).is_empty());
     h1b.release(&k).unwrap();
+}
+
+// Finding 1: a crash before the first base landed leaves a takeover-only
+// remote tail. A same-host reopen keeps the local files (their record fits the
+// takeover) and must still ship a base, because the tail carries none; the
+// empty expected log length must not "cover" an empty local log.
+#[test]
+fn reopen_after_takeover_only_remote_uploads_a_base() {
+    let k = SpaceKey::new(KEY.0, KEY.1);
+    let root = Scratch::new("takeover-only");
+    let store = TestStore::new(root.0.join("store"));
+    let h1d = root.0.join("h1");
+    let h1 = eng(&h1d, store.clone(), "fleet");
+    assert!(!h1.acquire(&k, 1).unwrap());
+    // Let the first put (the takeover) land, then hold every later put so the
+    // base reference and the schema frames never reach the store.
+    let puts = Arc::new(AtomicU64::new(0));
+    let puts_c = puts.clone();
+    *store.put_hook.lock().unwrap() = Some(Arc::new(move |_| {
+        if puts_c.fetch_add(1, Ordering::SeqCst) == 0 {
+            None
+        } else {
+            Some(Err("held".into()))
+        }
+    }));
+    let mut s = h1.session();
+    s.set_now(Some(T0)).unwrap();
+    s.blocking_apply_schema(KEY.0, KEY.1, &schema(), None)
+        .unwrap();
+    // Checkpoint locally so the logical log is empty, as after any truncate
+    // checkpoint, then crash before the base reference lands.
+    let sp = crate::lock(&h1.shared.spaces).get(&k).unwrap().clone();
+    let sh = crate::lock(&sp)
+        .shipper
+        .clone()
+        .expect("the shipper is open");
+    crate::shipped_truncate_checkpoint(
+        || sh.before_checkpoint(),
+        || crate::lock(&sp).db().checkpoint(),
+        || sh.after_checkpoint(),
+    )
+    .unwrap();
+    h1.crash();
+    *store.put_hook.lock().unwrap() = None;
+    // Only the takeover object reached the store: no base at all.
+    let keys = store.inner.list("fleet/74/73/log/").unwrap();
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    let first = std::fs::read(root.0.join("store").join(&keys[0])).unwrap();
+    assert_eq!(&first[..4], b"FWL1");
+    assert_eq!(first[4], 0, "expected a takeover object");
+
+    // Reopen on the same directory at the same epoch: the local files fit the
+    // takeover-only tail, so the open keeps them and must ship a base.
+    let h1b = eng(&h1d, store.clone(), "fleet");
+    assert!(h1b.acquire(&k, 1).unwrap());
+    h1b.shipper(&k).unwrap().flush().unwrap();
+    let keys = store.inner.list("fleet/74/73/log/").unwrap();
+    let bases = keys
+        .iter()
+        .filter(|key| {
+            let b = std::fs::read(root.0.join("store").join(key)).unwrap();
+            matches!(b[4], 2 | 4)
+        })
+        .count();
+    assert_eq!(bases, 1, "expected exactly one base object in {keys:?}");
+    // The schema survived, and a cold host can restore from the base.
+    assert!(!exec(&h1b, "after", "durable", false));
+    let h3 = eng(&root.0.join("h3"), store, "fleet");
+    check_host(&h3, &k, 2, &[("after", "durable")], &[]);
+    h3.release(&k).unwrap();
+    assert!(aside_roots(&h1d).is_empty());
+}
+
+// Finding 2: a space directory holding only untracked residue (no SPACE_FILES)
+// must not wedge the restore. The residue is set aside rather than deleted or
+// ignored, so the staged rename lands instead of failing after the takeover.
+#[test]
+fn restore_sets_aside_untracked_residue_instead_of_wedging() {
+    let k = SpaceKey::new(KEY.0, KEY.1);
+    let root = Scratch::new("residue");
+    let store = TestStore::new(root.0.join("store"));
+    let (h2d, h1d) = (root.0.join("h2"), root.0.join("h1"));
+    let h2 = eng(&h2d, store.clone(), "fleet");
+    assert!(!h2.acquire(&k, 1).unwrap());
+    exec(&h2, "d1", "durable", true);
+    h2.release(&k).unwrap();
+    // A space directory with only untracked residue: none of the SPACE_FILES.
+    let space_dir = h1d.join("74").join("73");
+    std::fs::create_dir_all(&space_dir).unwrap();
+    std::fs::write(space_dir.join("space.lock"), b"legacy").unwrap();
+    let h1 = eng(&h1d, store.clone(), "fleet");
+    let before = store.inner.list("fleet/74/73/log/").unwrap();
+    // Before the fix this open failed (ENOTEMPTY on the staged rename) after
+    // appending a takeover, and every retry appended another one.
+    assert!(h1.acquire(&k, 2).unwrap());
+    let after = store.inner.list("fleet/74/73/log/").unwrap();
+    assert_eq!(
+        after.len(),
+        before.len() + 1,
+        "one takeover per open, no wedge"
+    );
+    check_host(&h1, &k, 2, &[("d1", "durable")], &[]);
+    // The residue is preserved under set-aside, not deleted.
+    let roots = aside_roots(&h1d);
+    assert_eq!(roots.len(), 1);
+    assert!(roots[0].join("74").join("73").join("space.lock").is_file());
+    h1.release(&k).unwrap();
+    let h3 = eng(&root.0.join("h3"), store, "fleet");
+    check_host(&h3, &k, 3, &[("d1", "durable")], &[]);
+    h3.release(&k).unwrap();
+}
+
+// Finding 3: if the grant ends after prepare set the local files aside and
+// before the takeover runs, the failed open must name where the files went.
+#[test]
+fn grant_lost_between_set_aside_and_takeover_names_the_aside_path() {
+    let _hooks = HookGuard::lock();
+    let k = SpaceKey::new(KEY.0, KEY.1);
+    let root = Scratch::new("grant-window");
+    let store = TestStore::new(root.0.join("store"));
+    let h1d = root.0.join("h1");
+    // Local-only files that will be set aside during the restore.
+    let local = TursoExecutor::open(Config::new(&h1d)).unwrap();
+    exec(&local, "local-row", "tracked", true);
+    local.close().unwrap();
+    // Seed the store so the open restores and sets the local files aside.
+    let h2 = eng(&root.0.join("h2"), store.clone(), "fleet");
+    assert!(!h2.acquire(&k, 1).unwrap());
+    exec(&h2, "d1", "durable", true);
+    h2.release(&k).unwrap();
+    let h1 = eng(&h1d, store.clone(), "fleet");
+    let target = h1d.join("74").join("73");
+    let (in_tx, in_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    let go_rx = Arc::new(Mutex::new(go_rx));
+    let fired = Arc::new(AtomicBool::new(false));
+    set_before_takeover_hook(Some(Arc::new(move |dir| {
+        if dir == target && !fired.swap(true, Ordering::SeqCst) {
+            in_tx.send(()).unwrap();
+            go_rx.lock().unwrap().recv().unwrap();
+        }
+    })));
+    let res = std::thread::scope(|sc| {
+        let th = sc.spawn(|| h1.acquire(&k, 2));
+        in_rx.recv().unwrap(); // set-aside done, takeover about to run
+        h1.release(&k).unwrap(); // grant lost in the window
+        go_tx.send(()).unwrap();
+        th.join().unwrap()
+    });
+    set_before_takeover_hook(None);
+    let err = res.unwrap_err();
+    let roots = aside_roots(&h1d);
+    assert_eq!(roots.len(), 1);
+    let msg = err.to_string();
+    assert!(
+        msg.contains(&roots[0].display().to_string()),
+        "error {msg:?} missing aside path {}",
+        roots[0].display()
+    );
+    // The local files are preserved in the set-aside.
+    assert_aside(&h1d, &[("local-row", "tracked")]);
+    // A later open restores from the store.
+    let h1b = eng(&h1d, store, "fleet");
+    check_host(&h1b, &k, 3, &[("d1", "durable")], &[]);
+    h1b.release(&k).unwrap();
+}
+
+// Finding 4: close() is terminal. After it the engine is abandoned and later
+// requests fail, matching crash()'s abandonment (but close flushes first).
+#[test]
+fn close_is_terminal_and_later_requests_fail() {
+    let root = Scratch::new("close-terminal");
+    let store = TestStore::new(root.0.join("store"));
+    let k = SpaceKey::new(KEY.0, KEY.1);
+    let h1 = eng(&root.0.join("h1"), store, "fleet");
+    assert!(!h1.acquire(&k, 1).unwrap());
+    exec(&h1, "d1", "durable", true);
+    h1.close().unwrap();
+    let err = h1.acquire(&k, 1).unwrap_err();
+    assert!(matches!(err, Error::Unavailable(_)), "got {err:?}");
+    assert!(err.to_string().contains("abandoned"), "got {err}");
 }
