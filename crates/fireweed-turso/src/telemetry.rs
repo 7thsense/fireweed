@@ -47,6 +47,7 @@ event!(
 );
 event!(checkpoint_finished, DEBUG, mode: &str, elapsed_us: u64, ok: bool);
 event!(ownership_fenced, WARN, reason: &str);
+event!(space_set_aside, WARN, path: &str);
 
 pub(super) fn start_execute() -> Option<Instant> {
     execute_finished::enabled().then(start)
@@ -144,6 +145,16 @@ pub(super) fn backlog(bytes: u64, limit: u64, change: &'static str) {
 pub(super) fn fenced() {
     if ownership_fenced::enabled() {
         ownership_fenced::emit("newer_owner");
+    }
+}
+
+pub(crate) fn set_aside(path: &std::path::Path) -> bool {
+    if space_set_aside::enabled() {
+        let p = path.display().to_string();
+        space_set_aside::emit(&p);
+        true
+    } else {
+        false
     }
 }
 

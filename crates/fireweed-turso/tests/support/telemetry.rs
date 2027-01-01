@@ -41,6 +41,7 @@ impl Entry {
             ),
             "checkpoint_finished" => (Level::DEBUG, &["mode"], &["elapsed_us"], &["ok"]),
             "ownership_fenced" => (Level::WARN, &["reason"], &[], &[]),
+            "space_set_aside" => (Level::WARN, &["path"], &[], &[]),
             name => panic!("unexpected runtime event {name}"),
         };
         assert!(self.root);
