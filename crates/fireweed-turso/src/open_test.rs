@@ -229,6 +229,7 @@ impl Drop for HookGuard {
         set_after_prefetch_hook(None);
         set_before_space_publish_hook(None);
         set_before_takeover_hook(None);
+        set_before_flush_hook(None);
         inject_open_fault(None);
     }
 }
@@ -830,6 +831,7 @@ fn prefetch_revalidated_when_local_files_appear_before_lock() {
 
 #[test]
 fn ready_retains_shipper_on_flush_failure() {
+    let _hooks = HookGuard::lock();
     let k = SpaceKey::new(KEY.0, KEY.1);
     let root = Scratch::new("ready-fence");
     let store = TestStore::new(root.0.join("store"));
@@ -844,6 +846,7 @@ fn ready_retains_shipper_on_flush_failure() {
     let armed_c = armed.clone();
     let bypass_c = bypass.clone();
     let announced_c = announced.clone();
+    let tok_rx_c = tok_rx.clone();
     *store.put_hook.lock().unwrap() = Some(Arc::new(move |key: &str| {
         if key.starts_with("fleet/74/73/log/")
             && armed_c.load(Ordering::SeqCst)
@@ -852,7 +855,14 @@ fn ready_retains_shipper_on_flush_failure() {
             if !announced_c.swap(true, Ordering::SeqCst) {
                 hit_tx.send(()).unwrap();
             }
-            let _ = tok_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            let landed = tok_rx_c
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30));
+            assert!(
+                landed.is_ok(),
+                "the held put must stay gated until the epoch-2 takeover lands"
+            );
             return None;
         }
         None
@@ -873,11 +883,17 @@ fn ready_retains_shipper_on_flush_failure() {
     let (flush_tx, flush_rx) = mpsc::channel::<()>();
     let flush_tx = Arc::new(Mutex::new(Some(flush_tx)));
     let flush_tx_c = flush_tx.clone();
-    set_before_flush_hook(Some(Arc::new(move || {
-        if let Some(tx) = flush_tx_c.lock().unwrap().take() {
-            let _ = tx.send(());
-        }
-    })));
+    let target = shipper_before.clone();
+    set_before_flush_hook(Some(Arc::new(
+        move |sh: &Arc<crate::ship::SpaceShipper>| {
+            if !target.as_ref().is_some_and(|t| Arc::ptr_eq(sh, t)) {
+                return;
+            }
+            if let Some(tx) = flush_tx_c.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        },
+    )));
     let h1_thread = h1.clone();
     let late = std::thread::spawn(move || {
         let mut s = h1_thread.session();
@@ -894,10 +910,6 @@ fn ready_retains_shipper_on_flush_failure() {
     bypass.store(false, Ordering::SeqCst);
     tok_tx.send(()).unwrap();
 
-    set_before_flush_hook(None);
-    *store.put_hook.lock().unwrap() = None;
-    armed.store(false, Ordering::SeqCst);
-
     assert_eq!(late.join().unwrap(), Err(Error::NotOwner));
     assert!(h1.is_fenced(&k));
     let shipper_after = crate::lock(&sp).shipper.clone();
@@ -908,6 +920,9 @@ fn ready_retains_shipper_on_flush_failure() {
         ),
         "a failed flush must retain the shipper"
     );
+
+    *store.put_hook.lock().unwrap() = None;
+    armed.store(false, Ordering::SeqCst);
 
     exec(&h2, "d2", "durable", false);
     let logs_before = store.inner.list("fleet/74/73/log/").unwrap();
@@ -1062,15 +1077,14 @@ fn retiring_uploader_record_race_and_record_write_failure() {
 fn reopen_after_takeover_only_remote_uploads_a_base() {
     let k = SpaceKey::new(KEY.0, KEY.1);
     let root = Scratch::new("takeover-only");
-    let store = TestStore::new(root.0.join("store"));
+    let backing = root.0.join("store");
+    let gated = TestStore::new(backing.clone());
     let h1d = root.0.join("h1");
-    let h1 = eng(&h1d, store.clone(), "fleet");
+    let h1 = eng(&h1d, gated.clone(), "fleet");
     assert!(!h1.acquire(&k, 1).unwrap());
-    // Let the first put (the takeover) land, then hold every later put so the
-    // base reference and the schema frames never reach the store.
     let puts = Arc::new(AtomicU64::new(0));
     let puts_c = puts.clone();
-    *store.put_hook.lock().unwrap() = Some(Arc::new(move |_| {
+    *gated.put_hook.lock().unwrap() = Some(Arc::new(move |_| {
         if puts_c.fetch_add(1, Ordering::SeqCst) == 0 {
             None
         } else {
@@ -1081,8 +1095,6 @@ fn reopen_after_takeover_only_remote_uploads_a_base() {
     s.set_now(Some(T0)).unwrap();
     s.blocking_apply_schema(KEY.0, KEY.1, &schema(), None)
         .unwrap();
-    // Checkpoint locally so the logical log is empty, as after any truncate
-    // checkpoint, then crash before the base reference lands.
     let sp = crate::lock(&h1.shared.spaces).get(&k).unwrap().clone();
     let sh = crate::lock(&sp)
         .shipper
@@ -1095,36 +1107,31 @@ fn reopen_after_takeover_only_remote_uploads_a_base() {
     )
     .unwrap();
     h1.crash();
-    *store.put_hook.lock().unwrap() = None;
-    // Only the takeover object reached the store: no base at all.
-    let keys = store.inner.list("fleet/74/73/log/").unwrap();
+    let keys = gated.inner.list("fleet/74/73/log/").unwrap();
     assert_eq!(keys.len(), 1, "{keys:?}");
-    let first = std::fs::read(root.0.join("store").join(&keys[0])).unwrap();
+    let first = std::fs::read(backing.join(&keys[0])).unwrap();
     assert_eq!(&first[..4], b"FWL1");
     assert_eq!(first[4], 0, "expected a takeover object");
 
-    // Reopen on the same directory at the same epoch: the local files fit the
-    // takeover-only tail, so the open keeps them and must ship a base.
-    let h1b = eng(&h1d, store.clone(), "fleet");
+    let reopened = TestStore::new(backing.clone());
+    let h1b = eng(&h1d, reopened.clone(), "fleet");
     assert!(h1b.acquire(&k, 1).unwrap());
     h1b.shipper(&k).unwrap().flush().unwrap();
-    let keys = store.inner.list("fleet/74/73/log/").unwrap();
+    let keys = reopened.inner.list("fleet/74/73/log/").unwrap();
     let bases = keys
         .iter()
         .filter(|key| {
-            let b = std::fs::read(root.0.join("store").join(key)).unwrap();
+            let b = std::fs::read(backing.join(key)).unwrap();
             matches!(b[4], 2 | 4)
         })
         .count();
     assert_eq!(bases, 1, "expected exactly one base object in {keys:?}");
-    // The schema survived, and a cold host can restore from the base.
     assert!(!exec(&h1b, "after", "durable", false));
-    let h3 = eng(&root.0.join("h3"), store, "fleet");
+    let h3 = eng(&root.0.join("h3"), reopened, "fleet");
     check_host(&h3, &k, 2, &[("after", "durable")], &[]);
     h3.release(&k).unwrap();
     assert!(aside_roots(&h1d).is_empty());
 }
-
 #[test]
 fn restore_sets_aside_untracked_residue_instead_of_wedging() {
     let k = SpaceKey::new(KEY.0, KEY.1);
@@ -1135,7 +1142,6 @@ fn restore_sets_aside_untracked_residue_instead_of_wedging() {
     assert!(!h2.acquire(&k, 1).unwrap());
     exec(&h2, "d1", "durable", true);
     h2.release(&k).unwrap();
-    // A space directory with only untracked residue: none of the SPACE_FILES.
     let space_dir = h1d.join("74").join("73");
     std::fs::create_dir_all(&space_dir).unwrap();
     std::fs::write(space_dir.join("space.lock"), b"legacy").unwrap();
@@ -1149,7 +1155,6 @@ fn restore_sets_aside_untracked_residue_instead_of_wedging() {
         "one takeover per open, no wedge"
     );
     check_host(&h1, &k, 2, &[("d1", "durable")], &[]);
-    // The residue is preserved under set-aside, not deleted.
     let roots = aside_roots(&h1d);
     assert_eq!(roots.len(), 1);
     assert!(roots[0].join("74").join("73").join("space.lock").is_file());
@@ -1166,7 +1171,6 @@ fn grant_lost_between_set_aside_and_takeover_refuses_not_owner() {
     let root = Scratch::new("grant-window");
     let store = TestStore::new(root.0.join("store"));
     let h1d = root.0.join("h1");
-    // Local-only files that will be set aside during the restore.
     let local = TursoExecutor::open(Config::new(&h1d)).unwrap();
     exec(&local, "local-row", "tracked", true);
     local.close().unwrap();
@@ -1189,8 +1193,8 @@ fn grant_lost_between_set_aside_and_takeover_refuses_not_owner() {
     })));
     let res = std::thread::scope(|sc| {
         let th = sc.spawn(|| h1.acquire(&k, 2));
-        in_rx.recv().unwrap(); // set-aside done, takeover about to run
-        h1.release(&k).unwrap(); // grant lost in the window
+        in_rx.recv().unwrap();
+        h1.release(&k).unwrap();
         go_tx.send(()).unwrap();
         th.join().unwrap()
     });

@@ -1445,12 +1445,6 @@ impl SpaceShipper {
                     return Err(e);
                 }
             } else if space_dir.exists() {
-                // The directory holds no space files, but it may hold untracked
-                // residue (a legacy lock, an old restoring marker, a record
-                // temp file). remove_dir only clears an empty directory;
-                // ignoring its failure would let the staged rename fail after
-                // the takeover object was appended, wedging every retry. Set
-                // the folder aside instead of deleting or ignoring the residue.
                 match std::fs::remove_dir(space_dir) {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

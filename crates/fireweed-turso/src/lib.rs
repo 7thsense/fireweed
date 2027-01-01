@@ -593,10 +593,12 @@ static BEFORE_SPACE_PUBLISH_HOOK: Mutex<Option<ship::PathHook>> = Mutex::new(Non
 #[cfg(test)]
 static BEFORE_TAKEOVER_HOOK: Mutex<Option<ship::PathHook>> = Mutex::new(None);
 #[cfg(test)]
-static BEFORE_FLUSH_HOOK: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+pub(crate) type FlushHook = Arc<dyn Fn(&Arc<ship::SpaceShipper>) + Send + Sync>;
+#[cfg(test)]
+static BEFORE_FLUSH_HOOK: Mutex<Option<FlushHook>> = Mutex::new(None);
 
 #[cfg(test)]
-pub(crate) fn set_before_flush_hook(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+pub(crate) fn set_before_flush_hook(hook: Option<FlushHook>) {
     *lock(&BEFORE_FLUSH_HOOK) = hook;
 }
 
@@ -893,7 +895,7 @@ impl Session {
         if let Some(sh) = sp.shipper.clone() {
             #[cfg(test)]
             if let Some(h) = lock(&BEFORE_FLUSH_HOOK).clone() {
-                h();
+                h(&sh);
             }
             sh.flush()?;
             sh.release();
