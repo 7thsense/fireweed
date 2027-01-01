@@ -171,6 +171,16 @@ const HOLDS_NONE: &[u8] = b"none";
 type OpenDbResult = Result<Option<(Db, Option<Arc<ship::SpaceShipper>>, bool)>>;
 
 fn mark_at(path: &Path, as_: &[u8]) -> std::io::Result<()> {
+    #[cfg(test)]
+    {
+        let mut g = lock(&FAIL_MARK_FOR);
+        if let Some(dir) = g.clone()
+            && path.starts_with(&dir)
+        {
+            *g = None;
+            return Err(std::io::Error::other("injected space-mark write failure"));
+        }
+    }
     use std::io::Write;
     let mut f = std::fs::OpenOptions::new()
         .create(true)
@@ -643,6 +653,13 @@ static BEFORE_SPACE_PUBLISH_HOOK: Mutex<Option<ship::PathHook>> = Mutex::new(Non
 #[cfg(test)]
 static BEFORE_TAKEOVER_HOOK: Mutex<Option<ship::PathHook>> = Mutex::new(None);
 #[cfg(test)]
+static AFTER_OPEN_HOOK: Mutex<Option<OpenHook>> = Mutex::new(None);
+#[cfg(test)]
+static FAIL_MARK_FOR: Mutex<Option<PathBuf>> = Mutex::new(None);
+#[cfg(test)]
+pub(crate) type OpenHook = Arc<dyn Fn(&Path, Option<&Arc<ship::SpaceShipper>>) + Send + Sync>;
+#[cfg(test)]
+#[cfg(test)]
 pub(crate) type FlushHook = Arc<dyn Fn(&Arc<ship::SpaceShipper>) + Send + Sync>;
 #[cfg(test)]
 static BEFORE_FLUSH_HOOK: Mutex<Option<FlushHook>> = Mutex::new(None);
@@ -665,6 +682,16 @@ pub(crate) fn set_before_space_publish_hook(hook: Option<ship::PathHook>) {
 #[cfg(test)]
 pub(crate) fn set_before_takeover_hook(hook: Option<ship::PathHook>) {
     *lock(&BEFORE_TAKEOVER_HOOK) = hook;
+}
+
+#[cfg(test)]
+pub(crate) fn set_after_open_hook(hook: Option<OpenHook>) {
+    *lock(&AFTER_OPEN_HOOK) = hook;
+}
+
+#[cfg(test)]
+pub(crate) fn set_fail_mark_for(dir: Option<PathBuf>) {
+    *lock(&FAIL_MARK_FOR) = dir;
 }
 
 impl Session {
@@ -783,14 +810,31 @@ impl Session {
         if prefetched.is_some() && ship::has_space_files(&dir)? {
             prefetched = None;
         }
-        let Some((db, shipper, restored)) =
+        let Some((db, shipper, replaced)) =
             self.open_db(key, &dir, create, token, Some(&grant), prefetched)?
         else {
             return Ok(None);
         };
+        #[cfg(test)]
+        {
+            let hook = lock(&AFTER_OPEN_HOOK).clone();
+            if let Some(h) = hook {
+                h(&dir, shipper.as_ref());
+            }
+        }
+        let created = created && !replaced;
         if !created {
-            std::fs::create_dir_all(&dir).map_err(io)?;
-            mark_at(&dir.join("space.lock"), b"").map_err(io)?;
+            let marked = std::fs::create_dir_all(&dir)
+                .map_err(io)
+                .and_then(|()| mark_at(&dir.join("space.lock"), b"").map_err(io));
+            if let Err(e) = marked {
+                if let Some(sh) = &shipper {
+                    sh.abandon();
+                }
+                drop(db);
+                drop(lock_file);
+                return Err(e);
+            }
         }
         #[cfg(test)]
         {
@@ -834,7 +878,7 @@ impl Session {
             #[cfg(feature = "probe")]
             last_sync: None,
             lock: Some(lock_file),
-            created: created && !restored,
+            created,
             mark_path: dir.join("space.lock"),
         };
         sp.mark_created();
@@ -932,7 +976,7 @@ impl Session {
                 Ok(db)
             })();
             match run {
-                Ok(db) => return Ok(Some((db, Some(opened.shipper), opened.restored))),
+                Ok(db) => return Ok(Some((db, Some(opened.shipper), opened.replaced))),
                 Err(e) => {
                     opened.shipper.abandon();
                     return Err(e);
@@ -960,7 +1004,7 @@ impl Session {
             sh.release();
             sp.shipper = None;
         }
-        let (db, shipper, restored) = self
+        let (db, shipper, replaced) = self
             .open_db(key, &self.path(key), true, sp.token, Some(&sp.grant), None)?
             .expect("create=true opens the space");
         if let Err(e) = self.shared.check_slot(Some(&sp.grant), sp.token) {
@@ -974,7 +1018,7 @@ impl Session {
         sp.shipper = shipper;
         sp.last_passive_off = 0;
         sp.passive_pre_flushed = false;
-        if restored {
+        if replaced {
             sp.created = false;
             sp.mark_created();
         }

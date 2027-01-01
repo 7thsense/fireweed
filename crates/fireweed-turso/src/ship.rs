@@ -655,8 +655,9 @@ pub struct SpaceShipper {
 pub(crate) struct Opened {
     pub shipper: Arc<SpaceShipper>,
     pub needs_base: bool,
-    pub restored: bool,
     pub expects_existing_db: bool,
+    /// Whether this takeover replaced the local database directory.
+    pub replaced: bool,
 }
 
 pub(crate) fn hex(s: &str) -> String {
@@ -1262,6 +1263,7 @@ pub(crate) struct PreparedShipper {
     pool: Arc<Pool>,
     needs_base: bool,
     plan: Plan,
+    set_aside: bool,
 }
 
 impl PreparedShipper {
@@ -1323,7 +1325,7 @@ impl PreparedShipper {
             .parent()
             .expect("the space path has a parent");
         let expects_existing_db = matches!(self.plan, Plan::Keep | Plan::Restore { .. });
-        let restored = matches!(self.plan, Plan::Restore { .. });
+        let replaced = matches!(self.plan, Plan::Restore { .. }) || self.set_aside;
         match self.plan {
             Plan::Restore { staging } => {
                 record.write(&staging)?;
@@ -1353,7 +1355,7 @@ impl PreparedShipper {
             shipper,
             needs_base: self.needs_base,
             expects_existing_db,
-            restored,
+            replaced,
         }))
     }
 }
@@ -1389,6 +1391,7 @@ impl SpaceShipper {
             next_seq: remote.next_seq,
             ..Default::default()
         };
+        let mut set_aside = false;
         let (plan, needs_base) = if has_files && fits {
             remove_staged(&db_path);
             st.generation = remote
@@ -1469,6 +1472,7 @@ impl SpaceShipper {
         } else {
             if has_files {
                 set_aside_dir(root, key, space_dir, &mut with_grant)?;
+                set_aside = true;
                 #[cfg(test)]
                 if take_open_fault(OpenFault::AfterSetAside) {
                     return Err(io_err(std::io::Error::other(
@@ -1500,6 +1504,7 @@ impl SpaceShipper {
             pool: uploader.pool.clone(),
             needs_base,
             plan,
+            set_aside,
         }))
     }
 
@@ -1609,6 +1614,11 @@ impl SpaceShipper {
     #[cfg(test)]
     pub(crate) fn last_error(&self) -> Option<String> {
         self.lock().last_error.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_abandoned(&self) -> bool {
+        self.lock().abandoned
     }
 
     #[cfg(test)]
