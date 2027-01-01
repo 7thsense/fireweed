@@ -1403,13 +1403,7 @@ impl SpaceShipper {
             if covered {
                 st.read_off = log_len;
             }
-            // ADR-027: a Keep may skip the base upload only when the remote
-            // tail provably carries the current state. An empty expected log
-            // length is ambiguous: a tail of bare takeover objects (a crash
-            // before the first base landed) would otherwise "cover" an empty
-            // local log and leave the space baseless, and a checkpointed local
-            // database can be ahead of an older empty-log base. Treat both
-            // conservatively and ship a fresh base.
+            // ADR-027
             (
                 Plan::Keep,
                 !covered || !remote.has_data() || remote.expected_log_len() == 0,
