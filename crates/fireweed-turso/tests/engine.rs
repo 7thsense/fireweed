@@ -245,43 +245,6 @@ fn durable_survives_loss_of_local_storage() {
 }
 
 #[test]
-fn interrupted_restore_is_redone() {
-    let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(scratch("store")));
-    let mut expect = BTreeSet::new();
-    {
-        let a = engine(&scratch("a"), Some(shipping(&store, 1)));
-        create(&a);
-        for n in 0..5 {
-            let ks = keys(&format!("k{n:02}-"), 50);
-            enqueue(&a, &format!("e{n}"), ks.clone(), Some(Durability::Durable)).unwrap();
-            expect.extend(ks);
-        }
-    }
-    let dir = scratch("b");
-    let p: Program = from_yaml(
-        "request_id: r0\nissued_at: \"2030-01-01T00:00:00Z\"\nstatements:\n  - select: {from: work, where: {eq: [key, k00-00000]}, fields: [id], limit: 1}\n",
-    )
-    .unwrap();
-    {
-        let (_keep, s) = local(&dir, Some(shipping(&store, 2)));
-        s.blocking_execute("t", "s", &p).unwrap();
-    }
-    std::fs::remove_file(dir.join("74/73/space.db-log")).unwrap();
-    std::fs::write(dir.join("74/73/space.db.restoring"), b"").unwrap();
-    let _ = std::fs::remove_file(dir.join("74/73/space.db-wal"));
-    let _ = std::fs::remove_file(dir.join("74/73/space.db-shm"));
-    std::fs::create_dir(dir.join("74/73/space.db-wal")).unwrap();
-    {
-        let (_keep, s) = local(&dir, Some(shipping(&store, 2)));
-        assert!(s.blocking_execute("t", "s", &p).is_err());
-    }
-    std::fs::remove_dir(dir.join("74/73/space.db-wal")).unwrap();
-    std::fs::write(dir.join("74/73/space.db"), b"stale".repeat(1024)).unwrap();
-    let (_keep, s) = local(&dir, Some(shipping(&store, 2)));
-    assert_eq!(drain_keys(&s, "d"), expect);
-}
-
-#[test]
 fn clean_handover_keeps_tracked_commits() {
     let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(scratch("store")));
     {
@@ -1864,10 +1827,9 @@ fn listing_spaces_fails_rather_than_leave_out_an_unreadable_directory() {
         .path();
     let space = std::fs::read_dir(&tenant)
         .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_dir())
+        .expect("the tenant holds the space directory");
     let (_l, s) = local(&dir, None);
     for closed in [&tenant, &space] {
         let allow =

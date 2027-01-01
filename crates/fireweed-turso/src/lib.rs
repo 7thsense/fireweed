@@ -6,6 +6,8 @@ mod executor;
 mod lane;
 mod lower;
 #[cfg(test)]
+mod open_test;
+#[cfg(test)]
 mod panic_test;
 mod record;
 #[cfg(test)]
@@ -30,7 +32,7 @@ use std::fs::File;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 use fireweed_dsl::exec::{TxPages, pending_revision, plan_pages};
 use fireweed_dsl::time::Clock;
@@ -148,6 +150,8 @@ impl Drop for Checkpointer {
 
 struct OpenSpace {
     db: Option<Db>,
+    grant: Arc<Mutex<GrantSlot>>,
+    token: GrantToken,
     floor: i64,
     shipper: Option<Arc<ship::SpaceShipper>>,
     released: bool,
@@ -158,16 +162,22 @@ struct OpenSpace {
     last_sync: Option<bool>,
     lock: Option<File>,
     created: bool,
+    mark_path: PathBuf,
 }
 
 const HOLDS_SPACE: &[u8] = b"space";
 const HOLDS_NONE: &[u8] = b"none";
 
-fn mark(mut lock: &File, as_: &[u8]) -> std::io::Result<()> {
-    use std::io::{Seek, Write};
-    lock.set_len(0)?;
-    lock.rewind()?;
-    lock.write_all(as_)
+type OpenDbResult = Result<Option<(Db, Option<Arc<ship::SpaceShipper>>, bool)>>;
+
+fn mark_at(path: &Path, as_: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(path)?;
+    f.write_all(as_)
 }
 
 fn marked(dir: &Path) -> Result<Option<bool>> {
@@ -189,13 +199,16 @@ impl OpenSpace {
         if self.created {
             return;
         }
-        let (Some(db), Some(lock)) = (self.db.as_mut(), self.lock.as_ref()) else {
+        let Some(db) = self.db.as_mut() else {
             return;
         };
         if let Ok(created) = stores_schema(db) {
             let as_ = if created { HOLDS_SPACE } else { HOLDS_NONE };
-            if mark(lock, as_).is_err() {
-                let _ = lock.set_len(0);
+            if mark_at(&self.mark_path, as_).is_err() {
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&self.mark_path)
+                    .and_then(|f| f.set_len(0));
             }
             self.created = created;
         }
@@ -218,6 +231,18 @@ impl OpenSpace {
             self.close_db();
         }
     }
+}
+
+#[derive(Default)]
+struct GrantSlot {
+    epoch: Option<u64>,
+    generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GrantToken {
+    epoch: Option<u64>,
+    generation: u64,
 }
 
 struct LaneSlot {
@@ -250,11 +275,93 @@ impl Drop for LaneLease {
 struct Shared {
     cfg: Config,
     spaces: Mutex<HashMap<SpaceKey, Arc<Mutex<OpenSpace>>>>,
-    grants: Mutex<HashMap<SpaceKey, u64>>,
+    grants: Mutex<HashMap<SpaceKey, Arc<Mutex<GrantSlot>>>>,
     lanes: Mutex<HashMap<SpaceKey, LaneSlot>>,
+    opening: Mutex<HashMap<SpaceKey, Weak<Mutex<()>>>>,
     uploader: OnceLock<ship::Uploader>,
     checkpointer: OnceLock<Checkpointer>,
     abandoned: AtomicBool,
+    shutdown: Mutex<()>,
+}
+
+impl Shared {
+    fn check_running(&self) -> Result<()> {
+        if self.abandoned.load(Ordering::Acquire) {
+            return Err(Error::Unavailable("the engine was abandoned".into()));
+        }
+        Ok(())
+    }
+
+    fn effective_epoch(&self, slot: &GrantSlot) -> Result<Option<u64>> {
+        match &self.cfg.shipping {
+            None => Ok(None),
+            Some(sh) => match (slot.epoch, sh.ownership) {
+                (Some(e), _) | (None, ship::Ownership::All(e)) => Ok(Some(e)),
+                (None, ship::Ownership::Granted) => Err(DataPlaneError::NotGranted.into()),
+            },
+        }
+    }
+
+    fn check_slot(&self, slot: Option<&Mutex<GrantSlot>>, token: GrantToken) -> err::DpResult<()> {
+        self.with_slot(slot, token, || Ok(()))
+    }
+
+    fn with_slot<T>(
+        &self,
+        slot: Option<&Mutex<GrantSlot>>,
+        token: GrantToken,
+        f: impl FnOnce() -> err::DpResult<T>,
+    ) -> err::DpResult<T> {
+        let _held = slot.map(lock);
+        self.check_running()
+            .map_err(|e| DataPlaneError::Unavailable(e.to_string()))?;
+        if let Some(g) = _held.as_deref()
+            && (g.generation != token.generation
+                || !self.effective_epoch(g).is_ok_and(|e| e == token.epoch))
+        {
+            return Err(DataPlaneError::NotGranted);
+        }
+        f()
+    }
+
+    fn grant_slot(&self, key: &SpaceKey) -> Arc<Mutex<GrantSlot>> {
+        lock(&self.grants).entry(key.clone()).or_default().clone()
+    }
+
+    fn open_lock(&self, key: &SpaceKey) -> Result<Arc<Mutex<()>>> {
+        let mut opening = lock(&self.opening);
+        self.check_running()?;
+        let g = opening.get(key).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let g = Arc::new(Mutex::new(()));
+            opening.insert(key.clone(), Arc::downgrade(&g));
+            g
+        });
+        Ok(g)
+    }
+
+    fn stop_opening(&self) {
+        let active: Vec<_> = {
+            let mut opening = lock(&self.opening);
+            self.abandoned.store(true, Ordering::Release);
+            opening.drain().filter_map(|(_, w)| w.upgrade()).collect()
+        };
+        for g in active {
+            drop(lock(&g));
+        }
+    }
+}
+
+fn finish_release_space(h: Arc<Mutex<OpenSpace>>) -> Result<()> {
+    let mut sp = lock(&h);
+    sp.released = true;
+    let shipped = sp.shipper.clone().map_or(Ok(()), |sh| {
+        let r = sh.flush();
+        sh.release();
+        r
+    });
+    sp.close_db();
+    sp.lock = None;
+    Ok(shipped?)
 }
 
 impl Shared {
@@ -369,9 +476,11 @@ impl TursoExecutor {
                 spaces: Mutex::new(HashMap::new()),
                 grants: Mutex::new(HashMap::new()),
                 lanes: Mutex::new(HashMap::new()),
+                opening: Mutex::new(HashMap::new()),
                 uploader: OnceLock::new(),
                 checkpointer: OnceLock::new(),
                 abandoned: AtomicBool::new(false),
+                shutdown: Mutex::new(()),
             }),
             clock: None,
         })
@@ -391,7 +500,8 @@ impl TursoExecutor {
     }
 
     pub fn crash(&self) {
-        self.shared.abandoned.store(true, Ordering::Release);
+        let _shutdown = lock(&self.shared.shutdown);
+        self.shared.stop_opening();
         let spaces: Vec<_> = lock(&self.shared.spaces).drain().map(|(_, v)| v).collect();
         self.shared.mark_all_lanes_closed();
         for s in &spaces {
@@ -417,12 +527,23 @@ impl TursoExecutor {
     pub fn acquire(&self, key: &SpaceKey, epoch: u64) -> Result<bool> {
         check::space_ids(&key.tenant, &key.space)?;
         if self.shared.cfg.shipping.is_some() {
-            let held = lock(&self.shared.spaces).get(key).cloned();
-            let held_at = held.and_then(|s| lock(&s).shipper.as_ref().map(|sh| sh.epoch()));
-            if held_at.is_some_and(|e| e != epoch) {
-                let _ = self.release(key);
+            let slot = self.shared.grant_slot(key);
+            let to_release = {
+                let mut g = lock(&slot);
+                self.shared.check_running()?;
+                let old = self.shared.effective_epoch(&g).ok().flatten();
+                g.epoch = Some(epoch);
+                if old != Some(epoch) {
+                    g.generation += 1;
+                    lock(&self.shared.spaces).remove(key)
+                } else {
+                    None
+                }
+            };
+            if let Some(h) = to_release {
+                self.shared.mark_lane_closed(key);
+                let _ = finish_release_space(h);
             }
-            lock(&self.shared.grants).insert(key.clone(), epoch);
         }
         Ok(self.session().space(key, false)?.is_some())
     }
@@ -430,24 +551,28 @@ impl TursoExecutor {
     pub fn release(&self, key: &SpaceKey) -> Result<()> {
         check::space_ids(&key.tenant, &key.space)?;
         let _lease = self.shared.acquire_existing_lane(key);
-        lock(&self.shared.grants).remove(key);
-        let h = lock(&self.shared.spaces).remove(key);
+        let slot = self.shared.grant_slot(key);
+        let h = {
+            let mut g = lock(&slot);
+            g.generation += 1;
+            g.epoch = None;
+            lock(&self.shared.spaces).remove(key)
+        };
         self.shared.mark_lane_closed(key);
-        let Some(h) = h else {
-            return Ok(());
+        let res = match h {
+            Some(h) => finish_release_space(h),
+            None => Ok(()),
         };
-        let mut sp = lock(&h);
-        sp.released = true;
-        let shipped = if let Some(sh) = sp.shipper.clone() {
-            let shipped = sh.flush();
-            sh.release();
-            shipped
-        } else {
-            Ok(())
-        };
-        sp.close_db();
-        sp.lock = None;
-        Ok(shipped?)
+        if Arc::strong_count(&slot) == 2 {
+            let mut grants = lock(&self.shared.grants);
+            if grants.get(key).is_some_and(|s| Arc::ptr_eq(s, &slot))
+                && Arc::strong_count(&slot) == 2
+                && lock(&slot).epoch.is_none()
+            {
+                grants.remove(key);
+            }
+        }
+        res
     }
 
     pub fn shipper(&self, key: &SpaceKey) -> Option<Arc<ship::SpaceShipper>> {
@@ -456,7 +581,13 @@ impl TursoExecutor {
     }
 
     /// Waits until everything committed has shipped, and closes the spaces.
+    ///
+    /// Closing is terminal: the engine is abandoned, and any later request on
+    /// it fails with `Unavailable` (as after [`TursoExecutor::crash`], which
+    /// unlike this does not flush).
     pub fn close(&self) -> Result<()> {
+        let _shutdown = lock(&self.shared.shutdown);
+        self.shared.stop_opening();
         let spaces: Vec<_> = lock(&self.shared.spaces).drain().map(|(_, v)| v).collect();
         self.shared.mark_all_lanes_closed();
         let mut first_err = None;
@@ -505,6 +636,37 @@ macro_rules! with_completion {
     }};
 }
 
+#[cfg(test)]
+static AFTER_PREFETCH_HOOK: Mutex<Option<ship::PathHook>> = Mutex::new(None);
+#[cfg(test)]
+static BEFORE_SPACE_PUBLISH_HOOK: Mutex<Option<ship::PathHook>> = Mutex::new(None);
+#[cfg(test)]
+static BEFORE_TAKEOVER_HOOK: Mutex<Option<ship::PathHook>> = Mutex::new(None);
+#[cfg(test)]
+pub(crate) type FlushHook = Arc<dyn Fn(&Arc<ship::SpaceShipper>) + Send + Sync>;
+#[cfg(test)]
+static BEFORE_FLUSH_HOOK: Mutex<Option<FlushHook>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_before_flush_hook(hook: Option<FlushHook>) {
+    *lock(&BEFORE_FLUSH_HOOK) = hook;
+}
+
+#[cfg(test)]
+pub(crate) fn set_after_prefetch_hook(hook: Option<ship::PathHook>) {
+    *lock(&AFTER_PREFETCH_HOOK) = hook;
+}
+
+#[cfg(test)]
+pub(crate) fn set_before_space_publish_hook(hook: Option<ship::PathHook>) {
+    *lock(&BEFORE_SPACE_PUBLISH_HOOK) = hook;
+}
+
+#[cfg(test)]
+pub(crate) fn set_before_takeover_hook(hook: Option<ship::PathHook>) {
+    *lock(&BEFORE_TAKEOVER_HOOK) = hook;
+}
+
 impl Session {
     /// Fixes the request time, as PostgreSQL's `SET fireweed.now` does.
     /// Pass `None` to return to the executor's clock.
@@ -531,6 +693,14 @@ impl Session {
             .join(ship::hex(&key.space))
     }
 
+    fn lock_path(&self, key: &SpaceKey) -> PathBuf {
+        self.shared
+            .cfg
+            .dir
+            .join(ship::hex(&key.tenant))
+            .join(format!("{}.lock", ship::hex(&key.space)))
+    }
+
     fn now(&self, sp: &mut OpenSpace) -> Result<i64> {
         let t = self.clock_at_least(sp.floor)?;
         if self.now.is_none() && self.clock.is_none() {
@@ -552,67 +722,109 @@ impl Session {
     }
 
     fn space(&self, key: &SpaceKey, create: bool) -> Result<Option<Arc<Mutex<OpenSpace>>>> {
-        if self.shared.abandoned.load(Ordering::Acquire) {
-            return Err(Error::Unavailable("the engine was abandoned".into()));
-        }
-        let mut m = lock(&self.shared.spaces);
-        if let Some(s) = m.get(key) {
+        self.shared.check_running()?;
+        if let Some(s) = lock(&self.shared.spaces).get(key) {
             return Ok(Some(s.clone()));
         }
-        let epoch = match &self.shared.cfg.shipping {
-            None => None,
-            Some(sh) => {
-                let granted = lock(&self.shared.grants).get(key).copied();
-                match (granted, sh.ownership) {
-                    (Some(e), _) | (None, ship::Ownership::All(e)) => Some(e),
-                    (None, ship::Ownership::Granted) => {
-                        return Err(DataPlaneError::NotGranted.into());
-                    }
-                }
+        let open_lock = self.shared.open_lock(key)?;
+        let _open = lock(&open_lock);
+        self.shared.check_running()?;
+        if let Some(s) = lock(&self.shared.spaces).get(key) {
+            return Ok(Some(s.clone()));
+        }
+        let grant = self.shared.grant_slot(key);
+        let token = {
+            let g = lock(&grant);
+            self.shared.check_running()?;
+            GrantToken {
+                epoch: self.shared.effective_epoch(&g)?,
+                generation: g.generation,
             }
         };
         let dir = self.path(key);
-        let db_path = dir.join("space.db");
-        if !create && !db_path.exists() {
-            let remote = match &self.shared.cfg.shipping {
-                Some(cfg) => ship::log_exists(cfg, key)?,
-                None => false,
-            };
-            if !remote {
-                return Ok(None);
+        let has_files = ship::has_space_files(&dir)?;
+        let mut prefetched = if !create && !has_files {
+            match &self.shared.cfg.shipping {
+                None => return Ok(None),
+                Some(ship_cfg) => {
+                    let epoch = token.epoch.expect("an epoch whenever the engine ships");
+                    let remote = ship::read_remote_log(ship_cfg, key, epoch)?;
+                    #[cfg(test)]
+                    {
+                        let hook = lock(&AFTER_PREFETCH_HOOK).clone();
+                        if let Some(h) = hook {
+                            h(&dir);
+                        }
+                    }
+                    if !remote.has_data() {
+                        return Ok(None);
+                    }
+                    Some(remote)
+                }
             }
-        }
-        let s = Arc::new(Mutex::new(self.open_space(key, &dir, &db_path, epoch)?));
-        m.insert(key.clone(), s.clone());
-        Ok(Some(s))
-    }
-
-    fn open_space(
-        &self,
-        key: &SpaceKey,
-        dir: &Path,
-        db_path: &Path,
-        epoch: Option<u64>,
-    ) -> Result<OpenSpace> {
-        std::fs::create_dir_all(dir).map_err(io)?;
+        } else {
+            None
+        };
+        let lock_path = self.lock_path(key);
+        std::fs::create_dir_all(lock_path.parent().expect("the lock path has a parent"))
+            .map_err(io)?;
         let lock_file = File::options()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(dir.join("space.lock"))
+            .open(&lock_path)
             .map_err(io)?;
         match lock_file.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => return Err(DataPlaneError::SpaceBusy.into()),
             Err(std::fs::TryLockError::Error(e)) => return Err(io(e)),
         }
-        let created = marked(dir)? == Some(true);
-        if !created {
-            mark(&lock_file, b"").map_err(io)?;
+        let created = marked(&dir)? == Some(true);
+        if prefetched.is_some() && ship::has_space_files(&dir)? {
+            prefetched = None;
         }
-        let (db, shipper, restored) = self.open_db(key, db_path, epoch)?;
+        let Some((db, shipper, restored)) =
+            self.open_db(key, &dir, create, token, Some(&grant), prefetched)?
+        else {
+            return Ok(None);
+        };
+        if !created {
+            std::fs::create_dir_all(&dir).map_err(io)?;
+            mark_at(&dir.join("space.lock"), b"").map_err(io)?;
+        }
+        #[cfg(test)]
+        {
+            let hook = lock(&BEFORE_SPACE_PUBLISH_HOOK).clone();
+            if let Some(h) = hook {
+                h(&dir);
+            }
+        }
+        let g = lock(&grant);
+        let valid = self.shared.check_running().and_then(|()| {
+            if g.generation != token.generation
+                || !self
+                    .shared
+                    .effective_epoch(&g)
+                    .is_ok_and(|e| e == token.epoch)
+            {
+                Err(DataPlaneError::NotGranted.into())
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(e) = valid {
+            drop(g);
+            if let Some(sh) = &shipper {
+                sh.abandon();
+            }
+            drop(db);
+            drop(lock_file);
+            return Err(e);
+        }
         let mut sp = OpenSpace {
             db: Some(db),
+            grant: grant.clone(),
+            token,
             floor: i64::MIN,
             shipper,
             released: false,
@@ -623,57 +835,111 @@ impl Session {
             last_sync: None,
             lock: Some(lock_file),
             created: created && !restored,
+            mark_path: dir.join("space.lock"),
         };
         sp.mark_created();
-        Ok(sp)
+        let s = Arc::new(Mutex::new(sp));
+        lock(&self.shared.spaces).insert(key.clone(), s.clone());
+        drop(g);
+        Ok(Some(s))
+    }
+
+    fn open_local_db(&self, db_path: &Path, allow_truncate: bool) -> Result<Db> {
+        let mut db = Db::open(
+            db_path,
+            #[cfg(feature = "probe")]
+            self.shared.cfg.probe.clone(),
+        )?;
+        db.set_allow_truncate(allow_truncate);
+        for s in ddl::CATALOG {
+            db.batch(&if_not_exists(s))?;
+        }
+        upgrade_layout(&mut db)?;
+        Ok(db)
     }
 
     fn open_db(
         &self,
         key: &SpaceKey,
-        db_path: &Path,
-        epoch: Option<u64>,
-    ) -> Result<(Db, Option<Arc<ship::SpaceShipper>>, bool)> {
-        let cfg = &self.shared.cfg;
-        let open_db = || -> Result<Db> {
-            let db = Db::open(
-                db_path,
-                #[cfg(feature = "probe")]
-                cfg.probe.clone(),
-            )?;
-            Ok(db)
-        };
-        let Some(ship_cfg) = &cfg.shipping else {
-            let mut db = open_db()?;
-            db.set_allow_truncate(true);
-            for s in ddl::CATALOG {
-                db.batch(&if_not_exists(s))?;
-            }
-            upgrade_layout(&mut db)?;
-            return Ok((db, None, false));
+        dir: &Path,
+        create: bool,
+        token: GrantToken,
+        grant: Option<&Mutex<GrantSlot>>,
+        mut prefetched: Option<ship::RemoteLog>,
+    ) -> OpenDbResult {
+        let Some(ship_cfg) = &self.shared.cfg.shipping else {
+            std::fs::create_dir_all(dir).map_err(io)?;
+            let db = self.open_local_db(&dir.join("space.db"), true)?;
+            self.shared.check_slot(grant, token)?;
+            return Ok(Some((db, None, false)));
         };
         let uploader = self
             .shared
             .uploader
             .get_or_init(|| ship::Uploader::start(ship_cfg.upload_threads));
-        let epoch = epoch.expect("an epoch whenever the engine ships");
-        let opened = ship::SpaceShipper::open(ship_cfg, epoch, key, db_path, uploader)?;
-        let mut db = open_db()?;
-        db.set_allow_truncate(false);
-        for s in ddl::CATALOG {
-            db.batch(&if_not_exists(s))?;
+        let epoch = token.epoch.expect("an epoch whenever the engine ships");
+        for _ in 0..16 {
+            let remote = match prefetched.take() {
+                Some(r) => r,
+                None => ship::read_remote_log(ship_cfg, key, epoch)?,
+            };
+            let Some(prepared) = ship::SpaceShipper::prepare(
+                ship_cfg,
+                epoch,
+                key,
+                &self.shared.cfg.dir,
+                dir,
+                create,
+                uploader,
+                remote,
+                |op| self.shared.with_slot(grant, token, op),
+            )?
+            else {
+                return Ok(None);
+            };
+            #[cfg(test)]
+            {
+                let hook = lock(&BEFORE_TAKEOVER_HOOK).clone();
+                if let Some(h) = hook {
+                    h(dir);
+                }
+            }
+            let opened = match self
+                .shared
+                .with_slot(grant, token, || prepared.take_over())?
+            {
+                ship::TakeoverOutcome::Opened(o) => o,
+                ship::TakeoverOutcome::Retry => continue,
+            };
+            let run = (|| -> Result<Db> {
+                if opened.expects_existing_db && !ship::has_valid_db_file(&dir.join("space.db"))? {
+                    return Err(DataPlaneError::Unavailable(
+                        "expected existing local database is missing".into(),
+                    )
+                    .into());
+                }
+                let mut db = self.open_local_db(&dir.join("space.db"), false)?;
+                self.shared.check_slot(grant, token)?;
+                if opened.needs_base || !opened.shipper.matches_local_log()? {
+                    shipped_truncate_checkpoint(
+                        || opened.shipper.before_checkpoint(),
+                        || db.checkpoint(),
+                        || opened.shipper.after_checkpoint(),
+                    )?;
+                } else {
+                    opened.shipper.after_commit()?;
+                }
+                Ok(db)
+            })();
+            match run {
+                Ok(db) => return Ok(Some((db, Some(opened.shipper), opened.restored))),
+                Err(e) => {
+                    opened.shipper.abandon();
+                    return Err(e);
+                }
+            }
         }
-        upgrade_layout(&mut db)?;
-        if opened.needs_base || !opened.shipper.matches_local_log()? {
-            shipped_truncate_checkpoint(
-                || opened.shipper.before_checkpoint(),
-                || db.checkpoint(),
-                || opened.shipper.after_checkpoint(),
-            )?;
-        } else {
-            opened.shipper.after_commit()?;
-        }
-        Ok((db, Some(opened.shipper), opened.restored))
+        Err(DataPlaneError::SpaceBusy.into())
     }
 
     fn ready(&self, key: &SpaceKey, sp: &mut OpenSpace, write: bool) -> Result<()> {
@@ -684,14 +950,26 @@ impl Session {
         if sp.db.is_some() {
             return Ok(());
         }
-        if self.shared.abandoned.load(Ordering::Acquire) {
-            return Err(Error::Unavailable("the engine was abandoned".into()));
-        }
-        if let Some(sh) = &sp.shipper {
+        self.shared.check_running()?;
+        if let Some(sh) = sp.shipper.clone() {
+            #[cfg(test)]
+            if let Some(h) = lock(&BEFORE_FLUSH_HOOK).clone() {
+                h(&sh);
+            }
             sh.flush()?;
+            sh.release();
+            sp.shipper = None;
         }
-        let epoch = sp.shipper.as_ref().map(|sh| sh.epoch());
-        let (db, shipper, restored) = self.open_db(key, &self.path(key).join("space.db"), epoch)?;
+        let (db, shipper, restored) = self
+            .open_db(key, &self.path(key), true, sp.token, Some(&sp.grant), None)?
+            .expect("create=true opens the space");
+        if let Err(e) = self.shared.check_slot(Some(&sp.grant), sp.token) {
+            if let Some(sh) = &shipper {
+                sh.abandon();
+            }
+            drop(db);
+            return Err(e.into());
+        }
         sp.db = Some(db);
         sp.shipper = shipper;
         sp.last_passive_off = 0;
@@ -850,10 +1128,8 @@ impl Session {
                     sp.last_sync = Some(tx.fsync);
                 }
                 if tx.create {
-                    if !sp.created
-                        && let Some(lock) = &sp.lock
-                    {
-                        mark(lock, b"").map_err(io)?;
+                    if !sp.created {
+                        mark_at(&sp.mark_path, b"").map_err(io)?;
                     }
                     sp.db().begin_ddl()?;
                 } else {
