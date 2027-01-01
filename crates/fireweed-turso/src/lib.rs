@@ -592,6 +592,13 @@ static AFTER_PREFETCH_HOOK: Mutex<Option<ship::PathHook>> = Mutex::new(None);
 static BEFORE_SPACE_PUBLISH_HOOK: Mutex<Option<ship::PathHook>> = Mutex::new(None);
 #[cfg(test)]
 static BEFORE_TAKEOVER_HOOK: Mutex<Option<ship::PathHook>> = Mutex::new(None);
+#[cfg(test)]
+static BEFORE_FLUSH_HOOK: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_before_flush_hook(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+    *lock(&BEFORE_FLUSH_HOOK) = hook;
+}
 
 #[cfg(test)]
 pub(crate) fn set_after_prefetch_hook(hook: Option<ship::PathHook>) {
@@ -836,25 +843,12 @@ impl Session {
                     h(dir);
                 }
             }
-            let set_aside = prepared.set_aside.clone();
-            let opened = match self.shared.with_slot(grant, token, || prepared.take_over()) {
-                Ok(ship::TakeoverOutcome::Opened(o)) => o,
-                Ok(ship::TakeoverOutcome::Retry) => continue,
-                Err(e) => {
-                    // The grant may end after prepare set the local files
-                    // aside and before the takeover runs; name the location so
-                    // the caller of a failed open learns where they went.
-                    return Err(match set_aside {
-                        Some(p) if matches!(e, DataPlaneError::NotGranted) => {
-                            DataPlaneError::Unavailable(format!(
-                                "the grant ended after local space files were set aside at {}",
-                                p.display()
-                            ))
-                            .into()
-                        }
-                        _ => e.into(),
-                    });
-                }
+            let opened = match self
+                .shared
+                .with_slot(grant, token, || prepared.take_over())?
+            {
+                ship::TakeoverOutcome::Opened(o) => o,
+                ship::TakeoverOutcome::Retry => continue,
             };
             let run = (|| -> Result<Db> {
                 if opened.expects_existing_db && !ship::has_valid_db_file(&dir.join("space.db"))? {
@@ -897,6 +891,10 @@ impl Session {
         }
         self.shared.check_running()?;
         if let Some(sh) = sp.shipper.clone() {
+            #[cfg(test)]
+            if let Some(h) = lock(&BEFORE_FLUSH_HOOK).clone() {
+                h();
+            }
             sh.flush()?;
             sh.release();
             sp.shipper = None;

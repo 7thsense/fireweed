@@ -1128,6 +1128,8 @@ pub(crate) enum OpenFault {
 pub(crate) type PathHook = Arc<dyn Fn(&Path) + Send + Sync>;
 #[cfg(test)]
 pub(crate) type PathResultHook = Arc<dyn Fn(&Path) -> DpResult<()> + Send + Sync>;
+#[cfg(test)]
+pub(crate) type RecordAttemptHook = Arc<dyn Fn(&Path, u64) + Send + Sync>;
 
 #[cfg(test)]
 static BEFORE_SET_ASIDE_LOCK: Mutex<Option<PathHook>> = Mutex::new(None);
@@ -1136,7 +1138,7 @@ static BEFORE_RECORD_LOCK: Mutex<Option<PathHook>> = Mutex::new(None);
 #[cfg(test)]
 static RECORD_WRITE_HOOK: Mutex<Option<PathResultHook>> = Mutex::new(None);
 #[cfg(test)]
-static RECORD_ATTEMPT_DONE: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+static RECORD_ATTEMPT_DONE: Mutex<Option<RecordAttemptHook>> = Mutex::new(None);
 
 #[cfg(test)]
 fn run_path_hook(slot: &Mutex<Option<PathHook>>, path: &Path) {
@@ -1170,32 +1172,38 @@ pub(crate) fn set_record_write_hook(hook: Option<PathResultHook>) {
 }
 
 #[cfg(test)]
-pub(crate) fn set_record_attempt_done_hook(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+pub(crate) fn set_record_attempt_done_hook(hook: Option<RecordAttemptHook>) {
     *RECORD_ATTEMPT_DONE
         .lock()
         .unwrap_or_else(|p| p.into_inner()) = hook;
 }
 
 #[cfg(test)]
-struct RecordAttemptGuard(Option<Arc<dyn Fn() + Send + Sync>>);
+struct RecordAttemptGuard {
+    hook: Option<RecordAttemptHook>,
+    dir: PathBuf,
+    epoch: u64,
+}
 
 #[cfg(test)]
 impl RecordAttemptGuard {
-    fn new() -> Self {
-        Self(
-            RECORD_ATTEMPT_DONE
+    fn new(dir: &Path, epoch: u64) -> Self {
+        Self {
+            hook: RECORD_ATTEMPT_DONE
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone(),
-        )
+            dir: dir.to_path_buf(),
+            epoch,
+        }
     }
 }
 
 #[cfg(test)]
 impl Drop for RecordAttemptGuard {
     fn drop(&mut self) {
-        if let Some(f) = self.0.as_ref() {
-            f();
+        if let Some(f) = self.hook.as_ref() {
+            f(&self.dir, self.epoch);
         }
     }
 }
@@ -1253,7 +1261,6 @@ pub(crate) struct PreparedShipper {
     pool: Arc<Pool>,
     needs_base: bool,
     plan: Plan,
-    pub(crate) set_aside: Option<PathBuf>,
 }
 
 impl PreparedShipper {
@@ -1379,7 +1386,6 @@ impl SpaceShipper {
             next_seq: remote.next_seq,
             ..Default::default()
         };
-        let mut set_aside: Option<PathBuf> = None;
         let (plan, needs_base) = if has_files && fits {
             remove_staged(&db_path);
             st.generation = remote
@@ -1434,12 +1440,9 @@ impl SpaceShipper {
                 return Err(io_err(std::io::Error::other("injected stop after stage")));
             }
             if has_files {
-                match set_aside_dir(root, key, space_dir, &mut with_grant) {
-                    Ok(p) => set_aside = Some(p),
-                    Err(e) => {
-                        let _ = std::fs::remove_dir_all(&staging);
-                        return Err(e);
-                    }
+                if let Err(e) = set_aside_dir(root, key, space_dir, &mut with_grant) {
+                    let _ = std::fs::remove_dir_all(&staging);
+                    return Err(e);
                 }
             } else if space_dir.exists() {
                 // The directory holds no space files, but it may hold untracked
@@ -1451,13 +1454,12 @@ impl SpaceShipper {
                 match std::fs::remove_dir(space_dir) {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => match set_aside_dir(root, key, space_dir, &mut with_grant) {
-                        Ok(p) => set_aside = Some(p),
-                        Err(e) => {
+                    Err(_) => {
+                        if let Err(e) = set_aside_dir(root, key, space_dir, &mut with_grant) {
                             let _ = std::fs::remove_dir_all(&staging);
                             return Err(e);
                         }
-                    },
+                    }
                 }
             }
             #[cfg(test)]
@@ -1475,7 +1477,7 @@ impl SpaceShipper {
             (Plan::Restore { staging }, false)
         } else {
             if has_files {
-                set_aside = Some(set_aside_dir(root, key, space_dir, &mut with_grant)?);
+                set_aside_dir(root, key, space_dir, &mut with_grant)?;
                 #[cfg(test)]
                 if take_open_fault(OpenFault::AfterSetAside) {
                     return Err(io_err(std::io::Error::other(
@@ -1507,7 +1509,6 @@ impl SpaceShipper {
             pool: uploader.pool.clone(),
             needs_base,
             plan,
-            set_aside,
         }))
     }
 
@@ -1836,7 +1837,7 @@ impl SpaceShipper {
         #[cfg(not(test))]
         let _ = run_hook;
         #[cfg(test)]
-        let _attempt_done = RecordAttemptGuard::new();
+        let _attempt_done = RecordAttemptGuard::new(dir, self.epoch);
         let _record = self.record_lock.lock().unwrap_or_else(|p| p.into_inner());
         let active = {
             let st = self.lock();

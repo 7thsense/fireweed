@@ -12,8 +12,8 @@ use crate::ship::{
     set_record_write_hook,
 };
 use crate::{
-    Config, SpaceKey, TursoExecutor, set_after_prefetch_hook, set_before_space_publish_hook,
-    set_before_takeover_hook,
+    Config, SpaceKey, TursoExecutor, set_after_prefetch_hook, set_before_flush_hook,
+    set_before_space_publish_hook, set_before_takeover_hook,
 };
 
 const T0: &str = "2030-01-01T00:00:00Z";
@@ -867,30 +867,52 @@ fn ready_retains_shipper_on_flush_failure() {
         .expect("the held shipper never attempted its put");
     let sp = crate::lock(&h1.shared.spaces).get(&k).unwrap().clone();
     crate::lock(&sp).close_db();
+    let shipper_before = crate::lock(&sp).shipper.clone();
+    assert!(shipper_before.is_some());
+
+    let (flush_tx, flush_rx) = mpsc::channel::<()>();
+    let flush_tx = Arc::new(Mutex::new(Some(flush_tx)));
+    let flush_tx_c = flush_tx.clone();
+    set_before_flush_hook(Some(Arc::new(move || {
+        if let Some(tx) = flush_tx_c.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+    })));
+    let h1_thread = h1.clone();
+    let late = std::thread::spawn(move || {
+        let mut s = h1_thread.session();
+        s.set_now(Some(T0)).unwrap();
+        s.blocking_execute(KEY.0, KEY.1, &prog("late1", "durable"))
+    });
+    flush_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the reopen never reached the flush");
+
     bypass.store(true, Ordering::SeqCst);
     store.hold.store(false, Ordering::SeqCst);
     assert!(h2.acquire(&k, 2).unwrap());
     bypass.store(false, Ordering::SeqCst);
     tok_tx.send(()).unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !h1.is_fenced(&k) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the retained shipper was not fenced by the takeover"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    armed.store(false, Ordering::SeqCst);
+
+    set_before_flush_hook(None);
     *store.put_hook.lock().unwrap() = None;
+    armed.store(false, Ordering::SeqCst);
+
+    assert_eq!(late.join().unwrap(), Err(Error::NotOwner));
+    assert!(h1.is_fenced(&k));
+    let shipper_after = crate::lock(&sp).shipper.clone();
+    assert!(
+        Arc::ptr_eq(
+            shipper_before.as_ref().unwrap(),
+            shipper_after.as_ref().unwrap()
+        ),
+        "a failed flush must retain the shipper"
+    );
+
     exec(&h2, "d2", "durable", false);
     let logs_before = store.inner.list("fleet/74/73/log/").unwrap();
     let mut s = h1.session();
     s.set_now(Some(T0)).unwrap();
-    assert_eq!(
-        s.blocking_execute(KEY.0, KEY.1, &prog("late1", "durable")),
-        Err(Error::NotOwner)
-    );
-    assert!(h1.is_fenced(&k));
     assert_eq!(
         s.blocking_execute(KEY.0, KEY.1, &prog("late2", "durable")),
         Err(Error::NotOwner)
@@ -948,6 +970,7 @@ fn retiring_uploader_record_race_and_record_write_failure() {
     assert!(!h1.acquire(&k, 1).unwrap());
     exec(&h1, "seed", "durable", true);
     let target = h1d.join("74").join("73");
+    let retire_target = target.clone();
     let (in_tx, in_rx) = mpsc::channel();
     let (go_tx, go_rx) = mpsc::channel();
     let go_rx = Arc::new(Mutex::new(go_rx));
@@ -966,11 +989,15 @@ fn retiring_uploader_record_race_and_record_write_failure() {
     let ep_before = read_record_epoch(&h1d.join("74").join("73"));
     assert_eq!(ep_before, 2);
     let (done_tx, done_rx) = mpsc::channel::<()>();
-    set_record_attempt_done_hook(Some(Arc::new(move || {
-        let _ = done_tx.send(());
+    set_record_attempt_done_hook(Some(Arc::new(move |dir: &Path, epoch: u64| {
+        if dir == retire_target && epoch == 1 {
+            let _ = done_tx.send(());
+        }
     })));
     go_tx.send(()).unwrap();
-    done_rx.recv().unwrap();
+    done_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("retiring writer's record attempt");
     set_before_record_lock(None);
     set_record_attempt_done_hook(None);
     assert_eq!(read_record_epoch(&h1d.join("74").join("73")), 2);
@@ -1031,10 +1058,6 @@ fn retiring_uploader_record_race_and_record_write_failure() {
     h1b.release(&k).unwrap();
 }
 
-// Finding 1: a crash before the first base landed leaves a takeover-only
-// remote tail. A same-host reopen keeps the local files (their record fits the
-// takeover) and must still ship a base, because the tail carries none; the
-// empty expected log length must not "cover" an empty local log.
 #[test]
 fn reopen_after_takeover_only_remote_uploads_a_base() {
     let k = SpaceKey::new(KEY.0, KEY.1);
@@ -1102,9 +1125,6 @@ fn reopen_after_takeover_only_remote_uploads_a_base() {
     assert!(aside_roots(&h1d).is_empty());
 }
 
-// Finding 2: a space directory holding only untracked residue (no SPACE_FILES)
-// must not wedge the restore. The residue is set aside rather than deleted or
-// ignored, so the staged rename lands instead of failing after the takeover.
 #[test]
 fn restore_sets_aside_untracked_residue_instead_of_wedging() {
     let k = SpaceKey::new(KEY.0, KEY.1);
@@ -1121,8 +1141,6 @@ fn restore_sets_aside_untracked_residue_instead_of_wedging() {
     std::fs::write(space_dir.join("space.lock"), b"legacy").unwrap();
     let h1 = eng(&h1d, store.clone(), "fleet");
     let before = store.inner.list("fleet/74/73/log/").unwrap();
-    // Before the fix this open failed (ENOTEMPTY on the staged rename) after
-    // appending a takeover, and every retry appended another one.
     assert!(h1.acquire(&k, 2).unwrap());
     let after = store.inner.list("fleet/74/73/log/").unwrap();
     assert_eq!(
@@ -1141,10 +1159,8 @@ fn restore_sets_aside_untracked_residue_instead_of_wedging() {
     h3.release(&k).unwrap();
 }
 
-// Finding 3: if the grant ends after prepare set the local files aside and
-// before the takeover runs, the failed open must name where the files went.
 #[test]
-fn grant_lost_between_set_aside_and_takeover_names_the_aside_path() {
+fn grant_lost_between_set_aside_and_takeover_refuses_not_owner() {
     let _hooks = HookGuard::lock();
     let k = SpaceKey::new(KEY.0, KEY.1);
     let root = Scratch::new("grant-window");
@@ -1154,11 +1170,11 @@ fn grant_lost_between_set_aside_and_takeover_names_the_aside_path() {
     let local = TursoExecutor::open(Config::new(&h1d)).unwrap();
     exec(&local, "local-row", "tracked", true);
     local.close().unwrap();
-    // Seed the store so the open restores and sets the local files aside.
     let h2 = eng(&root.0.join("h2"), store.clone(), "fleet");
     assert!(!h2.acquire(&k, 1).unwrap());
     exec(&h2, "d1", "durable", true);
     h2.release(&k).unwrap();
+    let logs_before = store.inner.list("fleet/74/73/log/").unwrap();
     let h1 = eng(&h1d, store.clone(), "fleet");
     let target = h1d.join("74").join("73");
     let (in_tx, in_rx) = mpsc::channel();
@@ -1179,25 +1195,20 @@ fn grant_lost_between_set_aside_and_takeover_names_the_aside_path() {
         th.join().unwrap()
     });
     set_before_takeover_hook(None);
-    let err = res.unwrap_err();
+    assert_eq!(res.unwrap_err(), Error::NotOwner);
     let roots = aside_roots(&h1d);
     assert_eq!(roots.len(), 1);
-    let msg = err.to_string();
-    assert!(
-        msg.contains(&roots[0].display().to_string()),
-        "error {msg:?} missing aside path {}",
-        roots[0].display()
+    assert_eq!(
+        store.inner.list("fleet/74/73/log/").unwrap(),
+        logs_before,
+        "a lost grant must not append a takeover object"
     );
-    // The local files are preserved in the set-aside.
     assert_aside(&h1d, &[("local-row", "tracked")]);
-    // A later open restores from the store.
     let h1b = eng(&h1d, store, "fleet");
     check_host(&h1b, &k, 3, &[("d1", "durable")], &[]);
     h1b.release(&k).unwrap();
 }
 
-// Finding 4: close() is terminal. After it the engine is abandoned and later
-// requests fail, matching crash()'s abandonment (but close flushes first).
 #[test]
 fn close_is_terminal_and_later_requests_fail() {
     let root = Scratch::new("close-terminal");
