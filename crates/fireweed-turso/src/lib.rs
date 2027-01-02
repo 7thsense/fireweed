@@ -168,7 +168,7 @@ struct OpenSpace {
 const HOLDS_SPACE: &[u8] = b"space";
 const HOLDS_NONE: &[u8] = b"none";
 
-type OpenDbResult = Result<Option<(Db, Option<Arc<ship::SpaceShipper>>, bool)>>;
+type OpenDbResult = Result<Option<(Db, Option<Arc<ship::SpaceShipper>>)>>;
 
 fn mark_at(path: &Path, as_: &[u8]) -> std::io::Result<()> {
     #[cfg(test)]
@@ -806,11 +806,10 @@ impl Session {
             Err(std::fs::TryLockError::WouldBlock) => return Err(DataPlaneError::SpaceBusy.into()),
             Err(std::fs::TryLockError::Error(e)) => return Err(io(e)),
         }
-        let created = marked(&dir)? == Some(true);
         if prefetched.is_some() && ship::has_space_files(&dir)? {
             prefetched = None;
         }
-        let Some((db, shipper, replaced)) =
+        let Some((db, shipper)) =
             self.open_db(key, &dir, create, token, Some(&grant), prefetched)?
         else {
             return Ok(None);
@@ -822,7 +821,7 @@ impl Session {
                 h(&dir, shipper.as_ref());
             }
         }
-        let created = created && !replaced;
+        let created = marked(&dir)?.unwrap_or(false);
         if !created {
             let marked = std::fs::create_dir_all(&dir)
                 .map_err(io)
@@ -915,7 +914,7 @@ impl Session {
             std::fs::create_dir_all(dir).map_err(io)?;
             let db = self.open_local_db(&dir.join("space.db"), true)?;
             self.shared.check_slot(grant, token)?;
-            return Ok(Some((db, None, false)));
+            return Ok(Some((db, None)));
         };
         let uploader = self
             .shared
@@ -976,7 +975,7 @@ impl Session {
                 Ok(db)
             })();
             match run {
-                Ok(db) => return Ok(Some((db, Some(opened.shipper), opened.replaced))),
+                Ok(db) => return Ok(Some((db, Some(opened.shipper)))),
                 Err(e) => {
                     opened.shipper.abandon();
                     return Err(e);
@@ -1004,9 +1003,10 @@ impl Session {
             sh.release();
             sp.shipper = None;
         }
-        let (db, shipper, replaced) = self
+        let (db, shipper) = self
             .open_db(key, &self.path(key), true, sp.token, Some(&sp.grant), None)?
             .expect("create=true opens the space");
+        sp.created = false;
         if let Err(e) = self.shared.check_slot(Some(&sp.grant), sp.token) {
             if let Some(sh) = &shipper {
                 sh.abandon();
@@ -1018,10 +1018,7 @@ impl Session {
         sp.shipper = shipper;
         sp.last_passive_off = 0;
         sp.passive_pre_flushed = false;
-        if replaced {
-            sp.created = false;
-            sp.mark_created();
-        }
+        sp.mark_created();
         Ok(())
     }
 
