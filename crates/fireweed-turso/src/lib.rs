@@ -821,7 +821,17 @@ impl Session {
                 h(&dir, shipper.as_ref());
             }
         }
-        let created = marked(&dir)?.unwrap_or(false);
+        let created = match marked(&dir) {
+            Ok(mark) => mark.unwrap_or(false),
+            Err(e) => {
+                if let Some(sh) = &shipper {
+                    sh.abandon();
+                }
+                drop(db);
+                drop(lock_file);
+                return Err(e);
+            }
+        };
         if !created {
             let marked = std::fs::create_dir_all(&dir)
                 .map_err(io)
@@ -1018,7 +1028,10 @@ impl Session {
         sp.shipper = shipper;
         sp.last_passive_off = 0;
         sp.passive_pre_flushed = false;
-        sp.mark_created();
+        sp.created = matches!(marked(&self.path(key)), Ok(Some(true)));
+        if !sp.created {
+            sp.mark_created();
+        }
         Ok(())
     }
 
