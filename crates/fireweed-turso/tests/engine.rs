@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fireweed_dsl::{Durability, Error, Program, Response, Schema, from_yaml};
 use fireweed_turso::ship::{DirLogStore, LogStore, Ownership, Shipping};
@@ -1600,6 +1600,57 @@ fn acquire_and_release_refuse_empty_ids() {
 }
 
 #[test]
+fn spaces_are_listed_after_the_engine_is_closed_and_opened_again() {
+    let dir = scratch("list-spaces");
+    let schema: Schema = from_yaml(
+        "version: 1\nrequest_retention: 10m\nqueues:\n  work: {max_attempts: unlimited}\n",
+    )
+    .unwrap();
+    let made = [
+        ("acme corp", "east"),
+        ("acme corp", "a/b"),
+        ("acme corp", "größe"),
+        ("beta", "east"),
+    ];
+    {
+        let engine = TursoExecutor::open(Config::new(&dir)).unwrap();
+        assert!(engine.session().blocking_list_spaces().unwrap().is_empty());
+        let s = engine.session();
+        for (t, sp) in made {
+            s.blocking_apply_schema(t, sp, &schema, None).unwrap();
+        }
+        assert!(
+            s.blocking_apply_schema("acme corp", "refused", &schema, Some(1))
+                .is_err()
+        );
+        engine.close().unwrap();
+    }
+    let engine = TursoExecutor::open(Config::new(&dir)).unwrap();
+    let mut want: Vec<(String, String)> = made
+        .iter()
+        .map(|(t, s)| (t.to_string(), s.to_string()))
+        .collect();
+    want.sort();
+    for _ in 0..2 {
+        let got: Vec<(String, String)> = engine
+            .session()
+            .blocking_list_spaces()
+            .unwrap()
+            .into_iter()
+            .map(|a| (a.tenant, a.space))
+            .collect();
+        assert_eq!(got, want);
+    }
+    assert!(
+        engine
+            .session()
+            .blocking_get_schema("beta", "east")
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
 fn reversed_claim_filter_claims_the_same_items_as_fast() {
     const ITEMS: usize = 20_000;
     const CAMPAIGNS: usize = 1000;
@@ -1670,4 +1721,338 @@ queues:
         reversed < normal * 3,
         "best claim took {reversed:?} with the operands reversed, {normal:?} in the normal order"
     );
+}
+
+fn listed(s: &Session) -> Result<Vec<String>, Error> {
+    Ok(s.blocking_list_spaces()?
+        .into_iter()
+        .map(|a| a.space)
+        .collect())
+}
+
+#[test]
+fn listing_spaces_refuses_no_call_that_runs_at_the_same_time() {
+    let dir = scratch("list-concurrent");
+    let want: Vec<String> = (0..40).map(|i| format!("s{i:02}")).collect();
+    {
+        let (l, s) = local(&dir, None);
+        for sp in &want {
+            create_space(&s, sp);
+        }
+        l.close().unwrap();
+    }
+    let (_l, s) = local(&dir, None);
+    std::thread::scope(|t| {
+        for _ in 0..2 {
+            t.spawn(|| {
+                for _ in 0..3 {
+                    assert_eq!(listed(&s), Ok(want.clone()));
+                }
+            });
+        }
+        t.spawn(|| {
+            for round in 0..3 {
+                for sp in &want {
+                    let r = insert(&s, sp, &format!("w{round}"), 1);
+                    assert!(r.is_ok(), "{sp}: {r:?}");
+                }
+            }
+        });
+    });
+}
+
+#[test]
+fn listing_spaces_takes_none_over_and_names_one_that_moved_away() {
+    let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(scratch("store")));
+    let dir = scratch("a");
+    let (a, sa) = local(&dir, Some(shipping(&store, 1)));
+    for sp in ["moved", "stays"] {
+        create_space(&sa, sp);
+        insert(&sa, sp, "a1", 3).unwrap();
+        a.shipper(&SpaceKey::new("t", sp)).unwrap().flush().unwrap();
+    }
+    let (b, sb) = local(&scratch("b"), Some(shipping(&store, 2)));
+    insert(&sb, "moved", "b1", 2).unwrap();
+    assert_eq!(insert(&sa, "moved", "a2", 1).err(), None);
+    let moved = SpaceKey::new("t", "moved");
+    let _ = a.shipper(&moved).unwrap().flush();
+    assert!(a.is_fenced(&moved));
+    let all = || Ok(vec!["moved".to_string(), "stays".to_string()]);
+    assert_eq!(listed(&sa), all());
+    let _ = a.close();
+
+    let (_c, sc) = local(&dir, Some(shipping(&store, 3)));
+    assert_eq!(listed(&sc), all());
+    insert(&sb, "moved", "b2", 2).unwrap();
+    b.shipper(&moved).unwrap().flush().unwrap();
+    assert!(
+        !b.is_fenced(&moved),
+        "the list took the space from its owner"
+    );
+}
+
+#[test]
+fn listing_spaces_leaves_out_a_failed_creation_that_another_engine_holds() {
+    let dir = scratch("list-failed-elsewhere");
+    let (_a, sa) = local(&dir, None);
+    create_space(&sa, "made");
+    let schema: Schema = from_yaml("version: 1\nqueues:\n  work: {max_attempts: 1}\n").unwrap();
+    let refused = sa.blocking_apply_schema("t", "later", &schema, Some(1));
+    assert!(refused.is_err());
+
+    let (_b, sb) = local(&dir, None);
+    assert_eq!(listed(&sb), Ok(vec!["made".to_string()]));
+    sa.blocking_apply_schema("t", "later", &schema, None)
+        .unwrap();
+    assert_eq!(
+        listed(&sb),
+        Ok(vec!["later".to_string(), "made".to_string()])
+    );
+    insert(&sa, "made", "a1", 1).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn listing_spaces_fails_rather_than_leave_out_an_unreadable_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("list-unreadable");
+    let (l, s) = local(&dir, None);
+    create_space(&s, "hidden");
+    l.close().unwrap();
+    let tenant = std::fs::read_dir(&dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let space = std::fs::read_dir(&tenant)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_dir())
+        .expect("the tenant holds the space directory");
+    let (_l, s) = local(&dir, None);
+    for closed in [&tenant, &space] {
+        let allow =
+            |mode| std::fs::set_permissions(closed, std::fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o000);
+        let as_root = std::fs::read_dir(closed).is_ok();
+        let r = listed(&s);
+        allow(0o755);
+        if !as_root {
+            assert!(matches!(r, Err(Error::Unavailable(_))), "{r:?}");
+        }
+        assert_eq!(listed(&s), Ok(vec!["hidden".to_string()]));
+    }
+}
+
+fn space_dir(dir: &std::path::Path, sp: &str) -> PathBuf {
+    let hex: String = sp.bytes().map(|b| format!("{b:02x}")).collect();
+    dir.join("74").join(hex)
+}
+
+fn as_an_older_build_leaves_it(dir: &std::path::Path, sp: &str) {
+    std::fs::write(space_dir(dir, sp).join("space.lock"), b"").unwrap();
+}
+
+fn refuse_creation(s: &Session, sp: &str) {
+    let schema: Schema = from_yaml("version: 1\nqueues:\n  work: {max_attempts: 1}\n").unwrap();
+    assert!(matches!(
+        s.blocking_apply_schema("t", sp, &schema, Some(1)),
+        Err(Error::SchemaConflict { current: None })
+    ));
+}
+
+#[test]
+fn listing_an_unmarked_directory_reports_its_path_until_opened() {
+    let dir = scratch("list-unmarked-open");
+    {
+        let (l, s) = local(&dir, None);
+        create_space(&s, "made");
+        l.close().unwrap();
+    }
+    as_an_older_build_leaves_it(&dir, "made");
+    let space = space_dir(&dir, "made");
+    let files = || {
+        std::fs::read_dir(&space)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let content = std::fs::read(&path).unwrap();
+                (path, content)
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = files();
+    let (_l, s) = local(&dir, None);
+    assert!(matches!(
+        listed(&s),
+        Err(Error::Unavailable(msg))
+            if msg.contains(&space.display().to_string()) && msg.contains("opening the space once")
+    ));
+    assert_eq!(files(), before);
+    assert!(s.blocking_get_schema("t", "made").unwrap().is_some());
+    assert_eq!(listed(&s), Ok(vec!["made".to_string()]));
+}
+
+#[test]
+fn listing_an_unmarked_space_does_not_take_it_from_a_reader() {
+    let dir = scratch("list-unmarked");
+    {
+        let (l, s) = local(&dir, None);
+        create_space(&s, "made");
+        l.close().unwrap();
+    }
+    as_an_older_build_leaves_it(&dir, "made");
+    let (_reader_engine, reader) = local(&dir, None);
+    let (_lister_engine, lister) = local(&dir, None);
+    let db = space_dir(&dir, "made").join("space.db");
+    for _ in 0..40 {
+        as_an_older_build_leaves_it(&dir, "made");
+        std::thread::scope(|t| {
+            let listed = t.spawn(|| lister.blocking_list_spaces());
+            let schema = t.spawn(|| reader.blocking_get_schema("t", "made"));
+            let schema = schema.join().unwrap();
+            match &schema {
+                Err(Error::NotOwner) => panic!("the list took the space: {schema:?}"),
+                Err(e) => panic!("the reader failed: {e}"),
+                Ok(None) => panic!("the reader did not see the space"),
+                Ok(Some(_)) => {}
+            }
+            match listed.join().unwrap() {
+                Ok(names) => {
+                    assert!(
+                        names.iter().any(|a| a.space == "made"),
+                        "the list left the space out: {names:?}"
+                    );
+                }
+                Err(Error::Unavailable(msg)) => {
+                    assert!(
+                        msg.contains(&db.display().to_string()),
+                        "an unreadable space names its database: {msg}"
+                    );
+                }
+                Err(e) => panic!("{e:?}"),
+            }
+        });
+    }
+}
+
+#[test]
+fn listing_spaces_fails_when_an_interrupted_restore_hides_whether_there_is_one() {
+    let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(scratch("store")));
+    {
+        let (a, sa) = local(&scratch("a"), Some(shipping(&store, 1)));
+        create_space(&sa, "made");
+        refuse_creation(&sa, "refused");
+        a.close().unwrap();
+    }
+    for (sp, want) in [("made", vec!["made".to_string()]), ("refused", vec![])] {
+        for database_is_gone in [false, true] {
+            let dir = scratch("b");
+            let open = || local(&dir, Some(shipping(&store, 2)));
+            {
+                let (b, sb) = open();
+                sb.blocking_get_schema("t", sp).unwrap();
+                b.close().unwrap();
+            }
+            as_an_older_build_leaves_it(&dir, sp);
+            let space = space_dir(&dir, sp);
+            std::fs::write(space.join("space.db.restoring"), b"").unwrap();
+            if database_is_gone {
+                std::fs::remove_file(space.join("space.db")).unwrap();
+            }
+            let (_b, sb) = open();
+            let r = listed(&sb);
+            assert!(matches!(r, Err(Error::Unavailable(_))), "{sp}: {r:?}");
+            assert_eq!(
+                sb.blocking_get_schema("t", sp).unwrap().is_some(),
+                sp == "made"
+            );
+            assert_eq!(listed(&sb), Ok(want.clone()), "{sp}");
+        }
+    }
+}
+
+#[test]
+fn listing_spaces_names_a_shipped_space_once_it_has_been_opened_here() {
+    let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(scratch("store")));
+    {
+        let (a, sa) = local(&scratch("origin"), Some(shipping(&store, 1)));
+        create_space(&sa, "remote");
+        insert(&sa, "remote", "seed", 3).unwrap();
+        a.shipper(&SpaceKey::new("t", "remote"))
+            .unwrap()
+            .flush()
+            .unwrap();
+        a.close().unwrap();
+    }
+    let (_b, sb) = local(&scratch("here"), Some(shipping(&store, 2)));
+    assert_eq!(listed(&sb), Ok(vec![]));
+    assert!(sb.blocking_get_schema("t", "remote").unwrap().is_some());
+    assert_eq!(listed(&sb), Ok(vec!["remote".to_string()]));
+}
+
+#[test]
+fn listing_spaces_does_not_wait_or_skip_a_space_while_it_is_restored() {
+    let store: Arc<dyn LogStore> = Arc::new(DirLogStore::new(scratch("store")));
+    {
+        let (a, sa) = local(&scratch("origin"), Some(shipping(&store, 1)));
+        create_space(&sa, "restored");
+        for n in 0..20 {
+            let rows: Vec<_> = (0..80)
+                .map(|i| json!({"key": format!("k{n}-{i}"), "body": {"pad": "x".repeat(500)}}))
+                .collect();
+            let p: Program = serde_json::from_value(json!({
+                "request_id": format!("fill-{n}"),
+                "issued_at": T0,
+                "durability": "tracked",
+                "statements": [{"insert": {"into": "work", "rows": rows}}],
+            }))
+            .unwrap();
+            sa.blocking_execute("t", "restored", &p).unwrap();
+        }
+        a.shipper(&SpaceKey::new("t", "restored"))
+            .unwrap()
+            .flush()
+            .unwrap();
+        a.close().unwrap();
+    }
+    let here = scratch("here");
+    let ship = shipping(&store, 2);
+    let (_b, sb) = local(&here, Some(ship.clone()));
+    let (_c, sc) = local(&here, Some(ship));
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            let mut saw = false;
+            loop {
+                let started = Instant::now();
+                let r = listed(&sc);
+                let took = started.elapsed();
+                assert!(
+                    took < Duration::from_millis(300),
+                    "the list waited {took:?}"
+                );
+                match r {
+                    Ok(names) if names.is_empty() => {
+                        assert!(!saw, "a later list left the space out");
+                    }
+                    Ok(names) => {
+                        assert_eq!(names, vec!["restored".to_string()]);
+                        saw = true;
+                    }
+                    Err(Error::Unavailable(_)) => saw = true,
+                    Err(e) => panic!("{e:?}"),
+                }
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        });
+        assert!(sb.blocking_get_schema("t", "restored").unwrap().is_some());
+        stop.store(true, Ordering::Release);
+        handle.join().unwrap();
+    });
+    assert_eq!(listed(&sc), Ok(vec!["restored".to_string()]));
 }

@@ -11,7 +11,7 @@ mod scope;
 pub mod time;
 
 pub use doc::*;
-pub use executor::{BoxFuture, Executor, QueueAddress, Retired, Swept};
+pub use executor::{BoxFuture, Executor, QueueAddress, Retired, SpaceAddress, Swept};
 pub use scope::{Opened, Scope, ScopeLimits, ScopeOptions, ScopeSupport};
 
 /// Errors that change nothing and are not recorded (API-008 §Transactions).

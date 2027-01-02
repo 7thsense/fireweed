@@ -1,6 +1,6 @@
 use fireweed_dsl::{
     Applied, BoxFuture, Error, Executor, Opened, Program, QueueAddress, Response, Result, Retired,
-    Schema, ScopeOptions, ScopeSupport, Swept,
+    Schema, ScopeOptions, ScopeSupport, SpaceAddress, Swept,
 };
 
 use crate::{Session, TursoExecutor};
@@ -94,6 +94,10 @@ macro_rules! executor {
             ) -> BoxFuture<'a, Result<Vec<Result<Option<String>>>>> {
                 let queues = queues.to_vec();
                 blocking(self.session(), move |s| s.blocking_next_due(&queues))
+            }
+
+            fn list_spaces(&self) -> BoxFuture<'_, Result<Vec<SpaceAddress>>> {
+                blocking(self.session(), |s| s.blocking_list_spaces())
             }
 
             fn scope_support(&self) -> ScopeSupport {

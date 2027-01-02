@@ -38,7 +38,7 @@ use fireweed_dsl::exec::{TxPages, pending_revision, plan_pages};
 use fireweed_dsl::time::Clock;
 use fireweed_dsl::{
     Applied, Durability, Error, MaxAttempts, Program, QueueAddress, Response, Result, Retired,
-    Schema, ScopeLimits, Swept,
+    Schema, ScopeLimits, SpaceAddress, Swept,
 };
 use fireweed_dsl::{check, time};
 
@@ -161,9 +161,69 @@ struct OpenSpace {
     #[cfg(feature = "probe")]
     last_sync: Option<bool>,
     lock: Option<File>,
+    created: bool,
+    mark_path: PathBuf,
+}
+
+const HOLDS_SPACE: &[u8] = b"space";
+const HOLDS_NONE: &[u8] = b"none";
+
+type OpenDbResult = Result<Option<(Db, Option<Arc<ship::SpaceShipper>>)>>;
+
+fn mark_at(path: &Path, as_: &[u8]) -> std::io::Result<()> {
+    #[cfg(test)]
+    {
+        let mut g = lock(&FAIL_MARK_FOR);
+        if let Some(dir) = g.clone()
+            && path.starts_with(&dir)
+        {
+            *g = None;
+            return Err(std::io::Error::other("injected space-mark write failure"));
+        }
+    }
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(path)?;
+    f.write_all(as_)
+}
+
+fn marked(dir: &Path) -> Result<Option<bool>> {
+    match std::fs::read(dir.join("space.lock")) {
+        Ok(m) if m == HOLDS_SPACE => Ok(Some(true)),
+        Ok(m) if m == HOLDS_NONE => Ok(Some(false)),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_at(dir, e)),
+    }
+}
+
+fn io_at(path: &Path, e: std::io::Error) -> Error {
+    Error::Unavailable(format!("{}: {e}", path.display()))
 }
 
 impl OpenSpace {
+    fn mark_created(&mut self) {
+        if self.created {
+            return;
+        }
+        let Some(db) = self.db.as_mut() else {
+            return;
+        };
+        if let Ok(created) = stores_schema(db) {
+            let as_ = if created { HOLDS_SPACE } else { HOLDS_NONE };
+            if mark_at(&self.mark_path, as_).is_err() {
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&self.mark_path)
+                    .and_then(|f| f.set_len(0));
+            }
+            self.created = created;
+        }
+    }
+
     fn db(&mut self) -> &mut Db {
         self.db.as_mut().expect("the space's database is open")
     }
@@ -593,6 +653,13 @@ static BEFORE_SPACE_PUBLISH_HOOK: Mutex<Option<ship::PathHook>> = Mutex::new(Non
 #[cfg(test)]
 static BEFORE_TAKEOVER_HOOK: Mutex<Option<ship::PathHook>> = Mutex::new(None);
 #[cfg(test)]
+static AFTER_OPEN_HOOK: Mutex<Option<OpenHook>> = Mutex::new(None);
+#[cfg(test)]
+static FAIL_MARK_FOR: Mutex<Option<PathBuf>> = Mutex::new(None);
+#[cfg(test)]
+pub(crate) type OpenHook = Arc<dyn Fn(&Path, Option<&Arc<ship::SpaceShipper>>) + Send + Sync>;
+#[cfg(test)]
+#[cfg(test)]
 pub(crate) type FlushHook = Arc<dyn Fn(&Arc<ship::SpaceShipper>) + Send + Sync>;
 #[cfg(test)]
 static BEFORE_FLUSH_HOOK: Mutex<Option<FlushHook>> = Mutex::new(None);
@@ -615,6 +682,16 @@ pub(crate) fn set_before_space_publish_hook(hook: Option<ship::PathHook>) {
 #[cfg(test)]
 pub(crate) fn set_before_takeover_hook(hook: Option<ship::PathHook>) {
     *lock(&BEFORE_TAKEOVER_HOOK) = hook;
+}
+
+#[cfg(test)]
+pub(crate) fn set_after_open_hook(hook: Option<OpenHook>) {
+    *lock(&AFTER_OPEN_HOOK) = hook;
+}
+
+#[cfg(test)]
+pub(crate) fn set_fail_mark_for(dir: Option<PathBuf>) {
+    *lock(&FAIL_MARK_FOR) = dir;
 }
 
 impl Session {
@@ -739,6 +816,37 @@ impl Session {
         };
         #[cfg(test)]
         {
+            let hook = lock(&AFTER_OPEN_HOOK).clone();
+            if let Some(h) = hook {
+                h(&dir, shipper.as_ref());
+            }
+        }
+        let created = match marked(&dir) {
+            Ok(mark) => mark.unwrap_or(false),
+            Err(e) => {
+                if let Some(sh) = &shipper {
+                    sh.abandon();
+                }
+                drop(db);
+                drop(lock_file);
+                return Err(e);
+            }
+        };
+        if !created {
+            let marked = std::fs::create_dir_all(&dir)
+                .map_err(io)
+                .and_then(|()| mark_at(&dir.join("space.lock"), b"").map_err(io));
+            if let Err(e) = marked {
+                if let Some(sh) = &shipper {
+                    sh.abandon();
+                }
+                drop(db);
+                drop(lock_file);
+                return Err(e);
+            }
+        }
+        #[cfg(test)]
+        {
             let hook = lock(&BEFORE_SPACE_PUBLISH_HOOK).clone();
             if let Some(h) = hook {
                 h(&dir);
@@ -766,7 +874,7 @@ impl Session {
             drop(lock_file);
             return Err(e);
         }
-        let s = Arc::new(Mutex::new(OpenSpace {
+        let mut sp = OpenSpace {
             db: Some(db),
             grant: grant.clone(),
             token,
@@ -779,7 +887,11 @@ impl Session {
             #[cfg(feature = "probe")]
             last_sync: None,
             lock: Some(lock_file),
-        }));
+            created,
+            mark_path: dir.join("space.lock"),
+        };
+        sp.mark_created();
+        let s = Arc::new(Mutex::new(sp));
         lock(&self.shared.spaces).insert(key.clone(), s.clone());
         drop(g);
         Ok(Some(s))
@@ -807,7 +919,7 @@ impl Session {
         token: GrantToken,
         grant: Option<&Mutex<GrantSlot>>,
         mut prefetched: Option<ship::RemoteLog>,
-    ) -> Result<Option<(Db, Option<Arc<ship::SpaceShipper>>)>> {
+    ) -> OpenDbResult {
         let Some(ship_cfg) = &self.shared.cfg.shipping else {
             std::fs::create_dir_all(dir).map_err(io)?;
             let db = self.open_local_db(&dir.join("space.db"), true)?;
@@ -904,6 +1016,7 @@ impl Session {
         let (db, shipper) = self
             .open_db(key, &self.path(key), true, sp.token, Some(&sp.grant), None)?
             .expect("create=true opens the space");
+        sp.created = false;
         if let Err(e) = self.shared.check_slot(Some(&sp.grant), sp.token) {
             if let Some(sh) = &shipper {
                 sh.abandon();
@@ -915,6 +1028,10 @@ impl Session {
         sp.shipper = shipper;
         sp.last_passive_off = 0;
         sp.passive_pre_flushed = false;
+        sp.created = matches!(marked(&self.path(key)), Ok(Some(true)));
+        if !sp.created {
+            sp.mark_created();
+        }
         Ok(())
     }
 
@@ -1065,6 +1182,9 @@ impl Session {
                     sp.last_sync = Some(tx.fsync);
                 }
                 if tx.create {
+                    if !sp.created {
+                        mark_at(&sp.mark_path, b"").map_err(io)?;
+                    }
                     sp.db().begin_ddl()?;
                 } else {
                     sp.db().begin()?;
@@ -1085,9 +1205,15 @@ impl Session {
                     Ok(x) => x,
                     Err(e) => {
                         sp.roll_back();
+                        if tx.create {
+                            sp.mark_created();
+                        }
                         return Err(e);
                     }
                 };
+                if tx.create {
+                    sp.mark_created();
+                }
                 let wait = if tx.write {
                     Self::settle(sp, replay)?
                 } else if tx.need_wait {
@@ -1308,6 +1434,58 @@ impl Session {
         serde_json::from_str(row[0].text()?)
             .map(Some)
             .map_err(|e| Error::Unavailable(format!("stored schema: {e}")))
+    }
+
+    /// [`Executor::list_spaces`](fireweed_dsl::Executor::list_spaces), on the calling
+    /// thread. Reads the marks written when a local space is opened or created.
+    /// The list changes no files and opens no spaces. An unmarked directory
+    /// returns [`Error::Unavailable`] with its path.
+    pub fn blocking_list_spaces(&self) -> Result<Vec<SpaceAddress>> {
+        if self.shared.abandoned.load(Ordering::Acquire) {
+            return Err(Error::Unavailable("the engine was abandoned".into()));
+        }
+        let mut found = Vec::new();
+        let tenants = match std::fs::read_dir(&self.shared.cfg.dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(found),
+            Err(e) => return Err(io(e)),
+        };
+        for tenant in tenants {
+            let tenant = tenant.map_err(io)?;
+            let Some(tenant_id) = tenant.file_name().to_str().and_then(ship::unhex) else {
+                continue;
+            };
+            let spaces = match std::fs::read_dir(tenant.path()) {
+                Ok(rd) => rd,
+                Err(e) if is_no_directory(&e) => continue,
+                Err(e) => return Err(io_at(&tenant.path(), e)),
+            };
+            for space in spaces {
+                let space = space.map_err(io)?;
+                let Some(space_id) = space.file_name().to_str().and_then(ship::unhex) else {
+                    continue;
+                };
+                let dir = space.path();
+                match std::fs::metadata(&dir) {
+                    Ok(meta) if meta.is_dir() => {}
+                    Ok(_) => continue,
+                    Err(e) if is_no_directory(&e) => continue,
+                    Err(e) => return Err(io_at(&dir, e)),
+                }
+                match marked(&dir)? {
+                    Some(true) => found.push(SpaceAddress::new(tenant_id.clone(), space_id)),
+                    Some(false) => {}
+                    None => {
+                        return Err(Error::Unavailable(format!(
+                            "{}: the directory has no space mark; opening the space once writes it",
+                            dir.join("space.db").display()
+                        )));
+                    }
+                }
+            }
+        }
+        found.sort();
+        Ok(found)
     }
 
     /// [`Executor::next_due`](fireweed_dsl::Executor::next_due), on the calling
@@ -1658,6 +1836,17 @@ fn shipped_truncate_checkpoint(
 fn if_not_exists(s: &str) -> String {
     s.replacen("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1)
         .replacen("CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ", 1)
+}
+
+fn is_no_directory(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
+fn stores_schema(db: &mut Db) -> Result<bool> {
+    Ok(db.query_opt("SELECT 1 FROM fw_space", &[])?.is_some())
 }
 
 fn upgrade_layout(db: &mut Db) -> Result<()> {

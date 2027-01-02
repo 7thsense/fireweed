@@ -8,6 +8,8 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 
 ## [Unreleased]
 
+- `fireweed`, `fireweed-postgres`: a host can lend its PostgreSQL pool. `PgPool::borrow` returns a `PgLoan` holding one connection. `fireweed::open_postgres_pool` and `upgrade_postgres_revision_with_pool` use that pool and open no connection. The host owes connections with no open transaction and no session setting that changes how names or values are read. `Backend::release` and `Backend::close` leave the pool open. Opening by address (`open`, `open_with_clock`, `upgrade_postgres_revision`, `PgExecutor::new`) stays and keeps its own small pool; `max_idle` still limits how many of those connections are kept.
+
 - `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`: a table can be declared
   `no_revision: true`. No write to it touches a revision counter, so on PostgreSQL
   writers of different rows no longer wait for each other. A standalone `page` over
@@ -68,7 +70,11 @@ creates the GitHub Release. All share one version. Before 0.38.0, `fireweed-post
 - `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`: added `Executor::next_due` (API-008 §Next due), which takes a list of queues, each named by tenant, space and queue (`QueueAddress`), and answers for each the earliest time a claim would get an item, or none. PostgreSQL answers 1 to 50 queues with two read statements and one more per further 100 queues, and writes nothing. Breaking for code that implements `Executor`.
 - `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`, `fireweed-umf`, `fireweed-cli`: added typed retirement of finished run and campaign data (API-008 §Retiring finished data). A schema declares its types under `retire`, each an indexed field and the queues and tables it covers (an object belongs to one type at most), and `Executor::retire` removes the rows of one value in bounded, repeatable steps. It refuses work with pending or leased items (`Error::Unfinished`) and undeclared types (`Error::UnknownRetireType`). An open scope that has written holds a retirement off until it ends. Breaking for code that implements `Executor` or builds a `Schema` literal. A build older than this one cannot read the stored schema of a space that declares `retire`. On PostgreSQL a program or batch that both writes and has a `page` now takes two more round trips to start, and programs without a `page` always run at READ COMMITTED, also where the server or role sets another default.
 
-- `fireweed-dsl`, `fireweed-postgres`: a PostgreSQL database holds at most 512 spaces (`fireweed_postgres::MAX_SPACES`). `apply_schema` for a further new space fails with the new `Error::SpaceLimitReached { limit }` (`space_limit_reached`) and creates nothing. Existing spaces, also in a database that already holds more, keep working and can still change their schemas. The limit is not configurable.
+- `fireweed-dsl`, `fireweed-postgres`: a PostgreSQL database holds at most 512 spaces (`fireweed_postgres::MAX_SPACES`). `apply_schema` for a further new space fails with the new `Error::SpaceLimitReached { limit }` (`space_limit_reached`) and creates nothing. Existing spaces, also in a database that already holds more, keep working and can still change their schemas. `PgExecutor::max_spaces(n)`, `apply_schema_limited` and `max_spaces` in the facade's `PostgresConfig` lower the limit; a number above 512 counts as 512.
+
+- `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`: added `Executor::list_spaces` (API-008 §List spaces), which names every space of the store once. Breaking for code that implements `Executor`.
+
+- `fireweed-dsl`, `fireweed-postgres`, `fireweed-turso`: a `page` whose only condition is a range on the indexed column that leads its order (an `index: true` field, or the row `id`) is served in the order of that column and then the row `id`, using the indexes the space already has (API-008 §Seek paging, Range pages). There is no new index and no upgrade.
 
 - `fireweed-dsl`: added `Error::code()`, which returns the stable code API-008 lists for each error, such as `space_limit_reached`.
 

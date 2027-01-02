@@ -662,8 +662,8 @@ pub(crate) fn hex(s: &str) -> String {
     s.bytes().map(|b| format!("{b:02x}")).collect()
 }
 
-fn unhex(s: &str) -> Option<String> {
-    if !s.len().is_multiple_of(2) || !s.is_ascii() {
+pub(crate) fn unhex(s: &str) -> Option<String> {
+    if s.is_empty() || !s.len().is_multiple_of(2) || !s.is_ascii() {
         return None;
     }
     let bytes = (0..s.len())
@@ -1220,6 +1220,18 @@ pub(crate) fn inject_open_fault(fault: Option<OpenFault>) {
 }
 
 #[cfg(test)]
+pub(crate) fn synthetic_takeover(epoch: u64) -> Vec<u8> {
+    Obj {
+        kind: Kind::Takeover,
+        epoch,
+        generation: 0,
+        start: nonce(),
+        payload: vec![],
+    }
+    .encode()
+}
+
+#[cfg(test)]
 fn take_open_fault(point: OpenFault) -> bool {
     OPEN_FAULT.with(|fault| {
         if fault.get() == Some(point) {
@@ -1606,6 +1618,11 @@ impl SpaceShipper {
     #[cfg(test)]
     pub(crate) fn last_error(&self) -> Option<String> {
         self.lock().last_error.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_abandoned(&self) -> bool {
+        self.lock().abandoned
     }
 
     #[cfg(test)]

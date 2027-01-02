@@ -5,6 +5,7 @@
 mod ddl;
 mod executor;
 mod lower;
+mod pool;
 mod run;
 mod scope;
 #[cfg(feature = "telemetry")]
@@ -15,7 +16,7 @@ use fireweed_dsl::exec::{TxPages, pending_revision, plan_pages};
 use fireweed_dsl::time::{self, Clock};
 use fireweed_dsl::{
     Applied, Durability, Error, MaxAttempts, Program, QueueAddress, Response, Result, Retired,
-    Schema, Swept,
+    Schema, SpaceAddress, Swept,
 };
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Client, Row, Transaction};
@@ -23,6 +24,7 @@ use tokio_postgres::{Client, Row, Transaction};
 use ddl::catalog;
 pub use executor::PgExecutor;
 use lower::Q;
+pub use pool::{BorrowError, PgLoan, PgPool};
 pub use scope::{ScopeSql, scope_sql};
 
 /// The most spaces one database may hold. [`apply_schema`] refuses to create another with
@@ -116,7 +118,16 @@ async fn begin_programs<'c>(
         " LOCK TABLE \"{}\".fw_revision IN ROW SHARE MODE;",
         ddl::schema_name(id)
     ));
-    tx.batch_execute(&settings).await?;
+    if let Err(e) = tx.batch_execute(&settings).await {
+        let attempt: Attempt = e.into();
+        match attempt {
+            Attempt::Retry { .. } => tx.rollback().await.map_err(db)?,
+            Attempt::Failed(_) | Attempt::LockWait(_) => {
+                let _ = tx.rollback().await;
+            }
+        }
+        return Err(attempt);
+    }
     Ok((tx, String::new()))
 }
 
@@ -164,6 +175,31 @@ async fn load(c: &Client, tenant: &str, space: &str) -> Result<Option<(i64, Sche
             Ok(Some((r.get(0), schema)))
         }
     }
+}
+
+/// Every space of the database, ordered by tenant and space; empty when the
+/// database has no Fireweed catalog.
+pub async fn list_spaces(c: &Client) -> Result<Vec<SpaceAddress>> {
+    let rows = match c
+        .query_typed(
+            "SELECT tenant, space FROM fireweed.spaces ORDER BY tenant COLLATE \"C\", space COLLATE \"C\"",
+            &[],
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(e)
+            if e.code()
+                .is_some_and(|c| c.code() == "42P01" || c.code() == "3F000") =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(db(e)),
+    };
+    Ok(rows
+        .iter()
+        .map(|r| SpaceAddress::new(r.get::<_, String>(0), r.get::<_, String>(1)))
+        .collect())
 }
 
 /// The stored schema of a space, if it exists.
@@ -258,6 +294,20 @@ pub async fn apply_schema(
     schema: &Schema,
     expected: Option<i64>,
 ) -> Result<Applied> {
+    apply_schema_limited(c, tenant, space, schema, expected, MAX_SPACES).await
+}
+
+/// [`apply_schema`] with `max_spaces` as the most spaces the database may hold. It lowers
+/// [`MAX_SPACES`] and cannot raise it: a larger number counts as [`MAX_SPACES`].
+pub async fn apply_schema_limited(
+    c: &mut Client,
+    tenant: &str,
+    space: &str,
+    schema: &Schema,
+    expected: Option<i64>,
+    max_spaces: u32,
+) -> Result<Applied> {
+    let max_spaces = max_spaces.min(MAX_SPACES);
     check::space_ids(tenant, space)?;
     check::schema(schema)?;
     let tx = c
@@ -302,7 +352,7 @@ pub async fn apply_schema(
                     &format!(
                         "INSERT INTO fireweed.spaces (tenant, space, version, schema_doc) \
                          SELECT $1, $2, $3::bigint, $4::jsonb \
-                         WHERE (SELECT count(*) FROM fireweed.spaces) < {MAX_SPACES} RETURNING id"
+                         WHERE (SELECT count(*) FROM fireweed.spaces) < {max_spaces} RETURNING id"
                     ),
                     &[
                         (&tenant, Type::TEXT),
@@ -313,7 +363,7 @@ pub async fn apply_schema(
                 )
                 .await
                 .map_err(db)?
-                .ok_or(Error::SpaceLimitReached { limit: MAX_SPACES })?
+                .ok_or(Error::SpaceLimitReached { limit: max_spaces })?
                 .get(0);
             tx.batch_execute(&ddl::create(&ddl::schema_name(id), schema))
                 .await
@@ -625,26 +675,17 @@ async fn execute_inner(
                 if let Err(a) =
                     run::bump_revision(tx.client(), &ran.schema, &ran.after.written).await
                 {
-                    settle_attempt(a, "execute", _attempt + 2)?;
+                    rollback_attempt(tx, a, "execute", _attempt + 2).await?;
                     continue;
                 }
                 let r = ran.resp;
                 if achieved == Some(Durability::Durable) {
                     match tx.batch_execute(FLUSH_RECORD).await {
                         Ok(_) => {}
-                        Err(e) => match e.into() {
-                            Attempt::Retry {
-                                #[cfg(feature = "telemetry")]
-                                detail,
-                            } => {
-                                #[cfg(feature = "telemetry")]
-                                if let Some(detail) = detail {
-                                    detail.emit("execute", _attempt + 2);
-                                }
-                                continue;
-                            }
-                            Attempt::Failed(e) | Attempt::LockWait(e) => return Err(e),
-                        },
+                        Err(e) => {
+                            rollback_attempt(tx, e.into(), "execute", _attempt + 2).await?;
+                            continue;
+                        }
                     }
                 }
                 if matches!(sync, SyncCommit::ForceOn) {
@@ -660,17 +701,10 @@ async fn execute_inner(
                     Err(e) => return Err(db(e)),
                 }
             }
-            Err(Attempt::Retry {
-                #[cfg(feature = "telemetry")]
-                detail,
-            }) => {
-                #[cfg(feature = "telemetry")]
-                if let Some(detail) = detail {
-                    detail.emit("execute", _attempt + 2);
-                }
+            Err(a) => {
+                rollback_attempt(tx, a, "execute", _attempt + 2).await?;
                 continue;
             }
-            Err(Attempt::Failed(e) | Attempt::LockWait(e)) => return Err(e),
         }
     }
     Err(Error::Contention)
@@ -753,18 +787,14 @@ async fn execute_batch_inner(
         };
         let sp = match load_in_tx(&tx, tenant, space, &settings).await {
             Ok(Some(sp)) => sp,
-            Ok(None) => return Err(Error::SpaceNotFound),
-            Err(Attempt::Retry {
-                #[cfg(feature = "telemetry")]
-                detail,
-            }) => {
-                #[cfg(feature = "telemetry")]
-                if let Some(detail) = detail {
-                    detail.emit("execute_batch", _attempt + 2);
-                }
+            Ok(None) => {
+                let _ = tx.rollback().await;
+                return Err(Error::SpaceNotFound);
+            }
+            Err(a) => {
+                rollback_attempt(tx, a, "execute_batch", _attempt + 2).await?;
                 continue;
             }
-            Err(Attempt::Failed(e) | Attempt::LockWait(e)) => return Err(e),
         };
         let mut done = vec![];
         let mut state = TxPages::default();
@@ -817,7 +847,7 @@ async fn execute_batch_inner(
             }
         }
         if let Err(a) = run::bump_revision(tx.client(), &sp.schema_name, &state.written).await {
-            settle_attempt(a, "execute_batch", _attempt + 2)?;
+            rollback_attempt(tx, a, "execute_batch", _attempt + 2).await?;
             continue;
         }
         if matches!(sync, SyncCommit::ForceOn) {
@@ -1194,6 +1224,24 @@ fn settle_attempt(a: Attempt, _operation: &'static str, _next_attempt: usize) ->
     }
 }
 
+async fn rollback_attempt(
+    tx: Transaction<'_>,
+    a: Attempt,
+    operation: &'static str,
+    next_attempt: usize,
+) -> Result<()> {
+    match a {
+        Attempt::Retry { .. } => {
+            tx.rollback().await.map_err(db)?;
+            settle_attempt(a, operation, next_attempt)
+        }
+        Attempt::Failed(e) | Attempt::LockWait(e) => {
+            let _ = tx.rollback().await;
+            Err(e)
+        }
+    }
+}
+
 pub async fn sweep(c: &mut Client, tenant: &str, space: &str, batch: u32) -> Result<Swept> {
     sweep_with_clock(c, tenant, space, batch, None).await
 }
@@ -1262,8 +1310,14 @@ async fn retire_with_clock(
         let tx = begin(c, false).await?;
         let progress = match retire_in(&tx, (tenant, space), &settings, kind, value, batch).await {
             Ok(p) => p,
-            Err(Attempt::Retry { .. } | Attempt::LockWait(_)) => continue,
-            Err(Attempt::Failed(e)) => return Err(e),
+            Err(Attempt::Retry { .. } | Attempt::LockWait(_)) => {
+                tx.rollback().await.map_err(db)?;
+                continue;
+            }
+            Err(Attempt::Failed(e)) => {
+                let _ = tx.rollback().await;
+                return Err(e);
+            }
         };
         match tx.commit().await {
             Ok(()) => return Ok(progress.retired),

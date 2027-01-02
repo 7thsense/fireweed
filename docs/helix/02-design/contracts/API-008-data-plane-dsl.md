@@ -313,6 +313,10 @@ parameter or `now`). Indexed columns are:
 Exceptions and rules:
 - Selections by `ids` or `keys` need no `where`.
 - A `page` with no `where` needs no access term: it reads one index range.
+  A `page` whose only condition is a range (`gt`, `ge`, `lt`, `le`) on the
+  indexed column that leads its `order_by`, a declared field or the row `id`,
+  needs none either (§`page`, Range pages). No other statement takes a range
+  alone.
 - A `claim` with no `where`, or a `where` composed solely of `not exists`
   exclusions, uses the claim index directly and needs no separate access
   term.
@@ -727,6 +731,35 @@ offset; a `page` with an `offset` is refused by the parser.
   `where` reads one index range. Terms of the `where` other than the
   equalities that fix the index prefix are residual filters on that
   range, so rows they exclude are read and skipped.
+- **Range pages.** A `page` whose `where` is only range bounds on one
+  indexed column, the column that leads `order_by`, is an ordinary page.
+  The column is an `index: true` field (`where: {and: [{ge: [tier, 2]}, {lt: [tier, 5]}]}`
+  with `order_by: [tier]` or `order_by: [tier, id]`) or the row `id`
+  (`where: {ge: [id, 2]}` with `order_by: [id]`). The rows come in the order
+  of that column and then the row `id`, as every other page does. The
+  `(field, id)` index serves a field's bounds, the order and the continuation;
+  the row `id` serves a range on `id`. `order_by` names the range field alone,
+  or the field and `id`, or `id` alone when the range is on `id`. Key fields
+  after a field that is not part of the key are `unservable_order`, as for any
+  order that no index serves: `order_by: [tier, email]` on a table whose key
+  is `email` is refused. A range on the first field of the key, with the key
+  as the order, is served by the key's own index. A range excludes rows with
+  a null field, so the page has no null segment and `after` takes no null. A
+  page inside a scope is refused, as every page is.
+
+  A range on another column than the one that leads the order, a range mixed
+  with other conditions when the page has no access term, an empty `and`, a
+  filter on a column without an index, and an order no index serves are
+  refused, `invalid` or `unservable_order` as for any page. A range mixed with
+  a valid access term is an ordinary page: the access term chooses the index
+  and the range narrows it. A range alone stays `invalid` on a `select`,
+  `update`, `delete`, `assert` or `claim`.
+
+  **What a range page reads.** The seek uses the keyset predicate, the
+  index's column order and direction, and a `LIMIT`. The range bounds sit
+  on the leading column of the `(field, id)` index, on the key's leading
+  column when the order is the key, or on `id` when the order is the row
+  `id`. The cost does not depend on the rows outside the range.
 - **Indexes the order check does not offer.** A seek is served by `id`, a
   table's unique key, and the `(field, id)` index of each `index: true`
   field that is not a text set (a table's first key field has no such index;
@@ -776,12 +809,14 @@ offset; a `page` with an `offset` is refused by the parser.
   was committed up to N. On Turso
   the space has one writer, and the counters are written with the
   transaction's commit.
-  A caller keeps the revision of the first page and rejects the paging when a
-  later page reports a different one. A write to a counted table the page
-  reads that commits after a page's snapshot gives the next page a larger
-  revision, so a changed counted table is never reported as unchanged. An
-  equal revision says nothing about a queue or a table declared `no_revision`
-  that the page reads.
+  A caller keeps the revision of the first page. For a range page on a table,
+  following the cursors at one revision returns each matching row exactly
+  once when every object the page reads has a revision counter. A committed
+  write to a counted table the page reads advances the next page's revision,
+  including an update that moves a row within the range. If a later page
+  reports a different revision, discard that walk and start again with the
+  first page. An equal revision says nothing about a queue or a table
+  declared `no_revision` that the page reads.
   **A page inside a writing transaction** reads the transaction's own rows,
   and the transaction has not moved the revision yet. It is defined to report
   the *pending revision*: the committed revision plus one for each counted
@@ -849,7 +884,8 @@ offset; a `page` with an `offset` is refused by the parser.
   **The upgrade is a stop-the-world step, in this order:** (1) drain or stop
   every writer of the old build; (2) call
   `fireweed_postgres::upgrade_revision(client, tenant, space, schema, runtime_roles)`
-  (`fireweed::upgrade_postgres_revision` takes the configuration instead of
+  (`fireweed::upgrade_postgres_revision` takes the configuration and
+  `fireweed::upgrade_postgres_revision_with_pool` takes the host's pool instead of
   the client) as the role that owns the `fireweed` catalog and space schemas, once for each
   space, with the schema the space is to have; (3) start the new build.
   The call first installs the catalog (the `fireweed` schema: `fireweed.spaces`
@@ -1140,7 +1176,7 @@ committed (§Transactions and request ids):
 | `unservable_order` | No | A `page` whose order no stored index serves as an ordered seek (§`page`). |
 | `no_revision` | No | A `page` over a table declared `no_revision` (§Tables). Judged before the page's order and its other faults; in a scope every `page` is `not_in_scope` first. |
 | `space_not_found` | No | Space does not exist. |
-| `space_limit_reached` | No | PostgreSQL only: `apply_schema` would create a space in a database that already holds 512. Nothing is created. Existing spaces keep working and can still change their schemas. |
+| `space_limit_reached` | No | PostgreSQL only: `apply_schema` would create a space in a database that already holds 512 (or the lower `max_spaces` the executor was opened with: `PgExecutor::max_spaces(n)`, `postgres.max_spaces` in the facade's `PostgresConfig`; a number above 512 counts as 512). Nothing is created. Existing spaces keep working and can still change their schemas. |
 | `schema_conflict` | No | `expected` version did not match current schema version. |
 | `request_id_conflict` | No | Same `request_id` reused with a different program/fingerprint. |
 | `request_expired` | No | `issued_at` is older than the space's horizon or `request_retention`. |
@@ -1277,6 +1313,16 @@ once per transaction attempt. All statements in the transaction observe
 the same `now`, including claim eligibility, insert timestamp defaults,
 and the future and retention limits on `issued_at`. Callers using a shared
 clock should stamp `issued_at` from that clock too.
+A host that already holds a PostgreSQL pool opens that backend with
+`fireweed::open_postgres_pool(pool, clock, max_spaces)` instead of a URL.
+`clock` is the same callback as `open_with_clock`, or none for the database
+clock, and `max_spaces` lowers the limit of spaces the way `PostgresConfig`
+does. Fireweed then opens no connection. The host owes connections with no
+open transaction and no session setting that changes how names or values are
+read. `release` and `close` leave that pool open.
+`upgrade_postgres_revision_with_pool` runs the same revision upgrade on it.
+Opening by address, with `open`, `open_with_clock` and
+`upgrade_postgres_revision`, stays.
 
 Time-driven transitions are lazy predicates over stored timestamps
 (ADR-027 D1):
@@ -1400,6 +1446,7 @@ pub trait Executor: Send + Sync {
         value: &'a Value, batch: u32) -> BoxFuture<'a, Result<Retired>>;
     fn next_due<'a>(&'a self, queues: &'a [QueueAddress])
         -> BoxFuture<'a, Result<Vec<Result<Option<String>>>>>;
+    fn list_spaces(&self) -> BoxFuture<'_, Result<Vec<SpaceAddress>>>;
     fn scope_support(&self) -> ScopeSupport;                 // default: None
     fn open_scope<'a>(&'a self, tenant: &'a str, space: &'a str,
         options: &'a ScopeOptions) -> BoxFuture<'a, Result<Opened>>;
@@ -1481,6 +1528,28 @@ retention. The caller invokes it when it closes the run.
 The `fireweed` command takes it as
 `{"op": "retire", "space": "s", "type": "campaign", "value": "c16", "batch": 1000}`
 and answers `{"deleted": 1000, "more": true}`.
+
+### List spaces
+
+`list_spaces()` answers every space of the store once, as
+`SpaceAddress { tenant, space }`, ordered by tenant and then space id.
+A store without a space answers an empty list, and so does a PostgreSQL
+database without Fireweed's catalog.
+
+- PostgreSQL reads `fireweed.spaces` in one statement.
+- Turso reads the marks in the store's local space directories. Directory
+  names are the hex encodings of tenant and space id. Opening or creating a
+  space records in its lock file whether a stored schema exists. The list
+  includes directories marked as holding a space regardless of ownership
+  and skips those marked as having no schema, such as a failed creation.
+  A space that exists only in the shipped log appears once it has been
+  opened here with `get_schema`.
+- Turso changes no files and opens no spaces when it lists. It takes no space
+  lock, waits for none, and never makes another engine wait for one.
+- An unreadable directory or a directory without a valid mark causes the
+  whole call to fail with `unavailable` and the path. Opening the space once
+  writes its mark. If a restore was interrupted, opening the space also
+  finishes the restore.
 
 ### Next due
 

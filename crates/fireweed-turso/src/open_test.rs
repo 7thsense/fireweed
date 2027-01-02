@@ -1,3 +1,4 @@
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex, mpsc};
@@ -11,9 +12,11 @@ use crate::ship::{
     set_before_record_lock, set_before_set_aside_lock, set_record_attempt_done_hook,
     set_record_write_hook,
 };
+use crate::sql::Fault;
 use crate::{
-    Config, SpaceKey, TursoExecutor, set_after_prefetch_hook, set_before_flush_hook,
-    set_before_space_publish_hook, set_before_takeover_hook,
+    Config, SpaceKey, TursoExecutor, lock, set_after_open_hook, set_after_prefetch_hook,
+    set_before_flush_hook, set_before_space_publish_hook, set_before_takeover_hook,
+    set_fail_mark_for,
 };
 
 const T0: &str = "2030-01-01T00:00:00Z";
@@ -142,6 +145,15 @@ fn eng(dir: &Path, store: Arc<dyn LogStore>, prefix: &str) -> TursoExecutor {
     TursoExecutor::open(cfg).unwrap()
 }
 
+fn eng_all(dir: &Path, store: Arc<dyn LogStore>, epoch: u64) -> TursoExecutor {
+    let mut sh = Shipping::new(store, "fleet", Ownership::All(epoch));
+    sh.interval = Duration::from_millis(2);
+    sh.durable_wait = Duration::from_secs(5);
+    let mut cfg = Config::new(dir);
+    cfg.shipping = Some(sh);
+    TursoExecutor::open(cfg).unwrap()
+}
+
 fn exec(e: &TursoExecutor, id: &str, dur: &str, create: bool) -> bool {
     let mut s = e.session();
     s.set_now(Some(T0)).unwrap();
@@ -230,6 +242,8 @@ impl Drop for HookGuard {
         set_before_space_publish_hook(None);
         set_before_takeover_hook(None);
         set_before_flush_hook(None);
+        set_after_open_hook(None);
+        set_fail_mark_for(None);
         inject_open_fault(None);
     }
 }
@@ -1225,4 +1239,289 @@ fn close_is_terminal_and_later_requests_fail() {
     let err = h1.acquire(&k, 1).unwrap_err();
     assert!(matches!(err, Error::Unavailable(_)), "got {err:?}");
     assert!(err.to_string().contains("abandoned"), "got {err}");
+}
+
+fn seed_host_then_empty_store(tag: &str) -> (Scratch, Arc<TestStore>, PathBuf) {
+    let k = SpaceKey::new(KEY.0, KEY.1);
+    let root = Scratch::new(tag);
+    let backing = root.0.join("store");
+    let store = TestStore::new(backing.clone());
+    let host = root.0.join("h1");
+    let h1 = eng_all(&host, store.clone(), 1);
+    exec(&h1, "m1", "durable", true);
+    h1.release(&k).unwrap();
+    h1.close().unwrap();
+    std::fs::remove_dir_all(&backing).unwrap();
+    std::fs::create_dir_all(&backing).unwrap();
+    (root, store, host)
+}
+
+fn space_dir(host: &Path) -> PathBuf {
+    host.join(crate::ship::hex(KEY.0))
+        .join(crate::ship::hex(KEY.1))
+}
+
+fn log_prefix() -> String {
+    format!(
+        "fleet/{}/{}/log/",
+        crate::ship::hex(KEY.0),
+        crate::ship::hex(KEY.1)
+    )
+}
+
+#[test]
+fn empty_store_takeover_marks_the_replaced_directory() {
+    let (_root, store, host) = seed_host_then_empty_store("empty-store-mark");
+    let h2 = eng_all(&host, store, 1);
+    exec(&h2, "m2", "durable", true);
+    assert_eq!(
+        std::fs::read(space_dir(&host).join("space.lock")).unwrap(),
+        b"space"
+    );
+    assert_eq!(
+        aside_roots(&host).len(),
+        1,
+        "the marked old directory was set aside"
+    );
+    let listed = h2.session().blocking_list_spaces().unwrap();
+    assert!(
+        listed.iter().any(|a| a.tenant == KEY.0 && a.space == KEY.1),
+        "{listed:?}"
+    );
+    h2.close().unwrap();
+}
+
+#[test]
+fn mark_write_failure_after_takeover_abandons_the_shipper() {
+    let _hooks = HookGuard::lock();
+    let (_root, store, host) = seed_host_then_empty_store("mark-failure");
+    let target = space_dir(&host);
+    let seen: Arc<Mutex<Option<Arc<crate::ship::SpaceShipper>>>> = Arc::new(Mutex::new(None));
+    let capture: crate::OpenHook = {
+        let seen = Arc::clone(&seen);
+        let target = target.clone();
+        Arc::new(
+            move |dir: &Path, sh: Option<&Arc<crate::ship::SpaceShipper>>| {
+                if dir == target.as_path() {
+                    *seen.lock().unwrap() = sh.cloned();
+                }
+            },
+        )
+    };
+    set_after_open_hook(Some(capture));
+    set_fail_mark_for(Some(target));
+    let h2 = eng_all(&host, store, 1);
+    let mut s = h2.session();
+    s.set_now(Some(T0)).unwrap();
+    let err = s
+        .blocking_apply_schema(KEY.0, KEY.1, &schema(), None)
+        .unwrap_err();
+    set_after_open_hook(None);
+    set_fail_mark_for(None);
+    assert!(matches!(err, Error::Unavailable(_)), "got {err:?}");
+    assert!(
+        err.to_string()
+            .contains("injected space-mark write failure"),
+        "got {err}"
+    );
+    let shipper = seen.lock().unwrap().clone();
+    assert!(
+        shipper.expect("the open reached the hook").is_abandoned(),
+        "a failed mark write abandons the shipper"
+    );
+    exec(&h2, "m2", "durable", true);
+    assert_eq!(
+        std::fs::read(space_dir(&host).join("space.lock")).unwrap(),
+        b"space"
+    );
+    h2.close().unwrap();
+}
+
+#[test]
+fn retry_after_set_aside_marks_the_fresh_directory() {
+    let _hooks = HookGuard::lock();
+    let (_root, store, host) = seed_host_then_empty_store("retry-mark");
+    let prefix = log_prefix();
+    let decoy_key = format!("{prefix}{:020}", 0u64);
+    let target = space_dir(&host);
+    let store_for_hook = store.clone();
+    let fired = Arc::new(AtomicBool::new(false));
+    set_before_takeover_hook(Some(Arc::new(move |dir: &Path| {
+        if dir == target.as_path() && !fired.swap(true, Ordering::SeqCst) {
+            store_for_hook
+                .inner
+                .put_if_absent(&decoy_key, &crate::ship::synthetic_takeover(1))
+                .unwrap();
+        }
+    })));
+    let h2 = eng_all(&host, store.clone(), 2);
+    exec(&h2, "m2", "durable", true);
+    set_before_takeover_hook(None);
+    let logs = store.inner.list(&prefix).unwrap();
+    assert!(
+        logs.contains(&format!("{prefix}{:020}", 0u64)),
+        "the decoy held seq 0: {logs:?}"
+    );
+    assert!(
+        logs.contains(&format!("{prefix}{:020}", 1u64)),
+        "the retried takeover won seq 1: {logs:?}"
+    );
+    assert_eq!(read_record_epoch(&space_dir(&host)), 2);
+    assert_eq!(
+        std::fs::read(space_dir(&host).join("space.lock")).unwrap(),
+        b"space"
+    );
+    let listed = h2.session().blocking_list_spaces().unwrap();
+    assert!(
+        listed.iter().any(|a| a.tenant == KEY.0 && a.space == KEY.1),
+        "{listed:?}"
+    );
+    h2.close().unwrap();
+}
+
+#[test]
+fn failed_reopen_does_not_retain_the_stale_space_mark() {
+    let _hooks = HookGuard::lock();
+    let k = SpaceKey::new(KEY.0, KEY.1);
+    let root = Scratch::new("reopen-mark");
+    let backing = root.0.join("store");
+    let store = TestStore::new(backing.clone());
+    let host = root.0.join("h1");
+    let h1 = eng_all(&host, store.clone(), 2);
+    exec(&h1, "m1", "durable", true);
+    {
+        let s = h1.session();
+        let h = s.space(&k, false).unwrap().unwrap();
+        lock(&h).db().fault = Some(Fault::PanicBeforeCommit);
+    }
+    let panicked = catch_unwind(AssertUnwindSafe(|| exec(&h1, "boom", "durable", false)));
+    assert!(panicked.is_err());
+    assert!(
+        h1.open_spaces().contains(&k),
+        "the panic keeps the cached space"
+    );
+    std::fs::remove_dir_all(&backing).unwrap();
+    std::fs::create_dir_all(&backing).unwrap();
+    let planted = Arc::new(AtomicU64::new(0));
+    let target = space_dir(&host);
+    let store_for_hook = store.clone();
+    set_before_takeover_hook(Some(Arc::new(move |dir: &Path| {
+        if dir != target.as_path() {
+            return;
+        }
+        let seq = planted.fetch_add(1, Ordering::SeqCst);
+        let key = format!("{}/{seq:020}", log_prefix());
+        store_for_hook
+            .inner
+            .put_if_absent(&key, &crate::ship::synthetic_takeover(1))
+            .unwrap();
+    })));
+    let mut s = h1.session();
+    s.set_now(Some(T0)).unwrap();
+    let err = s
+        .blocking_execute(KEY.0, KEY.1, &prog("after", "durable"))
+        .unwrap_err();
+    set_before_takeover_hook(None);
+    assert!(matches!(err, Error::NotOwner), "got {err:?}");
+    assert!(
+        h1.open_spaces().contains(&k),
+        "the failed reopen keeps the cached space"
+    );
+    assert!(
+        !space_dir(&host).exists(),
+        "the set-aside move took the old directory away"
+    );
+    exec(&h1, "after2", "durable", true);
+    assert_eq!(
+        std::fs::read(space_dir(&host).join("space.lock")).unwrap(),
+        b"space"
+    );
+    let listed = h1.session().blocking_list_spaces().unwrap();
+    assert!(
+        listed.iter().any(|a| a.tenant == KEY.0 && a.space == KEY.1),
+        "{listed:?}"
+    );
+    h1.close().unwrap();
+}
+
+#[test]
+fn mark_read_failure_after_open_abandons_the_shipper() {
+    let _hooks = HookGuard::lock();
+    let (_root, store, host) = seed_host_then_empty_store("mark-read-failure");
+    let target = space_dir(&host);
+    let seen: Arc<Mutex<Option<Arc<crate::ship::SpaceShipper>>>> = Arc::new(Mutex::new(None));
+    let fired = Arc::new(AtomicBool::new(false));
+    let hook: crate::OpenHook = {
+        let seen = Arc::clone(&seen);
+        let target = target.clone();
+        let fired = Arc::clone(&fired);
+        Arc::new(
+            move |dir: &Path, sh: Option<&Arc<crate::ship::SpaceShipper>>| {
+                if dir != target.as_path() || fired.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                *seen.lock().unwrap() = sh.cloned();
+                let mark = dir.join("space.lock");
+                let _ = std::fs::remove_file(&mark);
+                std::fs::create_dir(&mark).unwrap();
+            },
+        )
+    };
+    set_after_open_hook(Some(hook));
+    let h2 = eng_all(&host, store, 1);
+    let mut s = h2.session();
+    s.set_now(Some(T0)).unwrap();
+    let err = s
+        .blocking_apply_schema(KEY.0, KEY.1, &schema(), None)
+        .unwrap_err();
+    set_after_open_hook(None);
+    assert!(matches!(err, Error::Unavailable(_)), "got {err:?}");
+    assert!(err.to_string().contains("Is a directory"), "got {err}");
+    let shipper = seen.lock().unwrap().clone();
+    assert!(
+        shipper.expect("the open reached the hook").is_abandoned(),
+        "a failed mark read abandons the shipper"
+    );
+    std::fs::remove_dir(target.join("space.lock")).unwrap();
+    exec(&h2, "m2", "durable", true);
+    assert_eq!(std::fs::read(target.join("space.lock")).unwrap(), b"space");
+    h2.close().unwrap();
+}
+
+#[test]
+fn keep_reopen_preserves_a_valid_mark() {
+    let _hooks = HookGuard::lock();
+    let k = SpaceKey::new(KEY.0, KEY.1);
+    let root = Scratch::new("keep-mark");
+    let backing = root.0.join("store");
+    let store = TestStore::new(backing.clone());
+    let host = root.0.join("h1");
+    let h1 = eng_all(&host, store.clone(), 1);
+    exec(&h1, "m1", "durable", true);
+    let target = space_dir(&host);
+    assert_eq!(std::fs::read(target.join("space.lock")).unwrap(), b"space");
+    {
+        let s = h1.session();
+        let h = s.space(&k, false).unwrap().unwrap();
+        lock(&h).db().fault = Some(Fault::PanicBeforeCommit);
+    }
+    let panicked = catch_unwind(AssertUnwindSafe(|| exec(&h1, "boom", "durable", false)));
+    assert!(panicked.is_err());
+    set_fail_mark_for(Some(target.clone()));
+    let mut s = h1.session();
+    s.set_now(Some(T0)).unwrap();
+    let r = s.blocking_execute(KEY.0, KEY.1, &prog("after", "durable"));
+    set_fail_mark_for(None);
+    assert!(r.is_ok(), "the reopen serves despite the poisoned rewrite");
+    assert_eq!(
+        std::fs::read(target.join("space.lock")).unwrap(),
+        b"space",
+        "a valid mark survives the reopen unwritten"
+    );
+    let listed = h1.session().blocking_list_spaces().unwrap();
+    assert!(
+        listed.iter().any(|a| a.tenant == KEY.0 && a.space == KEY.1),
+        "{listed:?}"
+    );
+    h1.close().unwrap();
 }

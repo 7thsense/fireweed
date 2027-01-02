@@ -216,6 +216,7 @@ zone = "tier-language-boundary"
 job = "Selects PgExecutor (with rustls TLS) or TursoExecutor from YAML config and exposes acquire/release/close."
 evidence = [
   { path = "crates/fireweed/src/lib.rs", contains = "pub fn open(config: &Config) -> Result<Backend, Error>" },
+  { path = "crates/fireweed/src/lib.rs", contains = "pub fn open_postgres_pool(" },
   { path = "crates/fireweed/src/lib.rs", contains = "pub enum PostgresTlsMode" },
 ]
 
@@ -603,9 +604,10 @@ to = "pg-executor-store"
 label = "Open PG"
 kind = "control"
 status = "built"
-why = "Opens PgExecutor with Disable/Require/Verify rustls TLS and max_idle connection pooling."
+why = "Opens PgExecutor by address, with Disable/Require/Verify rustls TLS and max_idle, or on a pool the host lends."
 evidence = [
   { path = "crates/fireweed/src/lib.rs", contains = "fn open_postgres(c: &PostgresConfig, clock: Option<Clock>) -> Result<Backend, Error>" },
+  { path = "crates/fireweed/src/lib.rs", contains = "pub fn open_postgres_pool(" },
 ]
 
 [[relation]]

@@ -496,6 +496,7 @@ struct SeekOrder {
     desc: bool,
     index: SeekIndex,
     tied: bool,
+    ranged: bool,
 }
 
 /// A checked `seek`: the total order, the index that serves it, and the position to continue after.
@@ -1637,6 +1638,7 @@ impl Ctx<'_> {
         &self,
         order_by: &[(String, bool)],
         bound: &BTreeSet<String>,
+        filter: Option<&RPred>,
     ) -> Result<SeekOrder> {
         let Some((_, desc)) = order_by.first() else {
             return invalid("seek needs order_by");
@@ -1652,6 +1654,10 @@ impl Ctx<'_> {
             .iter()
             .map(|(n, _)| self.column(n))
             .collect::<Result<Vec<_>>>()?;
+        let lead = &cols[0];
+        let ranged = (lead.name == "id" || !lead.system)
+            && self.indexed(lead)
+            && filter.is_some_and(|p| range_only(p, lead));
         let physical = |c: &Column| {
             if c.system {
                 c.name.clone()
@@ -1722,6 +1728,7 @@ impl Ctx<'_> {
             desc,
             index,
             tied,
+            ranged,
         })
     }
 
@@ -1736,6 +1743,7 @@ impl Ctx<'_> {
             desc,
             index,
             tied,
+            ranged,
         } = judged;
         let Output::Fields(fields) = output else {
             return invalid("page takes fields, not aggregate");
@@ -1760,7 +1768,7 @@ impl Ctx<'_> {
                 ));
             }
         }
-        let nullable_first = !cols[0].system && !matches!(index, SeekIndex::Key);
+        let nullable_first = !ranged && !cols[0].system && !matches!(index, SeekIndex::Key);
         let after = after
             .as_ref()
             .map(|a| {
@@ -1791,6 +1799,18 @@ impl Ctx<'_> {
             nullable_first,
             index,
         })
+    }
+}
+
+fn range_only(p: &RPred, column: &Column) -> bool {
+    let value = |o: &Operand| !matches!(o, Operand::Column(_) | Operand::Path(..));
+    match p {
+        RPred::And(ps) => !ps.is_empty() && ps.iter().all(|p| range_only(p, column)),
+        RPred::Cmp(CmpOp::Gt | CmpOp::Ge | CmpOp::Lt | CmpOp::Le, a, b) => {
+            let on = |o: &Operand| matches!(o, Operand::Column(c) if c == column);
+            (on(a) && value(b)) || (on(b) && value(a))
+        }
+        _ => false,
     }
 }
 
@@ -2613,9 +2633,14 @@ fn resolve_select_after(
                 .iter()
                 .map(|o| (o.field.clone(), o.desc))
                 .collect();
-            c.seek_order(&order, &bound)
+            c.seek_order(
+                &order,
+                &bound,
+                filter.as_ref().and_then(|f| f.as_ref().ok()),
+            )
         })
         .transpose()?;
+    let range_page = judged.as_ref().is_some_and(|j| j.ranged);
     let filter = filter.transpose()?;
     let output = match (sel.fields.is_empty(), sel.aggregate.is_empty()) {
         (false, true) => {
@@ -2689,7 +2714,7 @@ fn resolve_select_after(
              revision stood still (API-008 §Seek paging)"
         ));
     }
-    let access = filter.as_ref().is_some_and(|p| c.has_access(p));
+    let access = range_page || filter.as_ref().is_some_and(|p| c.has_access(p));
     if !access && !(seek.is_some() && filter.is_none()) {
         let mut cols = vec![];
         let readable = filter.as_ref().is_none_or(|p| pred_columns(p, &mut cols));

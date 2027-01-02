@@ -129,6 +129,12 @@ impl fireweed_dsl::Executor for OneConn {
             fireweed_postgres::next_due(&c, queues).await
         })
     }
+    fn list_spaces(&self) -> BoxFuture<'_, Result<Vec<fireweed_dsl::SpaceAddress>>> {
+        Box::pin(async move {
+            let c = self.0.lock().await;
+            fireweed_postgres::list_spaces(&c).await
+        })
+    }
 }
 
 struct PgConn {
@@ -2712,6 +2718,98 @@ async fn a_database_takes_512_spaces_and_refuses_more_even_when_created_at_once(
     drop_own_db(&pg.url, &name).await;
 }
 
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn a_lowered_space_limit_refuses_the_next_space_and_keeps_the_rest_working() {
+    use fireweed_dsl::{Error, Executor};
+    let pg = Pg::require();
+    let (name, cfg) = own_db(&pg.url, "space_limit_three").await;
+    let exec = fireweed_postgres::PgExecutor::new(cfg).max_spaces(3);
+    assert_eq!(exec.list_spaces().await, Ok(vec![]));
+
+    let v1: Schema =
+        from_yaml("version: 1\ntables:\n  notes: {key: [name], fields: {name: {type: text}}}\n")
+            .unwrap();
+    for sp in ["a b", "c/d", "größe"] {
+        exec.apply_schema("t", sp, &v1, None).await.unwrap();
+    }
+    let refused = exec.apply_schema("t", "fourth", &v1, None).await;
+    assert_eq!(refused, Err(Error::SpaceLimitReached { limit: 3 }));
+    assert_eq!(refused.unwrap_err().code(), "space_limit_reached");
+    let listed: Vec<String> = exec
+        .list_spaces()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|a| a.space)
+        .collect();
+    assert_eq!(listed, ["a b", "c/d", "größe"]);
+    assert_eq!(exec.get_schema("t", "fourth").await, Ok(None));
+
+    let v2: Schema = from_yaml(
+        "version: 2\ntables:\n  notes: {key: [name], fields: {name: {type: text}, note: {type: text}}}\n",
+    )
+    .unwrap();
+    for sp in ["a b", "c/d", "größe"] {
+        assert!(exec.apply_schema("t", sp, &v1, None).await.is_ok());
+        assert!(
+            exec.apply_schema("t", sp, &v2, Some(1))
+                .await
+                .unwrap()
+                .changed
+        );
+        let now: String = {
+            let (c, conn) = tokio_postgres::connect(&pg.url, NoTls).await.unwrap();
+            tokio::spawn(conn);
+            c.query_one("SELECT to_json(now()) #>> '{}'", &[])
+                .await
+                .unwrap()
+                .get(0)
+        };
+        let p: Program = from_yaml(&format!(
+            "request_id: w-{}\nissued_at: \"{now}\"\nstatements:\n  - insert: {{into: notes, rows: [{{name: a, note: b}}]}}\n",
+            sp.len()
+        ))
+        .unwrap();
+        assert_eq!(
+            exec.execute("t", sp, &p).await.unwrap().status,
+            Status::Committed
+        );
+    }
+    drop(exec);
+    drop_own_db(&pg.url, &name).await;
+}
+
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn a_space_limit_above_512_still_refuses_the_513th_space() {
+    use fireweed_dsl::{Error, Executor};
+    let pg = Pg::require();
+    let (name, cfg) = own_db(&pg.url, "space_limit_raised").await;
+    let schema: Schema =
+        from_yaml("version: 1\ntables:\n  notes: {key: [name], fields: {name: {type: text}}}\n")
+            .unwrap();
+    let exec = fireweed_postgres::PgExecutor::new(cfg.clone()).max_spaces(513);
+    exec.apply_schema("t", "first", &schema, None)
+        .await
+        .unwrap();
+    for i in 1..512 {
+        exec.apply_schema("t", &format!("more{i}"), &schema, None)
+            .await
+            .unwrap();
+    }
+    let (mut c, conn) = cfg.connect(NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let full = Err(Error::SpaceLimitReached { limit: 512 });
+    assert_eq!(exec.apply_schema("t", "extra", &schema, None).await, full);
+    let r = fireweed_postgres::apply_schema_limited(&mut c, "t", "extra", &schema, None, u32::MAX)
+        .await;
+    assert_eq!(r, full);
+    assert_eq!(exec.list_spaces().await.unwrap().len(), 512);
+    drop((c, exec));
+    drop_own_db(&pg.url, &name).await;
+}
+
 const QUEUE_AND_TABLE: &str = "version: 1\nqueues:\n  jobs:\n    max_attempts: 2\n    fields:\n      rank: {type: int, index: true}\ntables:\n  members:\n    key: [email]\n    fields:\n      email: {type: text}\n";
 
 async fn revision_rows(c: &Client, schema: &str) -> Vec<(String, i64)> {
@@ -2995,6 +3093,142 @@ async fn upgrade_revision_removes_the_queue_counters_of_a_space_made_by_0_46_0()
     assert_eq!(read_page(&mut c, &sp, &page("jobs", "rank")).await, (1, 0));
     drop(c);
     drop_own_db(&pg.url, &db_name).await;
+}
+
+#[tokio::test]
+#[ignore = "requires FIREWEED_PG_TEST_URL"]
+async fn a_range_page_takes_no_longer_when_the_table_holds_more_outside_the_range() {
+    use serde_json::{Value, json};
+    use std::time::Duration;
+    const INSIDE: usize = 20_000;
+    const OUTSIDE: usize = 300_000;
+    const TIES: usize = 200_000;
+    let pg = Pg::require();
+    let (name, cfg) = own_db(&pg.url, "range_cost").await;
+    let (mut c, conn) = cfg.connect(NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let schema: Schema = from_yaml(
+        "version: 1\ntables:\n  members:\n    key: [email]\n    fields: {email: {type: text}, tier: {type: int, index: true}}\n",
+    )
+    .unwrap();
+    let email_of = |i: usize| {
+        let lead = if i.is_multiple_of(2) { "a" } else { "z" };
+        format!("{lead}{i:06}")
+    };
+    let row = |email: String, tier: i64| json!({"email": email, "tier": tier});
+    let inside: Vec<Value> = (0..INSIDE).map(|i| row(email_of(i), 2)).collect();
+    let outside: Vec<Value> = (0..OUTSIDE).map(|i| row(format!("m{i:06}"), 1)).collect();
+    let ties: Vec<Value> = (0..TIES).map(|i| row(format!("t{i:06}"), 2)).collect();
+    let now: String = c
+        .query_one("SELECT to_json(now()) #>> '{}'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    for (sp, parts) in [
+        ("small", vec![inside.as_slice()]),
+        ("large", vec![outside.as_slice(), inside.as_slice()]),
+        ("ties", vec![ties.as_slice()]),
+    ] {
+        fireweed_postgres::apply_schema(&mut c, "t", sp, &schema, None)
+            .await
+            .unwrap();
+        for (i, rows) in parts.iter().flat_map(|p| p.chunks(1000)).enumerate() {
+            let doc = json!({"request_id": format!("seed-{i}"), "issued_at": now,
+                "statements": [{"insert": {"into": "members", "rows": rows}}]});
+            run_doc(&mut c, sp, doc.to_string()).await;
+        }
+    }
+    c.batch_execute("ANALYZE").await.unwrap();
+
+    let bounds = json!({"and": [{"ge": ["tier", 2]}, {"le": ["tier", 2]}]});
+    let small_rows = members_in_range(&mut c, "small", &bounds).await;
+    let large_rows = members_in_range(&mut c, "large", &bounds).await;
+    let tie_rows = members_in_range(&mut c, "ties", &bounds).await;
+    assert_eq!(small_rows.len(), INSIDE);
+    assert_eq!(large_rows.len(), INSIDE);
+    assert_eq!(tie_rows.len(), TIES);
+    let emails = |rows: &[Value]| -> std::collections::BTreeSet<String> {
+        rows.iter()
+            .map(|r| r["email"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let inside_emails: std::collections::BTreeSet<String> = (0..INSIDE).map(email_of).collect();
+    assert_eq!(emails(&small_rows), inside_emails);
+    assert_eq!(emails(&large_rows), inside_emails);
+    let ordered = |rows: &[Value]| {
+        rows.windows(2).all(|w| {
+            let key = |r: &Value| (r["tier"].as_i64().unwrap(), r["id"].as_i64().unwrap());
+            key(&w[0]) < key(&w[1])
+        })
+    };
+    assert!(ordered(&small_rows) && ordered(&large_rows) && ordered(&tie_rows));
+    let reversed = |rows: &[Value]| {
+        let mut desc = rows.to_vec();
+        desc.reverse();
+        desc
+    };
+    let small_desc = reversed(&small_rows);
+    let large_desc = reversed(&large_rows);
+    for desc in [false, true] {
+        for start in [0usize, INSIDE - 100] {
+            let mut fastest = [Duration::MAX; 2];
+            for _ in 0..12 {
+                for (n, (sp, rows)) in [
+                    ("small", if desc { &small_desc } else { &small_rows }),
+                    ("large", if desc { &large_desc } else { &large_rows }),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let mut page = json!({"from": "members", "where": bounds, "fields": ["email", "tier", "id"],
+                        "order_by": [{"field": "tier", "desc": desc}, {"field": "id", "desc": desc}], "limit": 100});
+                    if start > 0 {
+                        let prev = &rows[start - 1];
+                        page["after"] = json!([prev["tier"].clone(), prev["id"].clone()]);
+                    }
+                    let doc = json!({"statements": [{"page": page}]}).to_string();
+                    let begun = std::time::Instant::now();
+                    let r = run_doc(&mut c, sp, doc).await;
+                    fastest[n] = begun.elapsed().min(fastest[n]);
+                    let got = r.results[0]["rows"].as_array().unwrap();
+                    assert_eq!(
+                        got,
+                        &rows[start..start + 100],
+                        "{sp} desc={desc} start={start}"
+                    );
+                }
+            }
+            assert!(
+                fastest[1] < fastest[0] * 4,
+                "desc={desc} start={start}: {fastest:?} without and with rows outside the range"
+            );
+        }
+    }
+    let mut tie_best = [Duration::MAX; 2];
+    for _ in 0..12 {
+        for (n, (sp, rows)) in [("small", &small_rows), ("ties", &tie_rows)]
+            .into_iter()
+            .enumerate()
+        {
+            let mid = rows.len() / 2;
+            let prev = &rows[mid - 1];
+            let page = json!({"from": "members", "where": bounds, "fields": ["email", "tier", "id"],
+                "order_by": [{"field": "tier"}, {"field": "id"}], "limit": 100,
+                "after": [prev["tier"].clone(), prev["id"].clone()]});
+            let doc = json!({"statements": [{"page": page}]}).to_string();
+            let begun = std::time::Instant::now();
+            let r = run_doc(&mut c, sp, doc).await;
+            tie_best[n] = begun.elapsed().min(tie_best[n]);
+            let got = r.results[0]["rows"].as_array().unwrap();
+            assert_eq!(got, &rows[mid..mid + 100], "{sp}");
+        }
+    }
+    assert!(
+        tie_best[1] < tie_best[0] * 4,
+        "a page of one shared value: {tie_best:?} for {INSIDE} and {TIES} rows"
+    );
+    drop(c);
+    drop_own_db(&pg.url, &name).await;
 }
 
 const OLD_SHAPE: &str = "version: 1\ntables:\n  members:\n    key: [email]\n    fields:\n      email: {type: text}\n  receipts:\n    key: [id]\n    fields:\n      id: {type: text}\n      state: {type: text}\n";
@@ -3310,4 +3544,36 @@ async fn retire_succeeds_when_a_blocked_deferred_delete_is_released_during_its_a
     drop(setup);
     drop(gate);
     drop_own_db(&pg.url, &db_name).await;
+}
+
+async fn members_in_range(
+    c: &mut Client,
+    sp: &str,
+    bounds: &serde_json::Value,
+) -> Vec<serde_json::Value> {
+    use serde_json::json;
+    let mut all = Vec::new();
+    let mut after = None;
+    loop {
+        let mut page = json!({
+            "from": "members",
+            "where": bounds,
+            "fields": ["email", "tier", "id"],
+            "order_by": [{"field": "tier"}, {"field": "id"}],
+            "limit": 10_000
+        });
+        if let Some(a) = after {
+            page["after"] = a;
+        }
+        let r = run_doc(c, sp, json!({"statements": [{"page": page}]}).to_string()).await;
+        let rows = r.results[0]["rows"].as_array().cloned().unwrap();
+        let short = rows.len() < 10_000;
+        after = rows
+            .last()
+            .map(|last| json!([last["tier"].clone(), last["id"].clone()]));
+        all.extend(rows);
+        if short {
+            return all;
+        }
+    }
 }

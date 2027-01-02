@@ -85,6 +85,10 @@ pub trait Conn: Send + 'static {
         let (rt, e) = self.executor();
         rt.block_on(e.next_due(queues))
     }
+    fn list_spaces(&mut self) -> Result<Vec<fireweed_dsl::SpaceAddress>> {
+        let (rt, e) = self.executor();
+        rt.block_on(e.list_spaces())
+    }
     /// The database clock, as RFC 3339.
     fn now(&mut self) -> String;
     /// Fixes the request time for this connection (`None`: the clock).
@@ -302,6 +306,15 @@ macro_rules! suite {
             a_batch_moves_the_revision_once_and_last,
             page_refuses_a_where_that_turns_on_the_clock,
             page_order_is_judged_before_every_other_fault,
+            spaces_are_listed_once_with_any_tenant_and_id,
+            a_refused_schema_makes_no_space,
+            range_pages_read_exactly_the_rows_inside_in_id_order,
+            a_range_field_update_advances_the_next_pages_revision,
+            range_pages_refuse_other_columns_and_unindexed_filters,
+            range_pages_of_a_composite_key_restart_after_writes,
+            a_long_key_and_a_long_indexed_field_fit_one_row,
+            a_range_on_the_first_key_field_pages_in_key_order,
+            a_range_on_the_row_id_pages_in_id_order,
             site_examples_run_as_their_pages_describe,
             site_create_queue,
             site_enqueue_once,

@@ -4346,9 +4346,19 @@ fn walk<C: Conn>(
     key_of: impl Fn(&Value) -> Vec<Value>,
     size: usize,
 ) -> (Vec<Value>, Vec<i64>) {
+    walk_from(c, sp, head, None, key_of, size)
+}
+
+fn walk_from<C: Conn>(
+    c: &mut C,
+    sp: &str,
+    head: &str,
+    mut after: Option<Vec<Value>>,
+    key_of: impl Fn(&Value) -> Vec<Value>,
+    size: usize,
+) -> (Vec<Value>, Vec<i64>) {
     let mut all = vec![];
     let mut revisions = vec![];
-    let mut after: Option<Vec<Value>> = None;
     loop {
         let after_yaml = after
             .as_ref()
@@ -6199,4 +6209,548 @@ pub fn page_order_is_judged_before_every_other_fault<E: Harness>(e: &E) {
         );
         assert!(matches!(r, Err(Error::Invalid(_))), "null {null}: {r:?}");
     }
+}
+
+pub fn spaces_are_listed_once_with_any_tenant_and_id<E: Harness>(e: &E) {
+    let mut c = e.connect();
+    let s: Schema = from_yaml(PAGE_SCHEMA).unwrap();
+    let tag = space("listed");
+    let mut made = vec![];
+    for (tenant, space) in [
+        ("acme corp", format!("{tag} east")),
+        ("acme corp", format!("{tag}/west")),
+        ("acme corp", format!("{tag}-ünï-東京")),
+        ("beta/co", format!("{tag} east")),
+        ("beta/co", format!("{tag}-ünï-東京")),
+        ("Ünï", tag.clone()),
+    ] {
+        c.apply_schema(tenant, &space, &s, None).unwrap();
+        made.push((tenant.to_owned(), space));
+    }
+    c.apply_schema("acme corp", &made[0].1, &s, None).unwrap();
+    let mut want = made.clone();
+    want.sort();
+    let got: Vec<(String, String)> = c
+        .list_spaces()
+        .unwrap()
+        .into_iter()
+        .map(|a| (a.tenant, a.space))
+        .filter(|(_, sp)| sp.starts_with(&tag))
+        .collect();
+    assert_eq!(got, want);
+}
+
+pub fn a_refused_schema_makes_no_space<E: Harness>(e: &E) {
+    let mut c = e.connect();
+    let s: Schema = from_yaml(PAGE_SCHEMA).unwrap();
+    let sp = space("refused");
+    assert!(c.apply_schema(TENANT, &sp, &s, Some(1)).is_err());
+    assert!(c.get_schema(TENANT, &sp).unwrap().is_none());
+    assert!(c.list_spaces().unwrap().iter().all(|a| a.space != sp));
+}
+
+const RANGE_TIERS: i64 = 6;
+
+fn range_rows(n: usize) -> Vec<(i64, i64, String)> {
+    (0..n)
+        .map(|i| {
+            let j = (i * 37 + 11) % n;
+            (i as i64 + 1, j as i64 % RANGE_TIERS, format!("m{j:03}"))
+        })
+        .collect()
+}
+
+fn seed_members<C: Conn>(c: &mut C, sp: &str, rows: &[(i64, i64, String)], tag: &str) {
+    for (i, chunk) in rows.chunks(25).enumerate() {
+        let list: Vec<String> = chunk
+            .iter()
+            .map(|(_, t, e)| format!("{{email: {e}, tier: {t}}}"))
+            .collect();
+        run(
+            c,
+            sp,
+            &format!(
+                "request_id: {tag}-{i}\nstatements:\n  - insert: {{into: members, rows: [{}]}}\n",
+                list.join(", ")
+            ),
+        );
+    }
+}
+
+fn range_order(row: &(i64, i64, String)) -> (i64, i64) {
+    (row.1, row.0)
+}
+
+fn range_walk<C: Conn>(
+    c: &mut C,
+    sp: &str,
+    bound: &str,
+    desc: bool,
+    size: usize,
+) -> Vec<(i64, i64, String)> {
+    let d = if desc { ", desc: true" } else { "" };
+    let head = format!(
+        "from: members, where: {bound}, fields: [email, tier, id], order_by: [{{field: tier{d}}}, {{field: id{d}}}]"
+    );
+    let (rows, _) = walk(
+        c,
+        sp,
+        &head,
+        |r| vec![r["tier"].clone(), r["id"].clone()],
+        size,
+    );
+    rows.iter()
+        .map(|r| {
+            (
+                r["id"].as_i64().unwrap(),
+                r["tier"].as_i64().unwrap(),
+                r["email"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+pub fn range_pages_read_exactly_the_rows_inside_in_id_order<E: Harness>(e: &E) {
+    let (mut c, sp) = page_setup(e, "range-pages");
+    let rows = range_rows(90);
+    seed_members(&mut c, &sp, &rows, "rp");
+    type Case = (&'static str, fn(i64) -> bool);
+    let cases: [Case; 6] = [
+        ("{ge: [tier, 2]}", |t| t >= 2),
+        ("{gt: [tier, 2]}", |t| t > 2),
+        ("{le: [tier, 3]}", |t| t <= 3),
+        ("{lt: [tier, 3]}", |t| t < 3),
+        ("{and: [{ge: [tier, 1]}, {lt: [tier, 4]}]}", |t| {
+            (1..4).contains(&t)
+        }),
+        ("{gt: [tier, 40]}", |t| t > 40),
+    ];
+    for (bound, inside) in &cases {
+        for desc in [false, true] {
+            let mut want: Vec<(i64, i64, String)> = rows
+                .iter()
+                .filter(|(_, t, _)| inside(*t))
+                .cloned()
+                .collect();
+            want.sort_by_key(range_order);
+            if desc {
+                want.reverse();
+            }
+            for size in [1, 4, 7, 100] {
+                let got = range_walk(&mut c, &sp, bound, desc, size);
+                assert_eq!(got, want, "{bound} desc={desc} size={size}");
+            }
+        }
+    }
+}
+
+pub fn a_range_field_update_advances_the_next_pages_revision<E: Harness>(e: &E) {
+    let (mut c, sp) = page_setup(e, "range-writes");
+    seed_members(
+        &mut c,
+        &sp,
+        &[(1, 1, "first".into()), (2, 2, "second".into())],
+        "rw",
+    );
+    let head = "from: members, where: {and: [{ge: [tier, 1]}, {le: [tier, 4]}]}, fields: [email, tier, id], order_by: [{field: tier}, {field: id}], limit: 1";
+    let first = run(&mut c, &sp, &format!("statements:\n  - page: {{{head}}}\n"));
+    let (rows, revision) = page_of(&first, 0);
+    assert_eq!(rows[0]["email"], "first");
+    let after = json!([rows[0]["tier"], rows[0]["id"]]);
+    run(
+        &mut c,
+        &sp,
+        "request_id: rw-mutate\nstatements:\n  - update: {target: members, keys: [{email: first}], set: {tier: 3}}\n",
+    );
+    let next = run(
+        &mut c,
+        &sp,
+        &format!("statements:\n  - page: {{{head}, after: {after}}}\n"),
+    );
+    assert!(page_of(&next, 0).1 > revision);
+}
+
+pub fn range_pages_refuse_other_columns_and_unindexed_filters<E: Harness>(e: &E) {
+    let (mut c, sp) = page_setup(e, "range-refused");
+    for (what, page) in [
+        (
+            "a range on a column that does not order the page",
+            "from: members, where: {gt: [email, a]}, fields: [email, tier, id], order_by: [{field: tier}, {field: id}], limit: 5",
+        ),
+        (
+            "a range on the column and another one",
+            "from: members, where: {and: [{ge: [tier, 1]}, {gt: [email, a]}]}, fields: [email, tier, id], order_by: [{field: tier}, {field: id}], limit: 5",
+        ),
+        (
+            "a filter on a column without an index",
+            "from: jobs, where: {gt: [note, a]}, fields: [id, note], order_by: [{field: note}, {field: id}], limit: 5",
+        ),
+        (
+            "a key field after the range field",
+            "from: members, where: {ge: [tier, 1]}, fields: [email, tier, id], order_by: [{field: tier}, {field: email}], limit: 5",
+        ),
+        (
+            "the row id after a key field",
+            "from: members, where: {ge: [tier, 1]}, fields: [email, tier, id], order_by: [{field: tier}, {field: email}, {field: id}], limit: 5",
+        ),
+        (
+            "an empty conjunction",
+            "from: members, where: {and: []}, fields: [email, tier, id], order_by: [{field: tier}, {field: id}], limit: 5",
+        ),
+        (
+            "an empty conjunction beside a range",
+            "from: members, where: {and: [{ge: [tier, 1]}, {and: []}]}, fields: [email, tier, id], order_by: [{field: tier}, {field: id}], limit: 5",
+        ),
+        (
+            "an order no index serves, with no range",
+            "from: members, fields: [email, tier], order_by: [{field: tier}, {field: email}], limit: 5",
+        ),
+        (
+            "a range on an unindexed column under an order of an indexed one",
+            "from: jobs, where: {gt: [note, a]}, fields: [id, rank], order_by: [{field: rank}], limit: 5",
+        ),
+    ] {
+        let r = try_run(&mut c, &sp, &format!("statements:\n  - page: {{{page}}}\n"));
+        assert!(
+            matches!(r, Err(Error::Invalid(_)) | Err(Error::UnservableOrder(_))),
+            "{what}: {r:?}"
+        );
+    }
+    let r = try_run(
+        &mut c,
+        &sp,
+        "statements:\n  - select: {from: members, where: {gt: [tier, 1]}, fields: [email], limit: 5}\n",
+    );
+    assert!(
+        matches!(r, Err(Error::Invalid(_))),
+        "a select keeps the index rule: {r:?}"
+    );
+}
+
+const VISITS_SCHEMA: &str = r#"
+version: 1
+tables:
+  visits:
+    key: [region, person]
+    fields:
+      region: {type: text}
+      person: {type: int}
+      score: {type: int, index: true}
+"#;
+
+type Visit = (i64, i64);
+
+fn visit_page<C: Conn>(c: &mut C, sp: &str, page: &str, after: &Option<Vec<Value>>) -> Vec<Visit> {
+    let after = after
+        .as_ref()
+        .map(|a| format!(", after: {}", Value::Array(a.clone())))
+        .unwrap_or_default();
+    let r = run(
+        c,
+        sp,
+        &format!(
+            "statements:\n  - page: {{from: visits, fields: [score, id], {page}{after}, limit: 7}}\n"
+        ),
+    );
+    page_of(&r, 0)
+        .0
+        .iter()
+        .map(|r| (r["score"].as_i64().unwrap(), r["id"].as_i64().unwrap()))
+        .collect()
+}
+
+pub fn range_pages_of_a_composite_key_restart_after_writes<E: Harness>(e: &E) {
+    let schema: Schema = from_yaml(VISITS_SCHEMA).unwrap();
+    let mut refused = e.connect();
+    let refused_sp = space("range-composite-refused");
+    refused
+        .apply_schema(TENANT, &refused_sp, &schema, None)
+        .unwrap();
+    for (bound, order) in [
+        ("{ge: [score, 0]}", "[{field: score}, {field: region}]"),
+        (
+            "{ge: [score, 0]}",
+            "[{field: score}, {field: region}, {field: person}]",
+        ),
+        ("{ge: [region, r]}", "[{field: region}]"),
+    ] {
+        let r = try_run(
+            &mut refused,
+            &refused_sp,
+            &format!(
+                "statements:\n  - page: {{from: visits, where: {bound}, fields: [score, id, region, person], order_by: {order}, limit: 7}}\n"
+            ),
+        );
+        assert!(
+            matches!(r, Err(Error::UnservableOrder(_))),
+            "{order}: {r:?}"
+        );
+    }
+    let orders = [
+        "[{field: score, desc: D}]",
+        "[{field: score, desc: D}, {field: id, desc: D}]",
+    ];
+    for (n, (desc, order)) in [false, true]
+        .into_iter()
+        .flat_map(|d| orders.map(|o| (d, o)))
+        .enumerate()
+    {
+        let mut c = e.connect();
+        let sp = space(&format!("range-composite-{n}"));
+        c.apply_schema(TENANT, &sp, &schema, None).unwrap();
+        let rows: Vec<(i64, Option<i64>, String, i64)> = (0..60)
+            .map(|i| {
+                let j = (i * 37 + 11) % 60;
+                let score = (j % 5 != 0).then_some(j % 3);
+                (i + 1, score, format!("r{}", j % 4), j)
+            })
+            .collect();
+        let insert = |rows: &[(Option<i64>, String, i64)]| {
+            let rows: Vec<String> = rows
+                .iter()
+                .map(|(s, r, p)| {
+                    let s = s.map_or("null".into(), |s| s.to_string());
+                    format!("{{region: {r}, person: {p}, score: {s}}}")
+                })
+                .collect();
+            format!(
+                "  - insert: {{into: visits, rows: [{}]}}\n",
+                rows.join(", ")
+            )
+        };
+        let seeded: Vec<(Option<i64>, String, i64)> = rows
+            .iter()
+            .map(|(_, s, r, p)| (*s, r.clone(), *p))
+            .collect();
+        run(
+            &mut c,
+            &sp,
+            &format!("request_id: seed\nstatements:\n{}", insert(&seeded)),
+        );
+        let page = format!(
+            "where: {{and: [{{ge: [score, 0]}}, {{le: [score, 1]}}]}}, order_by: {}",
+            order.replace('D', &desc.to_string())
+        );
+        let mut inside: Vec<Visit> = rows
+            .iter()
+            .filter_map(|(id, s, _, _)| Some(((*s)?, *id)))
+            .filter(|r| r.0 <= 1)
+            .collect();
+        inside.sort();
+        if desc {
+            inside.reverse();
+        }
+        let first = visit_page(&mut c, &sp, &page, &None);
+        assert_eq!(first, inside[..7], "{page}");
+        let (gone, emptied, moved) = (inside[6], inside[9], inside[12]);
+        let mut doc = String::from("request_id: between\nstatements:\n");
+        doc.push_str(&insert(&[
+            (Some(0), "r1a".into(), 100),
+            (Some(1), "r1a".into(), 101),
+            (None, "r1a".into(), 102),
+        ]));
+        let key = |id: i64| {
+            let (_, _, region, person) = rows.iter().find(|row| row.0 == id).unwrap();
+            format!("keys: [{{region: {region}, person: {person}}}]")
+        };
+        doc.push_str(&format!(
+            "  - delete: {{target: visits, {}}}\n  - update: {{target: visits, {}, set: {{score: null}}}}\n  - update: {{target: visits, {}, set: {{score: 2}}}}\n",
+            key(gone.1),
+            key(emptied.1),
+            key(moved.1)
+        ));
+        let inserted = run(&mut c, &sp, &doc);
+        let inserted = inserted.results[0].as_array().unwrap();
+
+        let (restarted, _) = walk(
+            &mut c,
+            &sp,
+            &format!("from: visits, fields: [score, id], {page}"),
+            |r| vec![r["score"].clone(), r["id"].clone()],
+            7,
+        );
+        let mut expected: Vec<Visit> = inside
+            .into_iter()
+            .filter(|r| ![gone, emptied, moved].contains(r))
+            .chain(
+                [0, 1]
+                    .into_iter()
+                    .zip(inserted.iter().map(|row| row["id"].as_i64().unwrap())),
+            )
+            .collect();
+        expected.sort();
+        if desc {
+            expected.reverse();
+        }
+        let actual: Vec<Visit> = restarted
+            .iter()
+            .map(|r| (r["score"].as_i64().unwrap(), r["id"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(actual, expected, "{page}");
+        let r = try_run(
+            &mut c,
+            &sp,
+            &format!(
+                "statements:\n  - page: {{from: visits, fields: [score, id], {page}, after: [null, 1], limit: 7}}\n"
+            ),
+        );
+        assert!(matches!(r, Err(Error::Invalid(_))), "{page}: {r:?}");
+    }
+}
+
+pub fn a_long_key_and_a_long_indexed_field_fit_one_row<E: Harness>(e: &E) {
+    let mut c = e.connect();
+    let sp = space("long-texts");
+    let schema: Schema = from_yaml(
+        "version: 1\ntables:\n  notes:\n    key: [name]\n    fields:\n      name: {type: text}\n      label: {type: text, index: true}\n",
+    )
+    .unwrap();
+    c.apply_schema(TENANT, &sp, &schema, None).unwrap();
+    let mut seed = 7u64;
+    let mut long = |lead: &str| -> String {
+        let noise = (0..2400).map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            char::from(b'0' + (seed % 75) as u8)
+        });
+        lead.chars()
+            .chain(noise.map(|c| if c == '\\' { '_' } else { c }))
+            .collect()
+    };
+    let label = long("b");
+    let names = [long("n1"), long("n2"), long("n3")];
+    for (i, name) in names.iter().enumerate() {
+        let row = json!([{"name": name, "label": label}]);
+        run(
+            &mut c,
+            &sp,
+            &format!(
+                "request_id: long-{i}\nstatements:\n  - insert: {{into: notes, rows: {row}}}\n"
+            ),
+        );
+    }
+    let (rows, _) = walk(
+        &mut c,
+        &sp,
+        "from: notes, where: {ge: [label, b]}, fields: [name, label, id], order_by: [{field: label}]",
+        |r| vec![r["label"].clone(), r["id"].clone()],
+        2,
+    );
+    let got: Vec<&str> = rows.iter().map(|r| r["name"].as_str().unwrap()).collect();
+    assert_eq!(got, names);
+}
+
+pub fn a_range_on_the_first_key_field_pages_in_key_order<E: Harness>(e: &E) {
+    let mut c = e.connect();
+    let sp = space("range-first-key-field");
+    let schema: Schema = from_yaml(VISITS_SCHEMA).unwrap();
+    c.apply_schema(TENANT, &sp, &schema, None).unwrap();
+    let rows: Vec<String> = (0..40)
+        .map(|i| (i * 17 + 5) % 40)
+        .map(|p| format!("{{region: r{}, person: {p}, score: 1}}", p % 4))
+        .collect();
+    run(
+        &mut c,
+        &sp,
+        &format!(
+            "request_id: seed\nstatements:\n  - insert: {{into: visits, rows: [{}]}}\n",
+            rows.join(", ")
+        ),
+    );
+    let mut want: Vec<(String, i64)> = (0..40)
+        .filter(|p| p % 4 >= 2)
+        .map(|p| (format!("r{}", p % 4), p))
+        .collect();
+    want.sort();
+    for desc in [false, true] {
+        let (rows, _) = walk(
+            &mut c,
+            &sp,
+            &format!(
+                "from: visits, where: {{ge: [region, r2]}}, fields: [region, person], order_by: [{{field: region, desc: {desc}}}, {{field: person, desc: {desc}}}]"
+            ),
+            |r| vec![r["region"].clone(), r["person"].clone()],
+            3,
+        );
+        let got: Vec<(String, i64)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r["region"].as_str().unwrap().to_owned(),
+                    r["person"].as_i64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(got, want, "desc={desc}");
+        want.reverse();
+    }
+    let r = try_run(
+        &mut c,
+        &sp,
+        "statements:\n  - page: {from: visits, where: {ge: [region, r2]}, fields: [region, person, id], order_by: [{field: region}], limit: 3}\n",
+    );
+    assert!(
+        matches!(r, Err(Error::UnservableOrder(_))),
+        "the first key field alone: {r:?}"
+    );
+}
+
+pub fn a_range_on_the_row_id_pages_in_id_order<E: Harness>(e: &E) {
+    let (mut c, sp) = page_setup(e, "range-id");
+    let emails = ["d", "b", "a", "c"];
+    let rows: Vec<String> = emails
+        .iter()
+        .map(|email| format!("{{email: {email}, tier: 1}}"))
+        .collect();
+    run(
+        &mut c,
+        &sp,
+        &format!(
+            "request_id: seed\nstatements:\n  - insert: {{into: members, rows: [{}]}}\n",
+            rows.join(", ")
+        ),
+    );
+    let (public, _) = walk(
+        &mut c,
+        &sp,
+        "from: members, fields: [email, id], order_by: [{field: id}]",
+        |r| vec![r["id"].clone()],
+        10,
+    );
+    assert_eq!(public.len(), emails.len());
+    let start = &public[1]["id"];
+    for desc in [false, true] {
+        let (got, _) = walk(
+            &mut c,
+            &sp,
+            &format!(
+                "from: members, where: {{ge: [id, {start}]}}, fields: [email, id], order_by: [{{field: id, desc: {desc}}}]"
+            ),
+            |r| vec![r["id"].clone()],
+            2,
+        );
+        let mut want = public[1..].to_vec();
+        if desc {
+            want.reverse();
+        }
+        assert_eq!(got, want, "desc={desc}");
+    }
+    let r = run(
+        &mut c,
+        &sp,
+        "statements:\n  - page: {from: members, where: {and: [{eq: [email, a]}, {gt: [tier, 0]}]}, fields: [email], order_by: [{field: email}], limit: 10}\n",
+    );
+    let (rows, _) = page_of(&r, 0);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["email"], "a");
+    let refused = try_run(
+        &mut c,
+        &sp,
+        "statements:\n  - page: {from: members, where: {ge: [id, 0]}, fields: [email, tier, id], order_by: [{field: tier}], limit: 5}\n",
+    );
+    assert!(
+        matches!(refused, Err(Error::Invalid(_))),
+        "a range on id does not serve an order by tier: {refused:?}"
+    );
 }
